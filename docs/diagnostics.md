@@ -2,6 +2,8 @@
 
 Use this Rune app to trace a local development session. It runs a reverse proxy between the desktop app and the server.
 
+![A selected HTTP request and its process measurements](assets/diagnostics-dark.png)
+
 ## Start a session
 
 Stop any development server on port 7400. Run this command from the repository root.
@@ -33,6 +35,48 @@ Use `make dev/down` to stop Postgres and Redis.
 **Problems** shows unsuccessful requests, interrupted responses, gateway failures, warnings and errors.
 Select **Follow this socket** on a gateway frame to include its handshake and other frames.
 Search for a method, frame name, direction, severity or status. Use `#12` for exchange 12 or `@5000` for events within two seconds of startup time 5 s.
+
+![HTTP methods ranked by their 95th percentile duration](assets/diagnostics-light.png)
+
+## Connect an agent
+
+Run `cargo build --locked -p rivet-diagnostics`. Configure your MCP client to run the executable with `--mcp` over standard input and output.
+Replace the example path with the absolute path to your build. On Windows, include the `.exe` extension.
+
+```json
+{
+  "mcpServers": {
+    "rivet-diagnostics": {
+      "command": "/path/to/rivet/target/debug/rivet-diagnostics",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+Start the console with `make dev/diagnostics` under the same user account.
+If you change `RIVET_PROXY_PORT`, set it to the same value for the agent and console.
+Each tool call connects to the console through a local socket or Windows named pipe.
+Agents can discover the tools before the console starts and reconnect after a restart.
+
+Try asking the agent to find the slowest HTTP method and check for CPU or traffic spikes during its slowest calls.
+
+| Read-only tool | Example input | What the agent receives |
+| --- | --- | --- |
+| `overview` | `{}` | Session time, retention bounds, totals, open connections and the latest sample |
+| `methods` | `{"limit":5}` | HTTP methods ranked by p95, with median, maximum, calls, failures and bytes |
+| `events` | `{"source":"Http","min_us":50000}` | HTTP exchanges that took at least 50 ms |
+| `samples` | `{"from_ms":12000,"to_ms":16000}` | Traffic rates and process measurements from 12 through 16 seconds |
+
+Start with `overview`. Use its `now_ms` as the end of a shared time range for the other tools.
+Their optional `from_ms` and `to_ms` include both endpoints. Durations use microseconds.
+Each query returns up to 20 rows by default. Set `limit` from 1 through 50.
+Narrow the range when `truncated` is true. Events and samples show the newest rows first.
+
+Use `problems_only` to find failures and warnings. Use `name` for an exact label or `connection` for a gateway exchange number.
+The process array lists client, server and proxy in order. Missing processes appear as `null`.
+Agents read the live history even while the window shows a frozen snapshot.
+They cannot control the session, export files or read request bodies through these tools.
 
 ## Read the measurements
 

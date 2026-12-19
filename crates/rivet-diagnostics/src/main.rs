@@ -5,11 +5,15 @@ mod demo;
 mod gateway;
 mod labels;
 mod launch;
+mod mcp;
 mod processes;
 mod proxy;
 mod ui;
 
 /// Returns startup failures to the developer's terminal.
 fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--mcp") {
+        return tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(mcp::serve());
+    }
     launch::run()
 }

@@ -1,6 +1,6 @@
 //! Bounded, content-free history shared by the proxy, sampler and window.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -12,7 +12,8 @@ const LIMIT: usize = 4096;
 pub const HISTORY: usize = 120;
 
 /// Which component produced a record.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 pub enum Source {
     /// HTTP exchange, including upgrade requests.
     #[default]
@@ -164,6 +165,59 @@ impl Monitor {
     }
 }
 
+/// HTTP statistics shared by the console and MCP.
+#[derive(Serialize)]
+pub struct MethodStats {
+    /// Allowlisted route label.
+    pub name: &'static str,
+    /// Completed calls in this sample.
+    pub calls: usize,
+    /// Failed or interrupted calls.
+    pub failed: usize,
+    /// Combined payload bytes in both directions.
+    pub bytes: u64,
+    /// Median exchange duration in microseconds.
+    pub median_us: u64,
+    /// Nearest-rank 95th percentile in microseconds.
+    pub p95_us: u64,
+    /// Slowest exchange in microseconds.
+    pub max_us: u64,
+}
+
+/// Nearest-rank percentile in a nonempty sorted sample.
+fn percentile(sorted: &[u64], percent: usize) -> u64 {
+    sorted[(sorted.len() * percent).div_ceil(100) - 1]
+}
+
+/// Groups completed HTTP exchanges and returns the largest p95 first.
+pub fn rank_methods<'a>(rows: impl Iterator<Item = &'a Record>) -> Vec<MethodStats> {
+    let mut groups = BTreeMap::new();
+    for r in rows {
+        groups.entry(r.name).or_insert_with(Vec::new).push(r);
+    }
+    let mut ranked = Vec::new();
+    for (name, group) in groups {
+        let mut times: Vec<_> = group.iter().filter_map(|r| r.elapsed_us).collect();
+        if times.is_empty() {
+            continue;
+        }
+        times.sort_unstable();
+        let failed = group.iter().filter(|r| r.problem).count();
+        let total = group.iter().map(|r| r.up + r.down).sum();
+        ranked.push(MethodStats {
+            name,
+            calls: times.len(),
+            failed,
+            bytes: total,
+            median_us: percentile(&times, 50),
+            p95_us: percentile(&times, 95),
+            max_us: times[times.len() - 1],
+        });
+    }
+    ranked.sort_unstable_by_key(|m| (std::cmp::Reverse(m.p95_us), m.name));
+    ranked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +235,10 @@ mod tests {
         assert_eq!(c.records[0].id, 2);
         assert_eq!(c.samples.len(), HISTORY);
         assert_eq!(c.samples[0].at_ms, 1);
+    }
+    #[test]
+    fn nearest_rank_does_not_drop_the_slowest_small_sample() {
+        assert_eq!(percentile(&[1, 2, 3], 95), 3);
+        assert_eq!(percentile(&(1..=100).collect::<Vec<_>>(), 95), 95);
     }
 }

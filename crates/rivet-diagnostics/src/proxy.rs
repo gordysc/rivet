@@ -45,6 +45,7 @@ pub(crate) fn route(path: &str) -> &'static str {
     match path {
         "/health" => "health",
         "/gateway" => "gateway",
+        p if p.starts_with("/links/images/") => "links.image",
         "/files" => "files.upload",
         p if p.starts_with("/files/") && p.ends_with("/thumbnail") => "files.thumbnail",
         p if p.starts_with("/files/") => "files.download",

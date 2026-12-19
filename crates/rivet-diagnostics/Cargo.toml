@@ -21,8 +21,12 @@ rune-kit.workspace = true
 axum.workspace = true
 http-body = "1"
 # Take over upgraded sockets and pool HTTP/1 connections to the local server.
-hyper = "1"
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+hyper.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
+# MCP tool schemas, request dispatch and standard IO transport for agents.
+rmcp = { version = "3.16", default-features = false, features = ["server", "macros", "transport-io"] }
+# Tokio local sockets use Unix-domain sockets or Windows named pipes.
+interprocess = { version = "2.4", features = ["tokio"] }
 # Read WebSocket frame headers without terminating the gateway protocol.
 tokio-tungstenite.workspace = true
 # Background networking, timers and child process supervision.
@@ -41,3 +45,7 @@ tempfile.workspace = true
 # Exercise HTTP and the gateway through the real listener.
 reqwest.workspace = true
 futures-util.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# Pass an owner-only pipe descriptor to Windows in UTF-16.
+widestring = "1"

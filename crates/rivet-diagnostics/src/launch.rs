@@ -89,6 +89,12 @@ pub fn run() -> Result<()> {
         .block_on(TcpListener::bind((Ipv4Addr::LOCALHOST, settings.port)))
         .context("Cannot bind the proxy. Choose another RIVET_PROXY_PORT.")?;
     let monitor = Monitor::new();
+    let agent_monitor = monitor.clone();
+    runtime.spawn(async move {
+        if crate::mcp::listen(settings.port, agent_monitor.clone()).await.is_err() {
+            agent_monitor.log(crate::capture::Source::Proxy, "ERROR", "MCP unavailable. Check the local socket permissions.");
+        }
+    });
     let router = proxy::router(settings.server, monitor.clone());
     runtime.spawn(async move {
         let _ = axum::serve(listener, router).await;

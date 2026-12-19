@@ -1,6 +1,5 @@
 //! Rune console for comparing process samples, traffic, slow calls and both log streams.
 
-use std::collections::BTreeMap;
 use std::sync::mpsc::{self, Receiver};
 
 use rivet::preferences::ThemeId;
@@ -9,7 +8,7 @@ use rivet::{icons, theme};
 use rune::{Color, Cx, El, FileDialogOptions, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, LineChart, TextInput};
 
-use crate::capture::{Capture, Record, Source};
+use crate::capture::{Capture, MethodStats, Record, Source, rank_methods};
 use crate::launch::Settings;
 
 /// Limits the number of Rune rows built for a frame.
@@ -431,31 +430,10 @@ fn observation(k: &Kit, r: Record, selected: bool) -> El {
     if selected { line.fill(theme::tokens(k).mention) } else { line }
 }
 
-/// Nearest-rank percentile in a nonempty sorted sample.
-fn percentile(sorted: &[u64], percent: usize) -> u64 {
-    sorted[(sorted.len() * percent).div_ceil(100) - 1]
-}
-
 /// Orders endpoints by tail latency. Pressing one narrows the HTTP list to its calls.
 fn methods(k: &Kit, rows: &[&Record]) -> El {
-    let mut groups = BTreeMap::new();
-    for r in rows {
-        groups.entry(r.name).or_insert_with(Vec::new).push(r);
-    }
-    let mut ranked = Vec::new();
-    for (name, group) in groups {
-        let mut times: Vec<_> = group.iter().filter_map(|r| r.elapsed_us).collect();
-        if times.is_empty() {
-            continue;
-        }
-        times.sort_unstable();
-        let failed = group.iter().filter(|r| r.problem).count();
-        let total = group.iter().map(|r| r.up + r.down).sum();
-        ranked.push((percentile(&times, 95), name, times.len(), failed, percentile(&times, 50), total));
-    }
-    ranked.sort_unstable_by(|a, b| b.cmp(a));
     let mut body = col().key("ranking").w_full().child(columns(k, ["p95", "Calls", "Failed", "Method", "", "Traffic", "Median"]));
-    for (p95, name, calls, failed, median, total) in ranked {
+    for MethodStats { p95_us: p95, name, calls, failed, median_us: median, bytes: total, .. } in rank_methods(rows.iter().copied()) {
         body = body.child(
             row()
                 .key(format!("method-{name}"))
@@ -620,11 +598,5 @@ mod tests {
         s.frozen = false;
         assert!(s.refresh(fresh));
         assert_eq!(s.data.count, before + 1);
-    }
-
-    #[test]
-    fn nearest_rank_does_not_drop_the_slowest_small_sample() {
-        assert_eq!(percentile(&[1, 2, 3], 95), 3);
-        assert_eq!(percentile(&(1..=100).collect::<Vec<_>>(), 95), 95);
     }
 }

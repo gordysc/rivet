@@ -42,6 +42,7 @@ Close the app or press Ctrl+C to stop both.
 
 Run `make dev/diagnostics` to open both apps with the [Rune diagnostics console](docs/diagnostics.md).
 It traces local traffic, combines both logs and charts CPU, memory and transfer rates.
+Agents can [query the live session over MCP](docs/diagnostics.md#connect-an-agent).
 
 On Linux, install the headers for libxkbcommon and Wayland first. On Debian and Ubuntu, the packages are
 `libxkbcommon-dev` and `libwayland-dev`.
