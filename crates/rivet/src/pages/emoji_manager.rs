@@ -65,6 +65,7 @@ fn list_view(app: &App, home: &Home, k: &Kit) -> El {
         .placeholder("Search by name, alias, or creator…")
         .width(None)
         .on_edit(App::emoji_manager_search_mut)
+        .on_change(|s: &mut App, _| s.emoji_manager_search_changed())
         .build(k)
         .key("emoji-manager-search");
 
@@ -120,6 +121,7 @@ fn list_view(app: &App, home: &Home, k: &Kit) -> El {
             if let Some(home) = &mut s.home {
                 home.emoji_manager.query = rune::TextEdit::default();
             }
+            s.emoji_manager_search_changed();
         })
         .key("emoji-clear-search");
         widgets::empty(k, &icons::SEARCH, "No matching emoji", "Try another name or clear the search filter.", Some(clear))
@@ -138,6 +140,7 @@ fn list_view(app: &App, home: &Home, k: &Kit) -> El {
             theme::tokens(k).reduced_motion,
             app.preferences.text_size,
         );
+        let row_height = k.text_size(EMOJI_ROW_HEIGHT);
         let rows = col()
             .key("emoji-manager-rows")
             .role("list")
@@ -149,13 +152,19 @@ fn list_view(app: &App, home: &Home, k: &Kit) -> El {
             .growth(GrowthSpec::default())
             .virtual_rows(
                 row_count,
-                k.text_size(EMOJI_ROW_HEIGHT),
+                row_height,
                 move |_: &App, i| ids_for_key.get(i).map_or_else(|| format!("emoji-row-{i}"), |id| format!("emoji-row-{id}")).into(),
                 move |s: &App, i| render_list_row(s, &kit, ids.get(i).copied()),
             )
             .virtual_rows_version(version);
-        let scroller =
-            col().key("emoji-manager-scroll").w_full().h_full().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(rows);
+        let scroller = col()
+            .key("emoji-manager-scroll")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .on_scroll_offset_state(move |s: &mut App, pos, tx| s.emoji_manager_scrolled(pos, row_height, tx))
+            .child(rows);
         ScrollBar::scroll_bar(scroller, k)
     };
 

@@ -5,12 +5,13 @@
 //! into fixed-width [`PickerRow`]s so only visible rows are constructed on each frame.
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use rivet_client::session::MAX_RECENT_EMOJI;
 use rivet_client::store::Store;
 use rivet_core::{EmojiId, MessageId};
-use rune::{TextEdit, Tx};
+use rune::{ScrollPos, TextEdit, Tx};
 
 use crate::app::{App, Place};
 use crate::compose::ComposerTarget;
@@ -534,6 +535,29 @@ pub fn record_recent(recent: &mut Vec<String>, shortcode: &str) {
     recent.truncate(MAX_RECENT_EMOJI);
 }
 
+/// Stable identity of one picker entry used to keep keyboard selection and hover pinned to the
+/// same emoji across live custom-emoji additions, renames, and removals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EntryIdentity {
+    /// Custom workspace emoji (matched by ID so renames keep selection on the renamed emoji).
+    Custom(EmojiId),
+    /// Built-in emoji matched by shortcode.
+    Builtin(String),
+}
+
+impl PickerEntry {
+    /// Returns this entry's `(category, identity)` key for preserving selection across refreshes.
+    fn identity(&self) -> (Category, EntryIdentity) {
+        match self.kind {
+            EntryKind::Custom { id, .. } => (self.category, EntryIdentity::Custom(id)),
+            EntryKind::Builtin(_) => (self.category, EntryIdentity::Builtin(self.shortcode.clone())),
+        }
+    }
+}
+
+/// Default initial number of virtual picker rows assumed visible before the first scroll report.
+const INITIAL_VISIBLE_ROWS: usize = 12;
+
 /// State of the unified emoji picker popover when open.
 #[derive(Clone, Debug)]
 pub struct EmojiPicker {
@@ -553,6 +577,9 @@ pub struct EmojiPicker {
     pub hovered: Option<usize>,
     /// Whether the inline skin-tone swatch strip in the footer is expanded.
     pub skin_tone_open: bool,
+    /// Row index range currently visible in the virtualized picker viewport (with small overscan),
+    /// updated on scroll so custom emoji prefetching follows the visible rows.
+    pub visible_rows: Range<usize>,
     /// Cached layout rebuilt lazily whenever query, skin tone, recent list, or custom emoji change.
     pub layout: PickerLayout,
     /// Signature of the inputs used to compute [`Self::layout`].
@@ -567,6 +594,7 @@ impl EmojiPicker {
         query.focused = true;
         let layout = build_layout(store, recent, "", tone);
         let active_category = layout.entries.first().map_or(Category::Smileys, |e| e.category);
+        let visible_rows = 0..layout.rows.len().min(INITIAL_VISIBLE_ROWS);
         Self {
             id,
             target,
@@ -576,29 +604,49 @@ impl EmojiPicker {
             selected: 0,
             hovered: None,
             skin_tone_open: false,
+            visible_rows,
             layout,
             layout_key: (String::new(), tone, store.emoji_version(), recent.len()),
         }
     }
 
     /// Rebuilds [`Self::layout`] when the search query, skin tone, custom emoji version, or recent
-    /// count has changed, keeping `selected` within bounds.
+    /// count has changed, preserving the query, scroll window, and selection where it still exists.
     pub fn sync_layout(&mut self, store: &Store, recent: &[String], tone: EmojiSkinTone) {
-        let next_key = (self.query.text.clone(), tone, store.emoji_version(), recent.len());
-        if self.layout_key == next_key {
+        let version = store.emoji_version();
+        if self.layout_key.0 == self.query.text
+            && self.layout_key.1 == tone
+            && self.layout_key.2 == version
+            && self.layout_key.3 == recent.len()
+        {
             return;
         }
-        let query_changed = self.layout_key.0 != next_key.0;
+        let query_changed = self.layout_key.0 != self.query.text;
+        let prev_selected = self.layout.entries.get(self.selected).map(PickerEntry::identity);
+        let prev_hovered = self.hovered.and_then(|h| self.layout.entries.get(h)).map(PickerEntry::identity);
+        let old_selected_idx = self.selected;
+
         self.layout = build_layout(store, recent, &self.query.text, tone);
-        self.layout_key = next_key;
+        self.layout_key = (self.query.text.clone(), tone, version, recent.len());
+
+        let row_len = self.layout.rows.len();
+        if query_changed {
+            self.visible_rows = 0..row_len.min(INITIAL_VISIBLE_ROWS);
+        } else {
+            let start = self.visible_rows.start.min(row_len);
+            let end = self.visible_rows.end.min(row_len);
+            self.visible_rows = if start < end { start..end } else { 0..row_len.min(INITIAL_VISIBLE_ROWS) };
+        }
+
         if query_changed || self.layout.entries.is_empty() {
             self.selected = 0;
             self.hovered = None;
         } else {
-            self.selected = self.selected.min(self.layout.entries.len() - 1);
-            if self.hovered.is_some_and(|h| h >= self.layout.entries.len()) {
-                self.hovered = None;
-            }
+            self.selected = prev_selected
+                .as_ref()
+                .and_then(|id| find_entry_by_identity(&self.layout.entries, id))
+                .unwrap_or_else(|| old_selected_idx.min(self.layout.entries.len() - 1));
+            self.hovered = prev_hovered.as_ref().and_then(|id| find_entry_by_identity(&self.layout.entries, id));
         }
         if let Some(entry) = self.layout.entries.get(self.selected) {
             self.active_category = entry.category;
@@ -625,6 +673,43 @@ impl EmojiPicker {
     #[must_use]
     pub fn is_reaction_on(&self, place: Place, message: MessageId) -> bool {
         self.target == PickerTarget::Reaction { place, message }
+    }
+}
+
+/// Finds an entry matching `(category, id)` first, or falling back to `id` in any category.
+fn find_entry_by_identity(entries: &[PickerEntry], target: &(Category, EntryIdentity)) -> Option<usize> {
+    entries.iter().position(|entry| entry.identity() == *target).or_else(|| entries.iter().position(|entry| entry.identity().1 == target.1))
+}
+
+/// Computes the row range intersecting `pos` given per-row header and grid heights plus top padding.
+fn visible_picker_rows(rows: &[PickerRow], pos: ScrollPos, top_pad: f32, header_h: f32, grid_row_h: f32) -> Range<usize> {
+    if rows.is_empty() {
+        return 0..0;
+    }
+    let view_top = pos.offset[1].max(0.0);
+    let view_bottom = view_top + pos.viewport[1].max(grid_row_h);
+    let mut y = top_pad;
+    let mut first = None;
+    let mut last = 0usize;
+    for (idx, row) in rows.iter().enumerate() {
+        let h = match row {
+            PickerRow::Header { .. } => header_h,
+            PickerRow::Grid { .. } => grid_row_h,
+        };
+        let row_bottom = y + h;
+        if row_bottom >= view_top && y <= view_bottom {
+            if first.is_none() {
+                first = Some(idx);
+            }
+            last = idx + 1;
+        } else if y > view_bottom {
+            break;
+        }
+        y = row_bottom;
+    }
+    match first {
+        Some(start) => start.saturating_sub(1)..(last + 2).min(rows.len()),
+        None => rows.len().saturating_sub(INITIAL_VISIBLE_ROWS)..rows.len(),
     }
 }
 
@@ -719,8 +804,12 @@ impl App {
         self.home.as_mut().and_then(|home| home.emoji_picker.as_mut()).map_or(&mut self.stray, |picker| &mut picker.query)
     }
 
-    /// Re-syncs the open emoji picker layout after the search text changes.
-    pub fn emoji_picker_query_changed(&mut self) {
+    /// Re-syncs the open emoji picker layout after store emoji events or preference changes,
+    /// preserving query, scroll window, and selection where the entry still exists.
+    pub(crate) fn sync_open_emoji_picker(&mut self) {
+        if self.home.as_ref().is_none_or(|home| home.emoji_picker.is_none()) {
+            return;
+        }
         let recent = self.recent_emoji().to_vec();
         let tone = self.preferences.emoji_skin_tone;
         if let Some(home) = &mut self.home
@@ -728,6 +817,35 @@ impl App {
         {
             picker.sync_layout(&home.store, &recent, tone);
         }
+    }
+
+    /// Re-syncs the open emoji picker layout after the search text changes and refreshes visible
+    /// custom emoji fetches.
+    pub fn emoji_picker_query_changed(&mut self) {
+        self.sync_open_emoji_picker();
+        self.pump_emoji_images();
+    }
+
+    /// Updates the picker's visible row window when the viewport scrolls and loads custom emoji
+    /// images entering view without triggering an immediate view rebuild.
+    pub(crate) fn emoji_picker_scrolled(&mut self, pos: ScrollPos, header_h: f32, grid_row_h: f32, tx: &mut Tx) {
+        let changed = {
+            let Some(picker) = self.home.as_mut().and_then(|home| home.emoji_picker.as_mut()) else {
+                tx.live_only();
+                return;
+            };
+            let next = visible_picker_rows(&picker.layout.rows, pos, 6.0, header_h, grid_row_h);
+            if picker.visible_rows == next {
+                false
+            } else {
+                picker.visible_rows = next;
+                true
+            }
+        };
+        if changed {
+            self.pump_emoji_images();
+        }
+        tx.live_only();
     }
 
     /// Updates which emoji tile is hovered under the pointer for the footer preview.
@@ -776,10 +894,16 @@ impl App {
                 picker.selected = start;
                 picker.hovered = None;
             }
-            picker.layout.category_rows.get(&category).copied()
+            let row_idx = picker.layout.category_rows.get(&category).copied();
+            if let Some(idx) = row_idx {
+                let row_len = picker.layout.rows.len();
+                picker.visible_rows = idx.saturating_sub(1)..(idx + INITIAL_VISIBLE_ROWS).min(row_len);
+            }
+            row_idx
         };
         if let Some(row_idx) = scroll_row {
             tx.scroll_into_view_in(PICKER_SCROLL_KEY, picker_row_key(row_idx));
+            self.pump_emoji_images();
         }
     }
 
@@ -797,10 +921,19 @@ impl App {
             if let Some(entry) = picker.layout.entries.get(next) {
                 picker.active_category = entry.category;
             }
-            picker.layout.entry_row.get(next).copied()
+            let row_idx = picker.layout.entry_row.get(next).copied();
+            if let Some(idx) = row_idx
+                && !picker.visible_rows.contains(&idx)
+            {
+                let row_len = picker.layout.rows.len();
+                let start = idx.saturating_sub(INITIAL_VISIBLE_ROWS / 2);
+                picker.visible_rows = start..(start + INITIAL_VISIBLE_ROWS).min(row_len);
+            }
+            row_idx
         };
         if let Some(row_idx) = scroll_row {
             tx.scroll_into_view_in(PICKER_SCROLL_KEY, picker_row_key(row_idx));
+            self.pump_emoji_images();
         }
     }
 

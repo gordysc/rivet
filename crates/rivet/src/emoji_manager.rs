@@ -6,6 +6,7 @@
 //! cleanly on refusal without losing live gateway events.
 
 use std::io::Read as _;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,7 +18,7 @@ use rivet_core::emoji::{
 };
 use rivet_core::workspace::Role;
 use rivet_core::{EmojiId, MemberId};
-use rune::{ClipboardContent, ClipboardImage, FileDialogOptions, FileDialogResult, ImageLimits, Pixels, TextEdit, Tx};
+use rune::{ClipboardContent, ClipboardImage, FileDialogOptions, FileDialogResult, ImageLimits, Pixels, ScrollPos, TextEdit, Tx};
 
 use crate::app::App;
 use crate::attach::format_bytes;
@@ -188,18 +189,24 @@ pub enum ManagerMode {
     AddAlias(Box<AddAliasForm>),
 }
 
+/// Default initial number of manager list rows assumed visible before the first scroll report.
+const INITIAL_MANAGER_VISIBLE_ROWS: usize = 20;
+
 /// Form state for uploading a new custom emoji picture.
 #[derive(Clone, Debug)]
 pub struct AddImageForm {
     /// Monotonic form ID guarding against late file-read, preview, upload, and API answers.
     pub form_id: u64,
+    /// Monotonic per-choice inspection ID so an older file/paste read never overwrites a newer
+    /// choice or clears [`Self::checking`] prematurely.
+    pub inspect_id: u64,
     /// Chosen, dropped, or pasted image waiting to upload.
     pub staged: Option<StagedEmojiImage>,
     /// Short name input (without colons).
     pub name: TextEdit,
     /// Whether an external file drag is hovering over the drop zone.
     pub drop_hover: bool,
-    /// Whether an image file is currently being inspected on a background thread.
+    /// Whether the latest chosen image is currently being inspected on a background thread.
     pub checking: bool,
     /// Upload phase label (`"Uploading…"` / `"Saving…"`) while a submission is in flight.
     pub busy_label: Option<&'static str>,
@@ -252,11 +259,22 @@ pub struct EmojiManager {
     pub mode: ManagerMode,
     /// Active inline rename editor on one list row, if any.
     pub renaming: Option<InlineRename>,
+    /// Row index range currently visible in the virtualized manager list (with small overscan),
+    /// updated on scroll so custom emoji prefetching follows the visible rows.
+    pub visible_rows: Range<usize>,
 }
 
 impl Default for EmojiManager {
     fn default() -> Self {
-        Self { open: false, session_id: 0, next_form_id: 0, query: TextEdit::default(), mode: ManagerMode::List, renaming: None }
+        Self {
+            open: false,
+            session_id: 0,
+            next_form_id: 0,
+            query: TextEdit::default(),
+            mode: ManagerMode::List,
+            renaming: None,
+            visible_rows: 0..INITIAL_MANAGER_VISIBLE_ROWS,
+        }
     }
 }
 
@@ -403,6 +421,7 @@ impl App {
         home.emoji_manager.query = TextEdit::default();
         home.emoji_manager.mode = ManagerMode::List;
         home.emoji_manager.renaming = None;
+        home.emoji_manager.visible_rows = 0..INITIAL_MANAGER_VISIBLE_ROWS;
         if let Some(upload_id) = prev_upload {
             self.backend.cancel_upload(upload_id);
         }
@@ -473,6 +492,46 @@ impl App {
         self.home.as_mut().map_or(&mut self.stray, |home| &mut home.emoji_manager.query)
     }
 
+    /// Resets the visible row window after the manager search query changes and refreshes custom
+    /// emoji image fetches for matching rows.
+    pub fn emoji_manager_search_changed(&mut self) {
+        if let Some(home) = &mut self.home {
+            home.emoji_manager.visible_rows = 0..INITIAL_MANAGER_VISIBLE_ROWS;
+        }
+        self.pump_emoji_images();
+    }
+
+    /// Updates the manager list's visible row window when scrolled and loads custom emoji images
+    /// entering view without triggering an immediate view rebuild.
+    pub(crate) fn emoji_manager_scrolled(&mut self, pos: ScrollPos, row_h: f32, tx: &mut Tx) {
+        let changed = {
+            let Some(home) = &mut self.home else {
+                tx.live_only();
+                return;
+            };
+            if !home.emoji_manager.open {
+                tx.live_only();
+                return;
+            }
+            let row_h = row_h.max(1.0);
+            let top = (pos.offset[1] - 6.0).max(0.0);
+            let bottom = (pos.offset[1] + pos.viewport[1].max(row_h) - 6.0).max(row_h);
+            let start = (top / row_h).floor().max(0.0) as usize;
+            let end = (bottom / row_h).ceil().max(1.0) as usize;
+            let next = start.saturating_sub(2)..end.saturating_add(2);
+            if home.emoji_manager.visible_rows == next {
+                false
+            } else {
+                home.emoji_manager.visible_rows = next;
+                true
+            }
+        };
+        if changed {
+            self.pump_emoji_images();
+        }
+        tx.live_only();
+    }
+
     /// Switches the management dialog to the "Add emoji" upload form when allowed by permissions.
     pub fn emoji_manager_start_add_image(&mut self, tx: &mut Tx) {
         let allowed = self.home.as_ref().is_some_and(|home| can_add(&home.store));
@@ -485,6 +544,7 @@ impl App {
             home.emoji_manager.renaming = None;
             home.emoji_manager.mode = ManagerMode::AddImage(Box::new(AddImageForm {
                 form_id,
+                inspect_id: 0,
                 staged: None,
                 name: TextEdit::default(),
                 drop_hover: false,
@@ -587,19 +647,23 @@ impl App {
     }
 
     /// Inspects `path` off the UI thread and stages it in the open "Add emoji" form if the form
-    /// has not closed or reopened in the meantime.
+    /// has not closed, reopened, or received a newer image choice in the meantime.
     pub fn emoji_manager_stage_path(&mut self, path: PathBuf) {
         let Some((session_id, form_id)) = self.active_add_image_ids() else { return };
-        if let Some(form) = self.add_image_form_mut() {
+        let Some(inspect_id) = self.add_image_form_mut().and_then(|form| {
             if form.busy_label.is_some() {
-                return;
+                return None;
             }
+            form.inspect_id = form.inspect_id.wrapping_add(1);
             form.checking = true;
             form.error = None;
-        }
+            Some(form.inspect_id)
+        }) else {
+            return;
+        };
         self.backend.background(
             move || inspect_emoji_file(path),
-            move |app, inspected| app.finish_inspect_emoji_file(session_id, form_id, inspected),
+            move |app, inspected| app.finish_inspect_emoji_file(session_id, form_id, inspect_id, inspected),
         );
     }
 
@@ -610,18 +674,27 @@ impl App {
         let bytes: Arc<[u8]> = Arc::from(image.png());
         let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if size == 0 || size > MAX_SOURCE_BYTES {
-            if let Some(form) = self.add_image_form_mut() {
+            if let Some(form) = self.add_image_form_mut()
+                && form.busy_label.is_none()
+            {
+                // Invalidate any earlier in-flight image read so it cannot overwrite this error.
+                form.inspect_id = form.inspect_id.wrapping_add(1);
+                form.checking = false;
                 form.error = Some("That pasted image is too large. Use an image under 10 MB.".into());
             }
             return;
         }
-        if let Some(form) = self.add_image_form_mut() {
+        let Some(inspect_id) = self.add_image_form_mut().and_then(|form| {
             if form.busy_label.is_some() {
-                return;
+                return None;
             }
+            form.inspect_id = form.inspect_id.wrapping_add(1);
             form.checking = true;
             form.error = None;
-        }
+            Some(form.inspect_id)
+        }) else {
+            return;
+        };
         self.backend.background(
             move || {
                 let preview = decode_preview_rgba(&bytes);
@@ -635,17 +708,20 @@ impl App {
                     None => InspectedEmojiFile::Rejected("Couldn't read that pasted image.".into()),
                 }
             },
-            move |app, inspected| app.finish_inspect_emoji_file(session_id, form_id, inspected),
+            move |app, inspected| app.finish_inspect_emoji_file(session_id, form_id, inspect_id, inspected),
         );
     }
 
-    /// Applies the off-thread image inspection result when `(session_id, form_id)` still matches
-    /// the open form.
-    fn finish_inspect_emoji_file(&mut self, session_id: u64, form_id: u64, inspected: InspectedEmojiFile) {
+    /// Applies the off-thread image inspection result when `(session_id, form_id, inspect_id)`
+    /// still matches the latest image choice in the open form.
+    fn finish_inspect_emoji_file(&mut self, session_id: u64, form_id: u64, inspect_id: u64, inspected: InspectedEmojiFile) {
         if self.active_add_image_ids() != Some((session_id, form_id)) {
             return;
         }
         let Some(form) = self.add_image_form_mut() else { return };
+        if form.inspect_id != inspect_id {
+            return;
+        }
         form.checking = false;
         match inspected {
             InspectedEmojiFile::Ready { file_name, size, source, preview } => {

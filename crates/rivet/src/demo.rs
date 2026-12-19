@@ -1608,7 +1608,6 @@ pub fn set_status_scene(app: &mut App) {
         text: TextEdit::new("In a meeting"),
         start_dt: rune_kit::DateTimeFieldState::new(crate::status::default_start_datetime(app.now, &zone)),
         clear_after: profile::ClearAfter::OneHour,
-        end_dt: rune_kit::DateTimeFieldState::new(crate::status::default_end_datetime(app.now, &zone)),
         ..profile::StatusDialog::default()
     });
 }
@@ -2352,6 +2351,7 @@ pub fn emoji_manager_add_scene(app: &mut App) {
     if let Some(home) = &mut app.home {
         home.emoji_manager.mode = ManagerMode::AddImage(Box::new(AddImageForm {
             form_id: 1,
+            inspect_id: 0,
             staged: Some(StagedEmojiImage {
                 file_name: "launch_badge.png".into(),
                 size: 14_280,
