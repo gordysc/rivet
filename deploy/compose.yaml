@@ -1,0 +1,104 @@
+# Production stack for self-hosting Rivet: Caddy (TLS), rivet-server, Postgres and Redis.
+#
+# Copy deploy/.env.example to deploy/.env and set RIVET_HOST, POSTGRES_PASSWORD, REDIS_PASSWORD and
+# RIVET_SECRET_KEY. Only Caddy publishes ports. Postgres and Redis can't reach the internet. The server
+# can, because it sends mail.
+
+services:
+  postgres:
+    image: postgres:18.7-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: rivet
+      POSTGRES_DB: rivet
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in deploy/.env}
+    volumes:
+      - postgres:/var/lib/postgresql
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rivet -d rivet"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command:
+      - sh
+      - -c
+      - exec redis-server --save "" --appendonly no --requirepass "$$REDIS_PASSWORD"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in deploy/.env}
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -qx PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  server:
+    image: ${RIVET_IMAGE:-ghcr.io/gordysc/rivet-server:latest}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgres://rivet:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/rivet
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in deploy/.env}@redis:6379
+      RIVET_LISTEN: 0.0.0.0:7400
+      RIVET_LOG: ${RIVET_LOG:-info,sqlx=warn}
+      RIVET_LOG_JSON: ${RIVET_LOG_JSON:-true}
+      # Caddy is the one proxy in front. Without this, everyone would share its rate limits.
+      RIVET_TRUSTED_PROXIES: "1"
+      RIVET_SECRET_KEY: ${RIVET_SECRET_KEY:?Set RIVET_SECRET_KEY in deploy/.env}
+      # A name without a value is passed on only when deploy/.env sets it.
+      RIVET_SMTP_HOST:
+      RIVET_SMTP_PORT:
+      RIVET_SMTP_USERNAME:
+      RIVET_SMTP_PASSWORD:
+      RIVET_SMTP_FROM:
+      RIVET_SMTP_TLS:
+    volumes:
+      - server_data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - edge
+      - internal
+
+  caddy:
+    image: caddy:2.11-alpine
+    restart: unless-stopped
+    environment:
+      RIVET_HOST: ${RIVET_HOST:?Set RIVET_HOST in deploy/.env}
+    ports:
+      - "${RIVET_HTTP_PORT:-80}:80"
+      - "${RIVET_HTTPS_PORT:-443}:443"
+      - "${RIVET_HTTPS_PORT:-443}:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      server:
+        condition: service_healthy
+    networks:
+      - edge
+      - internal
+
+networks:
+  edge:
+  internal:
+    internal: true
+
+volumes:
+  postgres:
+  server_data:
+  caddy_data:
+  caddy_config:

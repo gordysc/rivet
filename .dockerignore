@@ -1,0 +1,25 @@
+# Build outputs and local state
+/target
+/dist
+/data
+*.snap.png
+.env
+.env.*
+.git
+.github
+.DS_Store
+
+# Docs, deployment config, packaging and scripts aren't needed to build the server
+/docs
+/deploy
+/packaging
+/scripts
+*.md
+
+# Desktop app assets, tests and client source aren't compiled for the server image
+/crates/rivet/assets
+/crates/rivet/src
+/crates/rivet/tests
+/crates/rivet-client/src
+/crates/rivet-client/tests
+/crates/rivet-server/tests

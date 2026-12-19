@@ -28,6 +28,8 @@ make server/run    # starts Postgres and Redis in Docker, then the server on por
 
 You need [Rust](https://rustup.rs) and Docker.
 
+To run Rivet in production with TLS, follow [docs/deploy.md](docs/deploy.md).
+
 ## Run the app
 
 ```sh

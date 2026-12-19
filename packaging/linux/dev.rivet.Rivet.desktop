@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Rivet
+Comment=Team chat your company runs itself
+Exec=rivet
+Icon=dev.rivet.Rivet
+Terminal=false
+Categories=Network;InstantMessaging;Chat;
+Keywords=chat;messaging;team;slack;
+StartupNotify=true
+StartupWMClass=dev.rivet.Rivet

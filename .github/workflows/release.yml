@@ -1,0 +1,223 @@
+name: Release
+
+# Pushing a version tag builds the Linux packages and the server container image.
+# macOS and Windows packages run only when a person starts this workflow by hand and selects them,
+# because those runners cost more.
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to check out and attach assets to (for example, v0.1.0)"
+        type: string
+        required: false
+      linux:
+        description: "Build the Linux desktop packages"
+        type: boolean
+        default: false
+      server_image:
+        description: "Build and push the server container image"
+        type: boolean
+        default: false
+      macos:
+        description: "Build the macOS desktop package (paid runner)"
+        type: boolean
+        default: false
+      windows:
+        description: "Build the Windows desktop package (paid runner)"
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  server-image:
+    name: Server container image
+    if: github.event_name == 'push' || inputs.server_image
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: docker/setup-buildx-action@v4
+      - id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          image="ghcr.io/${REPO_OWNER,,}/rivet-server"
+          tag=""
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          fi
+
+          if [ -n "$tag" ]; then
+            version="${tag#v}"
+            tags="${image}:${version}"
+            if [[ "$version" != *-* ]]; then
+              tags="${tags}"$'\n'"${image}:latest"
+            fi
+            {
+              echo "push=true"
+              echo "tags<<EOF"
+              echo "$tags"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+          else
+            {
+              echo "push=false"
+              echo "tags=${image}:dry-run"
+            } >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.meta.outputs.push == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: ${{ steps.meta.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha,scope=server-image
+          cache-to: type=gha,mode=max,scope=server-image
+
+  package-linux:
+    name: Desktop package (Linux)
+    if: github.event_name == 'push' || inputs.linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux
+          save-if: ${{ github.event_name == 'push' }}
+      - env:
+          RIVET_VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: scripts/package-linux.sh
+      - run: (cd target/package && sha256sum rivet-* Rivet-* > SHA256SUMS-linux.txt)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rivet-linux
+          path: target/package/*
+          if-no-files-found: error
+
+  package-macos:
+    name: Desktop package (macOS)
+    if: github.event_name == 'workflow_dispatch' && inputs.macos
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+          save-if: true
+      - env:
+          RIVET_VERSION: ${{ inputs.tag }}
+        run: scripts/package-macos.sh
+      - run: (cd target/package && shasum -a 256 Rivet-*.dmg > SHA256SUMS-macos.txt)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rivet-macos
+          path: target/package/*
+          if-no-files-found: error
+
+  package-windows:
+    name: Desktop package (Windows)
+    if: github.event_name == 'workflow_dispatch' && inputs.windows
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+          save-if: true
+      - shell: pwsh
+        env:
+          RIVET_VERSION: ${{ inputs.tag }}
+        run: ./scripts/package-windows.ps1
+      - shell: pwsh
+        run: |
+          Push-Location target/package
+          Get-ChildItem -Filter 'rivet-*.zip' | ForEach-Object {
+            $hash = (Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          } | Set-Content -Encoding ascii SHA256SUMS-windows.txt
+          Pop-Location
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rivet-windows
+          path: target/package/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: [package-linux, package-macos, package-windows]
+    if: >-
+      always() &&
+      (github.event_name == 'push' || inputs.tag != '') &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.package-linux.result == 'success' ||
+       needs.package-macos.result == 'success' ||
+       needs.package-windows.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+        run: |
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber --repo "${{ github.repository }}"
+          else
+            flags=(--title "$TAG" --generate-notes)
+            if [[ "$TAG" == *-* ]]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$TAG" dist/* "${flags[@]}" --repo "${{ github.repository }}"
+          fi

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="url(#bg)"/>
+  <rect x="12" y="12" width="232" height="232" rx="52" fill="none" stroke="#334155" stroke-width="4"/>
+  <!-- Stylized speech bubble with a rivet pin in the top-right corner -->
+  <path d="M64 76 C64 62.7 74.7 52 88 52 H168 C181.3 52 192 62.7 192 76 V148 C192 161.3 181.3 172 168 172 H112 L76 204 V172 H88 C74.7 172 64 161.3 64 148 Z" fill="url(#accent)"/>
+  <!-- Inner geometric R monogram -->
+  <path d="M98 84 H134 C147.3 84 156 92.2 156 104 C156 113.4 150.2 120.5 141.2 122.9 L158 148 H138 L123.5 125 H115 V148 H98 Z M115 98 V112 H132 C136.8 112 139.5 109.4 139.5 105 C139.5 100.6 136.8 98 132 98 Z" fill="#F8FAFC"/>
+  <!-- Corner rivet stud -->
+  <circle cx="196" cy="60" r="14" fill="#F8FAFC" stroke="#0F172A" stroke-width="5"/>
+</svg>
