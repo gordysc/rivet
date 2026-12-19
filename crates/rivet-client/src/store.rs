@@ -284,6 +284,10 @@ enum PendingTarget {
     GroupDisabled(GroupId),
     /// Removal of one preview URL (or all previews when `None`) on `message`.
     RemovePreview(MessageId, Option<String>),
+    /// State of personal reminder `ReminderId`.
+    Reminder(ReminderId),
+    /// State of scheduled message `ScheduledMessageId`.
+    Scheduled(ScheduledMessageId),
 }
 
 /// Typed optimistic operation on a single target, layered on top of confirmed server state.
@@ -435,6 +439,20 @@ enum PendingOp {
         /// Specific preview URL to remove, or `None` to remove every preview on the message.
         url: Option<String>,
     },
+    /// Complete or delete a personal reminder.
+    Reminder {
+        /// Target reminder ID.
+        id: ReminderId,
+        /// `Some(reminder)` to update; `None` to remove.
+        reminder: Option<Reminder>,
+    },
+    /// Edit, cancel, or send a scheduled message.
+    Scheduled {
+        /// Target scheduled message ID.
+        id: ScheduledMessageId,
+        /// `Some(message)` to update; `None` to remove.
+        message: Option<ScheduledMessage>,
+    },
 }
 
 impl PendingOp {
@@ -461,6 +479,8 @@ impl PendingOp {
             Self::Delete { message, .. } => PendingTarget::Delete(*message),
             Self::GroupDisabled { group, .. } => PendingTarget::GroupDisabled(*group),
             Self::RemovePreview { message, url, .. } => PendingTarget::RemovePreview(*message, url.clone()),
+            Self::Reminder { id, .. } => PendingTarget::Reminder(*id),
+            Self::Scheduled { id, .. } => PendingTarget::Scheduled(*id),
         }
     }
 }
@@ -1202,16 +1222,20 @@ pub struct Store {
     group_event_seq: HashMap<GroupId, EventSeq>,
     /// Highest `LinkPreviewsUpdated` event position observed per message ID.
     previews_event_seq: HashMap<MessageId, EventSeq>,
-    /// The current member's personal reminders, keyed by ID.
+    /// The current member's visible personal reminders (confirmed state + pending changes), keyed by ID.
     reminders: HashMap<ReminderId, Reminder>,
+    /// Confirmed personal reminders, updated only by `reminders.list`, events, and settled answers.
+    confirmed_reminders: HashMap<ReminderId, Reminder>,
     /// Highest event position reflected by each reminder's state.
     reminders_known_at: HashMap<ReminderId, EventSeq>,
     /// Event position when a reminder was deleted, blocking older lists from reviving it.
     reminders_removed_at: HashMap<ReminderId, EventSeq>,
     /// Highest event position reflected by a loaded `reminders.list` snapshot.
     reminders_seq: Option<EventSeq>,
-    /// The current member's pending and failed scheduled messages, keyed by ID.
+    /// The current member's visible scheduled messages (confirmed state + pending changes), keyed by ID.
     scheduled: HashMap<ScheduledMessageId, ScheduledMessage>,
+    /// Confirmed scheduled messages, updated only by `scheduled.list`, events, and settled answers.
+    confirmed_scheduled: HashMap<ScheduledMessageId, ScheduledMessage>,
     /// Highest event position reflected by each scheduled message's state.
     scheduled_known_at: HashMap<ScheduledMessageId, EventSeq>,
     /// Event position when a scheduled message was cancelled or sent.
@@ -1347,10 +1371,12 @@ impl Store {
             group_event_seq: HashMap::new(),
             previews_event_seq: HashMap::new(),
             reminders: HashMap::new(),
+            confirmed_reminders: HashMap::new(),
             reminders_known_at: HashMap::new(),
             reminders_removed_at: HashMap::new(),
             reminders_seq: None,
             scheduled: HashMap::new(),
+            confirmed_scheduled: HashMap::new(),
             scheduled_known_at: HashMap::new(),
             scheduled_removed_at: HashMap::new(),
             scheduled_seq: None,
@@ -2178,6 +2204,12 @@ impl Store {
         self.followed.add_thread(self.seq, self.me.id, self.me.role == Role::Guest, &self.channels, channel, thread, output)
     }
 
+    /// Whether a `reminders.list` snapshot has been loaded for this store.
+    #[must_use]
+    pub fn reminders_loaded(&self) -> bool {
+        self.reminders_seq.is_some()
+    }
+
     /// Looks up one of the current member's cached reminders by ID.
     #[must_use]
     pub fn reminder(&self, id: ReminderId) -> Option<&Reminder> {
@@ -2204,7 +2236,8 @@ impl Store {
             return false;
         }
         let incoming_ids: HashSet<ReminderId> = output.reminders.iter().map(|r| r.id).collect();
-        self.reminders
+        let mut touched: Vec<ReminderId> = self.confirmed_reminders.keys().copied().collect();
+        self.confirmed_reminders
             .retain(|id, _| incoming_ids.contains(id) || self.reminders_known_at.get(id).is_some_and(|&known| known > output.seq));
         for reminder in output.reminders {
             let id = reminder.id;
@@ -2216,10 +2249,20 @@ impl Store {
             }
             self.reminders_known_at.insert(id, output.seq);
             self.reminders_removed_at.remove(&id);
-            self.reminders.insert(id, reminder);
+            self.confirmed_reminders.insert(id, reminder);
+            touched.push(id);
+        }
+        for id in touched {
+            self.reconcile_reminder(id);
         }
         self.reminders_seq = Some(self.seq.max(output.seq));
         true
+    }
+
+    /// Whether a full `scheduled.list` snapshot has been loaded for this store.
+    #[must_use]
+    pub fn scheduled_loaded(&self) -> bool {
+        self.scheduled_seq.is_some()
     }
 
     /// Looks up one of the current member's cached scheduled messages by ID.
@@ -2255,7 +2298,8 @@ impl Store {
             return false;
         }
         let incoming_ids: HashSet<ScheduledMessageId> = output.messages.iter().map(|m| m.id).collect();
-        self.scheduled.retain(|id, msg| {
+        let mut touched: Vec<ScheduledMessageId> = self.confirmed_scheduled.keys().copied().collect();
+        self.confirmed_scheduled.retain(|id, msg| {
             let in_scope = channel.is_none_or(|ch| msg.channel == ch);
             let channel_newer = self.scheduled_channel_seq.get(&msg.channel).is_some_and(|&loaded| loaded > output.seq);
             !in_scope
@@ -2276,7 +2320,11 @@ impl Store {
             }
             self.scheduled_known_at.insert(id, output.seq);
             self.scheduled_removed_at.remove(&id);
-            self.scheduled.insert(id, message);
+            self.confirmed_scheduled.insert(id, message);
+            touched.push(id);
+        }
+        for id in touched {
+            self.reconcile_scheduled(id);
         }
         let known = self.seq.max(output.seq);
         match channel {
@@ -2330,6 +2378,12 @@ impl Store {
         true
     }
 
+    /// Whether a `drafts.list` snapshot has been loaded for this store.
+    #[must_use]
+    pub fn drafts_loaded(&self) -> bool {
+        self.drafts_seq.is_some()
+    }
+
     /// Looks up the current member's cached draft for `(channel, thread)`.
     #[must_use]
     pub fn draft(&self, channel: ChannelId, thread: Option<MessageId>) -> Option<&Draft> {
@@ -2371,6 +2425,46 @@ impl Store {
             self.drafts.insert(key, draft);
         }
         self.drafts_seq = Some(self.seq.max(output.seq));
+        true
+    }
+
+    /// Applies the server's `drafts.set` answer for `(channel, thread)`, recording its version
+    /// without overwriting a newer gateway event.
+    ///
+    /// Returns `true` when the saved draft was stored (or already superseded by an identical/newer
+    /// version), and `false` when `output.draft` is `None` because a newer clear won on the server.
+    pub fn apply_draft_set(&mut self, channel: ChannelId, thread: Option<MessageId>, output: drafts::SetOutput) -> bool {
+        let key = (channel, thread);
+        match output.draft {
+            Some(draft) => {
+                let version = draft.version.max(output.version);
+                if self.draft_versions.get(&key).is_some_and(|&known| version <= known) {
+                    return true;
+                }
+                self.draft_versions.insert(key, version);
+                self.drafts.insert(key, draft);
+                true
+            }
+            None => {
+                let version = output.version;
+                if self.draft_versions.get(&key).is_none_or(|&known| version >= known) {
+                    self.draft_versions.insert(key, version);
+                    self.drafts.remove(&key);
+                }
+                false
+            }
+        }
+    }
+
+    /// Applies the server's `drafts.clear` answer for `(channel, thread)`, recording its clear
+    /// tombstone version unless a newer draft or clear is already known.
+    pub fn apply_draft_clear(&mut self, channel: ChannelId, thread: Option<MessageId>, output: drafts::ClearOutput) -> bool {
+        let key = (channel, thread);
+        if self.draft_versions.get(&key).is_some_and(|&known| output.version < known) {
+            return false;
+        }
+        self.draft_versions.insert(key, output.version);
+        self.drafts.remove(&key);
         true
     }
 
@@ -2686,22 +2780,26 @@ impl Store {
                 applied.reminder_due = Some(ReminderNotice::SavedItem(item));
             }
             Event::ReminderUpdated { reminder } => {
+                let id = reminder.id;
                 let stale = self.reminders_seq.is_some_and(|loaded| seq <= loaded)
-                    || self.reminders_known_at.get(&reminder.id).is_some_and(|&known| seq <= known);
+                    || self.reminders_known_at.get(&id).is_some_and(|&known| seq <= known);
                 if !stale {
-                    self.reminders_removed_at.remove(&reminder.id);
-                    self.reminders_known_at.insert(reminder.id, seq);
-                    self.reminders.insert(reminder.id, reminder);
+                    self.reminders_removed_at.remove(&id);
+                    self.reminders_known_at.insert(id, seq);
+                    self.confirmed_reminders.insert(id, reminder);
+                    self.reconcile_reminder(id);
                     applied.reminders = true;
                 }
             }
             Event::ReminderDue { reminder } => {
+                let id = reminder.id;
                 let stale = self.reminders_seq.is_some_and(|loaded| seq <= loaded)
-                    || self.reminders_known_at.get(&reminder.id).is_some_and(|&known| seq <= known);
+                    || self.reminders_known_at.get(&id).is_some_and(|&known| seq <= known);
                 if !stale {
-                    self.reminders_removed_at.remove(&reminder.id);
-                    self.reminders_known_at.insert(reminder.id, seq);
-                    self.reminders.insert(reminder.id, reminder.clone());
+                    self.reminders_removed_at.remove(&id);
+                    self.reminders_known_at.insert(id, seq);
+                    self.confirmed_reminders.insert(id, reminder.clone());
+                    self.reconcile_reminder(id);
                     applied.reminders = true;
                     applied.reminder_due = Some(ReminderNotice::Reminder(reminder));
                 }
@@ -2710,30 +2808,34 @@ impl Store {
                 let stale = self.reminders_seq.is_some_and(|loaded| seq <= loaded)
                     || self.reminders_known_at.get(&reminder).is_some_and(|&known| seq <= known);
                 if !stale {
-                    self.reminders.remove(&reminder);
+                    self.confirmed_reminders.remove(&reminder);
                     self.reminders_known_at.insert(reminder, seq);
                     self.reminders_removed_at.insert(reminder, seq);
+                    self.reconcile_reminder(reminder);
                     applied.reminders = true;
                 }
             }
             Event::ScheduledMessageUpdated { message } => {
+                let id = message.id;
                 let stale = self.scheduled_floor(Some(message.channel)).is_some_and(|loaded| seq <= loaded)
-                    || self.scheduled_known_at.get(&message.id).is_some_and(|&known| seq <= known);
+                    || self.scheduled_known_at.get(&id).is_some_and(|&known| seq <= known);
                 if !stale {
-                    self.scheduled_removed_at.remove(&message.id);
-                    self.scheduled_known_at.insert(message.id, seq);
-                    self.scheduled.insert(message.id, message);
+                    self.scheduled_removed_at.remove(&id);
+                    self.scheduled_known_at.insert(id, seq);
+                    self.confirmed_scheduled.insert(id, message);
+                    self.reconcile_scheduled(id);
                     applied.scheduled = true;
                 }
             }
             Event::ScheduledMessageRemoved { scheduled } => {
-                let ch = self.scheduled.get(&scheduled).map(|m| m.channel);
+                let ch = self.confirmed_scheduled.get(&scheduled).or_else(|| self.scheduled.get(&scheduled)).map(|m| m.channel);
                 let stale = self.scheduled_floor(ch).is_some_and(|loaded| seq <= loaded)
                     || self.scheduled_known_at.get(&scheduled).is_some_and(|&known| seq <= known);
                 if !stale {
-                    self.scheduled.remove(&scheduled);
+                    self.confirmed_scheduled.remove(&scheduled);
                     self.scheduled_known_at.insert(scheduled, seq);
                     self.scheduled_removed_at.insert(scheduled, seq);
+                    self.reconcile_scheduled(scheduled);
                     applied.scheduled = true;
                 }
             }
@@ -3695,6 +3797,198 @@ impl Store {
         self.reconcile_saved(message);
     }
 
+    /// Queues an optimistic state or due-time update on an existing saved item for `message`.
+    ///
+    /// Returns `None` when `message` is not currently in the store's saved items. Pass the
+    /// returned [`PendingId`] to [`Self::finish_save`] on success or [`Self::fail_pending`] on
+    /// refusal.
+    pub fn begin_update_saved(
+        &mut self,
+        message: MessageId,
+        state: Option<SavedState>,
+        due: saved::DueChange,
+        now: Timestamp,
+    ) -> Option<PendingId> {
+        let mut record = self.saved.get(&message)?.clone();
+        if let Some(new_state) = state {
+            record.entry.state = new_state;
+        }
+        match due {
+            saved::DueChange::Keep => {}
+            saved::DueChange::Set(at) => record.entry.due_at = Some(at),
+            saved::DueChange::Clear => record.entry.due_at = None,
+        }
+        record.entry.updated_at = now;
+        let id = self.push_pending_change(PendingOp::Saved { message, record: Some(record) });
+        self.reconcile_saved(message);
+        Some(id)
+    }
+
+    /// Commits a newly created reminder returned by `reminders.create` without letting a late
+    /// answer overwrite a newer gateway event or removal.
+    pub fn apply_local_reminder(&mut self, reminder: Reminder, since: EventSeq) -> bool {
+        let id = reminder.id;
+        if self.reminders_known_at.get(&id).is_some_and(|&known| known > since)
+            || self.reminders_removed_at.get(&id).is_some_and(|&at| at > since)
+        {
+            return false;
+        }
+        self.confirmed_reminders.insert(id, reminder);
+        self.reconcile_reminder(id);
+        true
+    }
+
+    /// Queues an optimistic completion of reminder `id` at `now`.
+    ///
+    /// Returns `None` when `id` is not cached. Pass the returned [`PendingId`] to
+    /// [`Self::finish_reminder`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_complete_reminder(&mut self, id: ReminderId, now: Timestamp) -> Option<PendingId> {
+        let mut reminder = self.reminders.get(&id)?.clone();
+        reminder.completed_at = Some(now);
+        reminder.updated_at = now;
+        let pending_id = self.push_pending_change(PendingOp::Reminder { id, reminder: Some(reminder) });
+        self.reconcile_reminder(id);
+        Some(pending_id)
+    }
+
+    /// Settles a successful reminder mutation identified by `id` with the server's [`Reminder`].
+    pub fn finish_reminder(&mut self, id: PendingId, reminder: Reminder) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::Reminder { id: reminder_id, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            self.confirmed_reminders.insert(reminder.id, reminder);
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_reminder(reminder_id);
+    }
+
+    /// Queues an optimistic deletion of reminder `id`.
+    ///
+    /// Returns `None` when `id` is not cached. Pass the returned [`PendingId`] to
+    /// [`Self::finish_delete_reminder`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_delete_reminder(&mut self, id: ReminderId) -> Option<PendingId> {
+        if !self.reminders.contains_key(&id) {
+            return None;
+        }
+        let pending_id = self.push_pending_change(PendingOp::Reminder { id, reminder: None });
+        self.reconcile_reminder(id);
+        Some(pending_id)
+    }
+
+    /// Settles a successful `reminders.delete` call identified by `id`.
+    pub fn finish_delete_reminder(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::Reminder { id: reminder_id, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            self.confirmed_reminders.remove(&reminder_id);
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_reminder(reminder_id);
+    }
+
+    /// Commits a newly scheduled message returned by `scheduled.create` without letting a late
+    /// answer overwrite a newer gateway event or removal.
+    pub fn apply_local_scheduled(&mut self, message: ScheduledMessage, since: EventSeq) -> bool {
+        let id = message.id;
+        if self.scheduled_known_at.get(&id).is_some_and(|&known| known > since)
+            || self.scheduled_removed_at.get(&id).is_some_and(|&at| at > since)
+        {
+            return false;
+        }
+        self.confirmed_scheduled.insert(id, message);
+        self.reconcile_scheduled(id);
+        true
+    }
+
+    /// Queues an optimistic edit of scheduled message `id` at `now`.
+    ///
+    /// Returns `None` when `id` is not cached. Pass the returned [`PendingId`] to
+    /// [`Self::finish_scheduled`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_edit_scheduled(
+        &mut self,
+        id: ScheduledMessageId,
+        text: Option<String>,
+        send_at: Option<Timestamp>,
+        broadcast: Option<bool>,
+        files: Option<Vec<FileId>>,
+        now: Timestamp,
+    ) -> Option<PendingId> {
+        let mut msg = self.scheduled.get(&id)?.clone();
+        if let Some(new_text) = text {
+            msg.text = new_text;
+        }
+        if let Some(new_send_at) = send_at {
+            msg.send_at = new_send_at;
+        }
+        if let Some(new_broadcast) = broadcast {
+            msg.broadcast = new_broadcast;
+        }
+        if let Some(new_files) = files {
+            msg.files = new_files;
+        }
+        msg.updated_at = now;
+        let pending_id = self.push_pending_change(PendingOp::Scheduled { id, message: Some(msg) });
+        self.reconcile_scheduled(id);
+        Some(pending_id)
+    }
+
+    /// Settles a successful `scheduled.edit` call identified by `id` with the server's
+    /// [`ScheduledMessage`].
+    pub fn finish_scheduled(&mut self, id: PendingId, message: ScheduledMessage) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::Scheduled { id: scheduled_id, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            self.confirmed_scheduled.insert(message.id, message);
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_scheduled(scheduled_id);
+    }
+
+    /// Queues an optimistic removal of scheduled message `id` (for `scheduled.cancel` or
+    /// `scheduled.sendNow`).
+    ///
+    /// Returns `None` when `id` is not cached. Pass the returned [`PendingId`] to
+    /// [`Self::finish_remove_scheduled`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_remove_scheduled(&mut self, id: ScheduledMessageId) -> Option<PendingId> {
+        if !self.scheduled.contains_key(&id) {
+            return None;
+        }
+        let pending_id = self.push_pending_change(PendingOp::Scheduled { id, message: None });
+        self.reconcile_scheduled(id);
+        Some(pending_id)
+    }
+
+    /// Settles a successful `scheduled.cancel` or `scheduled.sendNow` call identified by `id`.
+    pub fn finish_remove_scheduled(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::Scheduled { id: scheduled_id, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            self.confirmed_scheduled.remove(&scheduled_id);
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_scheduled(scheduled_id);
+    }
+
     /// Queues an optimistic removal of `message` from the current member's saved items.
     ///
     /// Pass the returned [`PendingId`] to [`Self::finish_unsave`] on success or
@@ -4244,6 +4538,8 @@ impl Store {
             PendingTarget::Delete(message) => self.message_event_seq.get(message).copied().unwrap_or(EventSeq::ZERO),
             PendingTarget::GroupDisabled(group) => self.group_event_seq.get(group).copied().unwrap_or(EventSeq::ZERO),
             PendingTarget::RemovePreview(message, _) => self.previews_event_seq.get(message).copied().unwrap_or(EventSeq::ZERO),
+            PendingTarget::Reminder(id) => self.reminders_known_at.get(id).copied().unwrap_or(EventSeq::ZERO),
+            PendingTarget::Scheduled(id) => self.scheduled_known_at.get(id).copied().unwrap_or(EventSeq::ZERO),
         }
     }
 
@@ -4288,6 +4584,8 @@ impl Store {
             | PendingOp::NotificationsKeywords { .. }
             | PendingOp::NotificationsShowPreview { .. }
             | PendingOp::NotificationsSound { .. } => self.reconcile_notifications(),
+            PendingOp::Reminder { id, .. } => self.reconcile_reminder(*id),
+            PendingOp::Scheduled { id, .. } => self.reconcile_scheduled(*id),
         }
     }
 
@@ -4673,6 +4971,54 @@ impl Store {
         }
     }
 
+    /// Recomputes visible `self.reminders[id]` from `self.confirmed_reminders[id]` plus any active
+    /// pending reminder changes in creation order.
+    fn reconcile_reminder(&mut self, id: ReminderId) {
+        let mut current = self.confirmed_reminders.get(&id).cloned();
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) {
+                continue;
+            }
+            if let PendingOp::Reminder { id: target, reminder } = &change.op
+                && *target == id
+            {
+                current = reminder.clone();
+            }
+        }
+        match current {
+            Some(reminder) => {
+                self.reminders.insert(id, reminder);
+            }
+            None => {
+                self.reminders.remove(&id);
+            }
+        }
+    }
+
+    /// Recomputes visible `self.scheduled[id]` from `self.confirmed_scheduled[id]` plus any active
+    /// pending scheduled-message changes in creation order.
+    fn reconcile_scheduled(&mut self, id: ScheduledMessageId) {
+        let mut current = self.confirmed_scheduled.get(&id).cloned();
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) {
+                continue;
+            }
+            if let PendingOp::Scheduled { id: target, message } = &change.op
+                && *target == id
+            {
+                current = message.clone();
+            }
+        }
+        match current {
+            Some(message) => {
+                self.scheduled.insert(id, message);
+            }
+            None => {
+                self.scheduled.remove(&id);
+            }
+        }
+    }
+
     /// Recomputes visible `self.channels[channel].membership` from
     /// `self.confirmed_memberships[channel]` plus active pending unread, mark-read, starred,
     /// muted, and notification override changes, freeing the snapshot once none remain.
@@ -4921,7 +5267,9 @@ impl Store {
             | PendingOp::NotificationsThreadReplies { .. }
             | PendingOp::NotificationsKeywords { .. }
             | PendingOp::NotificationsShowPreview { .. }
-            | PendingOp::NotificationsSound { .. } => true,
+            | PendingOp::NotificationsSound { .. }
+            | PendingOp::Reminder { .. }
+            | PendingOp::Scheduled { .. } => true,
         });
         self.confirmed_expansions.retain(|msg_id, _| {
             self.pending_changes

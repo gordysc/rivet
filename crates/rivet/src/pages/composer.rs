@@ -5,6 +5,7 @@ use rune_kit::{Checkbox, Kit};
 
 use crate::app::{App, Home, Place};
 use crate::compose::ComposerTarget;
+use crate::pages::schedule;
 use crate::ui::{Ui, composer};
 
 /// The field at the foot of a conversation, and who else is writing there.
@@ -27,7 +28,11 @@ pub fn view(app: &App, home: &Home, place: Place, ui: &mut Ui<'_>) -> El {
     };
     let card = composer::channel_view(home, place, &placeholder, ui);
     let compact = ui.prefs.density == crate::preferences::Density::Compact;
-    let mut stack = col().key(if place.thread.is_some() { "reply-composer" } else { "composer" }).w_full().px(20.0).child(card);
+    let mut stack = col().key(if place.thread.is_some() { "reply-composer" } else { "composer" }).w_full().px(20.0);
+    if let Some(bar) = schedule::composer_bar(app, home, place, ui) {
+        stack = stack.child(bar);
+    }
+    stack = stack.child(card);
     if place.thread.is_some() {
         let target_label = if channel.kind.is_direct() { format!("Also send to {title}") } else { format!("Also send to #{title}") };
         let checked = home.broadcast_places.contains(&place);

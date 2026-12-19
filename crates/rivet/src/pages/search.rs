@@ -50,6 +50,10 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        if let Some(home) = &mut self.home {
+            home.later.open = false;
+            home.later.schedule_menu = None;
+        }
         if self.search.return_focus.is_none() {
             self.search.return_focus = self.default_return_focus();
         }
@@ -76,6 +80,10 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        if let Some(home) = &mut self.home {
+            home.later.open = false;
+            home.later.schedule_menu = None;
+        }
         if self.search.return_focus.is_none() {
             self.search.return_focus = self.default_return_focus();
         }
@@ -91,6 +99,10 @@ impl App {
     pub fn expand_search_page(&mut self, tx: &mut Tx) {
         if self.search.is_open() {
             self.inspector_over_utility = false;
+            if let Some(home) = &mut self.home {
+                home.later.open = false;
+                home.later.schedule_menu = None;
+            }
             self.search.mode = Some(SearchViewMode::Page);
             self.search.menu = None;
             tx.focus_when_shown(INPUT_KEY, false);
@@ -1579,8 +1591,13 @@ fn message_hit_card(app: &App, home: &Home, hit: &MessageHit, style: HitCardStyl
         .focusable(true)
         .on_press(move |s: &mut App, tx: &mut Tx| s.open_search_message(index, tx))
         .child(header)
-        .child(author_row)
-        .child(excerpt_el);
+        .child(author_row);
+    if !hit.excerpt.text.trim().is_empty() {
+        card = card.child(excerpt_el);
+    }
+    if let Some(forwarded) = &hit.message.forwarded {
+        card = card.child(crate::pages::forward::compact_card(app, home, k, forwarded, compact));
+    }
     if let Some(previews) =
         crate::ui::link_preview::compact_cards(app, home, k, &hit.message, &format!("search-hit-preview-{index}"), false)
     {

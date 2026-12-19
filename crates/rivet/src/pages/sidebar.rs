@@ -14,6 +14,7 @@ use rune_kit::{
 };
 
 use crate::app::{App, Connection, Home};
+use crate::pages::later;
 use crate::preferences::{Density, Section as PrefSection};
 use crate::shortcuts::{self, ShortcutId};
 use crate::sidebar::{
@@ -150,7 +151,12 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
     if let Some(paused) = crate::notifications::sidebar_paused_banner(app, home, k) {
         bar = bar.header(paused);
     }
-    bar.header(find(ui)).header(controls(home, ui)).body(body).footer(connection(home, ui)).build(k)
+    bar.header(find(ui))
+        .header(later::sidebar_row(app, home, ui))
+        .header(controls(home, ui))
+        .body(body)
+        .footer(connection(home, ui))
+        .build(k)
 }
 
 /// Builds the filter bar below "Find a channel": an "Unread only" toggle and a "New section" button.
@@ -620,7 +626,7 @@ fn channel(home: &Home, entry: &ChannelEntry, ui: &mut Ui<'_>) -> El {
     let k = ui.k;
     let id = entry.channel.id;
     let unread = home.store.unread(id);
-    let open = home.channel().is_some_and(|shown| shown.id == id);
+    let open = !home.later.open && home.channel().is_some_and(|shown| shown.id == id);
     let loud = unread.has_unread && !entry.membership.muted && !open;
     let row_height = k.text_size(if ui.prefs.density == Density::Compact { COMPACT_ROW_HEIGHT } else { ROW_HEIGHT });
 
@@ -694,9 +700,11 @@ fn channel(home: &Home, entry: &ChannelEntry, ui: &mut Ui<'_>) -> El {
         .avatar(sign(home, entry, ui))
         .trailing(trailing)
         .on_select(move |s: &mut App, tx: &mut Tx| {
-            // Arrow keys select too, so only a real change moves, and keyboard roving keeps focus
-            // in the sidebar rather than jumping to the composer.
-            if s.home.as_ref().and_then(Home::channel).is_none_or(|shown| shown.id != id) {
+            // Arrow keys select too, so only a real change moves (or leaving Later to open a
+            // channel), and keyboard roving keeps focus in the sidebar rather than jumping to the
+            // composer.
+            let already_open = s.home.as_ref().is_some_and(|home| !home.later.open && home.channel().is_some_and(|shown| shown.id == id));
+            if !already_open {
                 if tx.focus_visible() {
                     s.select_channel(id);
                 } else {

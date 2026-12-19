@@ -20,8 +20,9 @@ use rune::{El, TextEdit, TextStyle, Tx, icon, row, text};
 use rune_kit::{Kit, MenuEntry, MenuItem};
 use uuid::Uuid;
 
-use crate::app::{App, Home};
+use crate::app::{App, Connection, Home};
 use crate::icons;
+use crate::later::DueToastTarget;
 use crate::link::MessageLink;
 use crate::notifier::{Availability, Notice, Notifier, NullNotifier, ShellState, SystemEvent, Target, window_title};
 use crate::pages::{profile, transcript};
@@ -907,6 +908,39 @@ impl App {
             allow_reply: true,
         });
         if play_sound {
+            self.notifications.notifier.play_sound();
+        }
+    }
+
+    /// Posts a desktop notification for a reminder or saved message that came due, with `summary`
+    /// as its text.
+    ///
+    /// It stays silent while the window has focus, because the toast is enough, and while
+    /// notifications are paused. Reminders missed while offline share one notification, so that a
+    /// reconnect can't post many: the newest replaces the others, and Later lists them all.
+    pub(crate) fn notify_due(&mut self, due: &DueToastTarget, summary: &str) {
+        if self.focused {
+            return;
+        }
+        let Some(home) = &self.home else { return };
+        if home.store.me().is_paused(self.now) {
+            return;
+        }
+        let preferences = home.store.notifications();
+        let (title, hidden) = match due {
+            DueToastTarget::Reminder { .. } => ("Reminder", "A reminder is due"),
+            DueToastTarget::SavedItem { .. } => ("Saved message", "A saved message is due"),
+        };
+        let body = if preferences.show_preview { truncate_chars(summary, MAX_PREVIEW_CHARS) } else { hidden.to_owned() };
+        let item = match due {
+            _ if home.connection != Connection::Online => "missed".to_owned(),
+            DueToastTarget::Reminder { id, .. } => id.to_string(),
+            DueToastTarget::SavedItem { message, .. } => message.to_string(),
+        };
+        let id = format!("rivet:{}:due:{item}", home.store.workspace().id);
+        let sound = preferences.sound;
+        self.notifications.notifier.show(Notice { group: id.clone(), id, title: title.to_owned(), body, target: None, allow_reply: false });
+        if sound {
             self.notifications.notifier.play_sound();
         }
     }
