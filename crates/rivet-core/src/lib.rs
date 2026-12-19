@@ -16,6 +16,7 @@ pub mod markup;
 pub mod member;
 pub mod message;
 pub mod method;
+pub mod presence;
 pub mod workspace;
 
 pub use error::{ApiError, ErrorCode};

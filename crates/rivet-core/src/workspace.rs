@@ -74,6 +74,8 @@ pub struct BootOutput {
     pub workspace: Workspace,
     /// Which of the members the caller is.
     pub me: MemberId,
+    /// Whether the caller chose to appear away.
+    pub away: bool,
     /// Everyone, including those who've left, whose messages remain.
     pub members: Vec<Member>,
     /// The channels the caller is in.

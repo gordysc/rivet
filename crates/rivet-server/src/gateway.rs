@@ -17,16 +17,17 @@ use axum::extract::State;
 use axum::extract::ws::{Message as Frame, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use jiff::Timestamp;
-use rivet_core::event::{ClientFrame, ServerFrame, Signal};
+use rivet_core::event::{ClientFrame, Presence, ServerFrame, Signal};
 use rivet_core::workspace::Role;
 use rivet_core::{ApiError, ChannelId, ErrorCode, Event, EventSeq, MemberId, SessionId, WorkspaceId};
 use sqlx::PgPool;
 use tokio::sync::{Notify, broadcast, watch};
+use tokio::task::AbortHandle;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use uuid::Uuid;
 
 use crate::auth::Actor;
-use crate::bus::{Bus, Notice};
+use crate::bus::{Bus, Notice, SignalAudience};
 use crate::change::Audience;
 use crate::{App, Error, Result, members, rpc};
 
@@ -56,6 +57,18 @@ pub struct Hub {
     feeds: Mutex<HashMap<WorkspaceId, Weak<Feed>>>,
     /// Open connections keyed by session, so ending a session closes all of its sockets immediately.
     sessions: Mutex<HashMap<SessionId, watch::Sender<bool>>>,
+    /// Background bus-listener task, aborted when the hub drops so its `PgPool` clone is released.
+    listener: Mutex<Option<AbortHandle>>,
+}
+
+impl Drop for Hub {
+    fn drop(&mut self) {
+        if let Ok(mut listener) = self.listener.lock()
+            && let Some(handle) = listener.take()
+        {
+            handle.abort();
+        }
+    }
 }
 
 /// Watches whether a session has been ended, and cleans up the hub entry when dropped.
@@ -95,17 +108,35 @@ struct Feed {
     items: broadcast::Sender<Item>,
     /// Woken when the log may have grown.
     grew: Arc<Notify>,
+    /// The newest presence version forwarded per member, so older notices are dropped.
+    presence_versions: Mutex<HashMap<MemberId, i64>>,
+}
+
+impl Drop for Feed {
+    fn drop(&mut self) {
+        // Wake `follow` so it exits right away instead of waiting for `LOOK_ANYWAY`.
+        self.grew.notify_one();
+    }
 }
 
 /// Something to pass to the connections that may see it.
 #[derive(Clone, Debug)]
 struct Item {
     /// Who is allowed to receive this item.
-    audience: Audience,
+    target: Target,
     /// Whether this item is a durable log event or an ephemeral signal.
     kind: ItemKind,
     /// A whole [`ServerFrame`], as JSON.
     frame: Utf8Bytes,
+}
+
+/// Who may see an item, checked in one place by [`Connection::may_see`].
+#[derive(Clone, Debug)]
+enum Target {
+    /// Audience of a durable event from the `events` table.
+    Event(Audience),
+    /// Audience of a transient signal from the bus.
+    Signal(SignalAudience),
 }
 
 /// Distinguishes durable workspace log events from ephemeral signals.
@@ -113,8 +144,16 @@ struct Item {
 enum ItemKind {
     /// An event, at its position.
     Event(EventSeq, Effect),
-    /// A signal from this member, who needn't be told.
-    Signal(MemberId),
+    /// A live signal, optionally skipped for one member or one connection.
+    Signal {
+        /// A member whose own devices should not receive this signal (for example typing).
+        skip_member: Option<MemberId>,
+        /// One connection that should not receive this signal (for example the one that just got `Ready`).
+        skip_connection: Option<Uuid>,
+        /// Parsed member and state when this signal is [`Signal::Presence`], so guest connections
+        /// keep `known_active` in step without re-parsing JSON.
+        presence: Option<(MemberId, Presence)>,
+    },
 }
 
 /// What an event changes about who sees what.
@@ -124,9 +163,11 @@ enum Effect {
     Nothing,
     /// The member joined this channel.
     Joined(ChannelId),
+    /// This channel's metadata or membership changed.
+    ChannelUpdated(ChannelId),
     /// The member left this channel.
     Left(ChannelId),
-    /// This channel was deleted.
+    /// This channel was deleted, or became private without this member.
     Deleted(ChannelId),
     /// A member's role, or whether they're still here, may have changed.
     Member {
@@ -143,7 +184,18 @@ impl Hub {
     /// A hub with nobody connected.
     #[must_use]
     pub fn new(db: PgPool) -> Self {
-        Self { db, feeds: Mutex::default(), sessions: Mutex::default() }
+        Self { db, feeds: Mutex::default(), sessions: Mutex::default(), listener: Mutex::default() }
+    }
+
+    /// Starts forwarding bus notices into this hub until the hub is dropped.
+    pub(crate) fn attach(self: &Arc<Self>, bus: Bus) {
+        // Downgrade to `Weak<Hub>` so the spawned listener task does not keep `Hub` alive once
+        // `App` is dropped; `Hub::drop` aborts this task.
+        let handle = tokio::spawn(listen_weak(bus, Arc::downgrade(self))).abort_handle();
+        let mut listener = self.listener.lock().expect("the listener lock is never poisoned");
+        if let Some(previous) = listener.replace(handle) {
+            previous.abort();
+        }
     }
 
     /// Registers a gateway connection for `session` so it wakes if that session is ended.
@@ -174,7 +226,7 @@ impl Hub {
             return Ok(feed);
         }
         feeds.retain(|_, feed| feed.strong_count() > 0);
-        let feed = Arc::new(Feed { items: broadcast::Sender::new(BACKLOG), grew: Arc::default() });
+        let feed = Arc::new(Feed { items: broadcast::Sender::new(BACKLOG), grew: Arc::default(), presence_versions: Mutex::default() });
         feeds.insert(workspace, Arc::downgrade(&feed));
         tokio::spawn(follow(self.db.clone(), workspace, seq, Arc::downgrade(&feed), Arc::clone(&feed.grew)));
         Ok(feed)
@@ -186,25 +238,61 @@ impl Hub {
     }
 }
 
+impl Feed {
+    /// Records `version` for `member` if it is newer than the last one forwarded.
+    fn accept_presence(&self, member: MemberId, version: i64) -> bool {
+        let mut versions = self.presence_versions.lock().expect("the presence versions lock is never poisoned");
+        let last = versions.entry(member).or_insert(0);
+        if version <= *last {
+            return false;
+        }
+        *last = version;
+        true
+    }
+}
+
 /// Passes what the bus says to the feeds it concerns, for as long as the server runs.
 pub async fn listen(bus: Bus, hub: Arc<Hub>) {
+    listen_weak(bus, Arc::downgrade(&hub)).await;
+}
+
+/// Forwards bus notices into `hub` until either the bus closes or `hub` is dropped.
+async fn listen_weak(bus: Bus, hub: Weak<Hub>) {
     let mut notices = bus.listen();
     loop {
         match notices.recv().await {
             Ok(Notice::Grew { workspace }) => {
+                let Some(hub) = hub.upgrade() else { return };
                 if let Some(feed) = hub.existing(workspace) {
                     feed.grew.notify_one();
                 }
             }
-            Ok(Notice::Signal { workspace, audience, from, signal }) => {
+            Ok(Notice::Signal { workspace, audience, skip_member, skip_connection, version, signal }) => {
+                let Some(hub) = hub.upgrade() else { return };
                 if let Some(feed) = hub.existing(workspace) {
+                    let presence = match &signal {
+                        Signal::Presence { member, presence } => Some((*member, *presence)),
+                        Signal::Typing { .. } | Signal::Unknown => None,
+                    };
+                    if let (Some(version), Some((member, _))) = (version, presence)
+                        && !feed.accept_presence(member, version)
+                    {
+                        continue;
+                    }
                     match to_frame(&ServerFrame::Signal { signal }) {
-                        Ok(frame) => drop(feed.items.send(Item { audience, kind: ItemKind::Signal(from), frame })),
+                        Ok(frame) => drop(feed.items.send(Item {
+                            target: Target::Signal(audience),
+                            kind: ItemKind::Signal { skip_member, skip_connection, presence },
+                            frame,
+                        })),
                         Err(error) => tracing::error!(%error, "couldn't pass on a signal"),
                     }
                 }
             }
-            Ok(Notice::SessionsEnded { sessions }) => hub.end_sessions(&sessions),
+            Ok(Notice::SessionsEnded { sessions }) => {
+                let Some(hub) = hub.upgrade() else { return };
+                hub.end_sessions(&sessions);
+            }
             // Each feed looks at its log by itself before long.
             Err(broadcast::error::RecvError::Lagged(missed)) => tracing::warn!(missed, "fell behind the bus"),
             Err(broadcast::error::RecvError::Closed) => return,
@@ -260,15 +348,33 @@ impl Logged {
             // Nobody has this ID, so nobody is sent it.
             Audience::Member(MemberId(Uuid::nil()))
         });
-        // Channels have most of the events, and those never change who sees what.
-        let effect = if matches!(audience, Audience::Channel(_)) { Effect::Nothing } else { effect(&self.payload) };
-        Item { audience, kind: ItemKind::Event(self.seq, effect), frame: self.frame() }
+        // Channel-scoped events are mostly messages and reactions; only `channel_updated` can
+        // signal that another member joined a channel a guest is already in.
+        let effect = match audience {
+            Audience::Channel(channel) if is_channel_updated(&self.payload) => Effect::ChannelUpdated(channel),
+            Audience::Channel(_) => Effect::Nothing,
+            _ => effect(&self.payload),
+        };
+        Item { target: Target::Event(audience), kind: ItemKind::Event(self.seq, effect), frame: self.frame() }
     }
 
     /// The event as a [`ServerFrame::Event`], without reading it and writing it again.
     fn frame(&self) -> Utf8Bytes {
         format!(r#"{{"type":"event","seq":{},"event":{}}}"#, self.seq, self.payload).into()
     }
+}
+
+/// Reads only the `"type"` tag of a channel-scoped event to detect `Event::ChannelUpdated`
+/// without deserialising full message or reaction payloads.
+fn is_channel_updated(payload: &str) -> bool {
+    /// Minimal view of an event JSON object borrowing its `"type"` tag directly from `payload`.
+    #[derive(serde::Deserialize)]
+    struct Tag<'a> {
+        /// The serde event tag name.
+        #[serde(rename = "type")]
+        kind: &'a str,
+    }
+    matches!(serde_json::from_str::<Tag<'_>>(payload), Ok(Tag { kind: "channel_updated" }))
 }
 
 /// Inspects an event's JSON payload for changes to channel membership or member roles.
@@ -299,8 +405,24 @@ async fn read_log(db: &PgPool, workspace: WorkspaceId, after: EventSeq) -> sqlx:
 /// as a method of the API.
 pub async fn connect(State(app): State<App>, actor: Actor, upgrade: WebSocketUpgrade) -> Response {
     upgrade.max_message_size(MAX_FRAME).on_upgrade(move |socket| async move {
-        let mut connection = Connection { socket, actor, channels: HashSet::new(), seq: EventSeq::ZERO, typed: None };
-        match connection.run(&app).await {
+        let mut connection = Connection {
+            id: Uuid::now_v7(),
+            socket,
+            actor,
+            channels: HashSet::new(),
+            known_active: HashSet::new(),
+            seq: EventSeq::ZERO,
+            typed: None,
+            presence_applied: true,
+            presence_written_at: None,
+            presence_pending: None,
+            registered: false,
+        };
+        let result = connection.run(&app).await;
+        if connection.registered {
+            app.presence.disconnect(connection.id, actor.workspace, actor.member).await;
+        }
+        match result {
             Ok(()) => {}
             Err(Ended::Gone) => tracing::debug!(member = %actor.member, "a client went away"),
             Err(Ended::Reload) => connection.say_goodbye(&ServerFrame::Reload).await,
@@ -341,16 +463,29 @@ fn session_ended() -> ApiError {
 
 /// One client's WebSocket.
 struct Connection {
+    /// Identifies this connection's row in the `connections` table.
+    id: Uuid,
     /// Underlying Axum WebSocket stream.
     socket: WebSocket,
     /// Authenticated workspace member and session behind this socket.
     actor: Actor,
     /// The channels the member is in, kept in step with the events sent.
     channels: HashSet<ChannelId>,
+    /// Active members this guest connection already knows are active, so newly shared channels
+    /// announce active peers once without duplicating known ones. Unused for non-guests.
+    known_active: HashSet<MemberId>,
     /// The last event sent, or skipped because the member may not see it.
     seq: EventSeq,
     /// When the member was last passed on as typing.
     typed: Option<Instant>,
+    /// The last `active` state written to Postgres for this connection.
+    presence_applied: bool,
+    /// When the last `ClientFrame::Presence` change was written to Postgres.
+    presence_written_at: Option<Instant>,
+    /// A newer `active` state waiting for the rate-limit window to end so the last state wins.
+    presence_pending: Option<bool>,
+    /// Whether this connection has been registered with presence.
+    registered: bool,
 }
 
 impl Connection {
@@ -371,6 +506,9 @@ impl Connection {
     }
 
     /// Runs the handshake, sends missed events, then passes on live ones until the socket closes.
+    ///
+    /// `?` inside this method converts `Error`, `ApiError`, and `sqlx::Error` into `Ended::Failed`
+    /// via `From<E> for Ended`.
     async fn serve(&mut self, app: &App) -> Result<(), Ended> {
         let hello = time::timeout(PATIENCE, self.receive()).await.map_err(|_| Ended::Gone)??;
         let ClientFrame::Hello { seq } = hello else {
@@ -382,21 +520,43 @@ impl Connection {
         // Listen before catching up, so there's no gap between the two.
         let mut items = feed.items.subscribe();
         self.catch_up(app).await?;
-        self.send(&ServerFrame::Ready { seq: self.seq, active: Vec::new() }).await?;
+        self.registered = true;
+        app.presence.connect(self.id, self.actor.workspace, self.actor.member).await?;
+        let active = app.presence.active(&self.actor, &self.channels).await?;
+        if self.actor.role == Role::Guest {
+            self.known_active = active.iter().copied().collect();
+        }
+        self.send(&ServerFrame::Ready { seq: self.seq, active }).await?;
 
         let mut check_up = time::interval(CHECK_UP);
         check_up.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut heard_from = Instant::now();
         loop {
+            // Compute the fixed deadline when a rate-limited presence change is waiting, or stay
+            // inert (`pending`) when none is queued so other branches don't reset the timer.
+            let flush_at = self.presence_pending.and_then(|_| self.presence_written_at.map(|at| at + app.presence.change_gap()));
             tokio::select! {
                 item = items.recv() => match item {
-                    Ok(item) => self.pass_on(item).await?,
-                    Err(broadcast::error::RecvError::Lagged(_)) => self.catch_up(app).await?,
+                    Ok(item) => self.pass_on(app, item).await?,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        self.catch_up(app).await?;
+                        self.sync_guest_peers(app).await?;
+                    }
                     Err(broadcast::error::RecvError::Closed) => return Err(Ended::Gone),
                 },
                 frame = self.receive() => {
                     heard_from = Instant::now();
                     self.handle(app, frame?).await?;
+                }
+                () = async {
+                    match flush_at {
+                        Some(at) => time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Some(active) = self.presence_pending.take() {
+                        self.apply_presence(app, active).await?;
+                    }
                 }
                 _ = check_up.tick() => {
                     if heard_from.elapsed() > CHECK_UP * 3 {
@@ -474,23 +634,46 @@ impl Connection {
     }
 
     /// Sends an item if the member may see it, and takes note of what it changes.
-    async fn pass_on(&mut self, item: Item) -> Result<(), Ended> {
+    async fn pass_on(&mut self, app: &App, item: Item) -> Result<(), Ended> {
         let wanted = match item.kind {
             // Already sent while catching up.
             ItemKind::Event(seq, _) if seq <= self.seq => return Ok(()),
             ItemKind::Event(..) => true,
-            ItemKind::Signal(from) => from != self.actor.member,
+            ItemKind::Signal { skip_member, skip_connection, .. } => {
+                skip_member != Some(self.actor.member) && skip_connection != Some(self.id)
+            }
         };
-        let visible = self.may_see(item.audience) && !self.is_hidden_workspace_member(&item);
+        let visible = self.may_see(&item.target) && !self.is_hidden_workspace_member(&item);
         if wanted && visible {
             self.send_text(item.frame).await?;
+            if self.actor.role == Role::Guest
+                && let ItemKind::Signal { presence: Some((member, state)), .. } = item.kind
+            {
+                match state {
+                    Presence::Active => drop(self.known_active.insert(member)),
+                    Presence::Away => drop(self.known_active.remove(&member)),
+                }
+            }
         }
         let ItemKind::Event(seq, effect) = item.kind else { return Ok(()) };
         self.seq = seq;
+        let for_me = matches!(item.target, Target::Event(Audience::Member(id)) if id == self.actor.member);
         match effect {
-            Effect::Joined(channel) if item.audience == Audience::Member(self.actor.member) => drop(self.channels.insert(channel)),
-            Effect::Left(channel) if item.audience == Audience::Member(self.actor.member) => drop(self.channels.remove(&channel)),
-            Effect::Deleted(channel) if visible => drop(self.channels.remove(&channel)),
+            Effect::Joined(channel) if for_me => {
+                self.channels.insert(channel);
+                self.announce_new_peers(app, channel).await?;
+            }
+            Effect::ChannelUpdated(channel) if visible && self.channels.contains(&channel) => {
+                self.announce_new_peers(app, channel).await?;
+            }
+            Effect::Left(channel) if for_me => {
+                self.channels.remove(&channel);
+                self.refresh_known_active(app).await?;
+            }
+            Effect::Deleted(channel) if visible => {
+                self.channels.remove(&channel);
+                self.refresh_known_active(app).await?;
+            }
             Effect::Member { id, role, deactivated } if id == self.actor.member => {
                 if deactivated {
                     return Err(ApiError::forbidden("You're no longer a member of this workspace.").into());
@@ -506,21 +689,63 @@ impl Connection {
         Ok(())
     }
 
-    /// Reports whether this connection's member is permitted to see an item with `audience`.
-    fn may_see(&self, audience: Audience) -> bool {
-        match audience {
-            Audience::Workspace => true,
-            Audience::Regulars => self.actor.role > Role::Guest,
-            Audience::Channel(id) => self.channels.contains(&id),
-            Audience::Outsiders(id) => self.actor.role > Role::Guest && !self.channels.contains(&id),
-            Audience::Member(id) => id == self.actor.member,
+    /// Sends [`Signal::Presence`] (`Active`) to a guest for any currently active member of
+    /// `channel` that this connection hasn't already learned is active.
+    async fn announce_new_peers(&mut self, app: &App, channel: ChannelId) -> Result<(), Ended> {
+        if self.actor.role != Role::Guest {
+            return Ok(());
+        }
+        for member in app.presence.active_in_channel(self.actor.workspace, channel).await? {
+            if member != self.actor.member && self.known_active.insert(member) {
+                self.send(&ServerFrame::Signal { signal: Signal::Presence { member, presence: Presence::Active } }).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Updates `known_active` for a guest after leaving a channel without emitting extra frames,
+    /// so rejoining a channel with a former peer announces them again if they are active.
+    async fn refresh_known_active(&mut self, app: &App) -> Result<(), Ended> {
+        if self.actor.role != Role::Guest {
+            return Ok(());
+        }
+        self.known_active = app.presence.active(&self.actor, &self.channels).await?.into_iter().collect();
+        Ok(())
+    }
+
+    /// Reconciles a guest's visible active peers after catching up from a lagged broadcast feed.
+    async fn sync_guest_peers(&mut self, app: &App) -> Result<(), Ended> {
+        if self.actor.role != Role::Guest {
+            return Ok(());
+        }
+        let active: HashSet<MemberId> = app.presence.active(&self.actor, &self.channels).await?.into_iter().collect();
+        for &member in &active {
+            if member != self.actor.member && !self.known_active.contains(&member) {
+                self.send(&ServerFrame::Signal { signal: Signal::Presence { member, presence: Presence::Active } }).await?;
+            }
+        }
+        self.known_active = active;
+        Ok(())
+    }
+
+    /// The one place that decides whether this connection may see an event or signal.
+    fn may_see(&self, target: &Target) -> bool {
+        match target {
+            Target::Event(Audience::Workspace) => true,
+            Target::Event(Audience::Regulars) => self.actor.role > Role::Guest,
+            Target::Event(Audience::Channel(id)) | Target::Signal(SignalAudience::Channel { channel: id }) => self.channels.contains(id),
+            Target::Event(Audience::Outsiders(id)) => self.actor.role > Role::Guest && !self.channels.contains(id),
+            Target::Event(Audience::Member(id)) => *id == self.actor.member,
+            Target::Signal(SignalAudience::Peers { member, channels }) => {
+                self.actor.role > Role::Guest || *member == self.actor.member || channels.iter().any(|id| self.channels.contains(id))
+            }
         }
     }
 
     /// Suppresses legacy `Audience::Workspace` `MemberUpdated` broadcasts for guests.
     fn is_hidden_workspace_member(&self, item: &Item) -> bool {
         self.actor.role == Role::Guest
-            && item.audience == Audience::Workspace
+            && matches!(item.target, Target::Event(Audience::Workspace))
             && matches!(item.kind, ItemKind::Event(_, Effect::Member { id, .. }) if id != self.actor.member)
     }
 
@@ -535,12 +760,47 @@ impl Connection {
                     self.typed = Some(Instant::now());
                     let member = self.actor.member;
                     let signal = Signal::Typing { channel, thread, member };
-                    let audience = Audience::Channel(channel);
-                    app.bus.publish(Notice::Signal { workspace: self.actor.workspace, audience, from: member, signal }).await;
+                    app.bus
+                        .publish(Notice::Signal {
+                            workspace: self.actor.workspace,
+                            audience: SignalAudience::Channel { channel },
+                            skip_member: Some(member),
+                            skip_connection: None,
+                            version: None,
+                            signal,
+                        })
+                        .await;
                 }
             }
-            ClientFrame::Presence { .. } => {}
+            ClientFrame::Presence { presence } => {
+                let active = presence == Presence::Active;
+                let current = self.presence_pending.unwrap_or(self.presence_applied);
+                if active == current {
+                    return Ok(());
+                }
+                // Flipping back to what's already stored cancels any queued write.
+                if active == self.presence_applied {
+                    self.presence_pending = None;
+                    return Ok(());
+                }
+                let remaining = self.presence_written_at.and_then(|at| app.presence.change_gap().checked_sub(at.elapsed()));
+                if remaining.is_some_and(|wait| !wait.is_zero()) {
+                    // Inside the limit window: keep the newest state so it applies when the window ends.
+                    self.presence_pending = Some(active);
+                } else {
+                    self.apply_presence(app, active).await?;
+                }
+            }
         }
+        Ok(())
+    }
+
+    /// Writes a connection's `active` change to Postgres and starts the next rate-limit window.
+    async fn apply_presence(&mut self, app: &App, active: bool) -> Result<(), Ended> {
+        app.presence.set_active(self.id, self.actor.workspace, self.actor.member, active).await?;
+        self.presence_applied = active;
+        self.presence_written_at = Some(Instant::now());
+        self.presence_pending = None;
         Ok(())
     }
 

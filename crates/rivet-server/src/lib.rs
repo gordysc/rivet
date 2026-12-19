@@ -4,6 +4,7 @@
 //!   function for each of its methods, and lists them in its `routes`.
 //! - [`change`] is how anything is written: it changes rows and logs events in one transaction.
 //! - [`gateway`] sends that log to clients as it grows.
+//! - [`presence`] tracks who is connected across servers and announces changes.
 //! - [`bus`] tells the other servers when it has grown.
 //!
 //! Servers hold nothing that matters, so any number of them can share one database.
@@ -22,6 +23,7 @@ pub mod limits;
 pub mod mail;
 pub mod members;
 pub mod messages;
+pub mod presence;
 pub mod rpc;
 pub mod totp;
 pub mod workspaces;

@@ -9,11 +9,10 @@ use futures_util::StreamExt as _;
 use redis::AsyncCommands as _;
 use redis::aio::ConnectionManager;
 use rivet_core::event::Signal;
-use rivet_core::{MemberId, SessionId, WorkspaceId};
+use rivet_core::{ChannelId, MemberId, SessionId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
-
-use crate::change::Audience;
+use uuid::Uuid;
 
 /// The Redis channel every server listens to.
 const CHANNEL: &str = "rivet:notices";
@@ -21,6 +20,24 @@ const CHANNEL: &str = "rivet:notices";
 const BACKLOG: usize = 4096;
 /// How long to wait before connecting to Redis again.
 const RETRY: Duration = Duration::from_secs(1);
+
+/// Who may receive a live [`Signal`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SignalAudience {
+    /// Members of this channel.
+    Channel {
+        /// The channel.
+        channel: ChannelId,
+    },
+    /// Everyone in the workspace, except guests who share no channel with `member`.
+    Peers {
+        /// Whose state changed; they always see it on their own devices.
+        member: MemberId,
+        /// The channels that member is in, so a guest in any of them sees it too.
+        channels: Vec<ChannelId>,
+    },
+}
 
 /// Something for every server to know.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -36,9 +53,16 @@ pub enum Notice {
         /// The workspace it's in.
         workspace: WorkspaceId,
         /// Who may know.
-        audience: Audience,
-        /// Who caused it. Their own devices aren't told.
-        from: MemberId,
+        audience: SignalAudience,
+        /// A member whose own devices aren't told, such as someone typing.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip_member: Option<MemberId>,
+        /// One connection that isn't told, such as the one that just received `Ready`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip_connection: Option<Uuid>,
+        /// Monotonic order for presence signals, so an older notice never overwrites a newer one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<i64>,
         /// What it is.
         signal: Signal,
     },

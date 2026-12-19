@@ -27,10 +27,15 @@ pub fn routes(rpc: Rpc) -> Rpc {
 /// A workspace's row.
 #[derive(Debug, sqlx::FromRow)]
 struct WorkspaceRow {
+    /// Workspace ID.
     id: WorkspaceId,
+    /// Owning organisation ID.
     org_id: OrgId,
+    /// Display name.
     name: String,
+    /// Unique URL slug.
     slug: String,
+    /// Creation time.
     created_at: jiff_sqlx::Timestamp,
 }
 
@@ -40,6 +45,12 @@ impl From<WorkspaceRow> for Workspace {
     }
 }
 
+/// Handles `workspaces.create`: makes a workspace (and a new organisation if needed) with its
+/// default channels and the caller as owner.
+///
+/// # Errors
+///
+/// When the name is invalid, the caller can't manage `req.org_id`, or the database fails.
 async fn create(app: App, caller: SignedIn, req: Create) -> Result<WorkspaceEntry> {
     let name = req.name.trim();
     if name.is_empty() || name.chars().count() > 80 {
@@ -156,18 +167,34 @@ pub async fn add_member(change: &mut Change, workspace: WorkspaceId, account: Ac
     Ok(id)
 }
 
+/// Handles `workspaces.boot`: returns one repeatable-read snapshot of the workspace, members,
+/// caller's `away` flag, joined channels, and the log sequence number to resume the gateway from.
+///
+/// # Errors
+///
+/// When the database fails.
 async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
     // One view of the database for all of it, so that it matches the position it's given with.
     let mut tx = app.snapshot().await?;
-    let seq: EventSeq =
-        sqlx::query_scalar("select event_seq from workspaces where id = $1").bind(actor.workspace).fetch_one(&mut *tx).await?;
+    let (seq, away): (EventSeq, bool) = sqlx::query_as(
+        "select w.event_seq, m.away from workspaces w join members m on m.workspace_id = w.id where w.id = $1 and m.id = $2",
+    )
+    .bind(actor.workspace)
+    .bind(actor.member)
+    .fetch_one(&mut *tx)
+    .await?;
     let workspace = fetch_workspace(&mut tx, actor.workspace).await?;
     let members = members::visible(&mut tx, &actor, app.now()).await?;
     let channels = channels::entries(&mut tx, actor.member).await?;
     tx.commit().await?;
-    Ok(BootOutput { workspace, me: actor.member, members, channels, seq })
+    Ok(BootOutput { workspace, me: actor.member, away, members, channels, seq })
 }
 
+/// Loads one workspace row by ID.
+///
+/// # Errors
+///
+/// When the row doesn't exist or the database fails.
 async fn fetch_workspace(db: &mut PgConnection, id: WorkspaceId) -> Result<Workspace> {
     let row: WorkspaceRow =
         sqlx::query_as("select id, org_id, name, slug, created_at from workspaces where id = $1").bind(id).fetch_one(db).await?;
@@ -177,10 +204,14 @@ async fn fetch_workspace(db: &mut PgConnection, id: WorkspaceId) -> Result<Works
 /// A workspace in an account's list of them.
 #[derive(Debug, sqlx::FromRow)]
 struct EntryRow {
+    /// Embedded workspace columns.
     #[sqlx(flatten)]
     workspace: WorkspaceRow,
+    /// Name of the owning organisation.
     org_name: String,
+    /// The account's member ID in this workspace.
     member_id: MemberId,
+    /// The account's role in this workspace.
     role: Role,
 }
 

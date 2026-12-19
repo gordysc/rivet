@@ -60,6 +60,11 @@ pub enum Event {
         /// Their side of it now.
         membership: Membership,
     },
+    /// The member receiving this turned manual away on or off, perhaps on another device.
+    AwayUpdated {
+        /// Whether they chose to appear away.
+        away: bool,
+    },
     /// A new message. Its position is this event's.
     MessagePosted {
         /// The message.

@@ -35,6 +35,7 @@ stored_events!(
     MessagePosted,
     MessageUpdated,
     ReactionUpdated,
+    AwayUpdated,
 );
 
 /// Each stored event still decodes and keeps every value the server wrote.
