@@ -25,7 +25,7 @@ pub(super) async fn join(app: App, actor: Actor, req: Join) -> Result<ChannelEnt
     if channel.archived {
         return Err(ApiError::forbidden("That channel is archived, so nobody can join it.").into());
     }
-    let entry = add(&mut change, channel.id, actor.member).await?;
+    let entry = add(&mut change, channel.id, actor.member, app.now()).await?;
     messages::record(&mut change, &actor, channel.id, MessageKind::Joined, "").await?;
     change.commit().await?;
     Ok(entry)
@@ -119,7 +119,7 @@ pub(super) async fn invite(app: App, actor: Actor, req: Invite) -> Result<Empty>
         let entry = ChannelEntry { channel: updated.clone(), membership: membership.clone() };
         change.log(Audience::Member(member), &Event::ChannelJoined { entry }).await?;
     }
-    threads::on_channel_access_restored(&mut change, actor.workspace, channel.id, updated.kind, &to_add).await?;
+    threads::on_channel_access_restored(&mut change, actor.workspace, channel.id, updated.kind, &to_add, app.now()).await?;
     announce(&mut change, updated).await?;
     messages::record(&mut change, &actor, channel.id, MessageKind::Notice, &invite_notice(&to_add)).await?;
     change.commit().await?;

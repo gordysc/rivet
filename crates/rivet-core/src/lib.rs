@@ -8,6 +8,7 @@
 //! definition here.
 
 pub mod account;
+pub mod admin;
 pub mod bookmarks;
 pub mod channel;
 pub mod error;
@@ -27,5 +28,7 @@ pub mod workspace;
 
 pub use error::{ApiError, ErrorCode};
 pub use event::Event;
-pub use id::{AccountId, BookmarkId, ChannelId, EventSeq, FileId, InviteId, MemberId, MessageId, OrgId, SessionId, WorkspaceId};
+pub use id::{
+    AccountId, AuditLogId, BookmarkId, ChannelId, EventSeq, FileId, InviteId, MemberId, MessageId, OrgId, SessionId, WorkspaceId,
+};
 pub use method::{Empty, Method};

@@ -57,6 +57,9 @@ pub struct Hub {
     feeds: Mutex<HashMap<WorkspaceId, Weak<Feed>>>,
     /// Open connections keyed by session, so ending a session closes all of its sockets immediately.
     sessions: Mutex<HashMap<SessionId, watch::Sender<bool>>>,
+    /// Open connections keyed by `(workspace, member)`, so deactivating a member closes only their
+    /// sockets in that workspace without ending their sessions in other workspaces.
+    members: Mutex<HashMap<(WorkspaceId, MemberId), watch::Sender<bool>>>,
     /// Background bus-listener task, aborted when the hub drops so its `PgPool` clone is released.
     listener: Mutex<Option<AbortHandle>>,
 }
@@ -97,6 +100,34 @@ impl Drop for SessionWatch {
         // Only remove if this was the last receiver on the entry currently registered.
         if sessions.get(&self.session).is_some_and(|tx| tx.receiver_count() <= 1) {
             sessions.remove(&self.session);
+        }
+    }
+}
+
+/// Watches whether a member lost access to one workspace, cleaning up the hub entry on drop.
+struct MemberWatch {
+    /// Owning hub whose `members` map this guard cleans up on drop.
+    hub: Arc<Hub>,
+    /// The `(workspace, member)` pair being watched.
+    key: (WorkspaceId, MemberId),
+    /// Level-triggered receiver: becomes `true` once the member loses access to this workspace.
+    ended: watch::Receiver<bool>,
+}
+
+impl MemberWatch {
+    /// Resolves once the member has been deactivated or left this workspace.
+    async fn wait_ended(&mut self) {
+        if self.ended.wait_for(|ended| *ended).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl Drop for MemberWatch {
+    fn drop(&mut self) {
+        let mut members = self.hub.members.lock().expect("the members lock is never poisoned");
+        if members.get(&self.key).is_some_and(|tx| tx.receiver_count() <= 1) {
+            members.remove(&self.key);
         }
     }
 }
@@ -184,7 +215,7 @@ impl Hub {
     /// A hub with nobody connected.
     #[must_use]
     pub fn new(db: PgPool) -> Self {
-        Self { db, feeds: Mutex::default(), sessions: Mutex::default(), listener: Mutex::default() }
+        Self { db, feeds: Mutex::default(), sessions: Mutex::default(), members: Mutex::default(), listener: Mutex::default() }
     }
 
     /// Starts forwarding bus notices into this hub until the hub is dropped.
@@ -212,6 +243,23 @@ impl Hub {
             if let Some(tx) = sessions.remove(id) {
                 let _ = tx.send(true);
             }
+        }
+    }
+
+    /// Registers a gateway connection for `(workspace, member)` so it wakes if that member loses
+    /// workspace access.
+    fn watch_member(self: &Arc<Self>, workspace: WorkspaceId, member: MemberId) -> MemberWatch {
+        let key = (workspace, member);
+        let mut members = self.members.lock().expect("the members lock is never poisoned");
+        let ended = members.entry(key).or_insert_with(|| watch::channel(false).0).subscribe();
+        MemberWatch { hub: Arc::clone(self), key, ended }
+    }
+
+    /// Signals every open gateway connection for `member` in `workspace` to close.
+    fn end_member(&self, workspace: WorkspaceId, member: MemberId) {
+        let mut members = self.members.lock().expect("the members lock is never poisoned");
+        if let Some(tx) = members.remove(&(workspace, member)) {
+            let _ = tx.send(true);
         }
     }
 
@@ -292,6 +340,10 @@ async fn listen_weak(bus: Bus, hub: Weak<Hub>) {
             Ok(Notice::SessionsEnded { sessions }) => {
                 let Some(hub) = hub.upgrade() else { return };
                 hub.end_sessions(&sessions);
+            }
+            Ok(Notice::MemberEnded { workspace, member }) => {
+                let Some(hub) = hub.upgrade() else { return };
+                hub.end_member(workspace, member);
             }
             // Each feed looks at its log by itself before long.
             Err(broadcast::error::RecvError::Lagged(missed)) => tracing::warn!(missed, "fell behind the bus"),
@@ -461,6 +513,11 @@ fn session_ended() -> ApiError {
     ApiError::new(ErrorCode::Unauthenticated, "Your session has ended. Sign in again.")
 }
 
+/// The error a client gets when its workspace membership ended.
+fn member_ended() -> ApiError {
+    ApiError::forbidden("You're no longer a member of this workspace.")
+}
+
 /// One client's WebSocket.
 struct Connection {
     /// Identifies this connection's row in the `connections` table.
@@ -489,18 +546,20 @@ struct Connection {
 }
 
 impl Connection {
-    /// Serves the client until the socket or the session ends.
+    /// Serves the client until the socket, workspace access, or session ends.
     async fn run(&mut self, app: &App) -> Result<(), Ended> {
-        // Watch before checking the database so an end-session notice arriving during the upgrade
-        // handshake cannot be missed.
+        // Watch before checking the database so a notice arriving during the upgrade handshake
+        // cannot be missed.
         let mut session_watch = app.hub.watch_session(self.actor.signed_in.session);
+        let mut member_watch = app.hub.watch_member(self.actor.workspace, self.actor.member);
         self.check_session(&app.db, app.now()).await?;
 
-        // Ending the session drops `serve` wherever it waits: for the hello, in the replay, or on a
-        // slow client. `biased` looks at the session first each time there's something to do.
+        // Ending the session or workspace membership drops `serve` wherever it waits. `biased`
+        // checks termination watches first each time there's something to do.
         tokio::select! {
             biased;
             () = session_watch.wait_ended() => Err(session_ended().into()),
+            () = member_watch.wait_ended() => Err(member_ended().into()),
             result = self.serve(app) => result,
         }
     }
@@ -572,16 +631,22 @@ impl Connection {
     async fn catch_up(&mut self, app: &App) -> Result<(), Ended> {
         // One snapshot so position, channels, guest-visible peers, and missed events all agree.
         let mut tx = app.snapshot().await?;
-        let (now, role, channels, oldest): (EventSeq, Role, Vec<ChannelId>, Option<EventSeq>) = sqlx::query_as(
+        let found: Option<(EventSeq, Role, Vec<ChannelId>, Option<EventSeq>)> = sqlx::query_as(
             "select w.event_seq, m.role, array(select channel_id from channel_members where member_id = m.id),
                     (select min(seq) from events where workspace_id = w.id)
                from workspaces w join members m on m.workspace_id = w.id
-              where w.id = $1 and m.id = $2",
+              where w.id = $1 and m.id = $2
+                and m.deactivated_at is null
+                and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $3)",
         )
         .bind(self.actor.workspace)
         .bind(self.actor.member)
-        .fetch_one(&mut *tx)
+        .bind(jiff_sqlx::Timestamp::from(app.now()))
+        .fetch_optional(&mut *tx)
         .await?;
+        let Some((now, role, channels, oldest)) = found else {
+            return Err(member_ended().into());
+        };
         self.actor.role = role;
         self.channels = channels.into_iter().collect();
 
@@ -638,6 +703,10 @@ impl Connection {
         let wanted = match item.kind {
             // Already sent while catching up.
             ItemKind::Event(seq, _) if seq <= self.seq => return Ok(()),
+            // Stop before forwarding the event itself so the client immediately receives `Closing`.
+            ItemKind::Event(_, Effect::Member { id, deactivated: true, .. }) if id == self.actor.member => {
+                return Err(member_ended().into());
+            }
             ItemKind::Event(..) => true,
             ItemKind::Signal { skip_member, skip_connection, .. } => {
                 skip_member != Some(self.actor.member) && skip_connection != Some(self.id)
@@ -804,14 +873,29 @@ impl Connection {
         Ok(())
     }
 
-    /// Ends the connection once its session has: after signing out, say.
+    /// Ends the connection once its session ends or the member loses access to this workspace.
     async fn check_session(&mut self, db: &PgPool, now: Timestamp) -> Result<(), Ended> {
-        let alive: bool = sqlx::query_scalar("select exists(select from sessions where id = $1 and expires_at > $2)")
-            .bind(self.actor.signed_in.session)
-            .bind(jiff_sqlx::Timestamp::from(now))
-            .fetch_one(db)
-            .await?;
-        if alive { Ok(()) } else { Err(session_ended().into()) }
+        let now_sql = jiff_sqlx::Timestamp::from(now);
+        let (session_alive, member_alive): (bool, bool) = sqlx::query_as(
+            "select exists(select from sessions where id = $1 and expires_at > $4),
+                    exists(select from members
+                            where workspace_id = $2 and id = $3
+                              and deactivated_at is null
+                              and (role <> 'guest' or guest_expires_at is null or guest_expires_at > $4))",
+        )
+        .bind(self.actor.signed_in.session)
+        .bind(self.actor.workspace)
+        .bind(self.actor.member)
+        .bind(now_sql)
+        .fetch_one(db)
+        .await?;
+        if !session_alive {
+            return Err(session_ended().into());
+        }
+        if !member_alive {
+            return Err(member_ended().into());
+        }
+        Ok(())
     }
 
     /// The client's next frame. Dropping this before it finishes loses nothing.

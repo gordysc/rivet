@@ -71,6 +71,14 @@ pub enum Notice {
         /// The ended session IDs.
         sessions: Vec<SessionId>,
     },
+    /// A member lost access to one workspace, so open gateway connections for them there should
+    /// close without touching their other workspaces or sessions.
+    MemberEnded {
+        /// The workspace they lost access to.
+        workspace: WorkspaceId,
+        /// The deactivated or departed member.
+        member: MemberId,
+    },
 }
 
 /// Reaches every server, this one included. Clones are cheap and share a connection.

@@ -1,8 +1,8 @@
 //! Workspaces and the people in them.
 
 use jiff::Timestamp;
-use rivet_core::workspace::{Boot, BootOutput, Create, Role, Workspace, WorkspaceEntry};
-use rivet_core::{AccountId, ApiError, ChannelId, EventSeq, MemberId, OrgId, WorkspaceId};
+use rivet_core::workspace::{Boot, BootOutput, Create, EditWindow, Role, WhoCan, Workspace, WorkspaceEntry, WorkspaceSettings};
+use rivet_core::{AccountId, ApiError, ChannelId, EventSeq, FileId, MemberId, OrgId, WorkspaceId};
 use sqlx::{PgConnection, PgPool};
 
 use crate::accounts::fetch_account;
@@ -22,7 +22,7 @@ pub fn routes(rpc: Rpc) -> Rpc {
     rpc.on(create).on(boot)
 }
 
-/// A workspace's row.
+/// A workspace's row, including its icon and workspace-wide policies.
 #[derive(Debug, sqlx::FromRow)]
 struct WorkspaceRow {
     /// Workspace ID.
@@ -33,14 +33,78 @@ struct WorkspaceRow {
     name: String,
     /// Unique URL slug.
     slug: String,
+    /// Uploaded image file used as the workspace icon, if set.
+    icon_file_id: Option<FileId>,
+    /// Who may create channels.
+    who_can_create_channels: WhoCan,
+    /// Who may invite people.
+    who_can_invite: WhoCan,
+    /// Who may use `@channel`, `@here` and `@everyone`.
+    who_can_mention_everyone: WhoCan,
+    /// Message edit time limit in seconds (`None` = always, `Some(0)` = never).
+    message_edit_window_secs: Option<i32>,
+    /// Lowercase email domains allowed to join without an invite.
+    allowed_domains: Vec<String>,
     /// Creation time.
     created_at: jiff_sqlx::Timestamp,
 }
 
 impl From<WorkspaceRow> for Workspace {
     fn from(row: WorkspaceRow) -> Self {
-        Self { id: row.id, org_id: row.org_id, name: row.name, slug: row.slug, created_at: row.created_at.to_jiff() }
+        Self {
+            id: row.id,
+            org_id: row.org_id,
+            name: row.name,
+            slug: row.slug,
+            icon_file: row.icon_file_id,
+            settings: WorkspaceSettings {
+                create_channels: row.who_can_create_channels,
+                invite_members: row.who_can_invite,
+                mention_everyone: row.who_can_mention_everyone,
+                message_edit_window: EditWindow::from_db_secs(row.message_edit_window_secs),
+                allowed_domains: row.allowed_domains,
+            },
+            created_at: row.created_at.to_jiff(),
+        }
     }
+}
+
+/// Workspace policy columns read inside write transactions to enforce settings.
+#[derive(Debug, sqlx::FromRow)]
+struct SettingsRow {
+    /// Who may create channels.
+    who_can_create_channels: WhoCan,
+    /// Who may invite people.
+    who_can_invite: WhoCan,
+    /// Who may use `@channel`, `@here` and `@everyone`.
+    who_can_mention_everyone: WhoCan,
+    /// Message edit time limit in seconds (`None` = always, `Some(0)` = never).
+    message_edit_window_secs: Option<i32>,
+    /// Lowercase email domains allowed to join without an invite.
+    allowed_domains: Vec<String>,
+}
+
+/// Reads a workspace's settings on an existing connection or transaction.
+///
+/// # Errors
+///
+/// When the workspace does not exist or the database fails.
+pub(crate) async fn fetch_settings(db: &mut PgConnection, id: WorkspaceId) -> Result<WorkspaceSettings> {
+    let row: SettingsRow = sqlx::query_as(
+        "select who_can_create_channels, who_can_invite, who_can_mention_everyone,
+                message_edit_window_secs, allowed_domains
+           from workspaces where id = $1",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
+    Ok(WorkspaceSettings {
+        create_channels: row.who_can_create_channels,
+        invite_members: row.who_can_invite,
+        mention_everyone: row.who_can_mention_everyone,
+        message_edit_window: EditWindow::from_db_secs(row.message_edit_window_secs),
+        allowed_domains: row.allowed_domains,
+    })
 }
 
 /// Handles `workspaces.create`: makes a workspace (and a new organisation if needed) with its
@@ -92,9 +156,10 @@ async fn create(app: App, caller: SignedIn, req: Create) -> Result<WorkspaceEntr
             .execute(change.db())
             .await?;
     }
-    add_member(&mut change, id, caller.account, Role::Owner).await?;
+    let now = app.now();
+    add_member_with_guest(&mut change, id, caller.account, Role::Owner, now, None, &[]).await?;
     change.commit().await?;
-    entry(&app.db, caller.account, id).await
+    entry(&app.db, caller.account, id, now).await
 }
 
 /// Adds a workspace, with a slug made from its name that no other has.
@@ -127,12 +192,39 @@ async fn insert_with_slug(db: &mut PgConnection, id: WorkspaceId, org: OrgId, na
 ///
 /// When it's already an active member.
 pub async fn add_member(change: &mut Change, workspace: WorkspaceId, account: AccountId, role: Role) -> Result<MemberId> {
+    add_member_with_guest(change, workspace, account, role, Timestamp::now(), None, &[]).await
+}
+
+/// Puts an account in a workspace (or reactivates a deactivated/expired record), assigning
+/// `guest_expires_at` and `guest_channels` when `role == Role::Guest`.
+///
+/// # Errors
+///
+/// When the account is already an active member of `workspace`, or the database fails.
+pub(crate) async fn add_member_with_guest(
+    change: &mut Change,
+    workspace: WorkspaceId,
+    account: AccountId,
+    role: Role,
+    now: Timestamp,
+    guest_expires_at: Option<Timestamp>,
+    guest_channels: &[ChannelId],
+) -> Result<MemberId> {
     let account = fetch_account(change.db(), account).await?;
     let first_name = account.name.split_whitespace().next().unwrap_or(&account.name);
+    let expires_sql = (role == Role::Guest).then_some(guest_expires_at).flatten().map(jiff_sqlx::Timestamp::from);
+    let now_sql = jiff_sqlx::Timestamp::from(now);
     let added: sqlx::Result<Option<MemberRow>> = sqlx::query_as(concat!(
-        "insert into members (id, workspace_id, account_id, role, display_name, full_name) values ($1, $2, $3, $4, $5, $6)
-         on conflict (workspace_id, account_id) do update set deactivated_at = null, role = excluded.role
+        "insert into members (id, workspace_id, account_id, role, display_name, full_name, guest_expires_at)
+         values ($1, $2, $3, $4, $5, $6, $7)
+         on conflict (workspace_id, account_id) do update
+            set deactivated_at = null,
+                deactivated_by = null,
+                left_voluntarily = false,
+                role = excluded.role,
+                guest_expires_at = excluded.guest_expires_at
           where members.deactivated_at is not null
+             or (members.role = 'guest' and members.guest_expires_at is not null and members.guest_expires_at <= $8)
          returning ",
         member_columns!()
     ))
@@ -142,27 +234,118 @@ pub async fn add_member(change: &mut Change, workspace: WorkspaceId, account: Ac
     .bind(role)
     .bind(first_name)
     .bind(&account.name)
+    .bind(expires_sql)
+    .bind(now_sql)
     .fetch_optional(change.db())
     .await;
-    let member = added?.ok_or_else(|| ApiError::conflict("You're already in that workspace."))?.into_member(Timestamp::now());
+    let member = added?.ok_or_else(|| ApiError::conflict("You're already in that workspace."))?.into_member(now);
     let id = member.id;
     members::announce(change, member).await?;
 
-    // Guests are only in the channels they're added to.
     if role > Role::Guest {
-        let channels: Vec<ChannelId> = sqlx::query_scalar(
-            "select id from channels where workspace_id = $1 and auto_join and archived_at is null
-              and id not in (select channel_id from channel_members where member_id = $2) order by name",
-        )
-        .bind(workspace)
-        .bind(id)
-        .fetch_all(change.db())
-        .await?;
-        for channel in channels {
-            channels::add(change, channel, id).await?;
-        }
+        join_default_channels(change, workspace, id, now).await?;
+    } else {
+        // Guests belong only to the channels explicitly chosen for them.
+        sync_guest_channels(change, workspace, id, guest_channels, None, now).await?;
     }
     Ok(id)
+}
+
+/// Adds `member` to every non-archived default (`auto_join`) channel in `workspace` they aren't in.
+///
+/// # Errors
+///
+/// When the database fails.
+pub(crate) async fn join_default_channels(change: &mut Change, workspace: WorkspaceId, member: MemberId, now: Timestamp) -> Result<()> {
+    let channels: Vec<ChannelId> = sqlx::query_scalar(
+        "select id from channels where workspace_id = $1 and auto_join and archived_at is null
+          and id not in (select channel_id from channel_members where member_id = $2) order by name",
+    )
+    .bind(workspace)
+    .bind(member)
+    .fetch_all(change.db())
+    .await?;
+    for channel in channels {
+        channels::add(change, channel, member, now).await?;
+    }
+    Ok(())
+}
+
+/// Replaces a guest's non-direct channel memberships with `desired` (ignoring archived or missing
+/// channels from older invites).
+///
+/// When `visible_to` is `Some(caller)`, only public channels and private channels that `caller`
+/// belongs to are candidates for removal, leaving the guest in hidden private channels untouched.
+/// When `None`, every non-direct channel not in `desired` is removed.
+///
+/// # Errors
+///
+/// When the database fails.
+pub(crate) async fn sync_guest_channels(
+    change: &mut Change,
+    workspace: WorkspaceId,
+    guest: MemberId,
+    desired: &[ChannelId],
+    visible_to: Option<MemberId>,
+    now: Timestamp,
+) -> Result<()> {
+    let current: Vec<ChannelId> = sqlx::query_scalar(
+        "select cm.channel_id
+           from channel_members cm join channels c on c.id = cm.channel_id
+          where cm.member_id = $1 and c.workspace_id = $2 and c.kind in ('public', 'private')
+          order by cm.channel_id",
+    )
+    .bind(guest)
+    .bind(workspace)
+    .fetch_all(change.db())
+    .await?;
+    let removable: Vec<ChannelId> = match visible_to {
+        None => current.clone(),
+        Some(caller) => {
+            sqlx::query_scalar(
+                "select cm.channel_id
+                   from channel_members cm join channels c on c.id = cm.channel_id
+                  where cm.member_id = $1
+                    and c.workspace_id = $2
+                    and (
+                        c.kind = 'public'
+                        or (c.kind = 'private' and exists (
+                            select from channel_members caller_cm
+                             where caller_cm.channel_id = c.id and caller_cm.member_id = $3
+                        ))
+                    )
+                  order by cm.channel_id",
+            )
+            .bind(guest)
+            .bind(workspace)
+            .bind(caller)
+            .fetch_all(change.db())
+            .await?
+        }
+    };
+    // Add new channels before removing old ones so peers shared across both never flicker out and back in.
+    if !desired.is_empty() {
+        let valid: Vec<ChannelId> = sqlx::query_scalar(
+            "select id from channels
+              where workspace_id = $1 and id = any($2) and kind in ('public', 'private') and archived_at is null
+              order by name, id",
+        )
+        .bind(workspace)
+        .bind(desired)
+        .fetch_all(change.db())
+        .await?;
+        for channel in valid {
+            if !current.contains(&channel) {
+                channels::add(change, channel, guest, now).await?;
+            }
+        }
+    }
+    for channel in &removable {
+        if !desired.contains(channel) {
+            channels::remove(change, *channel, guest).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Handles `workspaces.boot`: returns one repeatable-read snapshot of the workspace, members,
@@ -173,7 +356,9 @@ pub async fn add_member(change: &mut Change, workspace: WorkspaceId, account: Ac
 /// When the database fails.
 async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
     // One view of the database for all of it, so that it matches the position it's given with.
+    let now = app.now();
     let mut tx = app.snapshot().await?;
+    let actor = actor.refresh(&mut tx, now).await?;
     let (seq, away): (EventSeq, bool) = sqlx::query_as(
         "select w.event_seq, m.away from workspaces w join members m on m.workspace_id = w.id where w.id = $1 and m.id = $2",
     )
@@ -182,7 +367,7 @@ async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
     .fetch_one(&mut *tx)
     .await?;
     let workspace = fetch_workspace(&mut tx, actor.workspace).await?;
-    let members = members::visible(&mut tx, &actor, app.now()).await?;
+    let members = members::visible(&mut tx, &actor, now).await?;
     let channels = channels::entries(&mut tx, actor.member).await?;
     let followed_threads = threads::boot_followed(&mut tx, actor.workspace, actor.member, actor.role > Role::Guest).await?;
     let unread_threads = i64::try_from(followed_threads.iter().filter(|t| t.unread > 0).count()).unwrap_or(i64::MAX);
@@ -195,9 +380,15 @@ async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
 /// # Errors
 ///
 /// When the row doesn't exist or the database fails.
-async fn fetch_workspace(db: &mut PgConnection, id: WorkspaceId) -> Result<Workspace> {
-    let row: WorkspaceRow =
-        sqlx::query_as("select id, org_id, name, slug, created_at from workspaces where id = $1").bind(id).fetch_one(db).await?;
+pub(crate) async fn fetch_workspace(db: &mut PgConnection, id: WorkspaceId) -> Result<Workspace> {
+    let row: WorkspaceRow = sqlx::query_as(
+        "select id, org_id, name, slug, icon_file_id, who_can_create_channels, who_can_invite,
+                who_can_mention_everyone, message_edit_window_secs, allowed_domains, created_at
+           from workspaces where id = $1",
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await?;
     Ok(row.into())
 }
 
@@ -215,19 +406,24 @@ struct EntryRow {
     role: Role,
 }
 
-/// The workspaces an account is an active member of, by name.
+/// The workspaces an account is an active member of at `now`, by name.
 ///
 /// # Errors
 ///
 /// When the database does.
-pub async fn entries(db: &PgPool, account: AccountId) -> Result<Vec<WorkspaceEntry>> {
+pub async fn entries(db: &PgPool, account: AccountId, now: Timestamp) -> Result<Vec<WorkspaceEntry>> {
     let rows: Vec<EntryRow> = sqlx::query_as(
-        "select w.id, w.org_id, w.name, w.slug, w.created_at, o.name as org_name, m.id as member_id, m.role
+        "select w.id, w.org_id, w.name, w.slug, w.icon_file_id, w.who_can_create_channels, w.who_can_invite,
+                w.who_can_mention_everyone, w.message_edit_window_secs, w.allowed_domains, w.created_at,
+                o.name as org_name, m.id as member_id, m.role
            from members m join workspaces w on w.id = m.workspace_id join organizations o on o.id = w.org_id
-          where m.account_id = $1 and m.deactivated_at is null
+          where m.account_id = $1
+            and m.deactivated_at is null
+            and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $2)
           order by lower(w.name), w.id",
     )
     .bind(account)
+    .bind(jiff_sqlx::Timestamp::from(now))
     .fetch_all(db)
     .await?;
     let entry = |row: EntryRow| WorkspaceEntry {
@@ -239,12 +435,12 @@ pub async fn entries(db: &PgPool, account: AccountId) -> Result<Vec<WorkspaceEnt
     Ok(rows.into_iter().map(entry).collect())
 }
 
-/// One of the workspaces an account is an active member of.
+/// One of the workspaces an account is an active member of at `now`.
 ///
 /// # Errors
 ///
 /// When it isn't a member of that one.
-pub async fn entry(db: &PgPool, account: AccountId, workspace: WorkspaceId) -> Result<WorkspaceEntry> {
-    let all = entries(db, account).await?;
+pub async fn entry(db: &PgPool, account: AccountId, workspace: WorkspaceId, now: Timestamp) -> Result<WorkspaceEntry> {
+    let all = entries(db, account, now).await?;
     Ok(all.into_iter().find(|e| e.workspace.id == workspace).ok_or_else(|| ApiError::not_found("That workspace doesn't exist."))?)
 }

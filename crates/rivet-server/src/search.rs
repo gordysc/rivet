@@ -324,11 +324,13 @@ async fn messages(app: App, actor: Actor, req: Messages) -> Result<MessagesOutpu
 /// Inner implementation of [`messages`] so any timeout from any statement converts at the handler edge.
 async fn messages_inner(app: App, actor: Actor, req: Messages) -> Result<MessagesOutput> {
     let cursor = req.after.as_deref().map(|c| MessageCursor::decode(c, req.sort)).transpose()?;
-    let Some(prepared) = prepare_query(&req.query, req.zone.as_deref(), req.limit, app.now())? else {
+    let now = app.now();
+    let Some(prepared) = prepare_query(&req.query, req.zone.as_deref(), req.limit, now)? else {
         return Ok(MessagesOutput { hits: Vec::new(), next: None });
     };
 
     let mut tx = begin_search(&app).await?;
+    let actor = actor.refresh(&mut tx, now).await?;
 
     let authors = resolve_authors(&mut tx, &actor, &prepared.query.from).await?;
     if authors.as_ref().is_some_and(Vec::is_empty) {
@@ -401,11 +403,13 @@ async fn files(app: App, actor: Actor, req: Files) -> Result<FilesOutput> {
 /// Inner implementation of [`files`] so any timeout from any statement converts at the handler edge.
 async fn files_inner(app: App, actor: Actor, req: Files) -> Result<FilesOutput> {
     let cursor = req.after.as_deref().map(|c| FileCursor::decode(c, req.sort)).transpose()?;
-    let Some(prepared) = prepare_query(&req.query, req.zone.as_deref(), req.limit, app.now())? else {
+    let now = app.now();
+    let Some(prepared) = prepare_query(&req.query, req.zone.as_deref(), req.limit, now)? else {
         return Ok(FilesOutput { hits: Vec::new(), next: None });
     };
 
     let mut tx = begin_search(&app).await?;
+    let actor = actor.refresh(&mut tx, now).await?;
 
     let authors = resolve_authors(&mut tx, &actor, &prepared.query.from).await?;
     if authors.as_ref().is_some_and(Vec::is_empty) {
@@ -661,7 +665,10 @@ async fn find_file_ids(db: &mut PgConnection, actor: &Actor, filter: &FileFilter
          where f.workspace_id = ",
     )
     .push_bind(actor.workspace)
-    .push(" and f.channel_id is not null and f.message_id is not null and m.deleted_at is null and ");
+    .push(
+        " and f.channel_id is not null and f.message_id is not null and m.deleted_at is null \
+          and not exists (select 1 from workspaces w where w.id = f.workspace_id and w.icon_file_id = f.id) and ",
+    );
     push_readable_channel(&mut qb, actor, "c");
 
     if has_positive {
@@ -928,6 +935,7 @@ async fn quick_inner(app: App, actor: Actor, req: Quick) -> Result<QuickOutput> 
     let now = app.now();
 
     let mut tx = begin_search(&app).await?;
+    let actor = actor.refresh(&mut tx, now).await?;
     sqlx::query("set local pg_trgm.word_similarity_threshold = 0.35").execute(&mut *tx).await?;
 
     let channels = quick_channels(&mut tx, &actor, channel_term, limit).await?;
@@ -1176,7 +1184,7 @@ fn remaining(limit: usize, have: usize) -> Option<i64> {
 }
 
 /// Finds active visible members ranked by exact, prefix, word prefix and `pg_trgm` similarity.
-/// Deactivated members are omitted.
+/// Deactivated members and expired guests are omitted.
 ///
 /// Full-member searches run tier by tier and stop once `limit` rows are filled: exact and prefix
 /// tiers stream in `collate "C"` order straight from the partial B-tree indexes so common
@@ -1190,16 +1198,12 @@ async fn quick_members(db: &mut PgConnection, actor: &Actor, term: &str, limit: 
     }
 
     if term.is_empty() {
-        let rows: Vec<MemberRow> = sqlx::query_as(concat!(
-            "select ",
-            member_columns!(),
-            " from members where workspace_id = $1 and deactivated_at is null \
-             order by search_fold(display_name) collate \"C\", id limit $2"
-        ))
-        .bind(actor.workspace)
-        .bind(limit_i64)
-        .fetch_all(db)
-        .await?;
+        let mut qb: QueryBuilder<Postgres> =
+            QueryBuilder::new(concat!("select ", member_columns!(), " from members m where m.workspace_id = "));
+        qb.push_bind(actor.workspace).push(" and ");
+        members::push_active_filter(&mut qb, "m", now);
+        qb.push(" order by search_fold(m.display_name) collate \"C\", m.id limit ").push_bind(limit_i64);
+        let rows: Vec<MemberRow> = qb.build_query_as().fetch_all(db).await?;
         return Ok(rows.into_iter().map(|row| row.into_member(now)).collect());
     }
 
@@ -1211,14 +1215,17 @@ async fn quick_members(db: &mut PgConnection, actor: &Actor, term: &str, limit: 
     {
         let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
             "with exact as (\
-               (select id from members where workspace_id = ",
+               (select m.id from members m where m.workspace_id = ",
         );
-        qb.push_bind(actor.workspace)
-            .push(" and deactivated_at is null and (search_fold(display_name) collate \"C\") = search_fold(")
+        qb.push_bind(actor.workspace).push(" and ");
+        members::push_active_filter(&mut qb, "m", now);
+        qb.push(" and (search_fold(m.display_name) collate \"C\") = search_fold(")
             .push_bind(term.to_owned())
-            .push(")) union (select id from members where workspace_id = ")
+            .push(")) union (select m.id from members m where m.workspace_id = ")
             .push_bind(actor.workspace)
-            .push(" and deactivated_at is null and (search_fold(full_name) collate \"C\") = search_fold(")
+            .push(" and ");
+        members::push_active_filter(&mut qb, "m", now);
+        qb.push(" and (search_fold(m.full_name) collate \"C\") = search_fold(")
             .push_bind(term.to_owned())
             .push(concat!(
                 "))) select ",
@@ -1232,8 +1239,10 @@ async fn quick_members(db: &mut PgConnection, actor: &Actor, term: &str, limit: 
     // Tier 1a: `display_name` prefix in B-tree index order.
     if let Some(need) = remaining(limit, found.len()) {
         let mut qb: QueryBuilder<Postgres> =
-            QueryBuilder::new(concat!("select ", member_columns!(), " from members where workspace_id = "));
-        qb.push_bind(actor.workspace).push(" and deactivated_at is null and ");
+            QueryBuilder::new(concat!("select ", member_columns!(), " from members m where m.workspace_id = "));
+        qb.push_bind(actor.workspace).push(" and ");
+        members::push_active_filter(&mut qb, "m", now);
+        qb.push(" and ");
         push_prefix_cond(&mut qb, "display_name", term);
         push_not_seen(&mut qb, "id", &seen);
         qb.push(" order by search_fold(display_name) collate \"C\", id limit ").push_bind(need);
@@ -1243,8 +1252,10 @@ async fn quick_members(db: &mut PgConnection, actor: &Actor, term: &str, limit: 
     // Tier 1b: `full_name` prefix in B-tree index order.
     if let Some(need) = remaining(limit, found.len()) {
         let mut qb: QueryBuilder<Postgres> =
-            QueryBuilder::new(concat!("select ", member_columns!(), " from members where workspace_id = "));
-        qb.push_bind(actor.workspace).push(" and deactivated_at is null and ");
+            QueryBuilder::new(concat!("select ", member_columns!(), " from members m where m.workspace_id = "));
+        qb.push_bind(actor.workspace).push(" and ");
+        members::push_active_filter(&mut qb, "m", now);
+        qb.push(" and ");
         push_prefix_cond(&mut qb, "full_name", term);
         push_not_seen(&mut qb, "id", &seen);
         qb.push(" order by search_fold(full_name) collate \"C\", id limit ").push_bind(need);
@@ -1256,8 +1267,10 @@ async fn quick_members(db: &mut PgConnection, actor: &Actor, term: &str, limit: 
         && let Some(need) = remaining(limit, found.len())
     {
         let mut qb: QueryBuilder<Postgres> =
-            QueryBuilder::new(concat!("select ", member_columns!(), " from members where workspace_id = "));
-        qb.push_bind(actor.workspace).push(" and deactivated_at is null and ");
+            QueryBuilder::new(concat!("select ", member_columns!(), " from members m where m.workspace_id = "));
+        qb.push_bind(actor.workspace).push(" and ");
+        members::push_active_filter(&mut qb, "m", now);
+        qb.push(" and ");
         push_word_prefix_cond(&mut qb, "display_name || ' ' || full_name", term);
         push_not_seen(&mut qb, "id", &seen);
         qb.push(" order by ");
@@ -1275,11 +1288,10 @@ async fn quick_members(db: &mut PgConnection, actor: &Actor, term: &str, limit: 
         && let Some(need) = remaining(limit, found.len())
     {
         let mut qb: QueryBuilder<Postgres> =
-            QueryBuilder::new(concat!("select ", member_columns!(), " from members where workspace_id = "));
-        qb.push_bind(actor.workspace)
-            .push(" and deactivated_at is null and search_words(")
-            .push_bind(term.to_owned())
-            .push(") <% search_words(display_name || ' ' || full_name)");
+            QueryBuilder::new(concat!("select ", member_columns!(), " from members m where m.workspace_id = "));
+        qb.push_bind(actor.workspace).push(" and ");
+        members::push_active_filter(&mut qb, "m", now);
+        qb.push(" and search_words(").push_bind(term.to_owned()).push(") <% search_words(display_name || ' ' || full_name)");
         push_not_seen(&mut qb, "id", &seen);
         qb.push(" order by word_similarity(search_words(")
             .push_bind(term.to_owned())
@@ -1312,7 +1324,8 @@ fn push_not_seen(qb: &mut QueryBuilder<Postgres>, col: &'static str, seen: &[Mem
 async fn quick_members_guest(db: &mut PgConnection, actor: &Actor, term: &str, limit: i64, now: Timestamp) -> Result<Vec<Member>> {
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(concat!("select ", member_columns!("m."), " from members m where "));
     members::push_visible_filter(&mut qb, actor, "m");
-    qb.push(" and m.deactivated_at is null");
+    qb.push(" and ");
+    members::push_active_filter(&mut qb, "m", now);
 
     if term.is_empty() {
         qb.push(" order by search_fold(m.display_name) collate \"C\", m.id limit ").push_bind(limit);

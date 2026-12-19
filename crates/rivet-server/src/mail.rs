@@ -298,6 +298,24 @@ pub fn password_reset(to: &str, name: &str, code: &str, minutes: u64) -> Outgoin
     }
 }
 
+/// Workspace invitation message carrying a plain-text single-use invite code.
+#[must_use]
+pub fn workspace_invite(to: &str, workspace: &str, inviter: &str, code: &str, days: u16) -> Outgoing {
+    let workspace = one_line(workspace);
+    let inviter = one_line(inviter);
+    let unit = if days == 1 { "day" } else { "days" };
+    Outgoing {
+        to: to.to_owned(),
+        kind: "workspace_invite",
+        subject: format!("Join {workspace} on Rivet"),
+        body: format!(
+            "{inviter} invited you to join {workspace} on Rivet.\n\n\
+             Enter this invite code in Rivet to join:\n\n{code}\n\n\
+             The invite expires in {days} {unit}. If you weren't expecting this, you can ignore this message.\n"
+        ),
+    }
+}
+
 /// Strips line breaks from display names so greetings stay on one line.
 fn one_line(text: &str) -> String {
     text.chars().map(|c| if c == '\r' || c == '\n' { ' ' } else { c }).collect()

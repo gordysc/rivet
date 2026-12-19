@@ -501,7 +501,17 @@ async fn load_readable_in(db: &mut PgConnection, actor: &Actor, id: FileId) -> R
             Err(Error::Api(api)) if api.code == ErrorCode::NotFound => return Err(gone().into()),
             Err(error) => return Err(error),
         },
-        None if file.uploaded_by != actor.member => return Err(gone().into()),
+        None if file.uploaded_by != actor.member => {
+            // Every active member of the workspace (including guests) may view the workspace icon.
+            let is_icon: bool = sqlx::query_scalar("select exists(select from workspaces where id = $1 and icon_file_id = $2)")
+                .bind(actor.workspace)
+                .bind(file.id)
+                .fetch_one(&mut *db)
+                .await?;
+            if !is_icon {
+                return Err(gone().into());
+            }
+        }
         None => {}
     }
     Ok(file)
@@ -633,6 +643,14 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     if file.uploaded_by != actor.member && actor.role < Role::Admin {
         return Err(ApiError::forbidden("You can only delete your own files.").into());
     }
+    let is_icon: bool = sqlx::query_scalar("select exists(select from workspaces where id = $1 and icon_file_id = $2)")
+        .bind(actor.workspace)
+        .bind(file.id)
+        .fetch_one(change.db())
+        .await?;
+    if is_icon {
+        return Err(ApiError::conflict("Remove this image as the workspace icon before deleting it.").into());
+    }
     refuse_if_archived(change.db(), &actor, &file).await?;
     // Read keys from the deleted row so a concurrent thumbnail update can't be missed.
     let (storage_key, thumbnail_key): (String, Option<String>) =
@@ -726,6 +744,7 @@ pub async fn sweep_once(db: &PgPool, storage: &Storage, unshared_older_than: Dur
                    from files
                   where message_id is null
                     and created_at <= now() - make_interval(secs => $1)
+                    and not exists (select from workspaces w where w.icon_file_id = files.id)
                   order by created_at
                   limit $2
                   for update skip locked

@@ -52,13 +52,22 @@ pub struct Member {
     pub dnd_schedule: Option<DndSchedule>,
     /// What they may do.
     pub role: Role,
-    /// They left or were removed. Their messages stay.
+    /// They left, were removed, or their guest access expired. Their messages stay.
     pub deactivated: bool,
+    /// When a guest's access ends automatically. `None` for non-guests or guests with no end date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_expires_at: Option<Timestamp>,
     /// When they joined the workspace.
     pub joined_at: Timestamp,
 }
 
 impl Member {
+    /// Whether the member is deactivated or their guest access has expired at `at`.
+    #[must_use]
+    pub fn is_deactivated(&self, at: Timestamp) -> bool {
+        self.deactivated || (self.role == Role::Guest && self.guest_expires_at.is_some_and(|until| at >= until))
+    }
+
     /// The member's status if it hasn't expired at `at`.
     #[must_use]
     pub fn active_status(&self, at: Timestamp) -> Option<&Status> {

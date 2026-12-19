@@ -10,7 +10,7 @@ use rivet_core::channel::{BrowseEntry, Channel, ChannelEntry, ChannelKind, Membe
 use rivet_core::event::{Presence, Signal};
 use rivet_core::member::Member;
 use rivet_core::message::{Anchor, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post, Reaction, ThreadSummary};
-use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceEntry};
+use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceEntry, WorkspaceSettings};
 use rivet_core::{AccountId, ApiError, ChannelId, ErrorCode, EventSeq, MemberId, MessageId, OrgId, WorkspaceId};
 use rune::TextEdit;
 use uuid::Uuid;
@@ -100,6 +100,7 @@ fn members() -> Vec<Member> {
             dnd_schedule: None,
             role: if n == MAYA { Role::Owner } else { Role::Member },
             deactivated: false,
+            guest_expires_at: None,
             joined_at: ago(60 * 24 * 90),
         })
         .collect()
@@ -311,6 +312,8 @@ fn store() -> Option<Store> {
         org_id: OrgId(id(0, 2)),
         name: "Northwind".into(),
         slug: "northwind".into(),
+        icon_file: None,
+        settings: WorkspaceSettings::default(),
         created_at: ago(60 * 24 * 90),
     };
     let boot = BootOutput {
@@ -377,6 +380,8 @@ fn workspaces() -> Vec<WorkspaceEntry> {
             org_id: OrgId(id(0, 2)),
             name: name.into(),
             slug: name.to_lowercase(),
+            icon_file: None,
+            settings: WorkspaceSettings::default(),
             created_at: ago(60 * 24 * 90),
         },
         org_name: org.into(),

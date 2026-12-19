@@ -17,7 +17,7 @@ use rivet_core::method::{Scope, WORKSPACE_HEADER};
 use rivet_core::workspace::Role;
 use rivet_core::{AccountId, ApiError, ErrorCode, MemberId, SessionId, WorkspaceId};
 use sha2::{Digest as _, Sha256};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use tokio::sync::Semaphore;
 use tokio::{task, time};
 
@@ -119,25 +119,55 @@ impl FromRequestParts<App> for Actor {
             .get(WORKSPACE_HEADER)
             .and_then(|v| v.to_str().ok()?.parse().ok())
             .ok_or_else(|| ApiError::invalid(format!("Say which workspace, in the {WORKSPACE_HEADER} header.")))?;
-        Self::find(&app.db, signed_in, workspace).await
+        Self::find(&app.db, signed_in, workspace, app.now()).await
     }
 }
 
 impl Actor {
-    /// Who an account is in a workspace.
+    /// Who an account is in a workspace at `now`.
     ///
     /// # Errors
     ///
-    /// When it isn't an active member there, whether or not the workspace exists.
-    pub async fn find(db: &PgPool, signed_in: SignedIn, workspace: WorkspaceId) -> Result<Self> {
-        let found: Option<(MemberId, Role)> =
-            sqlx::query_as("select id, role from members where workspace_id = $1 and account_id = $2 and deactivated_at is null")
-                .bind(workspace)
-                .bind(signed_in.account)
-                .fetch_optional(db)
-                .await?;
+    /// When it isn't an active member there (including an expired guest), whether or not the
+    /// workspace exists.
+    pub async fn find(db: &PgPool, signed_in: SignedIn, workspace: WorkspaceId, now: Timestamp) -> Result<Self> {
+        let found: Option<(MemberId, Role)> = sqlx::query_as(
+            "select id, role from members
+              where workspace_id = $1 and account_id = $2
+                and deactivated_at is null
+                and (role <> 'guest' or guest_expires_at is null or guest_expires_at > $3)",
+        )
+        .bind(workspace)
+        .bind(signed_in.account)
+        .bind(jiff_sqlx::Timestamp::from(now))
+        .fetch_optional(db)
+        .await?;
         let (member, role) = found.ok_or_else(|| ApiError::forbidden("You aren't a member of that workspace."))?;
         Ok(Self { workspace, member, role, signed_in })
+    }
+
+    /// Re-reads the caller's live role and active status inside an open transaction or snapshot.
+    ///
+    /// Call this after locking a workspace in [`Change::begin`](crate::change::Change::begin) so a
+    /// concurrent demotion, deactivation, or guest expiry cannot be skipped.
+    ///
+    /// # Errors
+    ///
+    /// When the member has been deactivated or their guest access has expired at `now`.
+    pub async fn refresh(self, db: &mut PgConnection, now: Timestamp) -> Result<Self> {
+        let found: Option<Role> = sqlx::query_scalar(
+            "select role from members
+              where workspace_id = $1 and id = $2
+                and deactivated_at is null
+                and (role <> 'guest' or guest_expires_at is null or guest_expires_at > $3)",
+        )
+        .bind(self.workspace)
+        .bind(self.member)
+        .bind(jiff_sqlx::Timestamp::from(now))
+        .fetch_optional(db)
+        .await?;
+        let role = found.ok_or_else(|| ApiError::forbidden("You aren't a member of that workspace."))?;
+        Ok(Self { role, ..self })
     }
 
     /// Checks that the caller has at least this role.

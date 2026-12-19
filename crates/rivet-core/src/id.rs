@@ -64,6 +64,8 @@ ids! {
     InviteId,
     /// An uploaded file.
     FileId,
+    /// One entry in a workspace's administrative audit log.
+    AuditLogId,
 }
 
 /// A position in a workspace's event log.

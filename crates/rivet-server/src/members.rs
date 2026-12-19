@@ -85,6 +85,12 @@ macro_rules! member_columns {
             $p,
             "deactivated_at, ",
             $p,
+            "deactivated_by, ",
+            $p,
+            "left_voluntarily, ",
+            $p,
+            "guest_expires_at, ",
+            $p,
             "joined_at"
         )
     };
@@ -125,17 +131,42 @@ pub(crate) struct MemberRow {
     /// Daily do not disturb schedule stored as JSONB.
     dnd_schedule: Option<Json<DndSchedule>>,
     /// Workspace role.
-    role: Role,
+    pub(crate) role: Role,
     /// When the member was deactivated, or `None` while active.
-    deactivated_at: Option<jiff_sqlx::Timestamp>,
+    pub(crate) deactivated_at: Option<jiff_sqlx::Timestamp>,
+    /// Admin who deactivated this member, or `None` while active or after voluntary departure.
+    #[expect(dead_code, reason = "stored for attribution and loaded by member_columns!")]
+    pub(crate) deactivated_by: Option<MemberId>,
+    /// Whether `deactivated_at` came from `members.leave` rather than admin deactivation.
+    pub(crate) left_voluntarily: bool,
+    /// Optional end date for guest access.
+    pub(crate) guest_expires_at: Option<jiff_sqlx::Timestamp>,
     /// When the member joined the workspace.
     joined_at: jiff_sqlx::Timestamp,
 }
 
 impl MemberRow {
+    /// Whether this row is inactive at `now` (explicitly deactivated or past its guest end date).
+    pub(crate) fn is_inactive(&self, now: Timestamp) -> bool {
+        self.deactivated_at.is_some() || (self.role == Role::Guest && self.guest_expires_at.is_some_and(|until| until.to_jiff() <= now))
+    }
+
+    /// Timestamp when an admin or guest expiry ended this member's access, or `None` if active or
+    /// departed voluntarily without expiry.
+    pub(crate) fn access_ended_at(&self, now: Timestamp) -> Option<Timestamp> {
+        let admin_ended = self.deactivated_at.filter(|_| !self.left_voluntarily).map(|t| t.to_jiff());
+        let guest_expired =
+            (self.role == Role::Guest).then_some(self.guest_expires_at).flatten().map(|t| t.to_jiff()).filter(|&until| until <= now);
+        match (admin_ended, guest_expired) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// Converts the stored row into a [`Member`], hiding any status or pause already expired at
     /// `now` so readers never observe stale entries while waiting for background cleanup.
     pub(crate) fn into_member(self, now: Timestamp) -> Member {
+        let deactivated = self.is_inactive(now);
         let status_until = self.status_until.map(|t| t.to_jiff());
         let has_status = !self.status_emoji.is_empty() || !self.status_text.is_empty();
         // `then_some` moves the strings into `Status` eagerly, then `filter` drops an expired one.
@@ -143,6 +174,7 @@ impl MemberRow {
             .then_some(Status { emoji: self.status_emoji, text: self.status_text, until: status_until })
             .filter(|status| status.is_active(now));
         let paused_until = self.dnd_paused_until.map(|t| t.to_jiff()).filter(|&until| now < until);
+        let guest_expires_at = (self.role == Role::Guest).then_some(self.guest_expires_at).flatten().map(|t| t.to_jiff());
         Member {
             id: self.id,
             display_name: self.display_name,
@@ -156,7 +188,8 @@ impl MemberRow {
             // Unwrap sqlx's `Json` wrapper into the plain `DndSchedule`.
             dnd_schedule: self.dnd_schedule.map(|schedule| schedule.0),
             role: self.role,
-            deactivated: self.deactivated_at.is_some(),
+            deactivated,
+            guest_expires_at,
             joined_at: self.joined_at.to_jiff(),
         }
     }
@@ -197,6 +230,21 @@ pub(crate) fn push_visible_filter(qb: &mut QueryBuilder<Postgres>, actor: &Actor
     } else {
         push_guest_visible_filter(qb, actor.workspace, actor.member, alias);
     }
+}
+
+/// Appends a SQL predicate restricting `members` table `alias` to active members at `now`: not
+/// deactivated, and not a guest whose end date has passed.
+pub(crate) fn push_active_filter(qb: &mut QueryBuilder<Postgres>, alias: &'static str, now: Timestamp) {
+    qb.push(alias)
+        .push(".deactivated_at is null and (")
+        .push(alias)
+        .push(".role <> 'guest' or ")
+        .push(alias)
+        .push(".guest_expires_at is null or ")
+        .push(alias)
+        .push(".guest_expires_at > ")
+        .push_bind(jiff_sqlx::Timestamp::from(now))
+        .push(")");
 }
 
 /// Every member of the workspace the caller may see at `now`, ordered by when they joined.
@@ -480,16 +528,52 @@ pub async fn announce_removed(change: &mut Change, pairs: Vec<(MemberId, MemberI
     Ok(())
 }
 
-/// Fetches one active member of `workspace`, or returns `NotFound` without leaking whether the ID
-/// belongs to another workspace or a deactivated account.
-async fn fetch_active(db: &mut PgConnection, workspace: WorkspaceId, id: MemberId) -> Result<MemberRow> {
+/// Fetches one member of `workspace` regardless of active status, or `None` if absent.
+///
+/// # Errors
+///
+/// When the database does.
+pub(crate) async fn fetch_member(db: &mut PgConnection, workspace: WorkspaceId, id: MemberId) -> Result<Option<MemberRow>> {
+    let row: Option<MemberRow> = sqlx::query_as(concat!("select ", member_columns!(), " from members where workspace_id = $1 and id = $2"))
+        .bind(workspace)
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+    Ok(row)
+}
+
+/// Fetches a workspace's member row for `account` regardless of active status, or `None` if absent.
+///
+/// # Errors
+///
+/// When the database does.
+pub(crate) async fn fetch_member_by_account(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    account: rivet_core::AccountId,
+) -> Result<Option<MemberRow>> {
+    let row: Option<MemberRow> =
+        sqlx::query_as(concat!("select ", member_columns!(), " from members where workspace_id = $1 and account_id = $2"))
+            .bind(workspace)
+            .bind(account)
+            .fetch_optional(db)
+            .await?;
+    Ok(row)
+}
+
+/// Fetches one active member of `workspace` at `now`, or returns `NotFound` without leaking
+/// whether the ID belongs to another workspace, a deactivated account, or an expired guest.
+async fn fetch_active(db: &mut PgConnection, workspace: WorkspaceId, id: MemberId, now: Timestamp) -> Result<MemberRow> {
     let row: Option<MemberRow> = sqlx::query_as(concat!(
         "select ",
         member_columns!(),
-        " from members where workspace_id = $1 and id = $2 and deactivated_at is null"
+        " from members where workspace_id = $1 and id = $2
+            and deactivated_at is null
+            and (role <> 'guest' or guest_expires_at is null or guest_expires_at > $3)"
     ))
     .bind(workspace)
     .bind(id)
+    .bind(jiff_sqlx::Timestamp::from(now))
     .fetch_optional(db)
     .await?;
     // `?` converts `ApiError` into `crate::Error` through `From<ApiError>`.
@@ -544,18 +628,23 @@ async fn update_profile(app: App, actor: Actor, req: UpdateProfile) -> Result<Me
     let phone = req.phone.as_deref().map(|v| check_line(v, MAX_PHONE, "Phone number", false)).transpose()?;
     let time_zone = req.time_zone.as_deref().map(check_time_zone).transpose()?;
 
+    let now = app.now();
     if display_name.is_none() && full_name.is_none() && title.is_none() && pronouns.is_none() && phone.is_none() && time_zone.is_none() {
         // Nothing can change; avoid locking the workspace row while still enforcing target checks.
         let mut conn = app.db.acquire().await?;
-        let current = fetch_active(&mut conn, actor.workspace, target).await?;
+        let current = fetch_active(&mut conn, actor.workspace, target, now).await?;
         if editing_other && current.role > actor.role {
             return Err(ApiError::forbidden("You can't edit the profile of someone with a higher role.").into());
         }
-        return Ok(current.into_member(app.now()));
+        return Ok(current.into_member(now));
     }
 
     let mut change = Change::begin(&app, actor.workspace).await?;
-    let before = fetch_active(change.db(), actor.workspace, target).await?;
+    let actor = actor.refresh(change.db(), now).await?;
+    if editing_other {
+        actor.require(Role::Admin, "edit someone else's profile")?;
+    }
+    let before = fetch_active(change.db(), actor.workspace, target, now).await?;
     if editing_other && before.role > actor.role {
         return Err(ApiError::forbidden("You can't edit the profile of someone with a higher role.").into());
     }
@@ -599,13 +688,36 @@ async fn update_profile(app: App, actor: Actor, req: UpdateProfile) -> Result<Me
     let member = updated.into_member(now);
     // Clone for the event so we can still return `member` to the caller.
     announce(&mut change, member.clone()).await?;
+    if editing_other {
+        let mut fields = Vec::new();
+        if member.display_name != before.display_name {
+            fields.push("display_name");
+        }
+        if member.full_name != before.full_name {
+            fields.push("full_name");
+        }
+        if member.title != before.title {
+            fields.push("title");
+        }
+        crate::admin::record_audit(
+            &mut change,
+            actor.workspace,
+            actor.member,
+            "member.profile_updated",
+            "member",
+            Some(target.0),
+            serde_json::json!({ "fields": fields }),
+            now,
+        )
+        .await?;
+    }
     change.commit().await?;
     Ok(member)
 }
 
 /// Truncates sub-microsecond precision to match Postgres `timestamptz`, so repeating the same
 /// timestamp compares equal to what was stored.
-fn pg_timestamp(ts: Timestamp) -> Result<Timestamp> {
+pub(crate) fn pg_timestamp(ts: Timestamp) -> Result<Timestamp> {
     Timestamp::from_microsecond(ts.as_microsecond()).map_err(|_| ApiError::invalid("That timestamp is out of range.").into())
 }
 
@@ -631,7 +743,7 @@ async fn set_status(app: App, actor: Actor, req: SetStatus) -> Result<Member> {
     };
 
     let mut change = Change::begin(&app, actor.workspace).await?;
-    let before = fetch_active(change.db(), actor.workspace, actor.member).await?;
+    let before = fetch_active(change.db(), actor.workspace, actor.member, now).await?;
     let before_until = before.status_until.map(|t| t.to_jiff());
     if before.status_emoji == emoji && before.status_text == text && before_until == until {
         return Ok(before.into_member(now));
@@ -691,11 +803,11 @@ async fn set_dnd(app: App, actor: Actor, req: SetDnd) -> Result<Member> {
 
     if pause_until.is_keep() && schedule.is_keep() {
         let mut conn = app.db.acquire().await?;
-        return Ok(fetch_active(&mut conn, actor.workspace, actor.member).await?.into_member(now));
+        return Ok(fetch_active(&mut conn, actor.workspace, actor.member, now).await?.into_member(now));
     }
 
     let mut change = Change::begin(&app, actor.workspace).await?;
-    let before = fetch_active(change.db(), actor.workspace, actor.member).await?;
+    let before = fetch_active(change.db(), actor.workspace, actor.member, now).await?;
     let before_paused = before.dnd_paused_until.map(|t| t.to_jiff()).filter(|&until| now < until);
     let before_schedule = before.dnd_schedule.as_ref().map(|schedule| &schedule.0);
 

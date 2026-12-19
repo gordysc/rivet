@@ -127,6 +127,12 @@ impl Change {
         &mut self.tx
     }
 
+    /// The workspace that this change modifies.
+    #[must_use]
+    pub fn workspace(&self) -> WorkspaceId {
+        self.workspace
+    }
+
     /// The position of the newest event, those of this change included.
     #[must_use]
     pub fn position(&self) -> EventSeq {

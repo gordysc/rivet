@@ -1,0 +1,13 @@
+{
+  "type": "member_updated",
+  "member": {
+    "id": "019ae000-0000-7000-8000-000000000015",
+    "display_name": "Gus",
+    "full_name": "Gus Gourd",
+    "title": "Contractor",
+    "role": "guest",
+    "deactivated": false,
+    "guest_expires_at": "2027-01-15T18:30:00.127Z",
+    "joined_at": "2026-12-18T10:01:00.123456Z"
+  }
+}

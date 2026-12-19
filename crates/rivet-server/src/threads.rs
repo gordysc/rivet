@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use jiff::Timestamp;
 use rivet_core::channel::{Channel, ChannelKind};
 use rivet_core::message::Message;
 use rivet_core::thread::{
@@ -216,6 +217,7 @@ pub async fn on_reply(
     root: MessageId,
     reply_seq: EventSeq,
     mentioned: &[MemberId],
+    now: Timestamp,
 ) -> Result<()> {
     let (root_author, root_seq, reply_count, is_public): (MemberId, EventSeq, i64, bool) = sqlx::query_as(
         "select m.author_id, m.seq, m.reply_count, c.kind = 'public'
@@ -265,7 +267,7 @@ pub async fn on_reply(
     }
 
     // 2. Direct member mentions in this reply follow the thread even after an explicit unfollow.
-    notified.extend(follow_from_mentions(change, actor.workspace, channel, root, root_seq, mentioned).await?);
+    notified.extend(follow_from_mentions(change, actor.workspace, channel, root, root_seq, mentioned, now).await?);
 
     // 3. Root author follows automatically unless they already have a row (such as an explicit unfollow).
     if root_author != actor.member {
@@ -282,13 +284,15 @@ pub async fn on_reply(
         .fetch_optional(change.db())
         .await?;
         if inserted.is_some() {
-            // Only notify the root author if they are active and can currently read this channel.
+            // Only notify the root author if they are active (not deactivated or expired guest) and
+            // can currently read this channel.
             let readable_role: Option<Role> = sqlx::query_scalar(
                 "select m.role
                    from members m
                    join channels c on c.id = $2
                   where m.id = $1
                     and m.deactivated_at is null
+                    and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $3)
                     and (
                         (c.kind = 'public' and m.role <> 'guest')
                         or exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = m.id)
@@ -296,6 +300,7 @@ pub async fn on_reply(
             )
             .bind(root_author)
             .bind(channel)
+            .bind(jiff_sqlx::Timestamp::from(now))
             .fetch_optional(change.db())
             .await?;
             if let Some(role) = readable_role {
@@ -315,6 +320,7 @@ pub async fn on_reply(
              where mn.message_id = $1
                and mn.member_id <> $3
                and m.deactivated_at is null
+               and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $5)
                and (
                    (c.kind = 'public' and m.role <> 'guest')
                    or exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = m.id)
@@ -335,6 +341,7 @@ pub async fn on_reply(
     .bind(channel)
     .bind(actor.member)
     .bind(root_seq)
+    .bind(jiff_sqlx::Timestamp::from(now))
     .fetch_all(change.db())
     .await?;
     for row in root_mentioned {
@@ -347,7 +354,7 @@ pub async fn on_reply(
     // `Audience::Channel` events.
     let skip: Vec<MemberId> = notified.into_iter().collect();
     if reply_count == 1 {
-        notify_readable_followers(change, actor.workspace, channel, root, &skip).await?;
+        notify_readable_followers(change, actor.workspace, channel, root, &skip, now).await?;
     } else if is_public {
         notify_unjoined_public_followers(change, actor.workspace, channel, root, &skip).await?;
     }
@@ -379,6 +386,8 @@ pub struct EditedMessage<'a> {
     pub old_mentions: &'a [MemberId],
     /// Direct member mentions present after the edit.
     pub new_mentions: &'a [MemberId],
+    /// Current server timestamp for skipping expired guests.
+    pub now: Timestamp,
 }
 
 /// Updates thread followers when a reply or active thread root is edited.
@@ -400,7 +409,7 @@ pub async fn on_message_edited(change: &mut Change, edited: &EditedMessage<'_>) 
     if !added.is_empty() {
         let root_seq: EventSeq =
             sqlx::query_scalar("select seq from messages where id = $1").bind(edited.root).fetch_one(change.db()).await?;
-        notified.extend(follow_from_mentions(change, edited.workspace, edited.channel, edited.root, root_seq, &added).await?);
+        notified.extend(follow_from_mentions(change, edited.workspace, edited.channel, edited.root, root_seq, &added, edited.now).await?);
     }
 
     if edited.is_reply {
@@ -418,6 +427,7 @@ pub async fn on_message_edited(change: &mut Change, edited: &EditedMessage<'_>) 
                         true,
                         edited.old_mentions,
                         &skip,
+                        edited.now,
                     )
                     .await?,
                 );
@@ -434,6 +444,7 @@ pub async fn on_message_edited(change: &mut Change, edited: &EditedMessage<'_>) 
                         true,
                         edited.new_mentions,
                         &skip,
+                        edited.now,
                     )
                     .await?,
                 );
@@ -452,6 +463,7 @@ pub async fn on_message_edited(change: &mut Change, edited: &EditedMessage<'_>) 
                             false,
                             &changed,
                             &skip,
+                            edited.now,
                         )
                         .await?,
                     );
@@ -488,6 +500,8 @@ pub struct DeletedMessage<'a> {
     pub old_everyone: bool,
     /// Direct member mentions that were on the deleted message.
     pub old_mentions: &'a [MemberId],
+    /// Current server timestamp for skipping expired guests.
+    pub now: Timestamp,
 }
 
 /// Refreshes affected followers when a thread reply or active root is deleted.
@@ -514,6 +528,7 @@ pub async fn on_message_deleted(change: &mut Change, deleted: &DeletedMessage<'_
                 deleted.old_everyone,
                 members,
                 &[],
+                deleted.now,
             )
             .await?,
         );
@@ -537,6 +552,7 @@ pub async fn on_channel_access_restored(
     channel: ChannelId,
     kind: ChannelKind,
     added: &[MemberId],
+    now: Timestamp,
 ) -> Result<()> {
     if added.is_empty() {
         return Ok(());
@@ -561,6 +577,7 @@ pub async fn on_channel_access_restored(
             and tf.member_id = any($2)
             and tf.following
             and m.deactivated_at is null
+            and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $4)
             and msg.thread_id is null
             and msg.reply_count > 0
             and ($3 or m.role = 'guest')
@@ -569,6 +586,7 @@ pub async fn on_channel_access_restored(
     .bind(channel)
     .bind(added)
     .bind(kind != ChannelKind::Public)
+    .bind(jiff_sqlx::Timestamp::from(now))
     .fetch_all(change.db())
     .await?;
 
@@ -598,6 +616,7 @@ async fn follow_from_mentions(
     root: MessageId,
     root_seq: EventSeq,
     mentioned: &[MemberId],
+    now: Timestamp,
 ) -> Result<Vec<MemberId>> {
     if mentioned.is_empty() {
         return Ok(Vec::new());
@@ -610,6 +629,7 @@ async fn follow_from_mentions(
              where m.workspace_id = $1
                and m.id = any($2)
                and m.deactivated_at is null
+               and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $6)
                and (
                    (c.kind = 'public' and m.role <> 'guest')
                    or exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = m.id)
@@ -633,6 +653,7 @@ async fn follow_from_mentions(
     .bind(channel)
     .bind(root)
     .bind(root_seq)
+    .bind(jiff_sqlx::Timestamp::from(now))
     .fetch_all(change.db())
     .await?;
 
@@ -689,6 +710,7 @@ async fn notify_readable_followers(
     channel: ChannelId,
     root: MessageId,
     skip: &[MemberId],
+    now: Timestamp,
 ) -> Result<()> {
     let rows: Vec<FollowerNotifyRow> = sqlx::query_as(
         "select tf.member_id, tf.last_read, m.role
@@ -699,6 +721,7 @@ async fn notify_readable_followers(
             and tf.channel_id = $2
             and tf.following
             and m.deactivated_at is null
+            and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $4)
             and not (tf.member_id = any($3))
             and (
                 (c.kind = 'public' and m.role <> 'guest')
@@ -709,6 +732,7 @@ async fn notify_readable_followers(
     .bind(root)
     .bind(channel)
     .bind(skip)
+    .bind(jiff_sqlx::Timestamp::from(now))
     .fetch_all(change.db())
     .await?;
 
@@ -735,6 +759,7 @@ async fn notify_mention_changed_followers(
     all_unread: bool,
     members: &[MemberId],
     skip: &[MemberId],
+    now: Timestamp,
 ) -> Result<Vec<MemberId>> {
     if !all_unread && members.is_empty() {
         return Ok(Vec::new());
@@ -751,6 +776,7 @@ async fn notify_mention_changed_followers(
                 and tf.last_read < $3
                 and tf.member_id <> $4
                 and m.deactivated_at is null
+                and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $7)
                 and not (tf.member_id = any($5))
                 and not (tf.member_id = any($6))
                 and (
@@ -765,6 +791,7 @@ async fn notify_mention_changed_followers(
         .bind(author)
         .bind(members)
         .bind(skip)
+        .bind(jiff_sqlx::Timestamp::from(now))
         .fetch_all(change.db())
         .await?
     } else {
@@ -779,6 +806,7 @@ async fn notify_mention_changed_followers(
                 and tf.last_read < $3
                 and tf.member_id <> $4
                 and m.deactivated_at is null
+                and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $7)
                 and tf.member_id = any($5)
                 and not (tf.member_id = any($6))
                 and (
@@ -793,6 +821,7 @@ async fn notify_mention_changed_followers(
         .bind(author)
         .bind(members)
         .bind(skip)
+        .bind(jiff_sqlx::Timestamp::from(now))
         .fetch_all(change.db())
         .await?
     };
@@ -903,6 +932,7 @@ async fn find_root(db: &mut PgConnection, channel: ChannelId, thread: MessageId)
 /// Handles `threads.get`, returning one followed thread's preview inside an access-checked snapshot.
 async fn get(app: App, actor: Actor, req: Get) -> Result<GetOutput> {
     let mut tx = app.snapshot().await?;
+    let actor = actor.refresh(&mut tx, app.now()).await?;
     let channel = access(&mut tx, &actor, req.channel).await?.channel;
     let _ = find_root(&mut tx, req.channel, req.thread).await?;
     let seq: EventSeq =
@@ -954,6 +984,7 @@ async fn get(app: App, actor: Actor, req: Get) -> Result<GetOutput> {
 /// Handles `threads.follow`, subscribing the caller to `req.thread` with existing replies marked read.
 async fn follow(app: App, actor: Actor, req: Follow) -> Result<ThreadState> {
     let mut change = Change::begin(&app, actor.workspace).await?;
+    let actor = actor.refresh(change.db(), app.now()).await?;
     access(change.db(), &actor, req.channel).await?;
     let (root_seq, last_reply_seq) = find_root(change.db(), req.channel, req.thread).await?;
 
@@ -994,6 +1025,7 @@ async fn follow(app: App, actor: Actor, req: Follow) -> Result<ThreadState> {
 /// Handles `threads.unfollow`, recording an explicit unfollow so later replies by others do not re-follow.
 async fn unfollow(app: App, actor: Actor, req: Unfollow) -> Result<ThreadState> {
     let mut change = Change::begin(&app, actor.workspace).await?;
+    let actor = actor.refresh(change.db(), app.now()).await?;
     access(change.db(), &actor, req.channel).await?;
     let (root_seq, last_reply_seq) = find_root(change.db(), req.channel, req.thread).await?;
 
@@ -1032,6 +1064,7 @@ async fn unfollow(app: App, actor: Actor, req: Unfollow) -> Result<ThreadState> 
 /// Handles `threads.markRead`, moving the caller's read position forward without ever moving it back.
 async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<ThreadState> {
     let mut change = Change::begin(&app, actor.workspace).await?;
+    let actor = actor.refresh(change.db(), app.now()).await?;
     access(change.db(), &actor, req.channel).await?;
     let _ = find_root(change.db(), req.channel, req.thread).await?;
     // Reading ahead of the log would hide replies nobody has written yet.
@@ -1109,6 +1142,7 @@ async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
     let wanted = usize::try_from(limit).unwrap_or(usize::from(DEFAULT_PAGE));
 
     let mut tx = app.snapshot().await?;
+    let actor = actor.refresh(&mut tx, app.now()).await?;
     let seq: EventSeq =
         sqlx::query_scalar("select event_seq from workspaces where id = $1").bind(actor.workspace).fetch_one(&mut *tx).await?;
     let unread_threads = unread_count(&mut tx, actor.workspace, actor.member, actor.role > Role::Guest).await?;

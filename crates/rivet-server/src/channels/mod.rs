@@ -5,11 +5,12 @@ mod manage;
 /// Joining, leaving, invites, member lists and read cursors.
 mod membership;
 
+use jiff::Timestamp;
 use rivet_core::channel::{
     Browse, BrowseEntry, BrowseOutput, Channel, ChannelEntry, ChannelKind, Create, MAX_PURPOSE, Membership, OpenDirect, Permissions,
     normalize_name,
 };
-use rivet_core::workspace::Role;
+use rivet_core::workspace::{Role, WhoCan};
 use rivet_core::{ApiError, ChannelId, Event, EventSeq, MemberId};
 use sqlx::PgConnection;
 
@@ -17,7 +18,7 @@ use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::error::is_duplicate;
 use crate::rpc::Rpc;
-use crate::{App, Result, members};
+use crate::{App, Result, members, threads, workspaces};
 
 /// The most people in a group message, the one who starts it included.
 const MAX_GROUP: usize = 9;
@@ -58,7 +59,7 @@ pub(crate) struct ChannelRow {
     topic: String,
     /// Channel description.
     purpose: String,
-    /// Member who created the channel, if any.
+    /// Member who created the channel, or `None` for seeded defaults.
     created_by: Option<MemberId>,
     /// When the channel was created.
     created_at: jiff_sqlx::Timestamp,
@@ -99,9 +100,9 @@ struct EntryRow {
     /// Embedded channel columns from `channel_view`.
     #[sqlx(flatten)]
     channel: ChannelRow,
-    /// Last message sequence position read by the member.
+    /// Highest event sequence read by the member.
     last_read: EventSeq,
-    /// Number of unread mentions for the member.
+    /// Unread mention count for the member.
     mentions: i64,
     /// Whether notifications are muted for this member.
     muted: bool,
@@ -134,7 +135,7 @@ pub async fn access(db: &mut PgConnection, actor: &Actor, channel: ChannelId) ->
     /// Channel row paired with whether the caller is currently a member.
     #[derive(sqlx::FromRow)]
     struct Row {
-        /// Embedded channel columns.
+        /// Embedded channel columns from `channel_view`.
         #[sqlx(flatten)]
         channel: ChannelRow,
         /// `true` when `actor.member` is in `channel_members`.
@@ -214,7 +215,7 @@ async fn fetch(db: &mut PgConnection, channel: ChannelId) -> Result<Channel> {
 /// # Errors
 ///
 /// When the database does.
-pub async fn add(change: &mut Change, channel: ChannelId, member: MemberId) -> Result<ChannelEntry> {
+pub async fn add(change: &mut Change, channel: ChannelId, member: MemberId, now: Timestamp) -> Result<ChannelEntry> {
     sqlx::query("insert into channel_members (channel_id, member_id, last_read) select id, $2, last_seq from channels where id = $1")
         .bind(channel)
         .bind(member)
@@ -225,6 +226,8 @@ pub async fn add(change: &mut Change, channel: ChannelId, member: MemberId) -> R
     members::introduce_on_join(change, channel, &[member]).await?;
     let entry = entry(change.db(), channel, member).await?;
     change.log(Audience::Member(member), &Event::ChannelJoined { entry: entry.clone() }).await?;
+    // Restore followed threads in this channel in the same order as `channels.invite`.
+    threads::on_channel_access_restored(change, change.workspace(), channel, entry.channel.kind, &[member], now).await?;
     announce(change, entry.channel.clone()).await?;
     Ok(entry)
 }
@@ -288,15 +291,26 @@ fn check_purpose(input: &str) -> Result<&str> {
     Ok(purpose)
 }
 
-/// Handles `channels.create`, creating a public or private channel with the caller in it.
+/// Handles `channels.create`, creating a public or private channel while enforcing the workspace's
+/// `create_channels` policy inside the write transaction.
 async fn create(app: App, actor: Actor, req: Create) -> Result<ChannelEntry> {
-    actor.require(Role::Member, "make channels")?;
     let name = normalize_name(&req.name)?;
     let purpose = check_purpose(&req.purpose)?;
     let id = ChannelId::new();
     let kind = if req.private { ChannelKind::Private } else { ChannelKind::Public };
 
+    let now = app.now();
     let mut change = Change::begin(&app, actor.workspace).await?;
+    let actor = actor.refresh(change.db(), now).await?;
+    let settings = workspaces::fetch_settings(change.db(), actor.workspace).await?;
+    if !settings.create_channels.allows(actor.role) {
+        let msg = match settings.create_channels {
+            WhoCan::Members => "You need to be a full member to make channels.",
+            WhoCan::Admins => "Only admins can make channels in this workspace.",
+            WhoCan::Owners => "Only owners can make channels in this workspace.",
+        };
+        return Err(ApiError::forbidden(msg).into());
+    }
     let added = sqlx::query("insert into channels (id, workspace_id, kind, name, purpose, created_by) values ($1, $2, $3, $4, $5, $6)")
         .bind(id)
         .bind(actor.workspace)
@@ -313,7 +327,7 @@ async fn create(app: App, actor: Actor, req: Create) -> Result<ChannelEntry> {
         }
         Err(error) => return Err(error.into()),
     }
-    let entry = add(&mut change, id, actor.member).await?;
+    let entry = add(&mut change, id, actor.member, now).await?;
     change.commit().await?;
     Ok(entry)
 }
@@ -324,7 +338,7 @@ async fn browse(app: App, actor: Actor, req: Browse) -> Result<BrowseOutput> {
     /// Channel row paired with whether the caller is a member.
     #[derive(sqlx::FromRow)]
     struct Row {
-        /// Embedded channel columns.
+        /// Embedded channel columns from `channel_view`.
         #[sqlx(flatten)]
         channel: ChannelRow,
         /// `true` when `actor.member` is in `channel_members`.
@@ -387,8 +401,9 @@ async fn open_direct(app: App, actor: Actor, req: OpenDirect) -> Result<ChannelE
         .bind(key)
         .execute(change.db())
         .await?;
+    let now = app.now();
     for member in members {
-        add(&mut change, id, member).await?;
+        add(&mut change, id, member, now).await?;
     }
     let entry = entry(change.db(), id, actor.member).await?;
     change.commit().await?;

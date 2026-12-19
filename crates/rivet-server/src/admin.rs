@@ -1,0 +1,798 @@
+//! Workspace administration: member roles, deactivation, guest access, settings, and audit logs.
+
+use std::collections::HashSet;
+use std::fmt::Write as _;
+
+use jiff::Timestamp;
+use rivet_core::admin::{
+    AuditCsv, AuditEntry, AuditLogPage, DEFAULT_AUDIT_PAGE, Deactivate, ExportAuditCsv, LeaveWorkspace, ListAuditLog, MAX_ALLOWED_DOMAINS,
+    MAX_AUDIT_CSV, MAX_AUDIT_PAGE, Reactivate, SetGuestAccess, SetRole, TransferOwnership, UpdateWorkspaceSettings, normalize_domain,
+};
+use rivet_core::file::FileKind;
+use rivet_core::member::{Member, Update};
+use rivet_core::workspace::{EditWindow, Role, WhoCan, Workspace};
+use rivet_core::{ApiError, AuditLogId, ChannelId, Empty, Event, FileId, MemberId, WorkspaceId};
+use serde_json::{Map, Value, json};
+use sqlx::PgConnection;
+use sqlx::types::Json;
+use uuid::Uuid;
+
+use crate::auth::Actor;
+use crate::bus::Notice;
+use crate::change::{Audience, Change};
+use crate::channels::access;
+use crate::members::{MemberRow, member_columns, pg_timestamp};
+use crate::rpc::Rpc;
+use crate::{App, Result, invites, members, workspaces};
+
+/// The administrative methods of [`rivet_core::admin`] other than invites.
+#[must_use]
+pub fn routes(rpc: Rpc) -> Rpc {
+    rpc.on(set_role)
+        .on(deactivate)
+        .on(reactivate)
+        .on(transfer_ownership)
+        .on(leave_workspace)
+        .on(set_guest_access)
+        .on(update_settings)
+        .on(list_audit)
+        .on(export_audit_csv)
+}
+
+/// Writes one audit log row inside the active [`Change`] transaction.
+///
+/// Callers must never pass tokens, passwords, invite secrets, or message text in `details`.
+///
+/// # Errors
+///
+/// When the database fails.
+#[expect(clippy::too_many_arguments, reason = "each field maps directly to one audit_logs column")]
+pub(crate) async fn record_audit(
+    change: &mut Change,
+    workspace: WorkspaceId,
+    actor: MemberId,
+    action: &str,
+    target_kind: &str,
+    target_id: Option<Uuid>,
+    details: Value,
+    now: Timestamp,
+) -> Result<()> {
+    sqlx::query(
+        "insert into audit_logs (id, workspace_id, actor_id, action, target_kind, target_id, details, created_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(AuditLogId::new())
+    .bind(workspace)
+    .bind(actor)
+    .bind(action)
+    .bind(target_kind)
+    .bind(target_id)
+    .bind(Json(details))
+    .bind(jiff_sqlx::Timestamp::from(now))
+    .execute(change.db())
+    .await?;
+    Ok(())
+}
+
+/// Locks all active owner rows in `workspace` and ensures removing or demoting `losing` still
+/// leaves at least one active owner.
+async fn require_another_owner(db: &mut PgConnection, workspace: WorkspaceId, losing: MemberId) -> Result<()> {
+    // Ordering by `id` avoids lock inversion if anything else locks multiple member rows.
+    let owners: Vec<MemberId> = sqlx::query_scalar(
+        "select id from members
+          where workspace_id = $1 and role = 'owner' and deactivated_at is null
+          order by id
+          for update",
+    )
+    .bind(workspace)
+    .fetch_all(db)
+    .await?;
+    if !owners.iter().any(|&id| id != losing) {
+        return Err(ApiError::forbidden("A workspace must have at least one owner.").into());
+    }
+    Ok(())
+}
+
+/// Validates and deduplicates guest channel IDs, ensuring each is a non-archived public or private
+/// channel in `actor.workspace` that `actor` may access.
+pub(crate) async fn check_guest_channels(db: &mut PgConnection, actor: &Actor, raw: &[ChannelId]) -> Result<Vec<ChannelId>> {
+    let mut seen = HashSet::with_capacity(raw.len());
+    let mut channels = Vec::with_capacity(raw.len());
+    for &id in raw {
+        if !seen.insert(id) {
+            continue;
+        }
+        let channel = access(db, actor, id).await?.channel;
+        if channel.kind.is_direct() {
+            return Err(ApiError::invalid("Choose channels, not direct messages, for guest access.").into());
+        }
+        if channel.archived {
+            return Err(ApiError::forbidden("Archived channels can't be assigned to a guest.").into());
+        }
+        channels.push(id);
+    }
+    Ok(channels)
+}
+
+/// Validates an optional future timestamp for guest expiry, truncated to Postgres microseconds.
+pub(crate) fn check_future_expiry(ts: Option<Timestamp>, now: Timestamp) -> Result<Option<Timestamp>> {
+    let Some(ts) = ts else { return Ok(None) };
+    let ts = pg_timestamp(ts)?;
+    if ts <= now {
+        return Err(ApiError::invalid("Choose a guest end date in the future.").into());
+    }
+    Ok(Some(ts))
+}
+
+/// Handles `members.setRole`.
+async fn set_role(app: App, actor: Actor, req: SetRole) -> Result<Member> {
+    let now = app.now();
+    if req.role != Role::Guest && (!req.channels.is_empty() || req.guest_expires_at.is_some()) {
+        return Err(ApiError::invalid("Channels and end dates apply only to guests.").into());
+    }
+    let guest_expires_at = check_future_expiry(req.guest_expires_at, now)?;
+
+    let mut change = Change::begin(&app, actor.workspace).await?;
+    let actor = actor.refresh(change.db(), now).await?;
+    actor.require(Role::Admin, "change member roles")?;
+
+    let before = members::fetch_member(change.db(), actor.workspace, req.member)
+        .await?
+        .ok_or_else(|| ApiError::not_found("That member doesn't exist."))?;
+    if before.is_inactive(now) {
+        return Err(ApiError::conflict("Reactivate that member before changing their role.").into());
+    }
+    if req.member == actor.member && req.role > actor.role {
+        return Err(ApiError::forbidden("You can't raise your own role.").into());
+    }
+    if before.role == Role::Owner && actor.role < Role::Owner {
+        return Err(ApiError::forbidden("Only an owner can change an owner's role.").into());
+    }
+    if req.role == Role::Owner && actor.role < Role::Owner {
+        return Err(ApiError::forbidden("Only an owner can make someone an owner.").into());
+    }
+    if before.role == Role::Owner && req.role < Role::Owner {
+        require_another_owner(change.db(), actor.workspace, req.member).await?;
+    }
+
+    let guest_channels = if req.role == Role::Guest { check_guest_channels(change.db(), &actor, &req.channels).await? } else { Vec::new() };
+    let before_expires = before.guest_expires_at.map(|t| t.to_jiff());
+    if before.role == req.role && (req.role != Role::Guest || (req.channels.is_empty() && before_expires == guest_expires_at)) {
+        return Ok(before.into_member(now));
+    }
+
+    let updated: MemberRow =
+        sqlx::query_as(concat!("update members set role = $2, guest_expires_at = $3 where id = $1 returning ", member_columns!()))
+            .bind(req.member)
+            .bind(req.role)
+            .bind(guest_expires_at.map(jiff_sqlx::Timestamp::from))
+            .fetch_one(change.db())
+            .await?;
+
+    let member = updated.into_member(now);
+    if req.role == Role::Guest {
+        // Announce the downgrade before syncing channels so clients treat subsequent `ChannelLeft`
+        // events as guest access revocation and drop threads and saved items from removed channels.
+        // Demoting a non-guest removes all unchosen channels; updating an existing guest preserves
+        // private channels the caller cannot see.
+        let visible_to = (before.role == Role::Guest).then_some(actor.member);
+        members::announce(&mut change, member.clone()).await?;
+        workspaces::sync_guest_channels(&mut change, actor.workspace, req.member, &guest_channels, visible_to, now).await?;
+    } else {
+        if before.role == Role::Guest {
+            workspaces::join_default_channels(&mut change, actor.workspace, req.member, now).await?;
+        }
+        members::announce(&mut change, member.clone()).await?;
+    }
+    let mut details = json!({ "from": before.role, "to": req.role });
+    if req.role == Role::Guest
+        && let Some(obj) = details.as_object_mut()
+    {
+        obj.insert("channels".into(), json!(guest_channels));
+        if let Some(until) = guest_expires_at {
+            obj.insert("guest_expires_at".into(), json!(until));
+        }
+    }
+    record_audit(&mut change, actor.workspace, actor.member, "member.role_changed", "member", Some(req.member.0), details, now).await?;
+    if req.role < before.role {
+        invites::revoke_for_member(&mut change, actor.workspace, actor.member, req.member, Some(req.role), "role_changed", now).await?;
+    }
+    change.commit().await?;
+    Ok(member)
+}
+
+/// Handles `members.deactivate`, revoking any open invites created by the deactivated member in
+/// the same transaction.
+async fn deactivate(app: App, actor: Actor, req: Deactivate) -> Result<Member> {
+    let now = app.now();
+    let mut change = Change::begin(&app, actor.workspace).await?;
+    let actor = actor.refresh(change.db(), now).await?;
+    actor.require(Role::Admin, "deactivate members")?;
+
+    let before = members::fetch_member(change.db(), actor.workspace, req.member)
+        .await?
+        .ok_or_else(|| ApiError::not_found("That member doesn't exist."))?;
+    if before.role == Role::Owner && actor.role < Role::Owner {
+        return Err(ApiError::forbidden("Only an owner can deactivate an owner.").into());
+    }
+    // An already admin-deactivated member is a no-op; someone who left voluntarily can still be
+    // explicitly deactivated by an admin so they cannot return via link or domain.
+    if before.deactivated_at.is_some() && !before.left_voluntarily {
+        return Ok(before.into_member(now));
+    }
+    if before.role == Role::Owner && before.deactivated_at.is_none() {
+        require_another_owner(change.db(), actor.workspace, req.member).await?;
+    }
+
+    let updated: MemberRow = sqlx::query_as(concat!(
+        "update members set deactivated_at = $2, deactivated_by = $3, left_voluntarily = false where id = $1 returning ",
+        member_columns!()
+    ))
+    .bind(req.member)
+    .bind(jiff_sqlx::Timestamp::from(now))
+    .bind(actor.member)
+    .fetch_one(change.db())
+    .await?;
+
+    let member = updated.into_member(now);
+    members::announce(&mut change, member.clone()).await?;
+    record_audit(
+        &mut change,
+        actor.workspace,
+        actor.member,
+        "member.deactivated",
+        "member",
+        Some(req.member.0),
+        json!({ "role": before.role }),
+        now,
+    )
+    .await?;
+    invites::revoke_for_member(&mut change, actor.workspace, actor.member, req.member, None, "deactivated", now).await?;
+    change.commit().await?;
+    // Close only this member's open gateways in this workspace; their other workspaces stay active.
+    app.bus.publish(Notice::MemberEnded { workspace: actor.workspace, member: req.member }).await;
+    Ok(member)
+}
+
+/// Handles `members.reactivate`.
+async fn reactivate(app: App, actor: Actor, req: Reactivate) -> Result<Member> {
+    let now = app.now();
+    let guest_expires_at = check_future_expiry(req.guest_expires_at, now)?;
+
+    let mut change = Change::begin(&app, actor.workspace).await?;
+    let actor = actor.refresh(change.db(), now).await?;
+    actor.require(Role::Admin, "reactivate members")?;
+
+    let before = members::fetch_member(change.db(), actor.workspace, req.member)
+        .await?
+        .ok_or_else(|| ApiError::not_found("That member doesn't exist."))?;
+    if before.role == Role::Owner && actor.role < Role::Owner {
+        return Err(ApiError::forbidden("Only an owner can reactivate an owner.").into());
+    }
+    if before.role != Role::Guest && guest_expires_at.is_some() {
+        return Err(ApiError::invalid("End dates apply only to guests.").into());
+    }
+    if !before.is_inactive(now) {
+        return Ok(before.into_member(now));
+    }
+
+    // Clear an already-expired guest end date unless the caller supplied a fresh future date.
+    let next_expires = if before.role == Role::Guest {
+        guest_expires_at.or_else(|| before.guest_expires_at.map(|t| t.to_jiff()).filter(|&t| t > now))
+    } else {
+        None
+    };
+
+    let updated: MemberRow = sqlx::query_as(concat!(
+        "update members set deactivated_at = null, deactivated_by = null, left_voluntarily = false, guest_expires_at = $2 where id = $1 returning ",
+        member_columns!()
+    ))
+    .bind(req.member)
+    .bind(next_expires.map(jiff_sqlx::Timestamp::from))
+    .fetch_one(change.db())
+    .await?;
+
+    let member = updated.into_member(now);
+    members::announce(&mut change, member.clone()).await?;
+    let mut details = json!({ "role": before.role });
+    if let Some(until) = next_expires
+        && let Some(obj) = details.as_object_mut()
+    {
+        obj.insert("guest_expires_at".into(), json!(until));
+    }
+    record_audit(&mut change, actor.workspace, actor.member, "member.reactivated", "member", Some(req.member.0), details, now).await?;
+    change.commit().await?;
+    Ok(member)
+}
+
+/// Handles `members.transferOwnership`.
+async fn transfer_ownership(app: App, actor: Actor, req: TransferOwnership) -> Result<Member> {
+    let now = app.now();
+    let mut change = Change::begin(&app, actor.workspace).await?;
+    let actor = actor.refresh(change.db(), now).await?;
+    actor.require(Role::Owner, "transfer workspace ownership")?;
+
+    if req.member == actor.member {
+        return Err(ApiError::invalid("Choose another member to transfer ownership to.").into());
+    }
+    let before = members::fetch_member(change.db(), actor.workspace, req.member)
+        .await?
+        .ok_or_else(|| ApiError::not_found("That member doesn't exist."))?;
+    if before.is_inactive(now) {
+        return Err(ApiError::conflict("Reactivate that member before transferring ownership to them.").into());
+    }
+
+    // Lock active owner rows in deterministic order alongside the workspace row lock.
+    let _: Vec<MemberId> = sqlx::query_scalar(
+        "select id from members where workspace_id = $1 and role = 'owner' and deactivated_at is null order by id for update",
+    )
+    .bind(actor.workspace)
+    .fetch_all(change.db())
+    .await?;
+
+    let promoted: MemberRow =
+        sqlx::query_as(concat!("update members set role = 'owner', guest_expires_at = null where id = $1 returning ", member_columns!()))
+            .bind(req.member)
+            .fetch_one(change.db())
+            .await?;
+    let demoted: MemberRow = sqlx::query_as(concat!("update members set role = 'admin' where id = $1 returning ", member_columns!()))
+        .bind(actor.member)
+        .fetch_one(change.db())
+        .await?;
+
+    if before.role == Role::Guest {
+        workspaces::join_default_channels(&mut change, actor.workspace, req.member, now).await?;
+    }
+
+    let new_owner = promoted.into_member(now);
+    let former_owner = demoted.into_member(now);
+    members::announce(&mut change, new_owner.clone()).await?;
+    members::announce(&mut change, former_owner).await?;
+    record_audit(
+        &mut change,
+        actor.workspace,
+        actor.member,
+        "workspace.ownership_transferred",
+        "member",
+        Some(req.member.0),
+        json!({ "from": actor.member, "to": req.member }),
+        now,
+    )
+    .await?;
+    invites::revoke_for_member(&mut change, actor.workspace, actor.member, actor.member, Some(Role::Admin), "ownership_transferred", now)
+        .await?;
+    change.commit().await?;
+    Ok(new_owner)
+}
+
+/// Handles `members.leave`, recording `member.left` and revoking any open invites created by the
+/// departing member in the same transaction.
+async fn leave_workspace(app: App, actor: Actor, _: LeaveWorkspace) -> Result<Empty> {
+    let now = app.now();
+    let mut change = Change::begin(&app, actor.workspace).await?;
+    let actor = actor.refresh(change.db(), now).await?;
+    if actor.role == Role::Owner {
+        require_another_owner(change.db(), actor.workspace, actor.member).await?;
+    }
+
+    let updated: MemberRow = sqlx::query_as(concat!(
+        "update members set deactivated_at = $2, deactivated_by = null, left_voluntarily = true where id = $1 returning ",
+        member_columns!()
+    ))
+    .bind(actor.member)
+    .bind(jiff_sqlx::Timestamp::from(now))
+    .fetch_one(change.db())
+    .await?;
+    members::announce(&mut change, updated.into_member(now)).await?;
+    record_audit(
+        &mut change,
+        actor.workspace,
+        actor.member,
+        "member.left",
+        "member",
+        Some(actor.member.0),
+        json!({ "role": actor.role }),
+        now,
+    )
+    .await?;
+    invites::revoke_for_member(&mut change, actor.workspace, actor.member, actor.member, None, "left", now).await?;
+    change.commit().await?;
+    app.bus.publish(Notice::MemberEnded { workspace: actor.workspace, member: actor.member }).await;
+    Ok(Empty {})
+}
+
+/// Handles `members.setGuestAccess`, preserving any private channels the caller cannot see.
+async fn set_guest_access(app: App, actor: Actor, req: SetGuestAccess) -> Result<Member> {
+    let now = app.now();
+    let expires_update = match req.expires_at {
+        Update::Keep => Update::Keep,
+        Update::Clear => Update::Clear,
+        Update::Set(ts) => {
+            let ts = check_future_expiry(Some(ts), now)?.expect("Some timestamp stays Some");
+            Update::Set(ts)
+        }
+    };
+
+    let mut change = Change::begin(&app, actor.workspace).await?;
+    let actor = actor.refresh(change.db(), now).await?;
+    actor.require(Role::Admin, "change guest access")?;
+
+    let before = members::fetch_member(change.db(), actor.workspace, req.member)
+        .await?
+        .ok_or_else(|| ApiError::not_found("That member doesn't exist."))?;
+    if before.role != Role::Guest {
+        return Err(ApiError::invalid("That member isn't a guest.").into());
+    }
+    if before.deactivated_at.is_some() {
+        return Err(ApiError::conflict("Reactivate that guest before changing their access.").into());
+    }
+
+    let channels = match req.channels.as_deref() {
+        Some(list) => Some(check_guest_channels(change.db(), &actor, list).await?),
+        None => None,
+    };
+    let before_expires = before.guest_expires_at.map(|t| t.to_jiff());
+    let next_expires = match expires_update {
+        Update::Keep => before_expires,
+        Update::Clear => None,
+        Update::Set(ts) => Some(ts),
+    };
+    let expires_changed = next_expires != before_expires;
+
+    if !expires_changed && channels.is_none() {
+        return Ok(before.into_member(now));
+    }
+
+    let mut details = Map::new();
+    let member = if expires_changed {
+        let updated: MemberRow =
+            sqlx::query_as(concat!("update members set guest_expires_at = $2 where id = $1 returning ", member_columns!()))
+                .bind(req.member)
+                .bind(next_expires.map(jiff_sqlx::Timestamp::from))
+                .fetch_one(change.db())
+                .await?;
+        details.insert("expires_at".into(), json!(next_expires));
+        let member = updated.into_member(now);
+        members::announce(&mut change, member.clone()).await?;
+        member
+    } else {
+        before.into_member(now)
+    };
+
+    if let Some(channels) = channels {
+        workspaces::sync_guest_channels(&mut change, actor.workspace, req.member, &channels, Some(actor.member), now).await?;
+        details.insert("channels".into(), json!(channels));
+    }
+
+    record_audit(
+        &mut change,
+        actor.workspace,
+        actor.member,
+        "guest.access_updated",
+        "member",
+        Some(req.member.0),
+        Value::Object(details),
+        now,
+    )
+    .await?;
+    change.commit().await?;
+    Ok(member)
+}
+
+/// Validates a workspace name against length and single-line rules.
+fn check_workspace_name(raw: &str) -> Result<String> {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err(ApiError::invalid("Give the workspace a name, in up to 80 characters.").into());
+    }
+    if name.chars().any(char::is_control) {
+        return Err(ApiError::invalid("Workspace name must be one line.").into());
+    }
+    Ok(name.to_owned())
+}
+
+/// Validates an [`EditWindow`] update before acquiring a transaction.
+fn check_edit_window(window: EditWindow) -> Result<EditWindow> {
+    if let EditWindow::Seconds(secs) = window
+        && (secs == 0 || i32::try_from(secs).is_err())
+    {
+        return Err(ApiError::invalid("Choose an edit limit of at least 1 second, or use 'never'.").into());
+    }
+    Ok(window)
+}
+
+/// Validates, normalizes, sorts, and deduplicates a workspace's allowed sign-up domains.
+fn check_allowed_domains(raw: &[String]) -> Result<Vec<String>> {
+    if raw.len() > MAX_ALLOWED_DOMAINS {
+        return Err(ApiError::invalid(format!("A workspace can allow up to {MAX_ALLOWED_DOMAINS} domains.")).into());
+    }
+    let mut domains = Vec::with_capacity(raw.len());
+    for entry in raw {
+        domains.push(normalize_domain(entry)?);
+    }
+    domains.sort_unstable();
+    domains.dedup();
+    Ok(domains)
+}
+
+/// Verifies `file_id` is an unshared image uploaded by `actor` in `actor.workspace` (or already
+/// the workspace's icon).
+async fn check_icon_file(db: &mut PgConnection, actor: &Actor, file_id: FileId, current: Option<FileId>) -> Result<()> {
+    if current == Some(file_id) {
+        return Ok(());
+    }
+    let row: Option<(FileKind, MemberId, Option<rivet_core::MessageId>)> =
+        sqlx::query_as("select kind, uploaded_by, message_id from files where id = $1 and workspace_id = $2")
+            .bind(file_id)
+            .bind(actor.workspace)
+            .fetch_optional(db)
+            .await?;
+    let Some((kind, uploaded_by, message_id)) = row else {
+        return Err(ApiError::not_found("That file doesn't exist.").into());
+    };
+    if uploaded_by != actor.member || message_id.is_some() {
+        return Err(ApiError::invalid("Upload a fresh image file to use as the workspace icon.").into());
+    }
+    if kind != FileKind::Image {
+        return Err(ApiError::invalid("Choose an image file for the workspace icon.").into());
+    }
+    Ok(())
+}
+
+/// Handles `workspaces.updateSettings`.
+async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -> Result<Workspace> {
+    let now = app.now();
+    let name = req.name.as_deref().map(check_workspace_name).transpose()?;
+    let edit_window = req.message_edit_window.map(check_edit_window).transpose()?;
+    let allowed_domains = req.allowed_domains.as_deref().map(check_allowed_domains).transpose()?;
+
+    let mut change = Change::begin(&app, actor.workspace).await?;
+    let actor = actor.refresh(change.db(), now).await?;
+    actor.require(Role::Admin, "change workspace settings")?;
+
+    let before = workspaces::fetch_workspace(change.db(), actor.workspace).await?;
+    let next_name = name.unwrap_or_else(|| before.name.clone());
+    let next_icon = match req.icon_file {
+        Update::Keep => before.icon_file,
+        Update::Clear => None,
+        Update::Set(id) => {
+            check_icon_file(change.db(), &actor, id, before.icon_file).await?;
+            Some(id)
+        }
+    };
+    let next_create_channels = req.create_channels.unwrap_or(before.settings.create_channels);
+    let next_invite_members = req.invite_members.unwrap_or(before.settings.invite_members);
+    let next_mention_everyone = req.mention_everyone.unwrap_or(before.settings.mention_everyone);
+    let next_edit_window = edit_window.unwrap_or(before.settings.message_edit_window);
+    let next_domains = allowed_domains.unwrap_or_else(|| before.settings.allowed_domains.clone());
+
+    // Prevent admins from lowering an owner-only restriction or locking themselves out with one.
+    let touches_owner_policy = [
+        (before.settings.create_channels, next_create_channels),
+        (before.settings.invite_members, next_invite_members),
+        (before.settings.mention_everyone, next_mention_everyone),
+    ]
+    .into_iter()
+    .any(|(old, new)| old != new && (old == WhoCan::Owners || new == WhoCan::Owners));
+    if touches_owner_policy && actor.role < Role::Owner {
+        return Err(ApiError::forbidden("Only an owner can change an owner-only setting.").into());
+    }
+
+    let mut details = Map::new();
+    if next_name != before.name {
+        details.insert("name".into(), json!({ "from": before.name, "to": next_name }));
+    }
+    if next_icon != before.icon_file {
+        details.insert("icon_file".into(), json!({ "from": before.icon_file, "to": next_icon }));
+    }
+    if next_create_channels != before.settings.create_channels {
+        details.insert("create_channels".into(), json!({ "from": before.settings.create_channels, "to": next_create_channels }));
+    }
+    if next_invite_members != before.settings.invite_members {
+        details.insert("invite_members".into(), json!({ "from": before.settings.invite_members, "to": next_invite_members }));
+    }
+    if next_mention_everyone != before.settings.mention_everyone {
+        details.insert("mention_everyone".into(), json!({ "from": before.settings.mention_everyone, "to": next_mention_everyone }));
+    }
+    if next_edit_window != before.settings.message_edit_window {
+        details.insert("message_edit_window".into(), json!({ "from": before.settings.message_edit_window, "to": next_edit_window }));
+    }
+    if next_domains != before.settings.allowed_domains {
+        details.insert("allowed_domains".into(), json!({ "from": before.settings.allowed_domains, "to": next_domains }));
+    }
+    if details.is_empty() {
+        return Ok(before);
+    }
+
+    sqlx::query(
+        "update workspaces
+            set name = $2,
+                icon_file_id = $3,
+                who_can_create_channels = $4,
+                who_can_invite = $5,
+                who_can_mention_everyone = $6,
+                message_edit_window_secs = $7,
+                allowed_domains = $8
+          where id = $1",
+    )
+    .bind(actor.workspace)
+    .bind(&next_name)
+    .bind(next_icon)
+    .bind(next_create_channels)
+    .bind(next_invite_members)
+    .bind(next_mention_everyone)
+    .bind(next_edit_window.to_db_secs())
+    .bind(&next_domains)
+    .execute(change.db())
+    .await?;
+
+    let updated = workspaces::fetch_workspace(change.db(), actor.workspace).await?;
+    change.log(Audience::Workspace, &Event::WorkspaceUpdated { workspace: updated.clone() }).await?;
+    record_audit(
+        &mut change,
+        actor.workspace,
+        actor.member,
+        "workspace.settings_updated",
+        "workspace",
+        Some(actor.workspace.0),
+        Value::Object(details),
+        now,
+    )
+    .await?;
+    change.commit().await?;
+    Ok(updated)
+}
+
+/// One row read from `audit_logs`.
+#[derive(Debug, sqlx::FromRow)]
+struct AuditRow {
+    /// Entry ID.
+    id: AuditLogId,
+    /// Acting member ID.
+    actor_id: MemberId,
+    /// Acting member's display name (populated for CSV exports).
+    actor_name: String,
+    /// Action name.
+    action: String,
+    /// Target object kind.
+    target_kind: String,
+    /// Target object ID.
+    target_id: Option<Uuid>,
+    /// Structured JSON details.
+    details: Json<Value>,
+    /// When the action occurred.
+    created_at: jiff_sqlx::Timestamp,
+}
+
+impl From<AuditRow> for AuditEntry {
+    fn from(row: AuditRow) -> Self {
+        Self {
+            id: row.id,
+            actor: row.actor_id,
+            action: row.action,
+            target_kind: row.target_kind,
+            target_id: row.target_id,
+            details: row.details.0,
+            created_at: row.created_at.to_jiff(),
+        }
+    }
+}
+
+/// Fetches one newest-first page of audit rows after `after` with an extra row to detect pagination.
+async fn fetch_audit_rows(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    after: Option<AuditLogId>,
+    limit: u16,
+) -> Result<(Vec<AuditRow>, Option<AuditLogId>)> {
+    let mut rows: Vec<AuditRow> = sqlx::query_as(
+        "select a.id, a.actor_id, m.display_name as actor_name, a.action, a.target_kind,
+                a.target_id, a.details, a.created_at
+           from audit_logs a
+           join members m on m.id = a.actor_id
+          where a.workspace_id = $1
+            and ($2::uuid is null or a.id < $2)
+          order by a.id desc
+          limit $3",
+    )
+    .bind(workspace)
+    .bind(after)
+    .bind(i64::from(limit) + 1)
+    .fetch_all(db)
+    .await?;
+    let wanted = usize::from(limit);
+    let more = rows.len() > wanted;
+    rows.truncate(wanted);
+    let next = rows.last().filter(|_| more).map(|row| row.id);
+    Ok((rows, next))
+}
+
+/// Handles `audit.list` (owners only).
+async fn list_audit(app: App, actor: Actor, req: ListAuditLog) -> Result<AuditLogPage> {
+    let limit = req.limit.unwrap_or(DEFAULT_AUDIT_PAGE).clamp(1, MAX_AUDIT_PAGE);
+    let mut tx = app.snapshot().await?;
+    let actor = actor.refresh(&mut tx, app.now()).await?;
+    actor.require(Role::Owner, "read the audit log")?;
+    let (rows, next) = fetch_audit_rows(&mut tx, actor.workspace, req.after, limit).await?;
+    tx.commit().await?;
+    Ok(AuditLogPage { entries: rows.into_iter().map(Into::into).collect(), next })
+}
+
+/// Handles `audit.exportCsv` (owners only).
+async fn export_audit_csv(app: App, actor: Actor, req: ExportAuditCsv) -> Result<AuditCsv> {
+    let limit = req.limit.unwrap_or(MAX_AUDIT_CSV).clamp(1, MAX_AUDIT_CSV);
+    let mut tx = app.snapshot().await?;
+    let actor = actor.refresh(&mut tx, app.now()).await?;
+    actor.require(Role::Owner, "export the audit log")?;
+    let (rows, next) = fetch_audit_rows(&mut tx, actor.workspace, req.after, limit).await?;
+    tx.commit().await?;
+    Ok(AuditCsv { csv: render_csv(&rows), next })
+}
+
+/// Escapes one CSV cell per RFC 4180 and neutralizes spreadsheet formula injection.
+///
+/// Any cell starting with `=`, `+`, `-`, `@`, tab, or carriage return is prefixed with `'` so
+/// spreadsheet software treats it as literal text instead of a formula.
+fn csv_cell(value: &str) -> String {
+    let neutralized = if value.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{value}") } else { value.to_owned() };
+    if neutralized.contains([',', '"', '\n', '\r']) {
+        let mut out = String::with_capacity(neutralized.len() + 2);
+        out.push('"');
+        for ch in neutralized.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        out
+    } else {
+        neutralized
+    }
+}
+
+/// Formats audit rows as an RFC 4180 CSV document with a header row.
+fn render_csv(rows: &[AuditRow]) -> String {
+    let mut out = String::from("id,created_at,actor_id,actor_name,action,target_kind,target_id,details\r\n");
+    for row in rows {
+        let target_id = row.target_id.map(|id| id.to_string()).unwrap_or_default();
+        let details = serde_json::to_string(&row.details.0).unwrap_or_else(|_| "{}".into());
+        let cols = [
+            row.id.to_string(),
+            row.created_at.to_jiff().to_string(),
+            row.actor_id.to_string(),
+            row.actor_name.clone(),
+            row.action.clone(),
+            row.target_kind.clone(),
+            target_id,
+            details,
+        ];
+        for (idx, col) in cols.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{}", csv_cell(col));
+        }
+        out.push_str("\r\n");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Confirms all six formula-injection leading characters and RFC 4180 quoting are neutralized.
+    #[test]
+    fn csv_cell_stops_formula_injection_and_escapes_delimiters() {
+        assert_eq!(csv_cell("=SUM(A1:A2)"), "'=SUM(A1:A2)");
+        assert_eq!(csv_cell("+1+2"), "'+1+2");
+        assert_eq!(csv_cell("-2+3"), "'-2+3");
+        assert_eq!(csv_cell("@SUM(1)"), "'@SUM(1)");
+        assert_eq!(csv_cell("\t=cmd"), "'\t=cmd");
+        assert_eq!(csv_cell("\r=cmd"), "\"'\r=cmd\"");
+        assert_eq!(csv_cell("=HYPERLINK(\"http://evil\",\"click\")"), "\"'=HYPERLINK(\"\"http://evil\"\",\"\"click\"\")\"");
+        assert_eq!(csv_cell("plain, text"), "\"plain, text\"");
+        assert_eq!(csv_cell("Ada"), "Ada");
+    }
+}
