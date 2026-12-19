@@ -78,7 +78,7 @@ SCIM groups map to Rivet user groups in `default_workspace_id`.
 
 Rivet generates each group's `@handle` from `displayName` and appends `-2`, `-3`, and so on when a handle is reserved or already in use.
 
-Rivet never takes over a human-created group silently by name. Searches by `displayName` match only SCIM-managed groups, and `POST /Groups` creates a separate group with a numbered handle when a human group has the same name.
+Rivet never exposes, modifies, or disables a human-created group through SCIM. Searches, reads by ID, updates, and deletes match only groups managed by SCIM, and `POST /Groups` creates a separate group with a numbered handle when a human group has the same name.
 
 ## What happens when a person is removed
 
@@ -88,7 +88,7 @@ Setting `active` to `false` (with `PATCH` or `PUT`) or calling `DELETE /scim/v2/
 - Rivet revokes open workspace invites that the person created and writes `member.deactivated` audit entries.
 - Rivet closes the person's open gateway connections in all workspaces of that organisation immediately.
 - Rivet ends the person's login sessions if they have no active access to any other organisation.
-- Rivet blocks single sign-on for that organisation while the person remains deactivated.
+- Rivet blocks single sign-on, workspace invites, domain joins, workspace creation in that organisation, and manual admin reactivation while the person remains deactivated by SCIM.
 - Rivet never modifies workspaces, memberships, or gateways belonging to another organisation.
 - Rivet refuses to deactivate the last active owner of any workspace and answers HTTP `409 Conflict`.
 

@@ -158,14 +158,14 @@ pub(crate) fn parse_member_value_filter_path(raw_path: &str) -> Result<Option<St
     let Some(open) = trimmed.find('[') else {
         return Ok(None);
     };
-    let rest = &trimmed[open + 1..];
+    let rest = trimmed.get(open + 1..).ok_or_else(|| ScimError::invalid_path("Invalid members PATCH path."))?;
     let Some(close) = rest.rfind(']') else {
         return Err(ScimError::invalid_path("Unclosed '[' in members PATCH path."));
     };
-    if !rest[close + 1..].trim().is_empty() {
+    if !rest.get(close + 1..).is_some_and(|tail| tail.trim().is_empty()) {
         return Err(ScimError::invalid_path("Unsupported trailing segment after members[...] filter."));
     }
-    let inner = rest[..close].trim();
+    let inner = rest.get(..close).ok_or_else(|| ScimError::invalid_path("Invalid members PATCH path."))?.trim();
     let mut parser = Parser::new(inner);
     let attr = parser.parse_ident().map_err(|_| ScimError::invalid_path("Invalid members PATCH path filter."))?;
     if !attr.eq_ignore_ascii_case("value") {
@@ -246,14 +246,17 @@ fn strip_schema_prefix(lower: &str) -> &str {
 }
 
 /// Strips a core SCIM User or Group schema URN prefix case-insensitively while preserving the rest.
+///
+/// Uses checked `.get(..)` ranges so a multi-byte UTF-8 character straddling the prefix length
+/// never panics.
 fn strip_case_preserving_schema_prefix(raw: &str) -> &str {
     const USER_PREFIX: &str = "urn:ietf:params:scim:schemas:core:2.0:user:";
     const GROUP_PREFIX: &str = "urn:ietf:params:scim:schemas:core:2.0:group:";
-    if raw.len() >= USER_PREFIX.len() && raw[..USER_PREFIX.len()].eq_ignore_ascii_case(USER_PREFIX) {
-        return &raw[USER_PREFIX.len()..];
+    if raw.get(..USER_PREFIX.len()).is_some_and(|head| head.eq_ignore_ascii_case(USER_PREFIX)) {
+        return raw.get(USER_PREFIX.len()..).unwrap_or(raw);
     }
-    if raw.len() >= GROUP_PREFIX.len() && raw[..GROUP_PREFIX.len()].eq_ignore_ascii_case(GROUP_PREFIX) {
-        return &raw[GROUP_PREFIX.len()..];
+    if raw.get(..GROUP_PREFIX.len()).is_some_and(|head| head.eq_ignore_ascii_case(GROUP_PREFIX)) {
+        return raw.get(GROUP_PREFIX.len()..).unwrap_or(raw);
     }
     raw
 }
@@ -299,9 +302,9 @@ impl<'a> Parser<'a> {
         Self { src, pos: 0 }
     }
 
-    /// Remaining unparsed slice.
+    /// Remaining unparsed slice, returning `""` if `pos` is out of bounds or not a UTF-8 boundary.
     fn rest(&self) -> &'a str {
-        &self.src[self.pos..]
+        self.src.get(self.pos..).unwrap_or("")
     }
 
     /// Whether the cursor has reached the end of input.
@@ -424,7 +427,9 @@ impl<'a> Parser<'a> {
         if self.pos == start {
             return Err(ScimError::invalid_filter("Expected an attribute name in filter expression."));
         }
-        Ok(self.src[start..self.pos].to_ascii_lowercase())
+        let raw =
+            self.src.get(start..self.pos).ok_or_else(|| ScimError::invalid_filter("Expected an attribute name in filter expression."))?;
+        Ok(raw.to_ascii_lowercase())
     }
 
     /// Parses an ASCII identifier token (attribute segment or operator).
@@ -441,13 +446,15 @@ impl<'a> Parser<'a> {
         if self.pos == start {
             return Err(ScimError::invalid_filter("Expected an identifier in filter expression."));
         }
-        Ok(&self.src[start..self.pos])
+        self.src.get(start..self.pos).ok_or_else(|| ScimError::invalid_filter("Expected an identifier in filter expression."))
     }
 
     /// Returns `true` when the next token matches `word` case-insensitively on a word boundary.
+    ///
+    /// Uses checked `.get(..)` so multi-byte UTF-8 characters (such as `💥`) never panic.
     fn peek_keyword(&self, word: &str) -> bool {
         let rest = self.rest();
-        if rest.len() < word.len() || !rest[..word.len()].eq_ignore_ascii_case(word) {
+        if !rest.get(..word.len()).is_some_and(|head| head.eq_ignore_ascii_case(word)) {
             return false;
         }
         match rest.as_bytes().get(word.len()) {
@@ -500,7 +507,10 @@ impl<'a> Parser<'a> {
             if b == b'\\' {
                 escaped = true;
             } else if b == b'"' {
-                let raw_json = &self.src[start..self.pos];
+                let raw_json = self
+                    .src
+                    .get(start..self.pos)
+                    .ok_or_else(|| ScimError::invalid_filter("Malformed quoted string in filter expression."))?;
                 return serde_json::from_str::<String>(raw_json)
                     .map_err(|_| ScimError::invalid_filter("Malformed quoted string in filter expression."));
             }
@@ -613,5 +623,28 @@ mod tests {
         assert!(parse_scim_bool(&serde_json::json!("True"), "active").unwrap());
         assert!(!parse_scim_bool(&serde_json::json!("False"), "active").unwrap());
         assert!(parse_scim_bool(&serde_json::json!("maybe"), "active").is_err());
+    }
+
+    /// Verifies multi-byte UTF-8 characters (such as `💥`) at keyword or URN prefix byte offsets
+    /// return SCIM errors instead of panicking on char-boundary slices.
+    #[test]
+    fn rejects_multibyte_utf8_in_filters_and_patch_paths_without_panicking() {
+        // `💥` is 4 bytes, so slicing at 2 ("or"), 3 ("and"/"not"), 4 ("true"), or 41/42 (URN prefixes)
+        // would panic without checked `str::get` ranges.
+        for bad_filter in
+            ["💥", "💥 eq \"a\"", "userName eq \"a\" 💥", "userName eq 💥", "userName eq \"a\" and 💥", "(💥)", "emails[💥 eq \"a\"]"]
+        {
+            assert!(parse_user_filter(bad_filter).is_err(), "{bad_filter:?} must return invalidFilter");
+            assert!(parse_group_filter(bad_filter).is_err(), "{bad_filter:?} must return invalidFilter");
+        }
+
+        // Prefix lengths for core User/Group URNs are 41 and 42 bytes: place `💥` across both.
+        let across_user_urn = format!("{}💥", "a".repeat(39));
+        let across_group_urn = format!("{}💥", "a".repeat(40));
+        assert_eq!(normalize_patch_path(&across_user_urn).unwrap(), across_user_urn);
+        assert_eq!(normalize_patch_path(&across_group_urn).unwrap(), across_group_urn);
+        assert_eq!(parse_member_value_filter_path("💥").unwrap(), None);
+        assert!(parse_member_value_filter_path("members[💥 eq \"x\"]").is_err());
+        assert!(parse_member_value_filter_path("members[value eq 💥]").is_err());
     }
 }
