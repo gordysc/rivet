@@ -975,6 +975,7 @@ mod tests {
             away: false,
             members: vec![me.clone(), bob.clone()],
             channels: vec![general, secret],
+            groups: Vec::new(),
             unread_threads,
             followed_threads,
             seq: EventSeq(5),
@@ -1032,7 +1033,8 @@ mod tests {
         // and unread_threads stays 1 because root1 was already unread.
         for (s, text, mention) in [(6, "a", false), (7, "b", true), (8, "c", false)] {
             let reply = msg(general.id, bob.id, s, text, Some(root1.id));
-            let mentions = if mention { Mentions { members: vec![me.id], everyone: false } } else { Mentions::default() };
+            let mentions =
+                if mention { Mentions { members: vec![me.id], groups: Vec::new(), everyone: false } } else { Mentions::default() };
             let applied = store.apply(EventSeq(s), Event::MessagePosted { message: reply, mentions, nonce: None });
             assert!(applied.threads);
         }
@@ -1079,7 +1081,11 @@ mod tests {
         let ping = msg(general.id, bob.id, 13, "ping", Some(root2.id));
         store.apply(
             EventSeq(13),
-            Event::MessagePosted { message: ping, mentions: Mentions { members: vec![me.id], everyone: false }, nonce: None },
+            Event::MessagePosted {
+                message: ping,
+                mentions: Mentions { members: vec![me.id], groups: Vec::new(), everyone: false },
+                nonce: None,
+            },
         );
         assert!(store.thread_state(root2.id).unwrap().following);
         assert_eq!(store.unread_threads(), 1);
@@ -1333,6 +1339,7 @@ mod tests {
             away: false,
             members: store.members().cloned().collect(),
             channels: store.channels().cloned().collect(),
+            groups: Vec::new(),
             unread_threads: 0,
             followed_threads: vec![FollowedThread {
                 channel: general.id,
@@ -1372,6 +1379,7 @@ mod tests {
             away: false,
             members: base.members().cloned().collect(),
             channels: base.channels().cloned().collect(),
+            groups: Vec::new(),
             unread_threads: 1,
             followed_threads: vec![FollowedThread {
                 channel: secret.id,

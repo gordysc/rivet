@@ -9,13 +9,14 @@ use jiff::{SignedDuration, Timestamp};
 use rivet_core::bookmarks::{self, Bookmark};
 use rivet_core::channel::{ChannelEntry, ChannelKind};
 use rivet_core::event::{Mentions, Presence, Signal};
+use rivet_core::group::Group;
 use rivet_core::member::Member;
 use rivet_core::message::{Anchor, History, HistoryOutput, Message, MessageKind, Post, Reaction};
 use rivet_core::pins::{self, Pin};
 use rivet_core::saved::{self, SavedEntry, SavedState};
 use rivet_core::thread::{GetOutput as ThreadGetOutput, List as ThreadList, ListOutput as ThreadListOutput, ThreadEntry, ThreadState};
 use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceSettings};
-use rivet_core::{ApiError, BookmarkId, ChannelId, ErrorCode, Event, EventSeq, MemberId, MessageId};
+use rivet_core::{ApiError, BookmarkId, ChannelId, ErrorCode, Event, EventSeq, GroupId, MemberId, MessageId};
 use uuid::Uuid;
 
 use crate::sections::SectionStore;
@@ -53,6 +54,8 @@ pub struct Applied {
     pub workspace: bool,
     /// A member was added or changed.
     pub member: Option<MemberId>,
+    /// A user group was added or changed.
+    pub group: Option<GroupId>,
     /// A channel's metadata, membership, unread count, or timeline changed.
     pub channel: Option<ChannelId>,
     /// A thread's timeline changed.
@@ -445,6 +448,10 @@ pub struct Store {
     channels: HashMap<ChannelId, ChannelEntry>,
     /// The current member's custom sidebar sections and built-in group preferences.
     sections: SectionStore,
+    /// User groups in the workspace (including disabled ones), indexed by ID.
+    groups: HashMap<GroupId, Group>,
+    /// Lowercase group handle mapped to its [`GroupId`] for O(1) lookup by handle.
+    groups_by_handle: HashMap<String, GroupId>,
     /// Members currently reported as active by presence updates.
     active: HashSet<MemberId>,
     /// Active typing entries keyed by `(channel, thread)`, storing `(member, last_seen)`.
@@ -507,6 +514,12 @@ impl Store {
         let channels: HashMap<ChannelId, ChannelEntry> = boot.channels.into_iter().map(|c| (c.channel.id, c)).collect();
         let joined: HashSet<ChannelId> = channels.keys().copied().collect();
         let sections = SectionStore::from_boot(boot.sections, &joined, boot.seq);
+        let mut groups = HashMap::with_capacity(boot.groups.len());
+        let mut groups_by_handle = HashMap::with_capacity(boot.groups.len());
+        for group in boot.groups {
+            groups_by_handle.insert(group.handle.clone(), group.id);
+            groups.insert(group.id, group);
+        }
         Ok(Self {
             workspace: boot.workspace,
             me,
@@ -516,6 +529,8 @@ impl Store {
             removed_names: HashMap::new(),
             channels,
             sections,
+            groups,
+            groups_by_handle,
             active: HashSet::new(),
             typing: HashMap::new(),
             timelines: HashMap::new(),
@@ -573,6 +588,12 @@ impl Store {
     #[must_use]
     pub fn can_mention_everyone(&self) -> bool {
         self.workspace.settings.mention_everyone.allows(self.me.role)
+    }
+
+    /// Whether the current member may manage user groups under the workspace's settings.
+    #[must_use]
+    pub fn can_manage_groups(&self) -> bool {
+        self.workspace.settings.manage_groups.allows(self.me.role)
     }
 
     /// Whether the current member may edit `message` at `now` under the workspace's edit window.
@@ -648,6 +669,25 @@ impl Store {
         let previous = entry.membership.clone();
         f(&mut entry.membership);
         Some(previous)
+    }
+
+    /// Looks up a user group by ID (including disabled groups so old messages still show its name).
+    #[must_use]
+    pub fn group(&self, id: GroupId) -> Option<&Group> {
+        self.groups.get(&id)
+    }
+
+    /// Looks up a user group by handle, ignoring a leading `@` and ASCII case.
+    #[must_use]
+    pub fn group_by_handle(&self, handle: &str) -> Option<&Group> {
+        let key = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+        let id = self.groups_by_handle.get(&key)?;
+        self.groups.get(id)
+    }
+
+    /// Every user group in the workspace, including disabled ones.
+    pub fn groups(&self) -> impl ExactSizeIterator<Item = &Group> {
+        self.groups.values()
     }
 
     /// Whether `id` is currently active.
@@ -1168,6 +1208,18 @@ impl Store {
                 if self.sections.apply_built_in_updated_at(seq, section) {
                     applied.sections = true;
                 }
+            }
+            Event::GroupUpdated { group } => {
+                let id = group.id;
+                if let Some(previous) = self.groups.get(&id)
+                    && previous.handle != group.handle
+                    && self.groups_by_handle.get(&previous.handle) == Some(&id)
+                {
+                    self.groups_by_handle.remove(&previous.handle);
+                }
+                self.groups_by_handle.insert(group.handle.clone(), id);
+                self.groups.insert(id, group);
+                applied.group = Some(id);
             }
             Event::Unknown => {
                 // We couldn't decode this event, so buffered history before it may be incomplete.
@@ -2282,6 +2334,7 @@ mod tests {
             away: false,
             members: vec![me.clone(), bob.clone()],
             channels: vec![general, dm],
+            groups: Vec::new(),
             unread_threads: 0,
             followed_threads: Vec::new(),
             sections: Default::default(),
@@ -2563,7 +2616,11 @@ mod tests {
         let m7 = msg(general, bob.id, 7, "ping");
         let applied = store.apply(
             EventSeq(7),
-            Event::MessagePosted { message: m7.clone(), mentions: Mentions { members: vec![me.id], everyone: false }, nonce: None },
+            Event::MessagePosted {
+                message: m7.clone(),
+                mentions: Mentions { members: vec![me.id], groups: Vec::new(), everyone: false },
+                nonce: None,
+            },
         );
         assert_eq!(store.unread(general), Unread { has_unread: true, mentions: 1 });
         assert_eq!(store.total_mentions(), 1);
@@ -2596,7 +2653,11 @@ mod tests {
         let m11 = msg(general, bob.id, 11, "ping while muted");
         let applied = store.apply(
             EventSeq(11),
-            Event::MessagePosted { message: m11, mentions: Mentions { members: vec![me.id], everyone: false }, nonce: None },
+            Event::MessagePosted {
+                message: m11,
+                mentions: Mentions { members: vec![me.id], groups: Vec::new(), everyone: false },
+                nonce: None,
+            },
         );
         assert_eq!(store.unread(general), Unread { has_unread: true, mentions: 2 });
         assert!(applied.notify.is_none());
@@ -2727,6 +2788,7 @@ mod tests {
             away: false,
             members,
             channels,
+            groups: Vec::new(),
             unread_threads: 0,
             followed_threads: Vec::new(),
             sections: Default::default(),
@@ -2767,7 +2829,11 @@ mod tests {
         let m6 = msg(general, bob.id, 6, "live new");
         store.apply(
             EventSeq(6),
-            Event::MessagePosted { message: m6.clone(), mentions: Mentions { members: vec![me.id], everyone: false }, nonce: None },
+            Event::MessagePosted {
+                message: m6.clone(),
+                mentions: Mentions { members: vec![me.id], groups: Vec::new(), everyone: false },
+                nonce: None,
+            },
         );
         let mut m4_edited = m4.clone();
         m4_edited.text = "edited".into();
@@ -2862,7 +2928,11 @@ mod tests {
             m.kind = kind;
             let applied = store.apply(
                 EventSeq(seq),
-                Event::MessagePosted { message: m, mentions: Mentions { members: vec![me.id], everyone: true }, nonce: None },
+                Event::MessagePosted {
+                    message: m,
+                    mentions: Mentions { members: vec![me.id], groups: Vec::new(), everyone: true },
+                    nonce: None,
+                },
             );
             assert!(applied.notify.is_none(), "{kind:?} must not notify");
             assert_eq!(store.unread(general), Unread { has_unread: false, mentions: 0 }, "{kind:?} must not make channel unread");
@@ -2934,6 +3004,7 @@ mod tests {
             away: false,
             members: vec![bob],
             channels: Vec::new(),
+            groups: Vec::new(),
             unread_threads: 0,
             followed_threads: Vec::new(),
             sections: Default::default(),
@@ -3053,7 +3124,11 @@ mod tests {
         reply.thread = Some(root.id);
         store.apply(
             EventSeq(7),
-            Event::MessagePosted { message: reply, mentions: Mentions { members: vec![me.id], everyone: false }, nonce: None },
+            Event::MessagePosted {
+                message: reply,
+                mentions: Mentions { members: vec![me.id], groups: Vec::new(), everyone: false },
+                nonce: None,
+            },
         );
         assert_eq!(store.unread(dm).mentions, 0, "live count must match server unread_mentions after boot");
     }
@@ -3142,7 +3217,11 @@ mod tests {
         thread_mention.thread = Some(root.id);
         store.apply(
             EventSeq(11),
-            Event::MessagePosted { message: thread_mention, mentions: Mentions { members: vec![me.id], everyone: false }, nonce: None },
+            Event::MessagePosted {
+                message: thread_mention,
+                mentions: Mentions { members: vec![me.id], groups: Vec::new(), everyone: false },
+                nonce: None,
+            },
         );
         assert_eq!(store.unread(general), Unread { has_unread: true, mentions: 1 });
 
@@ -3705,6 +3784,7 @@ mod tests {
             away: false,
             members,
             channels: kept_channels,
+            groups: Vec::new(),
             unread_threads: 0,
             followed_threads: Vec::new(),
             sections: Default::default(),
@@ -3763,6 +3843,7 @@ mod tests {
             create_channels: WhoCan::Admins,
             invite_members: WhoCan::Owners,
             mention_everyone: WhoCan::Admins,
+            manage_groups: WhoCan::Owners,
             message_edit_window: EditWindow::Seconds(60),
             allowed_domains: vec!["acme.example".into()],
         };
@@ -3804,5 +3885,115 @@ mod tests {
         assert_eq!(store.member(bob.id).unwrap().guest_expires_at, Some(ts(20)));
         assert!(!store.is_active(bob.id));
         assert!(store.typing(general, None, ts(11)).is_empty());
+    }
+
+    /// Confirms user groups load from boot, update via events, re-index on handle rename, keep
+    /// disabled groups resolvable, and respect `manage_groups` permissions.
+    #[test]
+    fn user_groups_boot_events_lookup_and_permissions() {
+        use rivet_core::workspace::WhoCan;
+
+        let (mut store, mut me, bob, general, _) = fixture();
+        assert!(!store.can_manage_groups(), "default manage_groups is admins only");
+
+        let design = Group {
+            id: GroupId::new(),
+            name: "Design".into(),
+            handle: "design".into(),
+            description: "Product design".into(),
+            default_channels: vec![general],
+            member_count: 2,
+            created_by: Some(bob.id),
+            created_at: ts(1),
+            updated_at: ts(1),
+            disabled: false,
+        };
+        let legacy = Group {
+            id: GroupId::new(),
+            name: "Legacy".into(),
+            handle: "legacy".into(),
+            description: String::new(),
+            default_channels: Vec::new(),
+            member_count: 1,
+            created_by: Some(bob.id),
+            created_at: ts(1),
+            updated_at: ts(2),
+            disabled: true,
+        };
+
+        // Boot populates enabled and disabled groups for lookup by ID and by handle.
+        let boot = BootOutput {
+            workspace: store.workspace().clone(),
+            me: me.id,
+            away: false,
+            members: store.members().cloned().collect(),
+            channels: store.channels().cloned().collect(),
+            groups: vec![design.clone(), legacy.clone()],
+            unread_threads: 0,
+            followed_threads: Vec::new(),
+            sections: Default::default(),
+            seq: EventSeq(5),
+        };
+        store = Store::new(boot).unwrap();
+        assert_eq!(store.groups().len(), 2);
+        assert_eq!(store.group(design.id), Some(&design));
+        assert_eq!(store.group_by_handle("design"), Some(&design));
+        assert_eq!(store.group_by_handle(" @DESIGN "), Some(&design));
+        assert_eq!(store.group(legacy.id).map(|g| g.disabled), Some(true));
+        assert_eq!(store.group_by_handle("legacy"), Some(&legacy));
+
+        // Renaming a group's handle removes the old handle key and indexes the new one.
+        let mut renamed = design.clone();
+        renamed.handle = "brand-design".into();
+        renamed.name = "Brand Design".into();
+        renamed.updated_at = ts(6);
+        let applied = store.apply(EventSeq(6), Event::GroupUpdated { group: renamed.clone() });
+        assert_eq!(applied.group, Some(design.id));
+        assert_eq!(store.group_by_handle("design"), None);
+        assert_eq!(store.group_by_handle("brand-design"), Some(&renamed));
+        assert_eq!(store.group(design.id), Some(&renamed));
+
+        // Disabling keeps the group in the store so old messages still show its handle.
+        let mut disabled = renamed.clone();
+        disabled.disabled = true;
+        disabled.updated_at = ts(7);
+        let applied = store.apply(EventSeq(7), Event::GroupUpdated { group: disabled.clone() });
+        assert_eq!(applied.group, Some(design.id));
+        assert_eq!(store.group(design.id), Some(&disabled));
+        assert_eq!(store.group_by_handle("brand-design"), Some(&disabled));
+
+        // A message mentioning a group whose members include `me` counts once and notifies.
+        let group_msg = msg(general, bob.id, 8, &format!("<!subteam^{}> check this", design.id));
+        let applied = store.apply(
+            EventSeq(8),
+            Event::MessagePosted {
+                message: group_msg,
+                mentions: Mentions { members: vec![me.id], groups: vec![design.id], everyone: false },
+                nonce: None,
+            },
+        );
+        assert!(applied.notify.is_some());
+        assert_eq!(store.unread(general).mentions, 1);
+
+        // `manage_groups` setting gates `can_manage_groups()`, and guests never qualify.
+        let mut ws_members = store.workspace().clone();
+        ws_members.settings.manage_groups = WhoCan::Members;
+        store.apply(EventSeq(9), Event::WorkspaceUpdated { workspace: ws_members });
+        assert!(store.can_manage_groups());
+
+        me.role = Role::Guest;
+        store.apply(EventSeq(10), Event::MemberUpdated { member: me.clone() });
+        assert!(!store.can_manage_groups(), "guests never manage groups");
+
+        me.role = Role::Admin;
+        store.apply(EventSeq(11), Event::MemberUpdated { member: me.clone() });
+        let mut ws_owners = store.workspace().clone();
+        ws_owners.settings.manage_groups = WhoCan::Owners;
+        store.apply(EventSeq(12), Event::WorkspaceUpdated { workspace: ws_owners });
+        assert!(!store.can_manage_groups());
+
+        me.role = Role::Owner;
+        store.apply(EventSeq(13), Event::MemberUpdated { member: me });
+        assert!(store.can_manage_groups());
     }
 }

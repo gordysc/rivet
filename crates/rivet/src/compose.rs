@@ -9,7 +9,7 @@ use std::ops::Range;
 use rivet_client::store::Store;
 use rivet_core::channel::ChannelKind;
 use rivet_core::markup::Reach;
-use rivet_core::{ChannelId, MemberId, MessageId};
+use rivet_core::{ChannelId, GroupId, MemberId, MessageId};
 use rune::{Chord, Color, KeyEvent, KeyPlatform, Span, TextEdit, Tx};
 
 use crate::app::Place;
@@ -1541,7 +1541,7 @@ pub fn accept_suggestion(edit: &mut TextEdit, trigger: &Trigger, suggestion: &Su
 
 /// Converts a composer's text and mention pills into `rivet_core::markup` wire format.
 ///
-/// Pills become `<@id>`, `<#id>`, or `<!reach>`. Explicit safe links `<https://...|label>` stay
+/// Pills become `<@id>`, `<#id>`, `<!subteam^id>`, or `<!reach>`. Explicit safe links `<https://...|label>` stay
 /// intact with `&` escaped inside; all other `<`, `>`, and `&` characters are escaped so plain text
 /// cannot be mistaken for markup.
 #[must_use]
@@ -1728,6 +1728,11 @@ pub fn from_markup(source: &str, names: &dyn Names) -> TextEdit {
                             let name = names.channel(id).unwrap_or_else(|| "private channel".to_owned());
                             edit.insert_pill(format!("#{id}"), &format!("#{name}"));
                         }
+                        WireEntity::Group(id) => {
+                            flush(&mut plain, &mut edit);
+                            let handle = names.group(id).unwrap_or_else(|| "group".to_owned());
+                            edit.insert_pill(format!("!{GROUP_PREFIX}{id}"), &format!("@{handle}"));
+                        }
                         WireEntity::Everyone(reach) => {
                             flush(&mut plain, &mut edit);
                             let word = reach.as_str();
@@ -1776,12 +1781,17 @@ pub fn from_markup(source: &str, names: &dyn Names) -> TextEdit {
     edit
 }
 
+/// What stands before a user group's ID in `<!subteam^group-id>`.
+const GROUP_PREFIX: &str = "subteam^";
+
 /// Entity recognized inside `<...>` when restoring stored `mrkdwn`.
 enum WireEntity<'a> {
     /// `<@member-id>`
     Member(MemberId),
     /// `<#channel-id>`
     Channel(ChannelId),
+    /// `<!subteam^group-id>`, with or without a `|label`
+    Group(GroupId),
     /// `<!channel>`, `<!here>`, or `<!everyone>`
     Everyone(Reach),
     /// `<https://...>` or `<https://...|label>`
@@ -1808,6 +1818,8 @@ fn parse_wire_entity(src: &str) -> Option<(usize, WireEntity<'_>)> {
         WireEntity::Member(id.parse().ok()?)
     } else if let Some(id) = target.strip_prefix('#') {
         WireEntity::Channel(id.parse().ok()?)
+    } else if let Some(id) = target.strip_prefix('!').and_then(|word| word.strip_prefix(GROUP_PREFIX)) {
+        WireEntity::Group(id.parse().ok()?)
     } else if let Some(word) = target.strip_prefix('!') {
         let reach = [Reach::Here, Reach::Channel, Reach::Everyone].into_iter().find(|r| r.as_str() == word)?;
         WireEntity::Everyone(reach)
@@ -2060,6 +2072,7 @@ mod tests {
                 chan(launch, ChannelKind::Public, "launch-mk2"),
                 chan(dm, ChannelKind::Dm, ""),
             ],
+            groups: Vec::new(),
             unread_threads: 0,
             followed_threads: Vec::new(),
             sections: Default::default(),
@@ -2310,6 +2323,17 @@ mod tests {
         edit.insert("!");
         let updated = to_markup(&edit);
         assert_eq!(updated, format!("{wire}!"));
+    }
+
+    /// Editing a message keeps its mention of a user group, also when the group isn't known.
+    #[test]
+    fn editing_keeps_a_group_mention() {
+        let group = GroupId::new();
+        let names = TestNames { members: HashMap::new(), channels: HashMap::new() };
+        let mut edit = from_markup(&format!("Ask <!subteam^{group}|@design>"), &names);
+        assert_eq!(edit.text, "Ask @group");
+        edit.insert("!");
+        assert_eq!(to_markup(&edit), format!("Ask <!subteam^{group}>!"));
     }
 
     /// Checks platform keyboard shortcuts match Slack's bindings on Linux, Windows, and macOS.

@@ -16,7 +16,7 @@ use rivet_core::search::{
     MAX_PAGE, MAX_QUERY, MAX_QUICK_PAGE, MAX_TERMS, MessageHit, Messages, MessagesOutput, Query, Quick, QuickChannel, QuickOutput, Sort,
 };
 use rivet_core::workspace::Role;
-use rivet_core::{ApiError, ChannelId, EventSeq, FileId, MemberId, MessageId};
+use rivet_core::{ApiError, ChannelId, EventSeq, FileId, GroupId, MemberId, MessageId};
 use sqlx::{PgConnection, Postgres, QueryBuilder, Transaction};
 
 use crate::auth::Actor;
@@ -387,6 +387,7 @@ async fn messages_inner(app: App, actor: Actor, req: Messages) -> Result<Message
             &message.text,
             |id| names.members.get(&id).cloned().unwrap_or_else(|| "someone".into()),
             |id| names.channels.get(&id).cloned().unwrap_or_else(|| "channel".into()),
+            |id| names.groups.get(&id).cloned().unwrap_or_else(|| "group".into()),
         );
         let excerpt = build_excerpt(&plain, &prepared.query.words, &prepared.query.phrases);
         hits.push(MessageHit { message, channel, excerpt });
@@ -862,16 +863,19 @@ struct MentionNames {
     members: HashMap<MemberId, String>,
     /// Readable channel names keyed by ID.
     channels: HashMap<ChannelId, String>,
+    /// Workspace group handles keyed by ID (including disabled groups so old messages still render).
+    groups: HashMap<GroupId, String>,
 }
 
-/// Batch-loads names for members and channels mentioned inside `messages`, omitting anything
-/// `actor` isn't allowed to know about.
+/// Batch-loads names for members, channels and user groups mentioned inside `messages`, omitting
+/// anything `actor` isn't allowed to know about.
 async fn load_mention_names<'a>(db: &mut PgConnection, actor: &Actor, messages: impl Iterator<Item = &'a Message>) -> Result<MentionNames> {
     let mut member_ids = HashSet::new();
     let mut channel_ids = HashSet::new();
+    let mut group_ids = HashSet::new();
     for message in messages {
         for block in markup::parse(&message.text) {
-            collect_mentions(&block, &mut member_ids, &mut channel_ids);
+            collect_mentions(&block, &mut member_ids, &mut channel_ids, &mut group_ids);
         }
     }
     let mut names = MentionNames::default();
@@ -892,11 +896,20 @@ async fn load_mention_names<'a>(db: &mut PgConnection, actor: &Actor, messages: 
         let rows: Vec<(ChannelId, String)> = qb.build_query_as().fetch_all(&mut *db).await?;
         names.channels = rows.into_iter().collect();
     }
+    if !group_ids.is_empty() {
+        let ids: Vec<GroupId> = group_ids.into_iter().collect();
+        let rows: Vec<(GroupId, String)> = sqlx::query_as("select id, handle from user_groups where workspace_id = $1 and id = any($2)")
+            .bind(actor.workspace)
+            .bind(ids)
+            .fetch_all(&mut *db)
+            .await?;
+        names.groups = rows.into_iter().collect();
+    }
     Ok(names)
 }
 
-/// Collects mentioned member and channel IDs from one parsed mrkdwn block, skipping code blocks.
-fn collect_mentions(block: &Block, members: &mut HashSet<MemberId>, channels: &mut HashSet<ChannelId>) {
+/// Collects mentioned member, channel and group IDs from one parsed mrkdwn block, skipping code blocks.
+fn collect_mentions(block: &Block, members: &mut HashSet<MemberId>, channels: &mut HashSet<ChannelId>, groups: &mut HashSet<GroupId>) {
     let inlines: Box<dyn Iterator<Item = &Inline> + '_> = match block {
         Block::Paragraph(v) | Block::Quote(v) => Box::new(v.iter()),
         Block::List(items) => Box::new(items.iter().flat_map(|item| item.content.iter())),
@@ -909,6 +922,9 @@ fn collect_mentions(block: &Block, members: &mut HashSet<MemberId>, channels: &m
             }
             Inline::Channel(id) => {
                 channels.insert(*id);
+            }
+            Inline::Group(id) => {
+                groups.insert(*id);
             }
             _ => {}
         }

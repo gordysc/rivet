@@ -301,6 +301,9 @@ pub struct UpdateWorkspaceSettings {
     /// Who may use `@channel`, `@here` and `@everyone`.
     #[serde(default)]
     pub mention_everyone: Option<WhoCan>,
+    /// Who may create, edit, enable, disable and change members of user groups.
+    #[serde(default)]
+    pub manage_groups: Option<WhoCan>,
     /// How long after posting members may edit their own messages.
     #[serde(default)]
     pub message_edit_window: Option<EditWindow>,

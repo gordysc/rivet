@@ -3,13 +3,13 @@
 use rivet_core::channel::{Archive, Channel, ChannelKind, Delete, MAX_TOPIC, MakePrivate, Permissions, Unarchive, Update, normalize_name};
 use rivet_core::message::MessageKind;
 use rivet_core::workspace::Role;
-use rivet_core::{ApiError, Empty, Event, MemberId, markup};
+use rivet_core::{ApiError, Empty, Event, GroupId, MemberId, markup};
 
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::channels::{Access, access, announce, check_purpose, fetch};
 use crate::error::is_duplicate;
-use crate::{App, Result, members, messages};
+use crate::{App, Result, groups, members, messages};
 
 /// Trims and validates a channel topic against [`MAX_TOPIC`].
 fn check_topic(input: &str) -> Result<&str> {
@@ -150,8 +150,10 @@ pub(super) async fn unarchive(app: App, actor: Actor, req: Unarchive) -> Result<
     Ok(updated)
 }
 
-/// Handles `channels.makePrivate`, converting a public non-default channel to private.
+/// Handles `channels.makePrivate`, converting a public non-default channel to private and dropping
+/// it from any user group's default channels.
 pub(super) async fn make_private(app: App, actor: Actor, req: MakePrivate) -> Result<Channel> {
+    let now = app.now();
     let (mut change, actor) = Change::begin(&app, actor).await?;
     let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
     let perms = Permissions::for_channel(actor.role, actor.member, &channel, joined);
@@ -172,17 +174,26 @@ pub(super) async fn make_private(app: App, actor: Actor, req: MakePrivate) -> Re
     }
 
     sqlx::query("update channels set kind = 'private' where id = $1").bind(channel.id).execute(change.db()).await?;
+    let affected_groups: Vec<GroupId> = sqlx::query_scalar("delete from group_channels where channel_id = $1 returning group_id")
+        .bind(channel.id)
+        .fetch_all(change.db())
+        .await?;
     let updated = fetch(change.db(), channel.id).await?;
     // Regulars outside the channel previously knew it existed; tell their copies to drop it.
     change.log(Audience::Outsiders(channel.id), &Event::ChannelDeleted { channel: channel.id }).await?;
     announce(&mut change, updated.clone()).await?;
+    for group_id in affected_groups {
+        groups::announce_by_id(&mut change, actor.workspace, group_id, now).await?;
+    }
     messages::record(&mut change, &actor, channel.id, MessageKind::Notice, "made the channel private.").await?;
     change.commit().await?;
     Ok(updated)
 }
 
-/// Handles `channels.delete`, permanently removing a non-default channel and its rows.
+/// Handles `channels.delete`, permanently removing a non-default channel and announcing updated
+/// user groups whose default channels included it.
 pub(super) async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
+    let now = app.now();
     let (mut change, actor) = Change::begin(&app, actor).await?;
     let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
     let perms = Permissions::for_channel(actor.role, actor.member, &channel, joined);
@@ -218,6 +229,10 @@ pub(super) async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty>
 
     // Collect guests whose last shared channel with a colleague is this one before cascade deletes it.
     let lost_peers = members::lost_peers_on_delete(change.db(), channel.id).await?;
+    let affected_groups: Vec<GroupId> = sqlx::query_scalar("select group_id from group_channels where channel_id = $1 order by group_id")
+        .bind(channel.id)
+        .fetch_all(change.db())
+        .await?;
 
     // Rows that hang off a channel go by cascade, so anything stored outside the database (such as
     // files) must be queued for deletion here before removing the row.
@@ -228,6 +243,9 @@ pub(super) async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty>
     }
     for member in individual {
         change.log(Audience::Member(member), &event).await?;
+    }
+    for group_id in affected_groups {
+        groups::announce_by_id(&mut change, actor.workspace, group_id, now).await?;
     }
     members::announce_removed(&mut change, lost_peers).await?;
     change.commit().await?;

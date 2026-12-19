@@ -10,7 +10,7 @@ use rivet_core::message::{
     Anchor, Delete, Edit, History, HistoryOutput, MAX_PAGE, MAX_TEXT, Message, MessageKind, Post, React, Reaction, ThreadSummary,
 };
 use rivet_core::workspace::{EditWindow, Role};
-use rivet_core::{ApiError, ChannelId, Empty, Event, EventSeq, FileId, MemberId, MessageId, markup};
+use rivet_core::{ApiError, ChannelId, Empty, Event, EventSeq, FileId, GroupId, MemberId, MessageId, markup};
 use sqlx::PgConnection;
 use sqlx::types::Json;
 use uuid::Uuid;
@@ -324,8 +324,10 @@ async fn insert(
             .execute(change.db())
             .await?;
     }
-    if !mentions.members.is_empty() {
-        mentions.members = insert_mentions(change.db(), actor, channel, seq, id, new.thread, &mentions.members).await?;
+    if !mentions.members.is_empty() || !mentions.groups.is_empty() {
+        let resolved = insert_mentions(change.db(), actor, channel, seq, id, new.thread, &mentions.members, &mentions.groups, now).await?;
+        mentions.members = resolved.members;
+        mentions.groups = resolved.groups;
     }
     // Notices stay in history without marking the channel unread.
     if new.kind == MessageKind::Text && (new.thread.is_none() || new.broadcast) {
@@ -353,7 +355,17 @@ async fn insert(
     Ok(message)
 }
 
-/// Notes whom a message mentions, and returns those who are in the workspace.
+/// Active workspace members and enabled groups resolved for one message's mentions.
+struct ResolvedMentions {
+    /// Deduplicated active members mentioned directly or via an enabled group in the channel.
+    members: Vec<MemberId>,
+    /// Enabled groups in the workspace mentioned by the message.
+    groups: Vec<GroupId>,
+}
+
+/// Notes whom a message mentions (directly or through enabled user groups for members in
+/// `channel`), skipping the author, deactivated members and expired guests.
+#[expect(clippy::too_many_arguments, reason = "keeps SQL mention insertion explicit without allocating a wrapper")]
 async fn insert_mentions(
     db: &mut PgConnection,
     actor: &Actor,
@@ -362,18 +374,63 @@ async fn insert_mentions(
     message: MessageId,
     thread: Option<MessageId>,
     members: &[MemberId],
-) -> Result<Vec<MemberId>> {
+    groups: &[GroupId],
+    now: Timestamp,
+) -> Result<ResolvedMentions> {
     // Guests may only see people they share a channel with, so mentioning a stranger can't probe them.
-    let visible = if actor.role == Role::Guest { Some(crate::members::visible_ids(db, actor, members).await?) } else { None };
+    let visible = if actor.role == Role::Guest && !members.is_empty() {
+        Some(crate::members::visible_ids(&mut *db, actor, members).await?)
+    } else {
+        None
+    };
     let candidates = visible.as_deref().unwrap_or(members);
-    if candidates.is_empty() {
-        return Ok(Vec::new());
+    let active_groups: Vec<GroupId> = if groups.is_empty() {
+        Vec::new()
+    } else {
+        let found: HashSet<GroupId> =
+            sqlx::query_scalar("select id from user_groups where workspace_id = $1 and id = any($2) and disabled_at is null")
+                .bind(actor.workspace)
+                .bind(groups)
+                .fetch_all(&mut *db)
+                .await?
+                .into_iter()
+                .collect();
+        groups.iter().copied().filter(|g| found.contains(g)).collect()
+    };
+    if candidates.is_empty() && active_groups.is_empty() {
+        return Ok(ResolvedMentions { members: Vec::new(), groups: active_groups });
     }
-    // Mentioning yourself isn't news to you.
+    // Mentioning yourself isn't news to you. Group mentions notify only active group members who
+    // are also in `channel`, unioned with direct mentions so each person is recorded once.
     let added: HashSet<MemberId> = sqlx::query_scalar(
-        "insert into mentions (member_id, channel_id, seq, message_id, thread_id)
-         select id, $3, $4, $5, $6 from members where workspace_id = $1 and id = any($2) and id <> $7
-         returning member_id",
+        "with direct as (
+            select m.id
+              from members m
+             where m.workspace_id = $1
+               and m.id = any($2)
+               and m.id <> $7
+               and m.deactivated_at is null
+               and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $9)
+        ),
+        from_groups as (
+            select distinct gm.member_id as id
+              from group_members gm
+              join channel_members cm on cm.channel_id = $3 and cm.member_id = gm.member_id
+              join members m on m.id = gm.member_id
+             where gm.group_id = any($8)
+               and m.workspace_id = $1
+               and m.id <> $7
+               and m.deactivated_at is null
+               and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $9)
+        ),
+        all_targets as (
+            select id from direct
+            union
+            select id from from_groups
+        )
+        insert into mentions (member_id, channel_id, seq, message_id, thread_id)
+        select id, $3, $4, $5, $6 from all_targets
+        returning member_id",
     )
     .bind(actor.workspace)
     .bind(candidates)
@@ -382,11 +439,25 @@ async fn insert_mentions(
     .bind(message)
     .bind(thread)
     .bind(actor.member)
+    .bind(&active_groups)
+    .bind(jiff_sqlx::Timestamp::from(now))
     .fetch_all(db)
     .await?
     .into_iter()
     .collect();
-    Ok(members.iter().copied().filter(|m| added.contains(m)).collect())
+
+    // Preserve direct-mention order first, then append group-expanded members in deterministic ID order.
+    let mut resolved = Vec::with_capacity(added.len());
+    let mut seen = HashSet::with_capacity(added.len());
+    for &id in members {
+        if added.contains(&id) && seen.insert(id) {
+            resolved.push(id);
+        }
+    }
+    let mut extra: Vec<MemberId> = added.into_iter().filter(|id| !seen.contains(id)).collect();
+    extra.sort_unstable();
+    resolved.extend(extra);
+    Ok(ResolvedMentions { members: resolved, groups: active_groups })
 }
 
 /// Counts a thread's replies again and tells the channel.
@@ -512,10 +583,12 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
         .execute(change.db())
         .await?;
     sqlx::query("delete from mentions where message_id = $1").bind(before.id).execute(change.db()).await?;
-    let new_mentions = if mentions.members.is_empty() {
+    let new_mentions = if mentions.members.is_empty() && mentions.groups.is_empty() {
         Vec::new()
     } else {
-        insert_mentions(change.db(), &actor, before.channel, before.seq, before.id, before.thread, &mentions.members).await?
+        insert_mentions(change.db(), &actor, before.channel, before.seq, before.id, before.thread, &mentions.members, &mentions.groups, now)
+            .await?
+            .members
     };
     let message = fetch(change.db(), before.id).await?;
     change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message: message.clone() }).await?;

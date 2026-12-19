@@ -241,6 +241,7 @@ fn boot_output_from(app: &rivet::app::App, workspace_id: WorkspaceId, seq: Event
         me: home.store.me().id,
         members: home.store.members().cloned().collect(),
         channels: home.store.channels().cloned().collect(),
+        groups: home.store.groups().cloned().collect(),
         unread_threads: 0,
         followed_threads: Vec::new(),
         sections: home.store.sections().snapshot(),

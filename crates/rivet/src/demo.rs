@@ -7,12 +7,13 @@ use rivet_client::session::SavedState;
 use rivet_client::store::Store;
 use rivet_core::account::{Account, Secret};
 use rivet_core::channel::{BrowseEntry, Channel, ChannelEntry, ChannelKind, Membership};
-use rivet_core::event::{Presence, Signal};
+use rivet_core::event::{Mentions, Presence, Signal};
+use rivet_core::group::Group;
 use rivet_core::member::Member;
 use rivet_core::message::{Anchor, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post, Reaction, ThreadSummary};
 use rivet_core::sections::{BuiltInGroup, BuiltInSection, Section, SectionSort, SidebarSections};
 use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceEntry, WorkspaceSettings};
-use rivet_core::{AccountId, ApiError, ChannelId, ErrorCode, EventSeq, MemberId, MessageId, OrgId, SectionId, WorkspaceId};
+use rivet_core::{AccountId, ApiError, ChannelId, ErrorCode, Event, EventSeq, GroupId, MemberId, MessageId, OrgId, SectionId, WorkspaceId};
 use rune::TextEdit;
 use uuid::Uuid;
 
@@ -213,6 +214,22 @@ fn reaction(emoji: &str, people: &[u128]) -> Reaction {
     Reaction { emoji: emoji.into(), members: people.iter().map(|n| member_id(*n)).collect() }
 }
 
+/// The user group that [`group_mention_scene`] mentions.
+fn design_group() -> Group {
+    Group {
+        id: GroupId(id(5, 1)),
+        name: "Design".into(),
+        handle: "design".into(),
+        description: "Enclosures, print and the web".into(),
+        default_channels: vec![channel_id(LAUNCH)],
+        member_count: 3,
+        created_by: Some(member_id(MAYA)),
+        created_at: ago(60 * 24 * 30),
+        updated_at: ago(60 * 24 * 30),
+        disabled: false,
+    }
+}
+
 /// The message whose thread the demo opens.
 const THREAD: u128 = 5;
 
@@ -360,6 +377,7 @@ fn store() -> Option<Store> {
         away: false,
         members: members(),
         channels: channels(),
+        groups: vec![design_group()],
         unread_threads: 0,
         followed_threads: Vec::new(),
         sections: demo_sections(),
@@ -527,6 +545,18 @@ pub fn hover_scene(app: &mut App) {
     let mine = general_messages().into_iter().find(|message| message.author == member_id(MAYA));
     if let (Some(home), Some(message)) = (&mut app.home, mine) {
         home.transcript.hover(message.id);
+    }
+}
+
+/// A message that mentions a user group, and one that mentions a group the app doesn't know.
+pub fn group_mention_scene(app: &mut App) {
+    app.open_channel(channel_id(GENERAL));
+    let known = design_group().id;
+    let unknown = GroupId(id(5, 2));
+    let text = format!("<!subteam^{known}> the new enclosure photos are up. <!subteam^{unknown}> can pick the ones for print.");
+    if let Some(home) = &mut app.home {
+        let message = Message { seq: EventSeq(1_001), ..message(90, GENERAL, TOMAS, 1, &text) };
+        home.store.apply(EventSeq(1_001), Event::MessagePosted { message, mentions: Mentions::default(), nonce: None });
     }
 }
 

@@ -650,6 +650,7 @@ mod tests {
             members: vec![me],
             channels,
             sections,
+            groups: Vec::new(),
             seq: EventSeq(10),
         };
         Store::new(boot).expect("valid boot")

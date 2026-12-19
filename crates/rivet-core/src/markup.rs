@@ -8,6 +8,7 @@
 //! | `*bold*` `_italic_` `~struck~` `` `code` `` | styled text |
 //! | `<https://example.com\|label>`, or a bare URL | a link |
 //! | `<@member-id>`, `<#channel-id>` | a mention of a person, a link to a channel |
+//! | `<!subteam^group-id>` | a mention of a user group |
 //! | `<!channel>` `<!here>` `<!everyone>` | a mention of everyone |
 //! | `:tada:` | an emoji |
 //! | `> quote`, `- item`, `1. item`, ```` ``` ```` fences | blocks |
@@ -17,7 +18,7 @@
 //! in proportion to the text's length, whatever the text.
 
 use crate::event::Mentions;
-use crate::{ChannelId, MemberId};
+use crate::{ChannelId, GroupId, MemberId};
 
 /// A part of a message that takes whole lines.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +72,8 @@ pub enum Inline {
     Member(MemberId),
     /// A channel.
     Channel(ChannelId),
+    /// A user group.
+    Group(GroupId),
     /// Everyone in the channel, in one of three ways.
     Everyone(Reach),
     /// An emoji's short name, without colons. It may name one that doesn't exist.
@@ -163,6 +166,7 @@ pub fn mentions(text: &str) -> Mentions {
     for inline in parse(text).iter().flat_map(inlines) {
         match inline {
             Inline::Member(id) if !found.members.contains(id) => found.members.push(*id),
+            Inline::Group(id) if !found.groups.contains(id) => found.groups.push(*id),
             Inline::Everyone(_) => found.everyone = true,
             _ => {}
         }
@@ -178,9 +182,14 @@ pub fn has_link(text: &str) -> bool {
 
 /// A message as one line of plain words, for notifications and previews.
 ///
-/// `member` and `channel` give the names to show.
+/// `member`, `channel` and `group` give the names to show.
 #[must_use]
-pub fn plain(text: &str, member: impl Fn(MemberId) -> String, channel: impl Fn(ChannelId) -> String) -> String {
+pub fn plain(
+    text: &str,
+    member: impl Fn(MemberId) -> String,
+    channel: impl Fn(ChannelId) -> String,
+    group: impl Fn(GroupId) -> String,
+) -> String {
     let mut out = String::new();
     for block in parse(text) {
         if !out.is_empty() {
@@ -195,6 +204,7 @@ pub fn plain(text: &str, member: impl Fn(MemberId) -> String, channel: impl Fn(C
                 Inline::Link { url, label, .. } => out.push_str(label.as_ref().unwrap_or(url)),
                 Inline::Member(id) => out.extend(["@", &member(*id)]),
                 Inline::Channel(id) => out.extend(["#", &channel(*id)]),
+                Inline::Group(id) => out.extend(["@", &group(*id)]),
                 Inline::Everyone(reach) => out.extend(["@", reach.as_str()]),
                 Inline::Emoji(name) => out.extend([":", name, ":"]),
             }
@@ -441,7 +451,11 @@ fn entity(src: &str, style: Style) -> Option<(usize, Inline)> {
     } else if let Some(id) = target.strip_prefix('#') {
         Inline::Channel(id.parse().ok()?)
     } else if let Some(word) = target.strip_prefix('!') {
-        Inline::Everyone([Reach::Here, Reach::Channel, Reach::Everyone].into_iter().find(|r| r.as_str() == word)?)
+        if let Some(id) = word.strip_prefix("subteam^") {
+            Inline::Group(id.parse().ok()?)
+        } else {
+            Inline::Everyone([Reach::Here, Reach::Channel, Reach::Everyone].into_iter().find(|r| r.as_str() == word)?)
+        }
     } else if ["https://", "http://", "mailto:"].iter().any(|scheme| target.starts_with(scheme)) {
         Inline::Link { url: unescape(target), label: label.filter(|l| !l.is_empty()).map(unescape), style }
     } else {
@@ -533,14 +547,18 @@ mod tests {
     /// Links, mentions and emoji parse into their inline variants.
     #[test]
     fn links_mentions_and_emoji() {
-        let (member, channel) = (MemberId::new(), ChannelId::new());
+        let (member, channel, group) = (MemberId::new(), ChannelId::new(), GroupId::new());
         let link = |url: &str, label: Option<&str>| Inline::Link { url: url.into(), label: label.map(Into::into), style: PLAIN };
         assert_eq!(
-            paragraph(&format!("<@{member}> see <#{channel}> <!here> <https://a.b/?x=1&amp;y=2|the docs> :tada:")),
+            paragraph(&format!(
+                "<@{member}> see <#{channel}> <!subteam^{group}|@design> <!here> <https://a.b/?x=1&amp;y=2|the docs> :tada:"
+            )),
             [
                 Inline::Member(member),
                 text(" see ", PLAIN),
                 Inline::Channel(channel),
+                text(" ", PLAIN),
+                Inline::Group(group),
                 text(" ", PLAIN),
                 Inline::Everyone(Reach::Here),
                 text(" ", PLAIN),
@@ -549,6 +567,8 @@ mod tests {
                 Inline::Emoji("tada".into()),
             ]
         );
+        assert_eq!(paragraph(&format!("<!subteam^{group}>")), [Inline::Group(group)]);
+        assert_eq!(paragraph("<!subteam^not-a-uuid>"), [text("<!subteam^not-a-uuid>", PLAIN)]);
         assert_eq!(
             paragraph("(https://en.wikipedia.org/wiki/Rivet_(disambiguation))."),
             [text("(", PLAIN), link("https://en.wikipedia.org/wiki/Rivet_(disambiguation)", None), text(").", PLAIN)]
@@ -591,10 +611,15 @@ mod tests {
     #[test]
     fn mentions_skip_code_and_escaped_text() {
         let (a, b) = (MemberId::new(), MemberId::new());
-        assert_eq!(mentions(&format!("<@{a}> `<@{b}>` <@{a}>")), Mentions { members: vec![a], everyone: false });
-        assert_eq!(mentions(&format!("unmatched ` before <@{a}>")), Mentions { members: vec![a], everyone: false });
+        let (g1, g2) = (GroupId::new(), GroupId::new());
+        assert_eq!(
+            mentions(&format!("<@{a}> `<@{b}>` <@{a}> <!subteam^{g1}> `<!subteam^{g2}>` <!subteam^{g1}|@design>")),
+            Mentions { members: vec![a], groups: vec![g1], everyone: false }
+        );
+        assert_eq!(mentions(&format!("```\n<!subteam^{g1}>\n```")), Mentions::default());
+        assert_eq!(mentions(&format!("unmatched ` before <@{a}>")), Mentions { members: vec![a], ..Mentions::default() });
         assert!(mentions("- ask <!channel>").everyone);
-        assert_eq!(mentions(&escape(&format!("<@{a}> <!here>"))), Mentions::default());
+        assert_eq!(mentions(&escape(&format!("<@{a}> <!subteam^{g1}> <!here>"))), Mentions::default());
     }
 
     /// The helpers for inline code and fences follow the same rules as the parser.
@@ -621,8 +646,14 @@ mod tests {
     #[test]
     fn plain_text_names_everyone() {
         let id = MemberId::new();
-        let shown = plain(&format!("*Hi* <@{id}>,\nsee <https://a.b|this> &lt;3"), |_| "Ada".into(), |_| String::new());
-        assert_eq!(shown, "Hi @Ada, see this <3");
+        let group = GroupId::new();
+        let shown = plain(
+            &format!("*Hi* <@{id}> and <!subteam^{group}>,\nsee <https://a.b|this> &lt;3"),
+            |_| "Ada".into(),
+            |_| String::new(),
+            |_| "design".into(),
+        );
+        assert_eq!(shown, "Hi @Ada and @design, see this <3");
     }
 
     /// Escaping and unescaping round-trip on angle brackets and ampersands.
@@ -637,7 +668,7 @@ mod tests {
     #[test]
     fn hostile_text_is_read_in_linear_time() {
         let started = std::time::Instant::now();
-        for hostile in ["*a ", "<", "`a\n", "_a *b ~c ", ":a", "https://(", "https://&gt;"] {
+        for hostile in ["*a ", "<", "`a\n", "_a *b ~c ", ":a", "https://(", "https://&gt;", "<!subteam^"] {
             let _ = parse(&hostile.repeat(200_000 / hostile.len()));
         }
         let _ = parse(&format!("https://a{}", ")".repeat(200_000)));
