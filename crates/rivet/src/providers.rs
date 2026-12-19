@@ -213,6 +213,9 @@ async fn ask_claude(prompt: String) -> Result<String, String> {
 ///
 /// With a sentence for people, when Anthropic refuses the key or the keychain can't keep it.
 pub async fn save_key(key: Secret) -> Result<(), String> {
+    if saved::diagnostics_port().is_some() {
+        return Err("This session cannot save keys. Open Rivet normally to save a key.".to_owned());
+    }
     // Reading about the model costs nothing, and proves both the key and that it may use the model.
     claude(&key)?.models().retrieve(CLAUDE_MODEL).await.map_err(|error| claude_problem(&error))?;
     blocking(move || saved::keep_anthropic_key(&key).map_err(|_| KEYCHAIN.to_owned())).await
@@ -224,6 +227,9 @@ pub async fn save_key(key: Secret) -> Result<(), String> {
 ///
 /// With a sentence for people, when the keychain can't be changed.
 pub async fn forget_key() -> Result<(), String> {
+    if saved::diagnostics_port().is_some() {
+        return Ok(());
+    }
     blocking(|| saved::forget_anthropic_key().map_err(|_| KEYCHAIN.to_owned())).await
 }
 
@@ -232,6 +238,9 @@ const KEYCHAIN: &str = "Rivet couldn't use your system's keychain. Unlock it and
 
 /// The saved API key, or `None` when there isn't one.
 async fn read_key() -> Result<Option<Secret>, String> {
+    if saved::diagnostics_port().is_some() {
+        return Ok(None);
+    }
     blocking(|| saved::anthropic_key().map_err(|_| KEYCHAIN.to_owned())).await
 }
 
