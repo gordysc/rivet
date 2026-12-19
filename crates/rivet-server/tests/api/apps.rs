@@ -1001,7 +1001,7 @@ async fn members_list_cursor_handles_unicode_case_folding_at_page_boundary(db: P
 }
 
 /// Verifies app descriptions copy into `members.title` capped at [`MAX_TITLE`] characters on
-/// create/update and that migration `20261219205120_bot_titles.sql` backfills only empty bot
+/// create/update and that migration `20261219205091_bot_titles.sql` backfills only empty bot
 /// titles without overwriting titles that are already set.
 #[sqlx::test]
 async fn bot_titles_respect_length_limit_and_migration_backfills_only_empty_bot_titles(db: PgPool) {
@@ -1037,7 +1037,7 @@ async fn bot_titles_respect_length_limit_and_migration_backfills_only_empty_bot_
     sqlx::query("update members set title = '' where id = $1").bind(long_app.bot_member).execute(&db).await.unwrap();
     sqlx::query("update members set title = 'Keep this title' where id = $1").bind(preset_app.bot_member).execute(&db).await.unwrap();
 
-    sqlx::raw_sql(include_str!("../../migrations/20261219205120_bot_titles.sql")).execute(&db).await.unwrap();
+    sqlx::raw_sql(include_str!("../../migrations/20261219205091_bot_titles.sql")).execute(&db).await.unwrap();
 
     let members = owner.boot().await.members;
     let backfilled = members.iter().find(|m| m.id == long_app.bot_member).unwrap();
