@@ -40,6 +40,9 @@ pub struct Message {
     /// External link previews attached to this message, in the order their URLs appear.
     #[serde(default)]
     pub previews: Vec<LinkPreview>,
+    /// Snapshot of another message forwarded by this one, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded: Option<Box<Forwarded>>,
     /// When it was posted.
     pub created_at: Timestamp,
     /// When it was last edited, if it was.
@@ -86,6 +89,30 @@ pub struct Reaction {
     pub members: Vec<MemberId>,
 }
 
+/// A snapshot of another message forwarded into this one.
+///
+/// Forwarding copies the original author, timestamp, text and file attachments at the moment of
+/// forwarding. Later edits or deletions of the original message do not change this copy, except
+/// that deleting a file removes it everywhere. Only the source channel's ID is stored — never its
+/// name or kind — so readers who cannot access that channel never learn about it; clients display
+/// the channel name locally when they know the channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Forwarded {
+    /// The original message's ID.
+    pub message: MessageId,
+    /// The channel the original message came from.
+    pub channel: ChannelId,
+    /// Who wrote the original message.
+    pub author: MemberId,
+    /// When the original message was posted.
+    pub created_at: Timestamp,
+    /// The original message's text at the moment it was forwarded.
+    pub text: String,
+    /// Files from the original message that are still present, in their original order.
+    #[serde(default)]
+    pub files: Vec<File>,
+}
+
 /// Posts a message, as the caller.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Post {
@@ -105,6 +132,33 @@ pub struct Post {
     pub files: Vec<FileId>,
 }
 method!(Post, "messages.post" => Message);
+
+/// Forwards a message the caller may read into another channel, direct message or thread, with
+/// optional text from the caller.
+///
+/// Forwarding captures a snapshot of the original message at that moment; later edits or deletions
+/// of the original do not change the forwarded copy. Forwarding a forwarded message forwards its
+/// innermost original together with the caller's new text. Mentions inside the forwarded text
+/// notify nobody and add no unread mentions; mentions in `text` work like [`Post`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Forward {
+    /// The message to forward.
+    pub message: MessageId,
+    /// Where to post the forwarded message. The caller must be in it and it must not be archived.
+    pub channel: ChannelId,
+    /// Optional thread root in `channel` to reply in.
+    #[serde(default)]
+    pub thread: Option<MessageId>,
+    /// Show a thread reply in `channel` as well as its thread.
+    #[serde(default)]
+    pub broadcast: bool,
+    /// Optional text from the caller, in [`markup`](crate::markup). Up to [`MAX_TEXT`] characters.
+    #[serde(default)]
+    pub text: String,
+    /// Client deduplication key, same as [`Post::nonce`].
+    pub nonce: Uuid,
+}
+method!(Forward, "messages.forward" => Message);
 
 /// Changes what one of the caller's messages says.
 #[derive(Clone, Debug, Serialize, Deserialize)]

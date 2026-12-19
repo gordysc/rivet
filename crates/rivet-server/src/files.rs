@@ -390,12 +390,30 @@ async fn record_thumbnail(app: &App, workspace: WorkspaceId, id: FileId, key: &s
     if !keep_key(change.db(), key).await? {
         return Ok(None);
     }
-    if let Some(message_id) = updated.message_id {
+    let forwarded_msgs: Vec<MessageId> =
+        sqlx::query_scalar("select distinct message_id from forwarded_files where file_id = $1 order by message_id")
+            .bind(id)
+            .fetch_all(change.db())
+            .await?;
+    notify_file_messages(&mut change, updated.message_id, &forwarded_msgs).await?;
+    change.commit().await?;
+    Ok(Some(updated.file.into()))
+}
+
+/// Logs [`Event::MessageUpdated`] for the file's owning message and every forwarded message referencing it.
+async fn notify_file_messages(change: &mut Change, primary: Option<MessageId>, forwarded: &[MessageId]) -> Result<()> {
+    if let Some(message_id) = primary {
         let message = messages::fetch(change.db(), message_id).await?;
         change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message }).await?;
     }
-    change.commit().await?;
-    Ok(Some(updated.file.into()))
+    for &message_id in forwarded {
+        if Some(message_id) == primary {
+            continue;
+        }
+        let message = messages::fetch(change.db(), message_id).await?;
+        change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message }).await?;
+    }
+    Ok(())
 }
 
 /// Output of [`make_thumbnail`].
@@ -482,7 +500,8 @@ async fn load_readable(app: &App, actor: &Actor, id: FileId) -> Result<StoredFil
 }
 
 /// Loads a file on an existing connection or transaction if `actor` may read it: shared in a
-/// channel they can read, or their own unshared upload. Anything else is "not found".
+/// channel they can read, shown in a forwarded message in a channel they can read, or their own
+/// unshared upload. Anything else is "not found".
 async fn load_readable_in(db: &mut PgConnection, actor: &Actor, id: FileId) -> Result<StoredFile> {
     let gone = || ApiError::not_found("That file doesn't exist.");
     let row: Option<StoredFile> = sqlx::query_as(
@@ -495,24 +514,44 @@ async fn load_readable_in(db: &mut PgConnection, actor: &Actor, id: FileId) -> R
     .fetch_optional(&mut *db)
     .await?;
     let file = row.ok_or_else(gone)?;
-    match file.channel_id {
+    let readable = match file.channel_id {
         Some(channel) => match access(db, actor, channel).await {
-            Ok(_) => {}
-            Err(Error::Api(api)) if api.code == ErrorCode::NotFound => return Err(gone().into()),
+            Ok(_) => true,
+            Err(Error::Api(api)) if api.code == ErrorCode::NotFound => false,
             Err(error) => return Err(error),
         },
-        None if file.uploaded_by != actor.member => {
+        None if file.uploaded_by == actor.member => true,
+        None => {
             // Every active member of the workspace (including guests) may view the workspace icon.
-            let is_icon: bool = sqlx::query_scalar("select exists(select from workspaces where id = $1 and icon_file_id = $2)")
+            sqlx::query_scalar("select exists(select from workspaces where id = $1 and icon_file_id = $2)")
                 .bind(actor.workspace)
                 .bind(file.id)
                 .fetch_one(&mut *db)
-                .await?;
-            if !is_icon {
-                return Err(gone().into());
-            }
+                .await?
         }
-        None => {}
+    };
+    if !readable {
+        // Also allow access when a forwarded message in a channel `actor` may read shows this file.
+        let sees_public = actor.role > Role::Guest;
+        let via_forward: bool = sqlx::query_scalar(
+            "select exists(
+                 select from forwarded_files ff
+                   join channels c on c.id = ff.channel_id and c.workspace_id = ff.workspace_id
+                  where ff.file_id = $1
+                    and ff.workspace_id = $2
+                    and (exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $3)
+                         or (c.kind = 'public' and $4))
+             )",
+        )
+        .bind(file.id)
+        .bind(actor.workspace)
+        .bind(actor.member)
+        .bind(sees_public)
+        .fetch_one(&mut *db)
+        .await?;
+        if !via_forward {
+            return Err(gone().into());
+        }
     }
     Ok(file)
 }
@@ -520,10 +559,12 @@ async fn load_readable_in(db: &mut PgConnection, actor: &Actor, id: FileId) -> R
 /// Refuses to change a file that's shared in an archived channel, whose messages can't change either.
 ///
 /// Call it after [`load_readable_in`], which has checked that `actor` may see the file.
-async fn refuse_if_archived(db: &mut PgConnection, actor: &Actor, file: &StoredFile) -> Result<()> {
-    // An upload that isn't shared yet is in no channel.
+async fn refuse_if_archived(db: &mut PgConnection, file: &StoredFile) -> Result<()> {
+    // An upload that isn't shared yet (or was detached after its original was deleted) has no owning channel.
     let Some(channel) = file.channel_id else { return Ok(()) };
-    if access(db, actor, channel).await?.channel.archived {
+    let archived: bool =
+        sqlx::query_scalar("select archived_at is not null from channels where id = $1").bind(channel).fetch_one(db).await?;
+    if archived {
         return Err(ApiError::forbidden("That channel is archived, so its files can't be changed.").into());
     }
     Ok(())
@@ -601,21 +642,52 @@ async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
     }
     let sees_public = actor.role > Role::Guest;
     let mut rows: Vec<FileRow> = sqlx::query_as(
-        "select f.id, f.name, f.size, f.media_type, f.kind, f.width, f.height,
-                f.thumbnail_key is not null as has_thumbnail, f.uploaded_by, f.created_at
-           from files f
-           join channels c on c.id = f.channel_id
-          where f.workspace_id = $1
-            and f.channel_id is not null
-            and (
-                exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $2)
-                or (c.kind = 'public' and $3)
-            )
-            and ($4::uuid is null or f.channel_id = $4)
-            and ($5::uuid is null or f.uploaded_by = $5)
-            and ($6::text is null or f.kind = $6)
-            and ($7::uuid is null or f.id < $7)
-          order by f.id desc
+        "with candidates as (
+             (
+                 select f.id, f.name, f.size, f.media_type, f.kind, f.width, f.height,
+                        f.thumbnail_key is not null as has_thumbnail, f.uploaded_by, f.created_at,
+                        0::smallint as source_rank, f.message_id as source_msg
+                   from files f
+                   join channels c on c.id = f.channel_id
+                  where f.workspace_id = $1
+                    and f.channel_id is not null
+                    and (
+                        exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $2)
+                        or (c.kind = 'public' and $3)
+                    )
+                    and ($4::uuid is null or f.channel_id = $4)
+                    and ($5::uuid is null or f.uploaded_by = $5)
+                    and ($6::text is null or f.kind = $6)
+                    and ($7::uuid is null or f.id < $7)
+                  order by f.id desc
+                  limit $8
+             )
+             union all
+             (
+                 select distinct on (ff.file_id)
+                        f.id, ff.name, f.size, f.media_type, f.kind, f.width, f.height,
+                        f.thumbnail_key is not null as has_thumbnail, f.uploaded_by, f.created_at,
+                        1::smallint as source_rank, ff.message_id as source_msg
+                   from forwarded_files ff
+                   join files f on f.id = ff.file_id
+                   join channels c on c.id = ff.channel_id
+                  where ff.workspace_id = $1
+                    and (
+                        exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $2)
+                        or (c.kind = 'public' and $3)
+                    )
+                    and ($4::uuid is null or ff.channel_id = $4)
+                    and ($5::uuid is null or f.uploaded_by = $5)
+                    and ($6::text is null or f.kind = $6)
+                    and ($7::uuid is null or ff.file_id < $7)
+                  order by ff.file_id desc, ff.message_id desc
+                  limit $8
+             )
+         )
+         select distinct on (id)
+                id, name, size, media_type, kind, width, height, has_thumbnail, uploaded_by, created_at
+           from candidates
+          order by id desc, source_rank asc, source_msg desc
           limit $8",
     )
     .bind(actor.workspace)
@@ -651,8 +723,14 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     if is_icon {
         return Err(ApiError::conflict("Remove this image as the workspace icon before deleting it.").into());
     }
-    refuse_if_archived(change.db(), &actor, &file).await?;
+    refuse_if_archived(change.db(), &file).await?;
     let affected_scheduled = scheduled::ids_using_file(change.db(), actor.workspace, file.id).await?;
+    // Collect forwarded messages before deleting `file` cascades their `forwarded_files` rows.
+    let forwarded_msgs: Vec<MessageId> =
+        sqlx::query_scalar("select distinct message_id from forwarded_files where file_id = $1 order by message_id")
+            .bind(file.id)
+            .fetch_all(change.db())
+            .await?;
     // Read keys from the deleted row so a concurrent thumbnail update can't be missed.
     let (storage_key, thumbnail_key): (String, Option<String>) =
         sqlx::query_as("delete from files where id = $1 returning storage_key, thumbnail_key").bind(file.id).fetch_one(change.db()).await?;
@@ -662,10 +740,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
         keys.push(thumb);
     }
 
-    if let Some(message_id) = file.message_id {
-        let message = messages::fetch(change.db(), message_id).await?;
-        change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message }).await?;
-    }
+    notify_file_messages(&mut change, file.message_id, &forwarded_msgs).await?;
     if !affected_scheduled.is_empty() {
         let now = reminders::pg_timestamp(app.now())?;
         scheduled::on_file_deleted(&mut change, &affected_scheduled, now).await?;
@@ -684,7 +759,7 @@ async fn rename(app: App, actor: Actor, req: Rename) -> Result<File> {
     if file.uploaded_by != actor.member && actor.role < Role::Admin {
         return Err(ApiError::forbidden("You can only rename your own files.").into());
     }
-    refuse_if_archived(change.db(), &actor, &file).await?;
+    refuse_if_archived(change.db(), &file).await?;
     let updated: FileRow = sqlx::query_as(
         "update files set name = $2 where id = $1
          returning id, name, size, media_type, kind, width, height,
@@ -694,6 +769,7 @@ async fn rename(app: App, actor: Actor, req: Rename) -> Result<File> {
     .bind(&name)
     .fetch_one(change.db())
     .await?;
+    // Earlier forwards keep their snapshotted file name, so only the owning message changes.
     if file.name != name
         && let Some(message_id) = file.message_id
     {
@@ -749,6 +825,7 @@ pub async fn sweep_once(db: &PgPool, storage: &Storage, unshared_older_than: Dur
                    from files
                   where message_id is null
                     and not exists (select from scheduled_message_files smf where smf.file_id = files.id)
+                    and not exists (select from forwarded_files ff where ff.file_id = files.id)
                     and created_at <= now() - make_interval(secs => $1)
                     and not exists (select from workspaces w where w.icon_file_id = files.id)
                   order by created_at

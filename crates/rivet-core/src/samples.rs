@@ -92,6 +92,7 @@ pub fn message(text: &str) -> Message {
         reactions: Vec::new(),
         files: Vec::new(),
         previews: Vec::new(),
+        forwarded: None,
         created_at: Timestamp::UNIX_EPOCH,
         edited_at: None,
         deleted: false,

@@ -13,7 +13,7 @@ use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::group::Group;
 use rivet_core::links::{LinkPreview, MessageExpansion, message_links};
 use rivet_core::member::Member;
-use rivet_core::message::{Anchor, History, HistoryOutput, Message, MessageKind, Post, Reaction};
+use rivet_core::message::{Anchor, Forwarded, History, HistoryOutput, Message, MessageKind, Post, Reaction};
 use rivet_core::pins::{self, Pin};
 use rivet_core::reminders::{self, Reminder};
 use rivet_core::saved::{self, SavedEntry, SavedState};
@@ -1059,6 +1059,13 @@ impl Store {
     /// Every user group in the workspace, including disabled ones.
     pub fn groups(&self) -> impl ExactSizeIterator<Item = &Group> {
         self.groups.values()
+    }
+
+    /// Name of a forwarded message's source channel when the current member knows it, or `None`
+    /// for direct messages and channels the member cannot see.
+    #[must_use]
+    pub fn forwarded_channel_name(&self, forwarded: &Forwarded) -> Option<&str> {
+        self.channels.get(&forwarded.channel).map(|entry| entry.channel.name.as_str()).filter(|name| !name.is_empty())
     }
 
     /// Whether `id` is currently active.
@@ -4095,6 +4102,7 @@ mod tests {
             reactions: Vec::new(),
             files: Vec::new(),
             previews: Vec::new(),
+            forwarded: None,
             created_at: ts(seq),
             deleted: false,
             ..samples::message(text)
@@ -6597,5 +6605,71 @@ mod tests {
         assert!(store.apply(EventSeq(22), Event::DraftUpdated { draft: d_fresh }).drafts);
         assert_eq!(store.draft(general, None).unwrap().text, "fresh after clear");
         assert_eq!(store.draft_version(general, None), Some(EventSeq(22)));
+    }
+
+    /// Forwarded messages resolve source channel names only when known locally, never count
+    /// mentions from the forwarded body, and reflect file deletions through `MessageUpdated`.
+    #[test]
+    fn forwarded_messages_resolve_known_channels_skip_forwarded_mentions_and_update_files() {
+        use rivet_core::FileId;
+        use rivet_core::file::{File, FileKind};
+
+        let (mut store, me, bob, general, dm) = fixture();
+        store.add_page(
+            History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
+            HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(5), expansions: Vec::new() },
+        );
+
+        let unknown_private = ChannelId::new();
+        let file = File {
+            id: FileId::new(),
+            name: "spec.pdf".into(),
+            size: 128,
+            media_type: "application/pdf".into(),
+            kind: FileKind::Pdf,
+            width: None,
+            height: None,
+            has_thumbnail: false,
+            uploaded_by: bob.id,
+            created_at: ts(4),
+        };
+        let mut forwarded_msg = msg(general, bob.id, 6, "passing this on");
+        forwarded_msg.forwarded = Some(Box::new(Forwarded {
+            message: MessageId::new(),
+            channel: unknown_private,
+            author: bob.id,
+            created_at: ts(4),
+            text: format!("<!here> <@{}> secret note", me.id),
+            files: vec![file],
+        }));
+
+        // Mentions inside `forwarded.text` do not arrive in `mentions` and must not notify or increment unreads.
+        let applied =
+            store.apply(EventSeq(6), Event::MessagePosted { message: forwarded_msg.clone(), mentions: Mentions::default(), nonce: None });
+        assert!(applied.notify.is_none());
+        assert_eq!(store.unread(general), Unread { has_unread: true, mentions: 0 });
+
+        let stored_fwd = match &store.timeline(general).unwrap().items()[0] {
+            Item::Message(m) => m.forwarded.as_deref().unwrap(),
+            Item::Pending { .. } => panic!("expected confirmed message"),
+        };
+        assert_eq!(store.forwarded_channel_name(stored_fwd), None);
+
+        // Known named channels resolve; DMs return None.
+        let mut known_fwd = stored_fwd.clone();
+        known_fwd.channel = general;
+        assert_eq!(store.forwarded_channel_name(&known_fwd), Some("general"));
+        known_fwd.channel = dm;
+        assert_eq!(store.forwarded_channel_name(&known_fwd), None);
+
+        // When the attached file is deleted, `MessageUpdated` clears `forwarded.files` in the timeline.
+        let mut after_file_delete = forwarded_msg;
+        after_file_delete.forwarded.as_mut().unwrap().files.clear();
+        store.apply(EventSeq(7), Event::MessageUpdated { message: after_file_delete });
+        let updated_fwd = match &store.timeline(general).unwrap().items()[0] {
+            Item::Message(m) => m.forwarded.as_ref().unwrap(),
+            Item::Pending { .. } => panic!("expected confirmed message"),
+        };
+        assert!(updated_fwd.files.is_empty());
     }
 }

@@ -10,6 +10,7 @@ mod bookmarks;
 mod channels;
 mod drafts;
 mod files;
+mod forward;
 mod gateway;
 mod groups;
 mod harness;
