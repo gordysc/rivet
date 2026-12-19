@@ -1,5 +1,7 @@
 //! Changing a channel's settings, visibility or life cycle.
 
+#![allow(clippy::missing_docs_in_private_items, reason = "not documented in full yet: #44")]
+
 use rivet_core::channel::{Archive, Channel, ChannelKind, Delete, MAX_TOPIC, MakePrivate, Permissions, Unarchive, Update, normalize_name};
 use rivet_core::message::MessageKind;
 use rivet_core::workspace::Role;

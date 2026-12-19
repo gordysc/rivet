@@ -60,6 +60,7 @@ pub fn explain(error: &serde_json::Error) -> String {
 /// The API's routes, gathered one method at a time.
 #[derive(Debug, Default)]
 pub struct Rpc {
+    /// The routes so far. `Router<App>` is one that still waits for its [`App`] before it can serve.
     router: Router<App>,
 }
 

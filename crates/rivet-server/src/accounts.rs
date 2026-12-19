@@ -1,5 +1,7 @@
 //! Signing up, in and out.
 
+#![allow(clippy::missing_docs_in_private_items, reason = "not documented in full yet: #44")]
+
 use rivet_core::account::{Account, MIN_PASSWORD, Me, MeOutput, Secret, Session, SignIn, SignOut, SignUp};
 use rivet_core::{AccountId, ApiError, Empty, ErrorCode};
 use sqlx::{PgExecutor, PgPool};

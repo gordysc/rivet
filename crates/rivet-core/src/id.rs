@@ -6,6 +6,10 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Makes a type for each ID named, with its doc comment: `ids! { /// A channel. ChannelId }`.
+///
+/// Each one wraps a [`Uuid`], so it costs nothing, and the compiler refuses a channel's ID where a
+/// member's is wanted.
 macro_rules! ids {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {$(
         $(#[$doc])*

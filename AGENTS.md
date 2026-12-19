@@ -29,16 +29,19 @@ changing how the parts fit.
 - **Every read and write is limited** to `actor.workspace`, and to channels that `channels::access` or
   `channels::writable` allows. Answer "not found" for what the caller may not know exists. A read that
   checks access and queries in separate statements uses `app.snapshot()` so both see one moment.
-- **Schema changes** are a new file in `migrations/`, named with the date and time, such as
-  `20270105093000_pins.sql`. Never edit one that's been merged.
+- **Schema changes** are a new file in `migrations/`, which
+  `make server/migration NAME=pins` names with the time. Never edit one that's been merged. If `main`
+  gains a later one than yours, give yours a later time.
 - **Queries** use `sqlx::query_as` with `bind`. Never build SQL from text.
 
 ## Documentation
 
-Good documentation is part of the change, and CI fails without it (`missing_docs`, `cargo doc`).
+Good documentation is part of the change, and CI fails without it. A file that isn't documented
+in full yet has an `#![allow]` at the top. When you change such a file, document all of it and remove
+that line.
 
-- `///` on every public item, field and variant, and `//!` at the top of every module. The first
-  sentence stands alone and says what the thing is or does.
+- `///` on every item, field and variant, public or private, and `//!` at the top of every module. The
+  first sentence stands alone and says what the thing is or does.
 - Say what the name and type can't: units, limits, who may call it, what happens at the edges, why.
   "Its ID." is fine for an ID; `/// Sets the name.` on `set_name` is noise.
 - `# Errors` on every public function returning a `Result`, and `# Panics` where one can panic.
@@ -61,6 +64,13 @@ Good documentation is part of the change, and CI fails without it (`missing_docs
 - UI text is sentence case, plain and short. Buttons name what they do.
 - Rivet must run on Linux, macOS and Windows. CI checks Linux only, so put anything that differs
   behind `cfg` and say which systems you couldn't try.
+
+## Work in parallel
+
+- **Merge the shared parts first.** Types in core, the schema and the layout of a module go to `main`
+  before anyone branches for work that needs them. Otherwise every branch has to be rebased.
+- **Give each worktree its own database**: `make worktree/env ISSUE=42`, then use `make` as usual. Run
+  `make worktree/clean` when you finish.
 
 ## Before you push
 

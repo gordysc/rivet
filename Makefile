@@ -1,5 +1,14 @@
 # Everyday commands for Rivet. Run `make` to list them, or `make dev/help` for one section.
 
+# A worktree's own database and Redis, from `make worktree/env`. These win over the environment.
+ifneq ($(wildcard .env),)
+include .env
+export COMPOSE_PROJECT_NAME RIVET_POSTGRES_PORT RIVET_REDIS_PORT DATABASE_URL REDIS_URL
+endif
+
+# What check/migrations compares with.
+BASE ?= origin/main
+
 # $(call section,<ansi color code>,<title>): print a colored section header with dividers
 define section
 	@printf '\n\033[1;$(1)m%s\033[0m\n' '────────────────────────────────────────────────────'
@@ -25,11 +34,13 @@ help:
 	$(call print_targets,dev/)
 	$(call section,31,🛰  SERVER)
 	$(call print_targets,server/)
+	$(call section,35,🌳 WORKTREE)
+	$(call print_targets,worktree/)
 	$(call section,32,✅ CHECK)
 	$(call print_targets,check/)
 
-.PHONY: dev/help server/help check/help
-dev/help server/help check/help: %/help:
+.PHONY: dev/help server/help worktree/help check/help
+dev/help server/help worktree/help check/help: %/help:
 	@echo 'Usage:'
 	$(call print_targets,$*/)
 
@@ -72,6 +83,30 @@ server/run: dev/up
 server/build:
 	cargo build --release --locked -p rivet-server
 
+## server/migration: add a database migration, named with the time now (NAME=pins)
+.PHONY: server/migration
+server/migration:
+	@case "$(NAME)" in ''|*[!a-z0-9_]*) echo 'Name it in small letters: make server/migration NAME=pins' >&2; exit 1;; esac
+	@file="crates/rivet-server/migrations/$$(date -u +%Y%m%d%H%M%S)_$(NAME).sql" && \
+		printf -- '-- What this changes, and why.\n' > "$$file" && echo "$$file"
+
+# ==================================================================================== #
+# WORKTREE
+# ==================================================================================== #
+
+## worktree/help: show the help for the worktree section
+
+## worktree/env: give this checkout its own database and ports, so checkouts can test at once (ISSUE=42)
+.PHONY: worktree/env
+worktree/env:
+	@scripts/worktree-env.sh "$(ISSUE)"
+
+## worktree/clean: delete this checkout's own database (worktree/env made it)
+.PHONY: worktree/clean
+worktree/clean:
+	@grep -qs '^COMPOSE_PROJECT_NAME=rivet-[0-9]' .env || { echo 'This checkout has no database of its own.' >&2; exit 1; }
+	docker compose down --volumes
+
 # ==================================================================================== #
 # CHECK
 # ==================================================================================== #
@@ -80,12 +115,17 @@ server/build:
 
 ## check/all: run every check CI runs on the code, worth doing before you push
 .PHONY: check/all
-check/all: check/format check/lint check/docs check/test
+check/all: check/format check/migrations check/lint check/docs check/test
 
 ## check/format: check the formatting
 .PHONY: check/format
 check/format:
 	cargo fmt --all --check
+
+## check/migrations: check that new migrations sort last and merged ones are unchanged (BASE=origin/main)
+.PHONY: check/migrations
+check/migrations:
+	@scripts/check-migrations.sh "$(BASE)"
 
 ## check/lint: run clippy, with warnings as errors
 .PHONY: check/lint

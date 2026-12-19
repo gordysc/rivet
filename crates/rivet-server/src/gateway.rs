@@ -8,6 +8,8 @@
 //! The database is what's followed, not the notices: they only say when to look. That's why events
 //! can't be lost or arrive out of order, whatever happens to the bus.
 
+#![allow(clippy::missing_docs_in_private_items, reason = "not documented in full yet: #44")]
+
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;

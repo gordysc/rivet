@@ -107,6 +107,11 @@ async fn hear(client: redis::Client, heard: broadcast::Sender<Notice>) {
     }
 }
 
+/// Passes on what Redis says over one connection. It returns `Ok` when Redis closes the connection.
+///
+/// # Errors
+///
+/// When Redis can't be reached or refuses the subscription.
 async fn hear_until_it_breaks(client: &redis::Client, heard: &broadcast::Sender<Notice>) -> redis::RedisResult<()> {
     let mut pubsub = client.get_async_pubsub().await?;
     pubsub.subscribe(CHANNEL).await?;

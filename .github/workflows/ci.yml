@@ -44,6 +44,9 @@ jobs:
           rust=false
           if grep -qvE '^docs/|\.md$' <<< "$files"; then rust=true; fi
           echo "rust=$rust" | tee -a "$GITHUB_OUTPUT"
+      # Here because this is the job that has the history to compare with.
+      - if: github.event_name == 'pull_request'
+        run: scripts/check-migrations.sh HEAD^1
 
   lint:
     name: Format, lint and docs

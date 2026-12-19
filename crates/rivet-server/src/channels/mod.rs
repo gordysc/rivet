@@ -1,5 +1,7 @@
 //! Channels, direct messages, and who's in them.
 
+#![allow(clippy::missing_docs_in_private_items, reason = "not documented in full yet: #44")]
+
 mod manage;
 mod membership;
 
