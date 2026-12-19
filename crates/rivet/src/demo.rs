@@ -1608,7 +1608,6 @@ pub fn set_status_scene(app: &mut App) {
         text: TextEdit::new("In a meeting"),
         start_dt: rune_kit::DateTimeFieldState::new(crate::status::default_start_datetime(app.now, &zone)),
         clear_after: profile::ClearAfter::OneHour,
-        end_dt: rune_kit::DateTimeFieldState::new(crate::status::default_end_datetime(app.now, &zone)),
         ..profile::StatusDialog::default()
     });
 }
