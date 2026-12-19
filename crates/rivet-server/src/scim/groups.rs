@@ -256,7 +256,8 @@ async fn pick_unique_handle(db: &mut PgConnection, workspace: WorkspaceId, name:
     }
 
     let uuid_hex = group_id.0.simple().to_string();
-    let fallback = format_handle_candidate(&stem, &format!("-{}", &uuid_hex[..12]));
+    let short_hex = uuid_hex.get(..12).unwrap_or(&uuid_hex);
+    let fallback = format_handle_candidate(&stem, &format!("-{short_hex}"));
     normalize_handle(&fallback).map_err(|_| ScimError::internal())?;
     Ok(fallback)
 }
@@ -405,7 +406,8 @@ fn build_group_out(app: &App, row: GroupViewRow, members: Option<Vec<ScimGroupMe
     }
 }
 
-/// Fetches a single non-disabled group in `workspace` by explicit ID (never across orgs).
+/// Fetches a single non-disabled SCIM-managed group in `workspace` by ID (never across orgs and
+/// never matching human-created groups that have no `scim_groups` row).
 async fn fetch_group_by_id(
     db: &mut PgConnection,
     org_id: OrgId,
@@ -415,7 +417,7 @@ async fn fetch_group_by_id(
     let row: Option<GroupViewRow> = sqlx::query_as(
         "select g.id as group_id, g.name, sg.external_id, g.created_at, g.updated_at
            from user_groups g
-           left join scim_groups sg on sg.group_id = g.id and sg.org_id = $1
+           join scim_groups sg on sg.group_id = g.id and sg.org_id = $1
           where g.workspace_id = $2 and g.id = $3 and g.disabled_at is null",
     )
     .bind(org_id)
@@ -448,9 +450,8 @@ fn push_group_filter_clauses(qb: &mut QueryBuilder<Postgres>, clauses: &[GroupFi
 
 /// `GET /scim/v2/Groups`: lists and filters SCIM-managed groups in the default workspace.
 ///
-/// Groups created by people (without a `scim_groups` row) are never returned on unfiltered lists or
-/// `displayName` lookups, preventing silent takeover; explicit `id eq "..."` filters may still
-/// match by ID within the default workspace.
+/// Groups created by people (without a `scim_groups` row for this organisation) are never returned,
+/// including when filtering by `id`, preventing silent inspection or takeover.
 pub(super) async fn list(State(app): State<App>, req: Request) -> Response {
     run_without_body(app, "scim.groups.list", req, |app, auth, query| async move {
         let params = parse_list_params(query.as_deref())?;
@@ -466,20 +467,9 @@ pub(super) async fn list(State(app): State<App>, req: Request) -> Response {
             return Ok(scim_json(StatusCode::OK, &body));
         };
 
-        let explicit_id_filter = clauses.iter().any(|c| matches!(c, GroupFilterClause::Id(_)));
-        let join_sql = if explicit_id_filter {
-            " left join scim_groups sg on sg.group_id = g.id and sg.org_id = "
-        } else {
-            " join scim_groups sg on sg.group_id = g.id and sg.org_id = "
-        };
-
-        let mut count_qb: QueryBuilder<Postgres> = QueryBuilder::new("select count(*) from user_groups g");
-        count_qb
-            .push(join_sql)
-            .push_bind(auth.org_id)
-            .push(" where g.workspace_id = ")
-            .push_bind(default_ws)
-            .push(" and g.disabled_at is null");
+        let mut count_qb: QueryBuilder<Postgres> =
+            QueryBuilder::new("select count(*) from user_groups g join scim_groups sg on sg.group_id = g.id and sg.org_id = ");
+        count_qb.push_bind(auth.org_id).push(" where g.workspace_id = ").push_bind(default_ws).push(" and g.disabled_at is null");
         push_group_filter_clauses(&mut count_qb, &clauses);
         let total: i64 = count_qb.build_query_scalar().fetch_one(&mut *tx).await?;
 
@@ -491,14 +481,12 @@ pub(super) async fn list(State(app): State<App>, req: Request) -> Response {
 
         let offset = i64::try_from(params.start_index.saturating_sub(1)).unwrap_or(i64::MAX);
         let limit = i64::try_from(params.count).unwrap_or(100);
-        let mut page_qb: QueryBuilder<Postgres> =
-            QueryBuilder::new("select g.id as group_id, g.name, sg.external_id, g.created_at, g.updated_at from user_groups g");
-        page_qb
-            .push(join_sql)
-            .push_bind(auth.org_id)
-            .push(" where g.workspace_id = ")
-            .push_bind(default_ws)
-            .push(" and g.disabled_at is null");
+        let mut page_qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "select g.id as group_id, g.name, sg.external_id, g.created_at, g.updated_at
+               from user_groups g
+               join scim_groups sg on sg.group_id = g.id and sg.org_id = ",
+        );
+        page_qb.push_bind(auth.org_id).push(" where g.workspace_id = ").push_bind(default_ws).push(" and g.disabled_at is null");
         push_group_filter_clauses(&mut page_qb, &clauses);
         page_qb.push(" order by g.id asc limit ").push_bind(limit).push(" offset ").push_bind(offset);
 
@@ -664,11 +652,13 @@ pub(super) async fn create(State(app): State<App>, req: Request) -> Response {
             groups::join_group_channels(&mut change, default_ws, group_id, first_batch, now).await?;
         }
 
-        if remaining_members.is_empty()
-            && let Some(group) = groups::fetch_regular(change.db(), default_ws, group_id).await?
-        {
+        // Always log `GroupUpdated` for the committed first batch so live clients stay in sync with
+        // Postgres even before later batches run; write one `group.created` audit row on the final batch.
+        if let Some(group) = groups::fetch_regular(change.db(), default_ws, group_id).await? {
             groups::announce(&mut change, default_ws, group.clone(), now).await?;
-            if let Some(actor_id) = audit_actor {
+            if remaining_members.is_empty()
+                && let Some(actor_id) = audit_actor
+            {
                 record_audit(
                     &mut change,
                     default_ws,
@@ -769,12 +759,18 @@ pub(super) async fn delete(State(app): State<App>, Path(raw_id): Path<String>, r
             return Err(ScimError::not_found("That group doesn't exist."));
         }
 
-        let now_sql = jiff_sqlx::Timestamp::from(now);
-        sqlx::query("delete from scim_groups where org_id = $1 and group_id = $2")
+        // Refuse to disable groups that people created (no `scim_groups` row for this directory).
+        let unlinked = sqlx::query("delete from scim_groups where org_id = $1 and group_id = $2")
             .bind(auth.org_id)
             .bind(group_id)
             .execute(change.db())
-            .await?;
+            .await?
+            .rows_affected();
+        if unlinked == 0 {
+            return Err(ScimError::not_found("That group doesn't exist."));
+        }
+
+        let now_sql = jiff_sqlx::Timestamp::from(now);
         sqlx::query("update user_groups set disabled_at = $2, updated_at = $2 where id = $1")
             .bind(group_id)
             .bind(now_sql)
@@ -1080,20 +1076,25 @@ async fn apply_group_changes(
         return Err(ScimError::not_found("That group doesn't exist."));
     }
 
-    let existing_scim: Option<Option<String>> =
+    // Require an existing `scim_groups` row for this directory so a provider can never claim or
+    // modify a group that a person created.
+    let Some(existing_external_id): Option<Option<String>> =
         sqlx::query_scalar("select external_id from scim_groups where org_id = $1 and group_id = $2")
             .bind(auth.org_id)
             .bind(group_id)
             .fetch_optional(change.db())
-            .await?;
+            .await?
+    else {
+        return Err(ScimError::not_found("That group doesn't exist."));
+    };
 
     let next_name = changes.display_name.unwrap_or_else(|| before_group.name.clone());
     let name_changed = next_name != before_group.name;
     let next_external_id = match changes.external_id {
         Some(v) => v,
-        None => existing_scim.clone().flatten(),
+        None => existing_external_id.clone(),
     };
-    let scim_changed = existing_scim.as_ref().is_none_or(|prev| prev != &next_external_id);
+    let scim_changed = existing_external_id != next_external_id;
 
     // Resolve the complete add/remove member sets while holding the first short lock.
     let (to_add, to_remove): (Vec<MemberId>, Vec<MemberId>) = match changes.members {
@@ -1135,12 +1136,10 @@ async fn apply_group_changes(
     }
 
     if scim_changed {
-        let upserted = sqlx::query(
-            "insert into scim_groups (org_id, group_id, external_id, created_at, updated_at)
-             values ($1, $2, $3, $4, $4)
-             on conflict (org_id, group_id) do update
-                set external_id = excluded.external_id,
-                    updated_at = excluded.updated_at",
+        let updated = sqlx::query(
+            "update scim_groups
+                set external_id = $3, updated_at = $4
+              where org_id = $1 and group_id = $2",
         )
         .bind(auth.org_id)
         .bind(group_id)
@@ -1148,7 +1147,7 @@ async fn apply_group_changes(
         .bind(now_sql)
         .execute(change.db())
         .await;
-        if let Err(error) = upserted {
+        if let Err(error) = updated {
             if is_duplicate(&error, "scim_groups_org_external_id") {
                 return Err(ScimError::uniqueness("Another SCIM group already uses that externalId."));
             }
@@ -1177,58 +1176,46 @@ async fn apply_group_changes(
 
     let has_more_batches = !rest_add.is_empty() || !rest_remove.is_empty();
     let audit_actor = resolve_audit_actor(change.db(), default_ws, auth.created_by).await?;
-    if !has_more_batches {
-        if let Some(updated) = groups::fetch_regular(change.db(), default_ws, group_id).await? {
-            if name_changed || !to_add.is_empty() || !to_remove.is_empty() {
-                groups::announce(&mut change, default_ws, updated.clone(), now).await?;
+    // Always log `GroupUpdated` for every committed batch that changed the group so gateway
+    // clients never observe a committed member_count without a matching event.
+    if let Some(updated) = groups::fetch_regular(change.db(), default_ws, group_id).await? {
+        if name_changed || !first_add.is_empty() || !first_remove.is_empty() {
+            groups::announce(&mut change, default_ws, updated.clone(), now).await?;
+        }
+        if let Some(actor_id) = audit_actor {
+            if name_changed {
+                record_audit(
+                    &mut change,
+                    default_ws,
+                    actor_id,
+                    "group.updated",
+                    "group",
+                    Some(group_id.0),
+                    json!({ "via": "scim", "token_id": auth.token_id, "name": { "from": before_group.name, "to": next_name } }),
+                    now,
+                )
+                .await?;
             }
-            if let Some(actor_id) = audit_actor {
-                if name_changed {
-                    record_audit(
-                        &mut change,
-                        default_ws,
-                        actor_id,
-                        "group.updated",
-                        "group",
-                        Some(group_id.0),
-                        json!({ "via": "scim", "token_id": auth.token_id, "name": { "from": before_group.name, "to": next_name } }),
-                        now,
-                    )
-                    .await?;
-                }
-                if !to_add.is_empty() || !to_remove.is_empty() {
-                    record_audit(
-                        &mut change,
-                        default_ws,
-                        actor_id,
-                        "group.members_updated",
-                        "group",
-                        Some(group_id.0),
-                        json!({
-                            "via": "scim",
-                            "token_id": auth.token_id,
-                            "added": to_add.len(),
-                            "removed": to_remove.len(),
-                            "member_count": updated.member_count,
-                        }),
-                        now,
-                    )
-                    .await?;
-                }
+            if !has_more_batches && (!to_add.is_empty() || !to_remove.is_empty()) {
+                record_audit(
+                    &mut change,
+                    default_ws,
+                    actor_id,
+                    "group.members_updated",
+                    "group",
+                    Some(group_id.0),
+                    json!({
+                        "via": "scim",
+                        "token_id": auth.token_id,
+                        "added": to_add.len(),
+                        "removed": to_remove.len(),
+                        "member_count": updated.member_count,
+                    }),
+                    now,
+                )
+                .await?;
             }
         }
-    } else if name_changed && let Some(actor_id) = audit_actor {
-        record_audit(
-            &mut change,
-            default_ws,
-            actor_id,
-            "group.updated",
-            "group",
-            Some(group_id.0),
-            json!({ "via": "scim", "token_id": auth.token_id, "name": { "from": before_group.name, "to": next_name } }),
-            now,
-        )
-        .await?;
     }
 
     change.commit().await?;
@@ -1322,11 +1309,12 @@ async fn apply_remaining_group_member_batches(
             return Ok(());
         }
         apply_member_batch_in_change(&mut change, workspace, group_id, add_chunk, remove_chunk, now).await?;
-        if idx == last_idx
-            && let Some(updated) = groups::fetch_regular(change.db(), workspace, group_id).await?
-        {
+        // Log `GroupUpdated` in every committed batch so clients reflect each committed state.
+        if let Some(updated) = groups::fetch_regular(change.db(), workspace, group_id).await? {
             groups::announce(&mut change, workspace, updated.clone(), now).await?;
-            if let Some(actor_id) = resolve_audit_actor(change.db(), workspace, auth.created_by).await? {
+            if idx == last_idx
+                && let Some(actor_id) = resolve_audit_actor(change.db(), workspace, auth.created_by).await?
+            {
                 if is_create {
                     record_audit(
                         &mut change,

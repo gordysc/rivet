@@ -27,7 +27,7 @@ use std::time::Instant;
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::{DefaultBodyLimit, Path, Request, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
+use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, LOCATION};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -134,6 +134,7 @@ struct TokenRow {
 }
 
 impl From<TokenRow> for ScimTokenInfo {
+    /// Converts a stored `scim_tokens` row into its public metadata without any secret.
     fn from(row: TokenRow) -> Self {
         Self {
             id: row.id,
@@ -365,6 +366,7 @@ impl ScimError {
 }
 
 impl From<Error> for ScimError {
+    /// Converts a server [`Error`] into an RFC 7644 [`ScimError`] without leaking internals.
     fn from(error: Error) -> Self {
         match error {
             Error::Api(api) => match api.code {
@@ -385,6 +387,7 @@ impl From<Error> for ScimError {
 }
 
 impl From<sqlx::Error> for ScimError {
+    /// Logs a Postgres failure and returns a generic SCIM 500 error.
     fn from(error: sqlx::Error) -> Self {
         tracing::error!(%error, "database error in SCIM handler");
         Self::internal()
@@ -392,6 +395,7 @@ impl From<sqlx::Error> for ScimError {
 }
 
 impl IntoResponse for ScimError {
+    /// Serializes this error into an `application/scim+json` HTTP response.
     fn into_response(self) -> Response {
         /// Serialised RFC 7644 error body.
         #[derive(Serialize)]
@@ -610,6 +614,15 @@ where
             Ok(auth) => auth,
             Err(err) => return err.into_response(),
         };
+        // Reject a declared `Content-Length` above `MAX_SCIM_BODY` right after authentication so
+        // oversized requests fail immediately without waiting for body bytes; `read_scim_body`
+        // still enforces the same cap for chunked or lengthless bodies.
+        if let Some(declared_len) =
+            parts.headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<u64>().ok())
+            && declared_len > MAX_SCIM_BODY as u64
+        {
+            return ScimError::payload_too_large().into_response();
+        }
         let bytes = match read_scim_body(body).await {
             Ok(bytes) => bytes,
             Err(err) => return err.into_response(),
@@ -644,6 +657,23 @@ fn record_scim_metrics(app: &App, span: &tracing::Span, route_label: &'static st
     };
     span.record("outcome", outcome.as_str());
     app.metrics.record_api_call(route_label, outcome, started.elapsed());
+}
+
+/// Reports whether `account_id` is currently deactivated by SCIM provisioning for `org_id`
+/// (`scim_users.active = false`).
+///
+/// Callers must hold a Tier 3 lock on `accounts` before invoking this inside a write transaction
+/// so concurrent SCIM deactivations and access-granting paths serialize cleanly.
+///
+/// # Errors
+///
+/// When Postgres fails.
+pub(crate) async fn is_deactivated_in_org(db: &mut PgConnection, org_id: OrgId, account_id: AccountId) -> Result<bool> {
+    Ok(sqlx::query_scalar("select exists(select from scim_users where org_id = $1 and account_id = $2 and not active)")
+        .bind(org_id)
+        .bind(account_id)
+        .fetch_one(db)
+        .await?)
 }
 
 /// Looks up the organisation's configured SSO `default_workspace_id` and verifies it still belongs

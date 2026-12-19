@@ -64,7 +64,7 @@ use crate::metrics::Worker;
 use crate::rpc::{Anyone, Rpc};
 use crate::sso::fetch::{OidcFetchConfig, OidcFetchError, get_json, post_form_json, validate_provider_url};
 use crate::sso::jwt::{JwkSet, JwtError, VerifiedIdToken, VerifyExpectations, verify_id_token};
-use crate::{App, Result, workspaces};
+use crate::{App, Result, scim, workspaces};
 
 /// Maximum cached discovery or JWKS documents held in process memory.
 const MAX_CACHE_ENTRIES: usize = 256;
@@ -1724,9 +1724,13 @@ async fn insert_exchange_code(
     Ok(())
 }
 
-/// Refuses SSO sign-in through `org_id` when `account_id` has been deactivated by an admin (or has
-/// expired guest access) in `org_id` and holds no active workspace membership in `org_id`.
+/// Refuses SSO sign-in through `org_id` when `account_id` is deactivated by SCIM for `org_id`, or
+/// has been deactivated by an admin (or has expired guest access) in `org_id` and holds no active
+/// workspace membership in `org_id`.
 async fn check_not_deactivated_in_org(db: &mut PgConnection, org_id: OrgId, account_id: AccountId, now: Timestamp) -> Result<()> {
+    if scim::is_deactivated_in_org(db, org_id, account_id).await? {
+        return Err(ApiError::forbidden("Your access to this organisation has ended. Ask an admin to reactivate you.").into());
+    }
     let now_sql = jiff_sqlx::Timestamp::from(now);
     let (active_count, ended_count): (i64, i64) = sqlx::query_as(
         "select
