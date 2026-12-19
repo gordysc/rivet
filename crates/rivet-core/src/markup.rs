@@ -597,6 +597,26 @@ mod tests {
         assert_eq!(mentions(&escape(&format!("<@{a}> <!here>"))), Mentions::default());
     }
 
+    /// The helpers for inline code and fences follow the same rules as the parser.
+    #[test]
+    fn inline_code_and_fence_helpers_match_parser_rules() {
+        assert_eq!(inline_code_len("`abc` rest"), Some(5));
+        assert_eq!(inline_code_len("``"), None);
+        assert_eq!(inline_code_len("`unclosed"), None);
+        assert_eq!(inline_code_len("`line1\nline2`"), None);
+
+        let mut in_fence = false;
+        assert!(!advance_fence("plain", &mut in_fence));
+        assert!(advance_fence("```one line```", &mut in_fence));
+        assert!(!in_fence);
+        assert!(advance_fence("```rust", &mut in_fence));
+        assert!(in_fence);
+        assert!(advance_fence("let x = 1;", &mut in_fence));
+        assert!(in_fence);
+        assert!(advance_fence("```", &mut in_fence));
+        assert!(!in_fence);
+    }
+
     /// Plain rendering resolves mentions and strips markup.
     #[test]
     fn plain_text_names_everyone() {
