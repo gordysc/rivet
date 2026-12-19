@@ -11,6 +11,8 @@ use rivet_core::account::Secret;
 use rune::credentials::{CredentialError, Credentials};
 use url::Url;
 
+use crate::preferences::Preferences;
+
 /// `$XDG_CONFIG_HOME/rivet`, `~/Library/Application Support/Rivet` or `%APPDATA%\Rivet`. `None`
 /// when the system doesn't say where home is.
 #[must_use]
@@ -49,19 +51,55 @@ pub fn load(path: &Path) -> SavedState {
 ///
 /// When the folder or file can't be written.
 pub fn save(path: &Path, state: &SavedState) -> io::Result<()> {
+    write_json(path, state)
+}
+
+/// Reads saved local preferences, falling back to [`Preferences::default`] when the file is
+/// missing, older, newer, or damaged.
+#[must_use]
+pub fn load_preferences(path: &Path) -> Preferences {
+    match fs::read(path) {
+        Ok(json) => Preferences::from_json(&json).unwrap_or_else(|| {
+            tracing::warn!(path = %path.display(), "ignoring a preferences file that can't be used");
+            Preferences::default()
+        }),
+        Err(error) => {
+            if error.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(%error, path = %path.display(), "couldn't read preferences");
+            }
+            Preferences::default()
+        }
+    }
+}
+
+/// Writes local preferences atomically so a crash can't leave half a file.
+///
+/// # Errors
+///
+/// When the folder or file can't be written.
+pub fn save_preferences(path: &Path, preferences: &Preferences) -> io::Result<()> {
+    write_json(path, preferences)
+}
+
+/// Serializes `value` as pretty JSON into a sibling temp file and renames it onto `path`.
+///
+/// # Errors
+///
+/// When the folder, temp file, or rename fails.
+fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     let temporary = path.with_extension("json.tmp");
     // `?` converts `serde_json::Error` into `io::Error` via its `From` implementation.
-    fs::write(&temporary, serde_json::to_vec_pretty(state)?)?;
+    fs::write(&temporary, serde_json::to_vec_pretty(value)?)?;
     fs::rename(&temporary, path)
 }
 
 /// Shared state between UI callers and [`Saver`]'s background writer thread.
-struct Queue {
+struct Queue<T> {
     /// Newest snapshot waiting to be written, replacing any older unwritten one.
-    pending: Option<SavedState>,
+    pending: Option<T>,
     /// Monotonic counter incremented each time [`Saver::save`] queues a snapshot.
     queued: u64,
     /// Highest `queued` counter whose write has completed on disk.
@@ -73,12 +111,12 @@ struct Queue {
 }
 
 /// Drop guard that marks [`Queue::stopped`] if the writer thread ever unwinds unexpectedly.
-struct StopGuard {
+struct StopGuard<T> {
     /// Shared queue and condition variable shared with [`Saver`].
-    shared: Arc<(Mutex<Queue>, Condvar)>,
+    shared: Arc<(Mutex<Queue<T>>, Condvar)>,
 }
 
-impl Drop for StopGuard {
+impl<T> Drop for StopGuard<T> {
     fn drop(&mut self) {
         let mut queue = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         queue.stopped = true;
@@ -86,20 +124,22 @@ impl Drop for StopGuard {
     }
 }
 
-/// Writes [`SavedState`] snapshots to disk on one background thread, in order.
+/// Writes JSON snapshots of type `T` to disk on one background thread, in order.
 ///
 /// Rapid calls to [`Saver::save`] overwrite any unwritten snapshot so the newest state is always
 /// written last and two writes never race on the same temporary file. Calling [`Saver::flush`] or
 /// dropping the saver waits for the newest queued snapshot to finish writing.
-pub struct Saver {
+pub struct Saver<T> {
     /// Shared queue holding at most one pending snapshot and its write counters.
-    shared: Arc<(Mutex<Queue>, Condvar)>,
+    shared: Arc<(Mutex<Queue<T>>, Condvar)>,
     /// Dedicated background writer thread, joined on drop.
     worker: Option<thread::JoinHandle<()>>,
 }
 
-impl Saver {
+impl<T: serde::Serialize + Send + 'static> Saver<T> {
     /// Starts a background writer that saves snapshots to `path`.
+    ///
+    /// `T` must be `Send + 'static` so each queued snapshot can move onto the writer thread.
     #[must_use]
     pub fn new(path: PathBuf) -> Self {
         let shared = Arc::new((Mutex::new(Queue { pending: None, queued: 0, written: 0, closing: false, stopped: false }), Condvar::new()));
@@ -118,8 +158,8 @@ impl Saver {
                         break;
                     }
                 };
-                if let Err(error) = save(&path, &snapshot) {
-                    tracing::warn!(%error, "couldn't save who's signed in");
+                if let Err(error) = write_json(&path, &snapshot) {
+                    tracing::warn!(%error, path = %path.display(), "couldn't save state");
                 }
                 let mut queue = worker_shared.0.lock().unwrap_or_else(PoisonError::into_inner);
                 queue.written = queue.written.max(version);
@@ -138,7 +178,7 @@ impl Saver {
     }
 
     /// Queues `state` to be written off the UI thread without blocking on disk IO.
-    pub fn save(&self, state: SavedState) {
+    pub fn save(&self, state: T) {
         let mut queue = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         queue.pending = Some(state);
         queue.queued = queue.queued.wrapping_add(1);
@@ -155,7 +195,7 @@ impl Saver {
     }
 }
 
-impl Drop for Saver {
+impl<T> Drop for Saver<T> {
     fn drop(&mut self) {
         {
             let mut queue = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -280,5 +320,35 @@ mod tests {
         let drafts = &loaded.servers[0].accounts[0].drafts[&workspace];
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].text, "Still here");
+    }
+
+    /// Checks missing, saved, background-saved, older, newer, and damaged preferences files on disk.
+    #[test]
+    fn preferences_survive_a_round_trip_and_fall_back_when_unusable() {
+        use crate::preferences::{Appearance, Density, ThemeId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/preferences.json");
+        assert_eq!(load_preferences(&path), Preferences::default());
+
+        let prefs = Preferences {
+            appearance: Appearance::Light,
+            theme: ThemeId::Ocean,
+            density: Density::Compact,
+            text_size: 120,
+            reduced_motion: Some(true),
+            underline_links: true,
+            ..Preferences::default()
+        };
+        let saver = Saver::new(path.clone());
+        saver.save(prefs);
+        saver.flush();
+        assert_eq!(load_preferences(&path), prefs);
+
+        // Older, newer, and damaged files must never prevent startup.
+        for bad in [r#"{"version": 0}"#, r#"{"version": 99}"#, "{ broken"] {
+            fs::write(&path, bad).unwrap();
+            assert_eq!(load_preferences(&path), Preferences::default(), "{bad}");
+        }
     }
 }

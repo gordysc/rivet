@@ -11,7 +11,9 @@ pub mod demo;
 pub mod icons;
 pub mod launch;
 pub mod pages;
+pub mod preferences;
 pub mod saved;
+pub mod shortcuts;
 pub mod theme;
 pub mod ui;
 

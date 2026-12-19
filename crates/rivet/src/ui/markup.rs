@@ -2,7 +2,7 @@
 
 use rivet_core::markup::{self, Block, Inline};
 use rivet_core::{ChannelId, MemberId};
-use rune::{El, Link, PillStyle, Span, TextStyle, Tx, col, el, rich, row, text};
+use rune::{El, Link, LinkPaint, PillStyle, Span, TextStyle, Tx, col, el, rich, row, text};
 use rune_kit::Kit;
 
 use crate::app::App;
@@ -66,7 +66,7 @@ const MAX_CODE_CHIP: usize = 32;
 pub fn view(k: &Kit, names: &dyn Names, source: &str) -> El {
     let blocks = markup::parse(source);
     if let Some(emoji) = only_emoji(&blocks) {
-        return text(emoji).font(TextStyle { line_height: 40.0, ..TextStyle::new(32.0, 400.0) }).selectable(true).wrap();
+        return text(emoji).font(k.text(TextStyle { line_height: 40.0, ..TextStyle::new(32.0, 400.0) })).selectable(true).wrap();
     }
     blocks.iter().fold(col().w_full().min_w(0.0).gap(4.0), |body, part| body.child(block(k, names, part)))
 }
@@ -114,7 +114,7 @@ fn block(k: &Kit, names: &dyn Names, block: &Block) -> El {
                     .w_full()
                     .gap(8.0)
                     .pl(f32::from(item.depth).mul_add(20.0, 4.0))
-                    .child(text(marker).font(BODY).color(k.c.text_muted).min_w(14.0))
+                    .child(text(marker).font(k.text(BODY)).color(k.c.text_muted).min_w(k.text_size(14.0)))
                     .child(inline(k, names, &item.content).grow(1.0).min_w(0.0)),
             )
         }),
@@ -133,7 +133,11 @@ fn inline(k: &Kit, names: &dyn Names, content: &[Inline]) -> El {
             Inline::Link { url, label, style } => {
                 let range = line.push(label.as_deref().unwrap_or(url));
                 line.style(k, range.clone(), *style);
-                line.spans.push(Span::new(range.start, range.end).color(k.c.text_accent));
+                let mut span = Span::new(range.start, range.end).color(k.c.text_accent);
+                if theme::tokens(k).underline_links {
+                    span = span.underline(k.c.text_accent);
+                }
+                line.spans.push(span);
                 line.links.push((range, Target::Url(url.clone())));
             }
             Inline::Member(id) => {
@@ -213,7 +217,7 @@ impl Line {
             span = span.italic();
         }
         if style.code {
-            span = span.mono().size(13.0);
+            span = span.mono().size(k.text_size(13.0));
             if self.text[range.clone()].chars().count() <= MAX_CODE_CHIP {
                 self.pills.push((range, chip(k.c.layer_02).fg(k.c.text_base)));
             } else {
@@ -227,7 +231,7 @@ impl Line {
     /// Consumes this builder and returns the finished rich-text Rune element with links attached.
     fn build(self, k: &Kit) -> El {
         let mut el = rich(self.text, self.spans)
-            .font(BODY)
+            .font(k.text(BODY))
             .color(k.c.text_base)
             .strikes(self.strikes)
             .pills(self.pills)
@@ -239,8 +243,11 @@ impl Line {
             return el;
         }
         for (range, target) in self.links {
-            let link = Link::new(range, target.id());
-            el = el.link(if let Target::Url(url) = target { link.href(url) } else { link });
+            let mut link = Link::new(range, target.id()).focused(LinkPaint::new().ring(k.c.border_focus, 1.5));
+            if let Target::Url(url) = target {
+                link = link.href(url).hover(LinkPaint::new().underline(k.c.text_accent));
+            }
+            el = el.link(link);
         }
         el.on_link(follow)
     }

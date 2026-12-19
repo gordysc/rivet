@@ -52,6 +52,18 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("editing", demo::editing_scene),
     ("failed-edit", demo::failed_edit_scene),
     ("channel-draft", demo::channel_draft_scene),
+    ("preferences-appearance", demo::preferences_appearance_scene),
+    ("preferences-accessibility", demo::preferences_accessibility_scene),
+    ("preferences-shortcuts", demo::preferences_shortcuts_scene),
+    ("compact", demo::compact_scene),
+    ("large-text", demo::large_text_scene),
+    ("theme-forest", demo::theme_forest_scene),
+    ("theme-aubergine", demo::theme_aubergine_scene),
+    ("theme-ocean", demo::theme_ocean_scene),
+    ("composer-large-text", demo::composer_large_text_scene),
+    ("suggest-mention-large-text", demo::suggest_mention_large_text_scene),
+    ("composer-forest", demo::composer_forest_scene),
+    ("suggest-mention-forest", demo::suggest_mention_forest_scene),
 ];
 
 /// The app with the demo in it, which is what snapshots and tests draw.
@@ -99,7 +111,7 @@ pub fn run() {
     let chrome = Chrome { full_size_content: true, traffic_lights: Some((16.0, 25.0)), drag_regions: true };
     // Snapshots show the demo, so they look the same on every computer.
     if rune::is_headless() || std::env::args().any(|arg| arg == "--demo") {
-        return rune::App::new(spec()).chrome(chrome).run();
+        return rune::App::new(spec()).tab_visits_controls(true).chrome(chrome).run();
     }
 
     rune::set_app_id(APP_ID);
@@ -112,27 +124,41 @@ pub fn run() {
         }
     };
 
-    let path = saved::folder().map(|folder| folder.join("state.json"));
+    let folder = saved::folder();
+    let path = folder.as_ref().map(|dir| dir.join("state.json"));
+    let prefs_path = folder.map(|dir| dir.join("preferences.json"));
+    // Read the small preferences file once before the window opens so the native window chrome and
+    // first frame start in the user's chosen light/dark mode without flashing. All saves after
+    // start run on a background `Saver` thread, and `state.json` loads in the background.
+    let preferences = prefs_path.as_deref().map(saved::load_preferences).unwrap_or_default();
+    let initial_scheme = preferences.appearance.color_scheme();
     // `OnceLock` lets us create `Backend` before the window exists, then fill the handle once.
     // `Arc` shares that slot safely between the UI thread and background tokio tasks.
     let window = Arc::new(OnceLock::new());
     let backend = Backend::live(runtime.handle().clone(), Arc::clone(&window));
-    // `move` transfers `path` and `backend` into the init closure because it runs inside Rune later.
-    // Disk IO stays off the UI thread: `resume` loads `path` on a background worker thread.
+    // `move` transfers paths, preferences, and `backend` into the init closure because it runs inside Rune later.
+    // Disk IO stays off the UI thread once the window opens: `resume` loads `state.json` in the background,
+    // and both `SavedState` and `Preferences` save through background `Saver` threads.
     let app = spec()
         .with_init(move || {
             let mut app = App::new(backend, SavedState::new(), Timestamp::now(), TimeZone::system());
+            app.preferences = preferences;
             if let Some(path) = path {
                 app.configure_saved(path);
             }
+            if let Some(prefs_path) = prefs_path {
+                app.configure_preferences(prefs_path);
+            }
             app
         })
+        .tab_visits_controls(true)
         .on_focus(|s, focused, _| {
             s.focused = focused;
             s.changed();
         })
         .on_quit(|s, _| s.flush_save());
     let handle = app.handle();
+    handle.set_color_scheme(initial_scheme);
     // Clone `handle` so the spawned clock task can own a `'static` copy while `handle` stays here.
     let clock = handle.clone();
     // Nothing else sets it, so it's always empty here.

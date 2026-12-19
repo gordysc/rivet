@@ -375,10 +375,11 @@ pub fn view(app: &App, ui: &Ui<'_>) -> El {
         None if app.sign_in.challenge.is_some() => second_step_form(app, ui),
         None => account_form(app, ui),
     };
+    let mark_size = k.text_size(32.0).min(42.0);
     let card = col()
         .key("page")
         .w_full()
-        .max_w(400.0)
+        .max_w(k.text_size(400.0).min(520.0))
         .my(48.0)
         .gap(20.0)
         .child(
@@ -387,13 +388,14 @@ pub fn view(app: &App, ui: &Ui<'_>) -> El {
                 .center_y()
                 .child(
                     row()
-                        .size(32.0, 32.0)
+                        .size(mark_size, mark_size)
                         .radius(9.0)
                         .center()
                         .fill(theme::tokens(k).copper)
-                        .child(icon(&icons::MESSAGES, 19.0).color(k.c.white)),
+                        .a11y_hidden()
+                        .child(icon(&icons::MESSAGES, k.text_size(19.0).min(26.0)).color(k.c.white)),
                 )
-                .child(text("Rivet").font(TextStyle::new(17.0, 650.0)).color(k.c.text_base)),
+                .child(text("Rivet").font(k.text(TextStyle::new(17.0, 650.0))).color(k.c.text_base)),
         )
         .child(body);
     el().w_full().h_full().fill(k.c.bg_base).child(widgets::scroll(
@@ -409,7 +411,7 @@ fn heading(ui: &Ui<'_>, title: &str, detail: &str) -> El {
     col()
         .w_full()
         .gap(6.0)
-        .child(text(title.to_owned()).font(widgets::DISPLAY).color(k.c.text_base).wrap())
+        .child(text(title.to_owned()).font(k.text(widgets::DISPLAY)).color(k.c.text_base).role("heading").wrap())
         .child(text(detail.to_owned()).font(k.ty.body).color(k.c.text_muted).wrap())
 }
 
@@ -444,13 +446,17 @@ fn account_form(app: &App, ui: &Ui<'_>) -> El {
         body = body.child(widgets::problem(k, error));
     }
     let action = if form.busy {
-        row().h(32.0).center_y().child(widgets::busy(k, if form.new_account { "Making your account…" } else { "Signing in…" }))
+        row()
+            .min_h(k.text_size(32.0))
+            .center_y()
+            .child(widgets::busy(k, if form.new_account { "Making your account…" } else { "Signing in…" }))
     } else {
         widgets::submit(k, verb, submit)
     };
     body.child(action.key("submit")).child(
         row()
             .gap(4.0)
+            .flex_wrap()
             .center_y()
             .child(text(other).font(k.ty.ui).color(k.c.text_muted))
             .child(widgets::quiet(k, switch, |s: &mut App| {
@@ -496,7 +502,11 @@ fn choose(app: &App, account: &Account, ui: &Ui<'_>) -> El {
     };
     let mut body = col().key("choose").w_full().gap(20.0).child(heading(ui, title, detail));
     if !first {
-        body = body.child(app.workspaces.iter().fold(col().w_full().gap(6.0), |list, entry| list.child(workspace(entry, ui))));
+        body = body.child(
+            app.workspaces.iter().fold(col().w_full().gap(6.0).role("list").label("Workspaces").focus_group(), |list, entry| {
+                list.child(workspace(entry, ui))
+            }),
+        );
     }
     if let Some(error) = &form.error {
         body = body.child(widgets::problem(k, error));
@@ -543,6 +553,7 @@ fn choose(app: &App, account: &Account, ui: &Ui<'_>) -> El {
         row()
             .key("signed-in-as")
             .gap(4.0)
+            .flex_wrap()
             .center_y()
             .child(text(format!("Signed in as {}", account.email)).font(k.ty.ui).color(k.c.text_muted).truncate().shrink().min_w(0.0))
             .child(widgets::quiet(k, "Sign out", |s: &mut App| s.ask_to_sign_out())),
@@ -562,10 +573,11 @@ fn workspace(entry: &WorkspaceEntry, ui: &Ui<'_>) -> El {
         .radius(k.radius.lg)
         .border(1.0, k.c.border_base)
         .hover_fill(k.c.hover)
-        .role("button")
+        .role("listitem")
         .label(format!("Open {}", entry.workspace.name))
+        .focusable(true)
         .on_press(move |s: &mut App| s.open_workspace(id))
-        .child(avatar::tile(k, id.0, &entry.workspace.name, 36.0))
+        .child(avatar::tile(k, id.0, &entry.workspace.name, k.text_size(36.0).min(46.0)))
         .child(
             col()
                 .grow(1.0)
@@ -573,7 +585,7 @@ fn workspace(entry: &WorkspaceEntry, ui: &Ui<'_>) -> El {
                 .child(text(entry.workspace.name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
                 .child(text(entry.org_name.clone()).font(k.ty.text_small).color(k.c.text_muted).truncate()),
         )
-        .child(icon(&icons::ARROW_RIGHT, 16.0).color(k.c.icon_muted))
+        .child(icon(&icons::ARROW_RIGHT, k.text_size(16.0)).color(k.c.icon_muted).a11y_hidden())
 }
 
 #[cfg(test)]

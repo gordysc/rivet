@@ -26,12 +26,13 @@ pub fn view(app: &App, home: &Home, place: Place, ui: &mut Ui<'_>) -> El {
         (None, false) => format!("Message #{title}"),
     };
     let card = composer::channel_view(home, place, &placeholder, ui);
+    let compact = ui.prefs.density == crate::preferences::Density::Compact;
     col()
         .key(if place.thread.is_some() { "reply-composer" } else { "composer" })
         .w_full()
         .px(20.0)
         .child(card)
-        .child(typing(app, home, ui.k, place))
+        .child(typing(app, home, ui.k, place, compact))
 }
 
 /// The key of a place's field, for putting the caret in it.
@@ -41,15 +42,16 @@ pub fn composer_key(place: Place) -> &'static str {
 }
 
 /// Who's writing, on a line that's always there so that nothing jumps.
-fn typing(app: &App, home: &Home, k: &Kit, place: Place) -> El {
+fn typing(app: &App, home: &Home, k: &Kit, place: Place, compact: bool) -> El {
     let writers = home.store.typing(place.channel, place.thread, app.now);
     let names: Vec<&str> = writers.iter().map(|id| home.member_name(*id)).collect();
     row()
         .w_full()
-        .h(24.0)
+        .h(k.text_size(if compact { 20.0 } else { 24.0 }))
         .px(4.0)
         .center_y()
-        .child(text(sentence(&names)).font(TextStyle::new(12.0, 450.0)).color(k.c.text_muted).truncate())
+        .live_region(rune::LiveRegion::Polite)
+        .child(text(sentence(&names)).font(k.text(TextStyle::new(12.0, 450.0))).color(k.c.text_muted).truncate())
 }
 
 /// Formats `names` into a typing status line, collapsing three or more people.

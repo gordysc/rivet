@@ -5,6 +5,7 @@ use rune_kit::{Kit, PopupItem, PopupList, TextArea, TextInput};
 
 use crate::app::{App, Home, Place};
 use crate::compose::{self, ComposerState, ComposerTarget, Editing, Format, HighlightColors, LinkEditor, Suggestion, Trigger, TriggerKind};
+use crate::preferences::Density;
 use crate::ui::{Ui, avatar, widgets};
 use crate::{icons, theme};
 
@@ -125,25 +126,30 @@ fn format_icon(format: Format) -> &'static Icon {
 
 /// Computes the editable area's max height so the whole composer grows to roughly one third of the
 /// window height and then scrolls.
-fn field_max_height(window_height: f32, toolbar_open: bool, link_open: bool) -> f32 {
-    let chrome = if toolbar_open { 34.0 } else { 0.0 } + if link_open { 44.0 } else { 0.0 } + 36.0;
-    (window_height / 3.0 - chrome).clamp(MIN_FIELD_HEIGHT, MAX_FIELD_HEIGHT)
+fn field_max_height(k: &Kit, window_height: f32, toolbar_open: bool, link_open: bool, compact: bool) -> f32 {
+    let toolbar_h = if toolbar_open { k.text_size(if compact { 30.0 } else { 34.0 }) } else { 0.0 };
+    let link_h = if link_open { k.text_size(44.0) } else { 0.0 };
+    let footer_h = k.text_size(if compact { 32.0 } else { 36.0 });
+    let min_h = k.text_size(if compact { 56.0 } else { MIN_FIELD_HEIGHT }).min(window_height * 0.28);
+    (window_height / 3.0 - (toolbar_h + link_h + footer_h)).clamp(min_h, MAX_FIELD_HEIGHT)
 }
 
 /// Draws a channel or thread composer card and pushes its suggestion popup into `ui.layer` when
 /// open.
 pub fn channel_view(home: &Home, place: Place, placeholder: &str, ui: &mut Ui<'_>) -> El {
     let target = ComposerTarget::Place(place);
+    let compact = ui.prefs.density == Density::Compact;
     let empty_edit = TextEdit::default();
     let empty_state = ComposerState::default();
     let edit = home.drafts.get(&place).unwrap_or(&empty_edit);
     let state = home.composers.get(&place).unwrap_or(&empty_state);
-    let max_h = field_max_height(ui.height, home.toolbar_visible, state.link.is_some());
-    let active_option = mount_suggestions(home, target, edit, state, ui);
+    let max_h = field_max_height(ui.k, ui.height, home.toolbar_visible, state.link.is_some(), compact);
+    let active_option = mount_suggestions(home, target, edit, state, ui, compact);
     composer_card(
         ui.k,
         CardSpec {
             toolbar_visible: home.toolbar_visible,
+            compact,
             target,
             edit,
             state,
@@ -152,7 +158,7 @@ pub fn channel_view(home: &Home, place: Place, placeholder: &str, ui: &mut Ui<'_
             active_option,
             error: None,
             saving: false,
-            show_hint: place.thread.is_none(),
+            show_hint: place.thread.is_none() && ui.width >= 960.0 && ui.k.text_scale() <= 1.25,
         },
     )
 }
@@ -161,12 +167,13 @@ pub fn channel_view(home: &Home, place: Place, placeholder: &str, ui: &mut Ui<'_
 ///
 /// Call [`edit_overlay`] from the enclosing channel or thread view to mount its suggestion popup
 /// in `ui.layer`.
-pub fn edit_view(k: &Kit, toolbar_visible: bool, editing: &Editing, window_height: f32) -> El {
-    let max_h = field_max_height(window_height, toolbar_visible, editing.ui.link.is_some()).min(220.0);
+pub fn edit_view(k: &Kit, toolbar_visible: bool, editing: &Editing, window_height: f32, compact: bool) -> El {
+    let max_h = field_max_height(k, window_height, toolbar_visible, editing.ui.link.is_some(), compact).min(220.0);
     composer_card(
         k,
         CardSpec {
             toolbar_visible,
+            compact,
             target: ComposerTarget::Edit,
             edit: &editing.edit,
             state: &editing.ui,
@@ -183,8 +190,9 @@ pub fn edit_view(k: &Kit, toolbar_visible: bool, editing: &Editing, window_heigh
 /// Mounts the floating suggestion popup for [`Home::editing`] when the edited message lives in
 /// `place`.
 pub fn edit_overlay(home: &Home, place: Place, ui: &mut Ui<'_>) {
+    let compact = ui.prefs.density == Density::Compact;
     if let Some(editing) = home.editing.as_ref().filter(|e| e.place == place) {
-        let _ = mount_suggestions(home, ComposerTarget::Edit, &editing.edit, &editing.ui, ui);
+        let _ = mount_suggestions(home, ComposerTarget::Edit, &editing.edit, &editing.ui, ui, compact);
     }
 }
 
@@ -194,6 +202,8 @@ pub fn edit_overlay(home: &Home, place: Place, ui: &mut Ui<'_>) {
 struct CardSpec<'a> {
     /// Whether the top formatting toolbar is shown.
     toolbar_visible: bool,
+    /// Whether the app is using compact message density.
+    compact: bool,
     /// Which draft or inline editor this card edits.
     target: ComposerTarget,
     /// Current text, selection, focus, and pills.
@@ -235,7 +245,7 @@ fn composer_card(k: &Kit, spec: CardSpec<'_>) -> El {
         .scroll_fade(rune::ScrollFade::strength(10.0))
         .spans(spans)
         .pill_colors(k.c.text_accent.alpha(0.14), Some(k.c.text_accent))
-        .active_descendant(spec.active_option)
+        .active_descendant(spec.active_option.as_deref())
         .on_edit(move |s: &mut App| s.composer_edit_mut(target))
         .on_change(move |s: &mut App, _| s.composer_changed(target))
         .on_input_selection(move |s: &mut App, _| s.composer_sync_suggestions(target))
@@ -247,16 +257,16 @@ fn composer_card(k: &Kit, spec: CardSpec<'_>) -> El {
 
     let mut inner = col().w_full().clip_rounded((k.radius.lg - 1.0).max(0.0));
     if spec.toolbar_visible {
-        inner = inner.child(toolbar(k, target, keys, active));
+        inner = inner.child(toolbar(k, target, keys, active, spec.compact));
     }
     if let Some(link) = &spec.state.link {
         inner = inner.child(link_bar(k, target, keys, link));
     }
-    inner = inner.child(col().w_full().px(4.0).py(2.0).child(field));
+    inner = inner.child(col().w_full().px(4.0).py(if spec.compact { 1.0 } else { 2.0 }).child(field));
     if let Some(reason) = spec.error {
         inner = inner.child(col().key("edit-error").w_full().px(10.0).pb(6.0).child(widgets::problem(k, reason)));
     }
-    inner = inner.child(footer(k, target, keys, spec.toolbar_visible, !spec.edit.text.trim().is_empty(), spec.saving, spec.show_hint));
+    inner = inner.child(footer(k, target, keys, &spec));
 
     // Inset `inner` by 1 pt so the toolbar's fill never paints over the outer 1 pt border, and
     // keep `.clip_rounded` on `inner` so the outer focus ring stays unclipped.
@@ -266,27 +276,31 @@ fn composer_card(k: &Kit, spec: CardSpec<'_>) -> El {
         .radius(k.radius.lg)
         .fill(k.c.bg_base)
         .border(1.0, if focused { k.c.border_focus } else { k.c.border_strong })
-        .focus_within_ring(1.5, 0.0, k.c.text_accent.alpha(0.28))
+        .focus_within_ring(1.5, 0.0, k.c.border_focus.alpha(0.35))
         .child(inner)
 }
 
 /// Draws the hideable formatting toolbar strip across the top of the composer card.
-fn toolbar(k: &Kit, target: ComposerTarget, keys: Keys, active: compose::ActiveFormats) -> El {
-    let sep = |id: &str| el().key(format!("{}{id}", keys.fmt_prefix)).w(1.0).h(16.0).mx(4.0).fill(k.c.border_weak);
+fn toolbar(k: &Kit, target: ComposerTarget, keys: Keys, active: compose::ActiveFormats, compact: bool) -> El {
+    let btn_side = k.text_size(if compact { 24.0 } else { 26.0 });
+    let icon_side = k.text_size(14.0);
+    let sep = |id: &str| el().key(format!("{}{id}", keys.fmt_prefix)).w(1.0).h(k.text_size(16.0)).mx(4.0).fill(k.c.border_weak);
     let btn = |format: Format| {
         let on = active.is_active(format);
         let help = format.tooltip();
         let mut button = row()
             .key(format!("{}{}", keys.fmt_prefix, format.id()))
-            .size(26.0, 26.0)
+            .size(btn_side, btn_side)
             .radius(k.radius.sm)
             .center()
             .preserve_focus_on_press(true)
             .role("button")
             .label(format.label())
             .help(help)
+            .focusable(true)
+            .keyboard_focus_only()
             .on_press(move |s: &mut App, tx: &mut Tx| s.composer_format(target, format, tx))
-            .child(icon(format_icon(format), 14.0).color(if on { k.c.text_accent } else { k.c.icon_muted }));
+            .child(icon(format_icon(format), icon_side).color(if on { k.c.text_accent } else { k.c.icon_muted }).a11y_hidden());
         if on {
             button = button.fill(k.c.text_accent.alpha(0.14));
         } else {
@@ -297,10 +311,12 @@ fn toolbar(k: &Kit, target: ComposerTarget, keys: Keys, active: compose::ActiveF
 
     row()
         .key(keys.toolbar)
+        .role("toolbar")
+        .label("Formatting")
         .w_full()
-        .min_h(34.0)
+        .min_h(k.text_size(if compact { 30.0 } else { 34.0 }))
         .px(6.0)
-        .py(4.0)
+        .py(if compact { 3.0 } else { 4.0 })
         .gap(2.0)
         .flex_wrap()
         .center_y()
@@ -358,6 +374,7 @@ fn link_bar(k: &Kit, target: ComposerTarget, keys: Keys, link: &LinkEditor) -> E
 
     let cancel = widgets::quiet(k, "Cancel", move |s: &mut App, tx: &mut Tx| s.composer_close_link(target, tx)).key(keys.link_cancel);
     let apply = widgets::primary(k, "Apply", move |s: &mut App, tx: &mut Tx| s.composer_apply_link(target, tx)).key(keys.link_apply);
+    let actions = row().gap(6.0).center_y().child(cancel).child(apply);
 
     let mut bar = col()
         .key(keys.link_bar)
@@ -371,11 +388,11 @@ fn link_bar(k: &Kit, target: ComposerTarget, keys: Keys, link: &LinkEditor) -> E
             row()
                 .w_full()
                 .gap(6.0)
+                .flex_wrap()
                 .center_y()
-                .child(label_field.grow(1.0).min_w(0.0))
-                .child(url_field.grow(1.4).min_w(0.0))
-                .child(cancel)
-                .child(apply),
+                .child(label_field.grow(1.0).min_w(k.text_size(120.0)))
+                .child(url_field.grow(1.4).min_w(k.text_size(160.0)))
+                .child(actions),
         );
     if let Some(error) = &link.error {
         bar = bar.child(widgets::problem(k, error));
@@ -385,10 +402,14 @@ fn link_bar(k: &Kit, target: ComposerTarget, keys: Keys, link: &LinkEditor) -> E
 
 /// Draws the bottom strip of the composer card: formatting toggle, mention trigger, optional
 /// keyboard hint, and either the Send button or Save/Cancel buttons.
-fn footer(k: &Kit, target: ComposerTarget, keys: Keys, toolbar_visible: bool, ready: bool, saving: bool, show_hint: bool) -> El {
+fn footer(k: &Kit, target: ComposerTarget, keys: Keys, spec: &CardSpec<'_>) -> El {
+    let toolbar_visible = spec.toolbar_visible;
+    let ready = !spec.edit.text.trim().is_empty();
+    let btn_h = k.text_size(if spec.compact { 24.0 } else { 26.0 });
+    let icon_side = k.text_size(14.0);
     let mut toggle = row()
         .key(keys.toggle_toolbar)
-        .h(26.0)
+        .h(btn_h)
         .px(7.0)
         .radius(k.radius.sm)
         .center()
@@ -396,8 +417,15 @@ fn footer(k: &Kit, target: ComposerTarget, keys: Keys, toolbar_visible: bool, re
         .role("button")
         .label(if toolbar_visible { "Hide formatting" } else { "Show formatting" })
         .help(if toolbar_visible { "Hide formatting" } else { "Show formatting" })
+        .focusable(true)
+        .keyboard_focus_only()
         .on_press(|s: &mut App| s.toggle_toolbar())
-        .child(text("Aa").font(TextStyle::new(12.5, 600.0)).color(if toolbar_visible { k.c.text_accent } else { k.c.icon_muted }));
+        .child(
+            text("Aa")
+                .font(k.text(TextStyle::new(12.5, 600.0)))
+                .color(if toolbar_visible { k.c.text_accent } else { k.c.icon_muted })
+                .a11y_hidden(),
+        );
     if toolbar_visible {
         toggle = toggle.fill(k.c.text_accent.alpha(0.12));
     } else {
@@ -406,7 +434,7 @@ fn footer(k: &Kit, target: ComposerTarget, keys: Keys, toolbar_visible: bool, re
 
     let mention = row()
         .key(keys.insert_mention)
-        .size(26.0, 26.0)
+        .size(btn_h, btn_h)
         .radius(k.radius.sm)
         .center()
         .preserve_focus_on_press(true)
@@ -414,8 +442,10 @@ fn footer(k: &Kit, target: ComposerTarget, keys: Keys, toolbar_visible: bool, re
         .role("button")
         .label("Mention someone")
         .help("Mention someone (@)")
+        .focusable(true)
+        .keyboard_focus_only()
         .on_press(move |s: &mut App, tx: &mut Tx| s.composer_insert_trigger(target, '@', tx))
-        .child(icon(&icons::AT, 14.0).color(k.c.icon_muted));
+        .child(icon(&icons::AT, icon_side).color(k.c.icon_muted).a11y_hidden());
 
     let left = row().gap(2.0).center_y().child(toggle).child(mention);
 
@@ -423,42 +453,66 @@ fn footer(k: &Kit, target: ComposerTarget, keys: Keys, toolbar_visible: bool, re
         ComposerTarget::Place(place) => {
             let mut send = row()
                 .key(keys.send)
-                .size(30.0, 28.0)
+                .size(k.text_size(30.0), k.text_size(if spec.compact { 26.0 } else { 28.0 }))
                 .radius(k.radius.md)
                 .center()
                 .fill(if ready { theme::tokens(k).copper } else { k.c.layer_02 })
                 .role("button")
                 .label("Send")
                 .help("Send (Enter)")
+                .focusable(true)
+                .keyboard_focus_only()
                 .disabled(!ready)
-                .child(icon(&icons::SEND, 14.0).color(if ready { k.c.white } else { k.c.icon_faint }));
+                .child(icon(&icons::SEND, icon_side).color(if ready { k.c.white } else { k.c.icon_faint }).a11y_hidden());
             if ready {
                 send = send.on_press(move |s: &mut App| s.send(place));
             }
-            let mut controls = row().gap(10.0).center_y();
-            if show_hint {
-                controls = controls
-                    .child(text("Enter to send · Shift+Enter for new line").font(TextStyle::new(11.5, 400.0)).color(k.c.text_faint));
+            let mut controls = row().gap(10.0).center_y().shrink().min_w(0.0);
+            if spec.show_hint {
+                controls = controls.child(
+                    text("Enter to send · Shift+Enter for new line")
+                        .font(k.text(TextStyle::new(11.5, 400.0)))
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                );
             }
             controls.child(send)
         }
         ComposerTarget::Edit => {
             let cancel = widgets::quiet(k, "Cancel", |s: &mut App, tx: &mut Tx| s.cancel_editing(tx)).key("edit-cancel");
-            let save = if saving {
+            let save = if spec.saving {
                 widgets::busy(k, "Saving…").key("edit-saving")
             } else {
                 widgets::primary(k, "Save", |s: &mut App| s.finish_editing()).key("edit-save")
             };
-            row().gap(6.0).center_y().child(cancel).child(save)
+            row().gap(6.0).flex_wrap().center_y().child(cancel).child(save)
         }
     };
 
-    row().w_full().h(36.0).px(8.0).gap(8.0).center_y().justify_between().child(left).child(right)
+    row()
+        .w_full()
+        .min_h(k.text_size(if spec.compact { 32.0 } else { 36.0 }))
+        .px(8.0)
+        .py(if spec.compact { 3.0 } else { 4.0 })
+        .gap(8.0)
+        .center_y()
+        .justify_between()
+        .child(left)
+        .child(right)
 }
 
 /// Pushes the floating `@`, `#`, or `:` suggestion [`PopupList`] into `ui.layer` when active, and
 /// returns the active option's accessibility key for `aria-activedescendant`.
-fn mount_suggestions(home: &Home, target: ComposerTarget, edit: &TextEdit, state: &ComposerState, ui: &mut Ui<'_>) -> Option<String> {
+fn mount_suggestions(
+    home: &Home,
+    target: ComposerTarget,
+    edit: &TextEdit,
+    state: &ComposerState,
+    ui: &mut Ui<'_>,
+    compact: bool,
+) -> Option<String> {
     if state.link.is_some() {
         return None;
     }
@@ -483,15 +537,17 @@ fn mount_suggestions(home: &Home, target: ComposerTarget, edit: &TextEdit, state
     };
     let header = row().w_full().px(10.0).py(5.0).child(text(heading).font(k.ty.text_small_medium).color(k.c.text_muted));
 
-    let items: Vec<PopupItem> = candidates.iter().map(|item| suggestion_item(k, home, item)).collect();
+    let items: Vec<PopupItem> = candidates.iter().map(|item| suggestion_item(k, home, item, compact)).collect();
     let list_label = format!("{heading} suggestions");
+    let popup_w = k.text_size(SUGGESTION_WIDTH).min((ui.width - 48.0).max(220.0));
+    let popup_max_h = k.text_size(SUGGESTION_MAX_HEIGHT).min((ui.height - k.text_size(230.0)).clamp(140.0, 260.0));
 
     PopupList::new(keys.suggestions, keys.box_anchor)
         .side(Side::Top)
         .align(Align::Start)
         .gutter(6.0)
-        .width(SUGGESTION_WIDTH)
-        .max_height(SUGGESTION_MAX_HEIGHT)
+        .width(popup_w)
+        .max_height(popup_max_h)
         .surface_fill(theme::tokens(k).raised)
         .label(list_label)
         .header(header)
@@ -509,21 +565,23 @@ fn mount_suggestions(home: &Home, target: ComposerTarget, edit: &TextEdit, state
 }
 
 /// Converts one [`Suggestion`] into a styled [`PopupItem`] row.
-fn suggestion_item(k: &Kit, home: &Home, suggestion: &Suggestion) -> PopupItem {
+fn suggestion_item(k: &Kit, home: &Home, suggestion: &Suggestion, compact: bool) -> PopupItem {
+    let avatar_size = k.text_size(22.0).min(30.0);
+    let row_h = |base: f32| k.text_size(if compact { base - 4.0 } else { base });
     match suggestion {
         Suggestion::Member { id, display_name, detail, active } => {
             let face = match home.store.member(*id) {
-                Some(member) => avatar::member(k, member, 22.0),
-                None => avatar::tile(k, id.0, display_name, 22.0),
+                Some(member) => avatar::member(k, member, avatar_size),
+                None => avatar::tile(k, id.0, display_name, avatar_size),
             };
-            let leading = row().size(22.0, 22.0).center().child(face).child(
+            let leading = row().size(avatar_size, avatar_size).center().child(face).child(
                 el().pin(None, None, Some(-2.0), Some(-2.0))
                     .padding(1.5)
                     .radius(6.0)
                     .fill(theme::tokens(k).raised)
                     .child(avatar::presence(k, *active)),
             );
-            let mut item = PopupItem::new(suggestion.id(), display_name.clone()).leading(leading).height(34.0);
+            let mut item = PopupItem::new(suggestion.id(), display_name.clone()).leading(leading).height(row_h(34.0));
             if !detail.is_empty() {
                 item = item.description(detail.clone());
             }
@@ -531,24 +589,28 @@ fn suggestion_item(k: &Kit, home: &Home, suggestion: &Suggestion) -> PopupItem {
         }
         Suggestion::Special { label, detail, .. } => {
             let badge = row()
-                .size(22.0, 22.0)
+                .size(avatar_size, avatar_size)
                 .radius(6.0)
                 .center()
                 .fill(k.c.text_accent.alpha(0.14))
-                .child(icon(&icons::AT, 13.0).color(k.c.text_accent));
-            PopupItem::new(suggestion.id(), format!("@{label}")).leading(badge).description(*detail).height(34.0)
+                .child(icon(&icons::AT, k.text_size(13.0).min(18.0)).color(k.c.text_accent).a11y_hidden());
+            PopupItem::new(suggestion.id(), format!("@{label}")).leading(badge).description(*detail).height(row_h(34.0))
         }
         Suggestion::Channel { name, kind, detail, .. } => {
-            let sign = row().size(20.0, 20.0).center().child(icon(widgets::channel_icon(*kind), 15.0).color(k.c.icon_muted));
-            let mut item = PopupItem::new(suggestion.id(), name.clone()).leading(sign).height(32.0);
+            let sign_size = k.text_size(20.0).min(28.0);
+            let sign = row()
+                .size(sign_size, sign_size)
+                .center()
+                .child(icon(widgets::channel_icon(*kind), k.text_size(15.0).min(21.0)).color(k.c.icon_muted).a11y_hidden());
+            let mut item = PopupItem::new(suggestion.id(), name.clone()).leading(sign).height(row_h(32.0));
             if !detail.is_empty() {
                 item = item.description(detail.clone());
             }
             item
         }
         Suggestion::Emoji { shortcode, glyph } => {
-            let leading = row().size(22.0, 22.0).center().child(text(*glyph).font(TextStyle::new(16.0, 400.0)));
-            PopupItem::new(suggestion.id(), format!(":{shortcode}:")).leading(leading).height(30.0)
+            let leading = row().size(avatar_size, avatar_size).center().child(text(*glyph).font(k.text(TextStyle::new(16.0, 400.0))));
+            PopupItem::new(suggestion.id(), format!(":{shortcode}:")).leading(leading).height(row_h(30.0))
         }
     }
 }

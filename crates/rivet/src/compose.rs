@@ -10,7 +10,7 @@ use rivet_client::store::Store;
 use rivet_core::channel::ChannelKind;
 use rivet_core::markup::Reach;
 use rivet_core::{ChannelId, MemberId, MessageId};
-use rune::{Chord, ChordKey, ChordMod, Color, KeyEvent, KeyPlatform, Span, TextEdit, Tx};
+use rune::{Chord, Color, KeyEvent, KeyPlatform, Span, TextEdit, Tx};
 
 use crate::app::Place;
 use crate::ui::markup::Names;
@@ -89,20 +89,10 @@ impl Format {
         }
     }
 
-    /// Slack keyboard shortcut for this format (Cmd on macOS, Ctrl on Linux and Windows).
+    /// Slack keyboard shortcut for this format, taken from [`crate::shortcuts::SHORTCUTS`].
     #[must_use]
     pub const fn shortcut(self) -> Chord {
-        match self {
-            Self::Bold => Chord::new(ChordKey::Char('b')).with(ChordMod::Primary),
-            Self::Italic => Chord::new(ChordKey::Char('i')).with(ChordMod::Primary),
-            Self::Strike => Chord::new(ChordKey::Char('x')).with(ChordMod::Primary).with(ChordMod::Shift),
-            Self::Link => Chord::new(ChordKey::Char('u')).with(ChordMod::Primary).with(ChordMod::Shift),
-            Self::OrderedList => Chord::new(ChordKey::Char('7')).with(ChordMod::Primary).with(ChordMod::Shift),
-            Self::BulletedList => Chord::new(ChordKey::Char('8')).with(ChordMod::Primary).with(ChordMod::Shift),
-            Self::Quote => Chord::new(ChordKey::Char('9')).with(ChordMod::Primary).with(ChordMod::Shift),
-            Self::Code => Chord::new(ChordKey::Char('c')).with(ChordMod::Primary).with(ChordMod::Shift),
-            Self::CodeBlock => Chord::new(ChordKey::Char('c')).with(ChordMod::Primary).with(ChordMod::Alt).with(ChordMod::Shift),
-        }
+        crate::shortcuts::format_chord(self)
     }
 
     /// Tooltip showing the action name and the current platform's shortcut.
