@@ -14,6 +14,7 @@ use crate::drafts::Draft;
 use crate::emoji::CustomEmoji;
 use crate::group::Group;
 use crate::links::LinkPreview;
+use crate::member::ScheduledStatus;
 use crate::message::Message;
 use crate::notify;
 use crate::pins::Pin;
@@ -23,7 +24,10 @@ use crate::scheduled::ScheduledMessage;
 use crate::sections::{BuiltInSection, SectionMeta};
 use crate::thread::ThreadState;
 use crate::workspace::{Member, Workspace};
-use crate::{ApiError, BookmarkId, ChannelId, EmojiId, EventSeq, GroupId, MemberId, MessageId, ReminderId, ScheduledMessageId, SectionId};
+use crate::{
+    ApiError, BookmarkId, ChannelId, EmojiId, EventSeq, GroupId, MemberId, MessageId, ReminderId, ScheduledMessageId, ScheduledStatusId,
+    SectionId,
+};
 
 /// Something that changed for good. It's in the workspace's log, at one position.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -249,6 +253,16 @@ pub enum Event {
     ScheduledMessageRemoved {
         /// The removed scheduled message's ID.
         scheduled: ScheduledMessageId,
+    },
+    /// One of the member's scheduled statuses was created or edited, perhaps on another device.
+    ScheduledStatusUpdated {
+        /// The scheduled status as it is now.
+        status: ScheduledStatus,
+    },
+    /// One of the member's scheduled statuses was cancelled or started.
+    ScheduledStatusRemoved {
+        /// The removed scheduled status's ID.
+        scheduled: ScheduledStatusId,
     },
     /// One of the member's drafts was saved on this or another device.
     DraftUpdated {

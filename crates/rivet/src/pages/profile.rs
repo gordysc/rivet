@@ -195,6 +195,9 @@ pub struct StatusDialog {
     pub text: TextEdit,
     /// Selected automatic clear option.
     pub clear_after: ClearAfter,
+    /// Whether the status pauses notifications. The dialog doesn't show this yet. It keeps the
+    /// choice of the status that is being edited, so that a new text never ends a pause unseen.
+    pub pause_notifications: bool,
     /// Whether the inline quick-emoji picker grid is currently expanded.
     pub emoji_picker: bool,
     /// Validation error shown inside the dialog.
@@ -429,6 +432,7 @@ impl App {
                 emoji: status.emoji.clone(),
                 text: TextEdit::new(status.text.clone()),
                 clear_after: status.until.map_or(ClearAfter::Never, ClearAfter::Keep),
+                pause_notifications: status.pause_notifications,
                 emoji_picker: false,
                 error: None,
             },
@@ -455,7 +459,7 @@ impl App {
             return;
         }
         let until = dialog.clear_after.resolve(self.now, &self.zone);
-        let next_status = Status { emoji: dialog.emoji.clone(), text: trimmed, until };
+        let next_status = Status { emoji: dialog.emoji.clone(), text: trimmed, until, pause_notifications: dialog.pause_notifications };
         self.profile.status_dialog = None;
         self.send_status(Some(next_status));
     }
@@ -1375,6 +1379,8 @@ fn status_dialog_view(app: &App, ui: &mut Ui<'_>) {
                         d.emoji = p.emoji.to_owned();
                         d.text = TextEdit::new(p.text);
                         d.clear_after = p.clear;
+                        // A suggestion replaces the old status, so its pause goes too.
+                        d.pause_notifications = false;
                         d.emoji_picker = false;
                         d.error = None;
                     }

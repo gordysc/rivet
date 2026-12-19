@@ -13,7 +13,7 @@ use rivet_core::emoji::{CustomEmoji, EmojiSource, MAX_ALIAS_DEPTH, is_builtin_na
 use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::group::Group;
 use rivet_core::links::{LinkPreview, MessageExpansion, message_links};
-use rivet_core::member::{DndSchedule, Member, Status};
+use rivet_core::member::{self, DndSchedule, Member, ScheduledStatus, Status};
 use rivet_core::message::{Anchor, Forwarded, History, HistoryOutput, Message, MessageKind, Post, Reaction};
 use rivet_core::notify;
 use rivet_core::pins::{self, Pin};
@@ -24,6 +24,7 @@ use rivet_core::thread::{GetOutput as ThreadGetOutput, List as ThreadList, ListO
 use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceSettings};
 use rivet_core::{
     ApiError, BookmarkId, ChannelId, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, ReminderId, ScheduledMessageId,
+    ScheduledStatusId,
 };
 use uuid::Uuid;
 
@@ -126,6 +127,8 @@ pub struct Applied {
     pub reminders: bool,
     /// One of the current member's scheduled messages changed.
     pub scheduled: bool,
+    /// One of the current member's scheduled statuses changed.
+    pub scheduled_statuses: bool,
     /// One of the current member's drafts changed.
     pub drafts: bool,
     /// A message that calls for the current member in an unmuted channel.
@@ -1074,6 +1077,14 @@ pub struct Store {
     scheduled_seq: Option<EventSeq>,
     /// Highest event position reflected by each per-channel `scheduled.list` snapshot.
     scheduled_channel_seq: HashMap<ChannelId, EventSeq>,
+    /// The current member's pending scheduled statuses, keyed by ID.
+    scheduled_statuses: HashMap<ScheduledStatusId, ScheduledStatus>,
+    /// Highest event position reflected by each scheduled status's state.
+    scheduled_statuses_known_at: HashMap<ScheduledStatusId, EventSeq>,
+    /// Event position when a scheduled status was cancelled or started, blocking older lists from reviving it.
+    scheduled_statuses_removed_at: HashMap<ScheduledStatusId, EventSeq>,
+    /// Highest event position reflected by a loaded `members.listScheduledStatuses` snapshot.
+    scheduled_statuses_seq: Option<EventSeq>,
     /// The current member's active drafts, keyed by `(channel, thread)`.
     drafts: HashMap<(ChannelId, Option<MessageId>), Draft>,
     /// Highest known server version for each draft place, including clear tombstones.
@@ -1185,6 +1196,10 @@ impl Store {
             scheduled_removed_at: HashMap::new(),
             scheduled_seq: None,
             scheduled_channel_seq: HashMap::new(),
+            scheduled_statuses: HashMap::new(),
+            scheduled_statuses_known_at: HashMap::new(),
+            scheduled_statuses_removed_at: HashMap::new(),
+            scheduled_statuses_seq: None,
             drafts: HashMap::new(),
             draft_versions: HashMap::new(),
             drafts_seq: None,
@@ -2014,6 +2029,48 @@ impl Store {
         true
     }
 
+    /// Looks up one of the current member's cached scheduled statuses by ID.
+    #[must_use]
+    pub fn scheduled_status(&self, id: ScheduledStatusId) -> Option<&ScheduledStatus> {
+        self.scheduled_statuses.get(&id)
+    }
+
+    /// Cached pending scheduled statuses for the current member, soonest first.
+    #[must_use]
+    pub fn scheduled_statuses(&self) -> Vec<&ScheduledStatus> {
+        let mut items: Vec<&ScheduledStatus> = self.scheduled_statuses.values().collect();
+        items.sort_by_key(|a| (a.starts_at, a.id));
+        items
+    }
+
+    /// Stores a `members.listScheduledStatuses` snapshot without letting a late answer undo newer
+    /// gateway events or newer snapshots.
+    pub fn set_scheduled_statuses(&mut self, output: member::ScheduledStatusesOutput) -> bool {
+        if output.seq < self.seq && output.seq < self.recent_floor {
+            return false;
+        }
+        if self.scheduled_statuses_seq.is_some_and(|loaded| output.seq < loaded) {
+            return false;
+        }
+        let incoming_ids: HashSet<ScheduledStatusId> = output.statuses.iter().map(|s| s.id).collect();
+        self.scheduled_statuses
+            .retain(|id, _| incoming_ids.contains(id) || self.scheduled_statuses_known_at.get(id).is_some_and(|&known| known > output.seq));
+        for status in output.statuses {
+            let id = status.id;
+            if self.scheduled_statuses_removed_at.get(&id).is_some_and(|&at| output.seq <= at) {
+                continue;
+            }
+            if self.scheduled_statuses_known_at.get(&id).is_some_and(|&known| known > output.seq) {
+                continue;
+            }
+            self.scheduled_statuses_known_at.insert(id, output.seq);
+            self.scheduled_statuses_removed_at.remove(&id);
+            self.scheduled_statuses.insert(id, status);
+        }
+        self.scheduled_statuses_seq = Some(self.seq.max(output.seq));
+        true
+    }
+
     /// Looks up the current member's cached draft for `(channel, thread)`.
     #[must_use]
     pub fn draft(&self, channel: ChannelId, thread: Option<MessageId>) -> Option<&Draft> {
@@ -2399,6 +2456,26 @@ impl Store {
                     self.scheduled_known_at.insert(scheduled, seq);
                     self.scheduled_removed_at.insert(scheduled, seq);
                     applied.scheduled = true;
+                }
+            }
+            Event::ScheduledStatusUpdated { status } => {
+                let stale = self.scheduled_statuses_seq.is_some_and(|loaded| seq <= loaded)
+                    || self.scheduled_statuses_known_at.get(&status.id).is_some_and(|&known| seq <= known);
+                if !stale {
+                    self.scheduled_statuses_removed_at.remove(&status.id);
+                    self.scheduled_statuses_known_at.insert(status.id, seq);
+                    self.scheduled_statuses.insert(status.id, status);
+                    applied.scheduled_statuses = true;
+                }
+            }
+            Event::ScheduledStatusRemoved { scheduled } => {
+                let stale = self.scheduled_statuses_seq.is_some_and(|loaded| seq <= loaded)
+                    || self.scheduled_statuses_known_at.get(&scheduled).is_some_and(|&known| seq <= known);
+                if !stale {
+                    self.scheduled_statuses.remove(&scheduled);
+                    self.scheduled_statuses_known_at.insert(scheduled, seq);
+                    self.scheduled_statuses_removed_at.insert(scheduled, seq);
+                    applied.scheduled_statuses = true;
                 }
             }
             Event::DraftUpdated { draft } => {
@@ -5954,7 +6031,7 @@ mod tests {
         use rivet_core::member::Status;
 
         let (mut store, _, mut bob, _, _) = fixture();
-        let status = Status { emoji: "coffee".into(), text: "Break".into(), until: Some(ts(60)) };
+        let status = Status { emoji: "coffee".into(), text: "Break".into(), until: Some(ts(60)), pause_notifications: false };
         bob.status = Some(status.clone());
         store.apply(EventSeq(6), Event::MemberUpdated { member: bob.clone() });
 
@@ -7912,7 +7989,7 @@ mod tests {
         let undo_title_c = store
             .begin_member_update(me.id, MemberPatch { title: Some("Refused title".into()), ..MemberPatch::default() })
             .expect("me exists");
-        let status = Status { emoji: "coffee".into(), text: "Break".into(), until: None };
+        let status = Status { emoji: "coffee".into(), text: "Break".into(), until: None, pause_notifications: false };
         let tok_status = store
             .begin_member_update(me.id, MemberPatch { status: Some(Some(status.clone())), ..MemberPatch::default() })
             .expect("me exists");
@@ -7988,5 +8065,60 @@ mod tests {
         assert!(store.is_pending_superseded(tok_stale));
         store.finish_channel_member_count(tok_stale, Some(count_before));
         assert_eq!(store.channel(general).unwrap().channel.member_count, count_before + 4);
+    }
+
+    /// Confirms scheduled status snapshots, live events, stale rejection, and status-driven
+    /// notification pausing work end-to-end inside `Store`.
+    #[test]
+    fn scheduled_statuses_sync_and_status_pause_controls_notifications() {
+        let (mut store, mut me, bob, general, _) = fixture();
+        let s1 = ScheduledStatus {
+            id: ScheduledStatusId::new(),
+            emoji: "palm_tree".into(),
+            text: "Holiday".into(),
+            starts_at: ts(100),
+            ends_at: Some(ts(200)),
+            pause_notifications: true,
+            created_at: ts(10),
+            updated_at: ts(10),
+        };
+        let s2 = ScheduledStatus {
+            id: ScheduledStatusId::new(),
+            emoji: "coffee".into(),
+            text: "Break".into(),
+            starts_at: ts(50),
+            ends_at: None,
+            pause_notifications: false,
+            created_at: ts(10),
+            updated_at: ts(10),
+        };
+
+        assert!(store.set_scheduled_statuses(member::ScheduledStatusesOutput { statuses: vec![s1.clone()], seq: EventSeq(5) }));
+        assert_eq!(store.scheduled_statuses(), vec![&s1]);
+
+        assert!(store.apply(EventSeq(6), Event::ScheduledStatusUpdated { status: s2.clone() }).scheduled_statuses);
+        assert_eq!(store.scheduled_statuses(), vec![&s2, &s1]);
+        assert!(store.apply(EventSeq(7), Event::ScheduledStatusRemoved { scheduled: s1.id }).scheduled_statuses);
+        assert_eq!(store.scheduled_statuses(), vec![&s2]);
+        assert_eq!(store.scheduled_status(s1.id), None);
+
+        // A late snapshot from before seq 7 is accepted, but cannot revive `s1`.
+        assert!(store.set_scheduled_statuses(member::ScheduledStatusesOutput { statuses: vec![s2.clone(), s1], seq: EventSeq(6) }));
+        assert_eq!(store.scheduled_statuses(), vec![&s2]);
+
+        // Status-driven notification pause silences notifications only until `until` passes.
+        me.status =
+            Some(member::Status { emoji: "palm_tree".into(), text: "Holiday".into(), until: Some(ts(200)), pause_notifications: true });
+        store.apply(EventSeq(8), Event::MemberUpdated { member: me });
+        let mention = Mentions { members: vec![store.me().id], groups: Vec::new(), everyone: false };
+        let incoming = msg(general, bob.id, 9, "ping");
+        assert_eq!(
+            store.should_notify(&incoming, &mention, ts(150), notify::Viewing::none()),
+            NotifyCheck::Decided(notify::Decision::Silent(notify::SilenceReason::DoNotDisturb))
+        );
+        assert_eq!(
+            store.should_notify(&incoming, &mention, ts(200), notify::Viewing::none()),
+            NotifyCheck::Decided(notify::Decision::Notify(notify::NotifyReason::Mention))
+        );
     }
 }
