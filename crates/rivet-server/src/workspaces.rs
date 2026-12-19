@@ -160,7 +160,7 @@ async fn create(app: App, caller: SignedIn, req: Create) -> Result<WorkspaceEntr
         }
         None => {
             let org = OrgId::new();
-            sqlx::query("insert into organizations (id, name) values ($1, $2)").bind(org).bind(name).execute(&mut *tx).await?;
+            insert_org_with_slug(&mut tx, org, name).await?;
             sqlx::query("insert into org_members (org_id, account_id, role) values ($1, $2, 'owner')")
                 .bind(org)
                 .bind(caller.account)
@@ -186,15 +186,42 @@ async fn create(app: App, caller: SignedIn, req: Create) -> Result<WorkspaceEntr
     entry(&app.db, caller.account, id, now).await
 }
 
-/// Adds a workspace, with a slug made from its name that no other has.
-async fn insert_with_slug(db: &mut PgConnection, id: WorkspaceId, org: OrgId, name: &str) -> Result<()> {
+/// Turns a display name into a lowercase ASCII slug stem, falling back to `fallback`.
+fn slug_base(name: &str, fallback: &str) -> String {
     let mut base: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     while base.contains("--") {
         base = base.replace("--", "-");
     }
-    let base = base.trim_matches('-');
-    let base = if base.is_empty() { "workspace" } else { base };
-    let mut slug = base.to_owned();
+    let trimmed = base.trim_matches('-');
+    if trimmed.is_empty() { fallback.to_owned() } else { trimmed.to_owned() }
+}
+
+/// Adds an organisation with a unique slug derived from its name.
+///
+/// Retries with random numeric suffixes on slug collision, then falls back to the full UUIDv7
+/// before returning a clear conflict error so creation can never loop forever.
+async fn insert_org_with_slug(db: &mut PgConnection, id: OrgId, name: &str) -> Result<()> {
+    let base = slug_base(name, "org");
+    let mut slug = base.clone();
+    for attempt in 0..=16 {
+        let added = sqlx::query("insert into organizations (id, name, slug) values ($1, $2, $3) on conflict (slug) do nothing")
+            .bind(id)
+            .bind(name)
+            .bind(&slug)
+            .execute(&mut *db)
+            .await?;
+        if added.rows_affected() == 1 {
+            return Ok(());
+        }
+        slug = if attempt < 15 { format!("{base}-{}", rand::random_range(1000..100_000)) } else { format!("{base}-{}", id.0.simple()) };
+    }
+    Err(ApiError::conflict("Couldn't pick a unique address for that organisation. Try a different name.").into())
+}
+
+/// Adds a workspace, with a slug made from its name that no other has.
+async fn insert_with_slug(db: &mut PgConnection, id: WorkspaceId, org: OrgId, name: &str) -> Result<()> {
+    let base = slug_base(name, "workspace");
+    let mut slug = base.clone();
     loop {
         let added = sqlx::query("insert into workspaces (id, org_id, name, slug) values ($1, $2, $3, $4) on conflict (slug) do nothing")
             .bind(id)

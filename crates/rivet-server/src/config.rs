@@ -82,10 +82,25 @@ pub struct Config {
     #[arg(long, env = "RIVET_LIMIT_MAIL_PER_IP", default_value_t = DEFAULT_MAIL_PER_IP)]
     pub limit_mail_per_ip: u32,
 
-    /// Key for encrypting two-factor secrets at rest, at least 32 bytes. Without it, two-factor
-    /// sign-in cannot be turned on.
+    /// Key for encrypting two-factor and SSO secrets at rest, at least 32 bytes. Without it,
+    /// two-factor sign-in and OIDC client secrets cannot be stored.
     #[arg(long, env = "RIVET_SECRET_KEY", value_parser = secret, hide_env_values = true)]
     pub secret_key: Option<Secret>,
+
+    /// Public base URL of this server, such as `https://chat.acme.com`. Required for OpenID Connect
+    /// callbacks at `{public_url}/auth/sso/callback`.
+    #[arg(long, env = "RIVET_PUBLIC_URL")]
+    pub public_url: Option<String>,
+
+    /// Operator-confirmed domain ownership for SSO in `<org_slug_or_id>:<domain>` form
+    /// (comma-separated, such as `acme:acme.com,acme:acme.io`).
+    #[arg(long, env = "RIVET_SSO_VERIFIED_DOMAINS", value_delimiter = ',')]
+    pub sso_verified_domains: Vec<String>,
+
+    /// Allow outbound OpenID Connect requests to private networks and loopback (for self-hosted
+    /// providers such as Keycloak). Link-local and cloud metadata addresses remain blocked.
+    #[arg(long, env = "RIVET_SSO_ALLOW_PRIVATE_IPS")]
+    pub sso_allow_private_ips: bool,
 
     /// Folder where outgoing mail is saved as one file per message when SMTP is not set.
     #[arg(long, env = "RIVET_MAIL_DIR", default_value = "./data/mail")]

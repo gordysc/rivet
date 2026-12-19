@@ -25,11 +25,12 @@ use crate::metrics::Metrics;
 use crate::ops::{Drain, DrainConfig};
 use crate::presence::{Presence, PresenceTimings};
 use crate::rpc::Rpc;
+use crate::sso::{SsoOptions, SsoRuntime};
 use crate::storage::Storage;
 use crate::totp::SecretKey;
 use crate::{
     accounts, admin, apps, bookmarks, channels, drafts, emoji, files, groups, invites, links, members, messages, metrics, notify, ops,
-    pins, presence, reminders, saved, scheduled, search, sections, threads, workspaces,
+    pins, presence, reminders, saved, scheduled, search, sections, sso, threads, workspaces,
 };
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
@@ -162,6 +163,8 @@ pub struct AppOptions {
     pub links: LinkPreviewOptions,
     /// Readiness timeout and graceful drain timings.
     pub drain: DrainConfig,
+    /// OpenID Connect settings, operator-verified domains, and outbound fetch policy.
+    pub sso: SsoOptions,
 }
 
 impl Default for AppOptions {
@@ -180,6 +183,7 @@ impl Default for AppOptions {
             search_timeout: Duration::from_secs(3),
             links: LinkPreviewOptions::default(),
             drain: DrainConfig::default(),
+            sso: SsoOptions::default(),
         }
     }
 }
@@ -223,6 +227,8 @@ pub struct App {
     pub metrics: Arc<Metrics>,
     /// Readiness and graceful-shutdown coordinator shared across listeners, gateways, and workers.
     pub drain: Arc<Drain>,
+    /// OpenID Connect runtime, discovery and JWKS caches, and operator-verified domain map.
+    pub sso: Arc<SsoRuntime>,
 }
 
 impl App {
@@ -233,6 +239,7 @@ impl App {
     /// When Postgres, Redis or file storage can't be reached, a migration fails, or configuration is invalid.
     pub async fn start(config: &Config) -> anyhow::Result<Self> {
         let secret_key = config.secret_key.as_ref().map(SecretKey::from_secret).transpose()?;
+        let sso = SsoOptions::from_config(config)?;
         let mailer = Mailer::from_config(config)?;
         let db = PgPoolOptions::new()
             .max_connections(config.database_connections)
@@ -253,6 +260,7 @@ impl App {
             storage: Storage::from_config(config)?,
             max_file_bytes: config.max_file_mb.saturating_mul(1024 * 1024),
             drain: DrainConfig::from_config(config),
+            sso,
             ..AppOptions::default()
         };
         Ok(Self::with_options(db, bus, options))
@@ -297,11 +305,13 @@ impl App {
             links: Arc::new(LinkRuntime::new(options.links)),
             metrics,
             drain,
+            sso: Arc::new(SsoRuntime::new(options.sso)),
         };
         // Clone the cheap shared handles into the spawned tasks so each future is `Send + 'static`.
         tokio::spawn(members::expire_statuses(app.clone()));
         tokio::spawn(links::run_worker(app.clone()));
         tokio::spawn(reminders::run_due_work(app.clone()));
+        tokio::spawn(sso::run_sweep(app.clone()));
         app
     }
 
@@ -363,6 +373,7 @@ impl App {
         let rpc = files::routes(rpc);
         let rpc = links::routes(rpc);
         let rpc = emoji::routes(rpc);
+        let rpc = sso::routes(rpc);
         let rpc = threads::routes(rpc);
         search::routes(rpc)
     }
@@ -385,6 +396,7 @@ impl App {
             .merge(files::http_routes())
             .merge(links::http_routes())
             .merge(emoji::http_routes())
+            .merge(sso::http_routes())
             .layer(CatchPanicLayer::new())
             .layer(middleware::from_fn(ops::trace_request))
             .with_state(self)
