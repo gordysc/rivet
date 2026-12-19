@@ -2087,6 +2087,10 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        if let Some(home) = &mut self.home {
+            home.later.open = false;
+            home.later.schedule_menu = None;
+        }
         if self.file_browser.return_focus.is_none() {
             self.file_browser.return_focus = self.default_return_focus();
         }

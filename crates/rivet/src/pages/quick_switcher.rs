@@ -195,7 +195,11 @@ impl App {
                 }
             }
             QuickKind::Member { member, .. } => {
-                self.open_or_start_direct(member.id);
+                if member.bot {
+                    self.open_member_profile(member.id);
+                } else {
+                    self.open_or_start_direct(member.id);
+                }
             }
             QuickKind::File { channel, message, thread, seq, .. } => {
                 self.open_result_message(&channel, message, thread, seq, tx);
@@ -506,23 +510,23 @@ fn item_row(home: &Home, item: &QuickItem, is_selected: bool, compact: bool, ui:
                 .size(avatar_size, avatar_size)
                 .center()
                 .child(avatar::member(k, member, avatar_size))
-                .child(
+                .children((!member.bot).then(|| {
                     el().pin(None, None, Some(-2.0), Some(-2.0))
                         .padding(1.5)
                         .radius(6.0)
                         .fill(k.c.bg_base)
-                        .child(avatar::presence(k, *active)),
-                )
+                        .child(avatar::presence(k, *active))
+                }))
                 .a11y_hidden();
             let detail = if !member.title.is_empty() {
                 member.title.clone()
-            } else if member.full_name != member.display_name {
+            } else if !member.bot && member.full_name != member.display_name {
                 member.full_name.clone()
             } else {
                 String::new()
             };
-            let trailing = Some(text("Message").font(k.ty.text_small).color(k.c.text_muted));
-            let label = format!("{}, person", member.display_name);
+            let trailing = Some(text(if member.bot { "Profile" } else { "Message" }).font(k.ty.text_small).color(k.c.text_muted));
+            let label = if member.bot { format!("{}, App", member.display_name) } else { format!("{}, person", member.display_name) };
             (leading, member.display_name.clone(), detail, trailing, label, false)
         }
         QuickKind::File { file, channel, .. } => {
@@ -544,10 +548,16 @@ fn item_row(home: &Home, item: &QuickItem, is_selected: bool, compact: bool, ui:
         }
     };
 
+    let is_bot_member = matches!(&item.kind, QuickKind::Member { member, .. } if member.bot);
     let title_font = if bold { k.text(TextStyle::new(14.0, 650.0)) } else { k.ty.ui_medium };
     let title_color = if matches!(item.kind, QuickKind::SearchMessages { .. }) { k.c.text_accent } else { k.c.text_base };
 
-    let mut content = col().grow(1.0).min_w(0.0).gap(1.0).child(text(title).font(title_font).color(title_color).truncate());
+    let title_el = if is_bot_member {
+        row().gap(6.0).center_y().min_w(0.0).child(text(title).font(title_font).color(title_color).truncate()).child(widgets::app_badge(k))
+    } else {
+        text(title).font(title_font).color(title_color).truncate()
+    };
+    let mut content = col().grow(1.0).min_w(0.0).gap(1.0).child(title_el);
     if !detail.is_empty() {
         content = content.child(text(detail).font(k.ty.text_small).color(k.c.text_muted).truncate());
     }

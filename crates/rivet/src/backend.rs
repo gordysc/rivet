@@ -10,9 +10,10 @@ use rivet_client::api::Api;
 use rivet_client::download::{self, DownloadEvent, DownloadHandle, DownloadProgress};
 use rivet_client::gateway::{self, GatewayHandle, Update};
 use rivet_client::upload::{self, UploadEvent, UploadHandle, UploadProgress, UploadSource};
+use rivet_core::emoji::MAX_IMAGE_BYTES;
 use rivet_core::event::ClientFrame;
 use rivet_core::file::File;
-use rivet_core::{ApiError, EventSeq, FileId, Method, WorkspaceId};
+use rivet_core::{ApiError, EmojiId, EventSeq, FileId, Method, WorkspaceId};
 use rune::{AppHandle, Pixels, Tx};
 use serde::Serialize;
 use tokio::runtime::Handle;
@@ -197,6 +198,44 @@ impl PendingImage {
     }
 }
 
+/// Type-erased callback for a held-back [`Backend::Null`] custom emoji image download.
+type DeliverEmojiImage = Box<dyn FnOnce(&mut App, Result<Vec<u8>, ApiError>) + Send>;
+
+/// One custom emoji image download held back by [`Backend::Null`] so tests can deliver bytes,
+/// simulate errors, or verify late-answer rejection across workspace switches.
+pub struct PendingEmojiFetch {
+    /// Custom emoji ID being downloaded from `GET /emoji/{id}`.
+    pub id: EmojiId,
+    /// Workspace targeted when the fetch started.
+    pub workspace: Option<WorkspaceId>,
+    /// Session generation captured when the fetch started.
+    session: u64,
+    /// Callback invoked on the UI thread when the download completes.
+    deliver: DeliverEmojiImage,
+}
+
+impl fmt::Debug for PendingEmojiFetch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingEmojiFetch")
+            .field("id", &self.id)
+            .field("workspace", &self.workspace)
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingEmojiFetch {
+    /// Delivers downloaded image `answer` to `app` when the session that started this fetch is
+    /// still current.
+    pub fn deliver(self, app: &mut App, answer: Result<Vec<u8>, ApiError>) {
+        if !app.backend.is_session(self.session) {
+            return;
+        }
+        (self.deliver)(app, answer);
+        app.changed();
+    }
+}
+
 /// Type-erased callback for a held-back [`Backend::Null`] file-text fetch.
 type DeliverFileText = Box<dyn FnOnce(&mut App, Result<Vec<u8>, ApiError>) + Send>;
 
@@ -349,7 +388,7 @@ impl PendingDownload {
 /// Offline backend used by snapshots, demos, and tests.
 ///
 /// Records method names, pending API calls, gateway follow state, streaming uploads, streaming
-/// downloads, preview and file fetches, delayed timers, and background jobs so tests can inspect
+/// downloads, preview, file, and emoji fetches, delayed timers, and background jobs so tests can inspect
 /// requests and deliver answers in any order.
 #[derive(Default)]
 pub struct Null {
@@ -377,6 +416,8 @@ pub struct Null {
     file_images: Vec<PendingFileImage>,
     /// In-flight workspace file text fetches waiting for a test to inspect or deliver them.
     file_texts: Vec<PendingFileText>,
+    /// In-flight custom emoji image downloads waiting for a test to deliver bytes or errors.
+    emoji_fetches: Vec<PendingEmojiFetch>,
     /// Background closures queued by [`Backend::background`] for tests to run on demand.
     background: Vec<BackgroundJob>,
     /// Delayed callbacks queued by [`Backend::delay`] for tests to fire deterministically.
@@ -824,6 +865,56 @@ impl Backend {
         }
     }
 
+    /// Downloads the processed image bytes for custom emoji `id` off the UI thread, enforcing
+    /// [`MAX_IMAGE_BYTES`] and ignoring late answers after switching sessions or workspaces.
+    pub fn fetch_emoji_image(&mut self, id: EmojiId, done: impl FnOnce(&mut App, Result<Vec<u8>, ApiError>) + Send + 'static) {
+        match self {
+            Self::Null(null) => {
+                let session = null.session;
+                let workspace = null.workspace;
+                null.emoji_fetches.push(PendingEmojiFetch { id, workspace, session, deliver: Box::new(done) });
+            }
+            Self::Live(live) => {
+                let Some(api) = live.api.clone() else { return };
+                let session = live.session;
+                let window = Arc::clone(&live.window);
+                live.runtime.spawn(async move {
+                    let answer = api.download_emoji(id, MAX_IMAGE_BYTES).await;
+                    if let Some(window) = window.get() {
+                        window.update(move |app, _| {
+                            if app.backend.is_session(session) {
+                                done(app, answer);
+                                app.changed();
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    }
+
+    /// Removes and returns the oldest held-back custom emoji image fetch on [`Backend::Null`].
+    pub fn take_emoji_fetch(&mut self) -> Option<PendingEmojiFetch> {
+        let Self::Null(null) = self else { return None };
+        if null.emoji_fetches.is_empty() { None } else { Some(null.emoji_fetches.remove(0)) }
+    }
+
+    /// Removes and returns the held-back custom emoji fetch matching `id` on [`Backend::Null`].
+    pub fn take_emoji_fetch_by_id(&mut self, id: EmojiId) -> Option<PendingEmojiFetch> {
+        let Self::Null(null) = self else { return None };
+        let pos = null.emoji_fetches.iter().position(|fetch| fetch.id == id)?;
+        Some(null.emoji_fetches.remove(pos))
+    }
+
+    /// How many held-back custom emoji fetches are waiting on [`Backend::Null`].
+    #[must_use]
+    pub fn emoji_fetch_count(&self) -> usize {
+        match self {
+            Self::Null(null) => null.emoji_fetches.len(),
+            Self::Live(_) => 0,
+        }
+    }
+
     /// Fetches a workspace file image (either its `/thumbnail` or the full `/files/{id}` bytes),
     /// decodes it off the UI thread with `decode`, and delivers the result to `done` on the UI
     /// thread when the session is still current.
@@ -1215,6 +1306,7 @@ impl Backend {
             null.images.clear();
             null.file_images.clear();
             null.file_texts.clear();
+            null.emoji_fetches.clear();
         }
     }
 

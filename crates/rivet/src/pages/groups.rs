@@ -10,7 +10,7 @@ use rune::{El, Key, Mods, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, TextInput};
 
 use crate::app::{App, Home};
-use crate::ui::{Ui, avatar, dialogs, settings, widgets};
+use crate::ui::{Ui, avatar, dialogs, emoji, settings, widgets};
 use crate::{icons, theme};
 
 /// Maximum people rendered at once in the member picker before typing narrows the list.
@@ -268,7 +268,8 @@ impl App {
         let (request, known, default_channels) = {
             let Some(home) = &mut self.home else { return };
             home.message_menu = None;
-            home.reaction_picker = None;
+            home.emoji_picker = None;
+            home.later.schedule_menu = None;
             home.groups.request_id = home.groups.request_id.wrapping_add(1);
             let request = home.groups.request_id;
             let default_channels = home.store.group(group).map(|g| g.default_channels.clone()).unwrap_or_default();
@@ -308,7 +309,8 @@ impl App {
         let default_channels = {
             let Some(home) = &mut self.home else { return };
             home.message_menu = None;
-            home.reaction_picker = None;
+            home.emoji_picker = None;
+            home.later.schedule_menu = None;
             home.attach.drop_hover = None;
             home.groups.card = None;
             let mut query = TextEdit::default();
@@ -1025,7 +1027,7 @@ pub fn standalone_card_view(app: &App, ui: &mut Ui<'_>) {
     if home.groups.manager.is_none()
         && let Some(card) = &home.groups.card
     {
-        card_dialog(home, card, ui);
+        card_dialog(app, home, card, ui);
     }
 }
 
@@ -1034,9 +1036,9 @@ pub fn standalone_card_view(app: &App, ui: &mut Ui<'_>) {
 pub fn manager_view(app: &App, ui: &mut Ui<'_>) {
     let Some(home) = &app.home else { return };
     if let Some(manager) = &home.groups.manager {
-        manager_dialog(home, manager, ui);
+        manager_dialog(app, home, manager, ui);
         if let Some(card) = &home.groups.card {
-            card_dialog(home, card, ui);
+            card_dialog(app, home, card, ui);
         }
     }
 }
@@ -1112,7 +1114,7 @@ fn pill_badge(k: &Kit, label: &str, fill: rune::Color, ink: rune::Color) -> El {
 }
 
 /// Draws the floating group card dialog.
-fn card_dialog(home: &Home, card: &GroupCard, ui: &mut Ui<'_>) {
+fn card_dialog(app: &App, home: &Home, card: &GroupCard, ui: &mut Ui<'_>) {
     let k = ui.k;
     let width = (ui.width - 32.0).min(CARD_WIDTH);
     let can_manage = home.store.can_manage_groups();
@@ -1286,40 +1288,53 @@ fn card_dialog(home: &Home, card: &GroupCard, ui: &mut Ui<'_>) {
                 Some(m) => avatar::member(k, m, avatar_size),
                 None => avatar::tile(k, member_id.0, &display_name, avatar_size),
             };
-            let leading = row().size(avatar_size, avatar_size).center().child(face).child(
+            let is_bot = member.is_some_and(|m| m.bot);
+            let leading = row().size(avatar_size, avatar_size).center().child(face).children((!is_bot).then(|| {
                 el().pin(None, None, Some(-2.0), Some(-2.0))
                     .padding(1.5)
                     .radius(6.0)
                     .fill(theme::tokens(k).raised)
-                    .child(avatar::presence(k, active)),
-            );
+                    .child(avatar::presence(k, active))
+            }));
             let shown_name = if is_me { format!("{display_name} (you)") } else { display_name.clone() };
-            let a11y_label =
-                if detail.is_empty() { format!("View {shown_name}'s profile") } else { format!("View {shown_name}'s profile, {detail}") };
-            rows = rows.child(
-                row()
-                    .key(format!("group-card-member-{member_id}"))
-                    .w_full()
-                    .px(8.0)
-                    .py(5.0)
-                    .gap(10.0)
-                    .center_y()
-                    .radius(k.radius.md)
-                    .hover_fill(k.c.hover)
-                    .role("button")
-                    .label(a11y_label)
-                    .focusable(true)
-                    .press_on_return()
-                    .on_press(move |s: &mut App| s.open_member_from_group_card(member_id))
-                    .child(leading)
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .child(text(shown_name).font(k.ty.ui_medium).color(k.c.text_base).truncate())
-                            .children((!detail.is_empty()).then(|| text(detail).font(k.ty.text_small).color(k.c.text_muted).truncate())),
-                    ),
-            );
+            let name_row = row()
+                .gap(6.0)
+                .center_y()
+                .min_w(0.0)
+                .child(text(shown_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+                .children(is_bot.then(|| widgets::app_badge(k)))
+                .children(
+                    member.filter(|m| !m.bot).and_then(|m| m.active_status(app.now)).and_then(|s| emoji::status_badge(k, home, s, 13.0)),
+                );
+            let a11y_label = match (is_bot, detail.is_empty()) {
+                (true, true) => format!("View {shown_name}'s profile, App"),
+                (true, false) => format!("View {shown_name}'s profile, App, {detail}"),
+                (false, true) => format!("View {shown_name}'s profile"),
+                (false, false) => format!("View {shown_name}'s profile, {detail}"),
+            };
+            rows =
+                rows.child(
+                    row()
+                        .key(format!("group-card-member-{member_id}"))
+                        .w_full()
+                        .px(8.0)
+                        .py(5.0)
+                        .gap(10.0)
+                        .center_y()
+                        .radius(k.radius.md)
+                        .hover_fill(k.c.hover)
+                        .role("button")
+                        .label(a11y_label)
+                        .focusable(true)
+                        .press_on_return()
+                        .on_press(move |s: &mut App| s.open_member_from_group_card(member_id))
+                        .child(leading)
+                        .child(
+                            col().grow(1.0).min_w(0.0).child(name_row).children(
+                                (!detail.is_empty()).then(|| text(detail).font(k.ty.text_small).color(k.c.text_muted).truncate()),
+                            ),
+                        ),
+                );
         }
         if card.loading_more {
             rows = rows.child(row().w_full().py(8.0).center().child(widgets::busy(k, "Loading more…")));
@@ -1363,7 +1378,7 @@ fn card_dialog(home: &Home, card: &GroupCard, ui: &mut Ui<'_>) {
 }
 
 /// Draws the workspace "User groups" modal dialog (list, form, or member editor).
-fn manager_dialog(home: &Home, manager: &GroupsManager, ui: &mut Ui<'_>) {
+fn manager_dialog(app: &App, home: &Home, manager: &GroupsManager, ui: &mut Ui<'_>) {
     let k = ui.k;
     let width = (ui.width - 32.0).min(MANAGER_WIDTH);
     let height = (ui.height - 48.0).clamp(380.0, 620.0);
@@ -1382,7 +1397,7 @@ fn manager_dialog(home: &Home, manager: &GroupsManager, ui: &mut Ui<'_>) {
                 Some(group) => format!("Members of @{}", group.handle),
                 None => "Group members".to_owned(),
             };
-            (title, members_view(home, editor, ui))
+            (title, members_view(app, home, editor, ui))
         }
     };
 
@@ -1914,7 +1929,7 @@ fn labelled_field(k: &Kit, label: &str, control: El, help: Option<&str>, error: 
 }
 
 /// Draws the group member editor with search, checkboxes, and a clear pre-save default-channels notice.
-fn members_view(home: &Home, editor: &MembersEditor, ui: &mut Ui<'_>) -> El {
+fn members_view(app: &App, home: &Home, editor: &MembersEditor, ui: &mut Ui<'_>) -> El {
     let k = ui.k;
     let group = home.store.group(editor.group);
 
@@ -2012,32 +2027,41 @@ fn members_view(home: &Home, editor: &MembersEditor, ui: &mut Ui<'_>) -> El {
             let mark_size = k.text_size(16.0).min(22.0);
             let mark =
                 if chosen { icon(&icons::CHECK, mark_size).color(k.c.text_accent).a11y_hidden() } else { el().size(mark_size, mark_size) };
-            rows = rows.child(
-                row()
-                    .key(format!("group-member-pick-{mid}"))
-                    .w_full()
-                    .px(8.0)
-                    .py(6.0)
-                    .gap(12.0)
-                    .center_y()
-                    .radius(k.radius.md)
-                    .hover_fill(k.c.hover)
-                    .role("checkbox")
-                    .label(member.display_name.clone())
-                    .checked(chosen)
-                    .focusable(true)
-                    .press_on_return()
-                    .on_press(move |s: &mut App| s.toggle_editor_member(mid))
-                    .child(avatar::member(k, member, k.text_size(28.0).min(36.0)))
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .child(text(member.display_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
-                            .children((!detail.is_empty()).then(|| text(detail).font(k.ty.text_small).color(k.c.text_muted).truncate())),
-                    )
-                    .child(mark),
-            );
+            let name_row = row()
+                .gap(6.0)
+                .center_y()
+                .min_w(0.0)
+                .child(text(member.display_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+                .children(member.bot.then(|| widgets::app_badge(k)))
+                .children(
+                    (!member.bot).then(|| member.active_status(app.now)).flatten().and_then(|s| emoji::status_badge(k, home, s, 13.0)),
+                );
+            let checkbox_label = if member.bot { format!("{}, App", member.display_name) } else { member.display_name.clone() };
+            rows =
+                rows.child(
+                    row()
+                        .key(format!("group-member-pick-{mid}"))
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(12.0)
+                        .center_y()
+                        .radius(k.radius.md)
+                        .hover_fill(k.c.hover)
+                        .role("checkbox")
+                        .label(checkbox_label)
+                        .checked(chosen)
+                        .focusable(true)
+                        .press_on_return()
+                        .on_press(move |s: &mut App| s.toggle_editor_member(mid))
+                        .child(avatar::member(k, member, k.text_size(28.0).min(36.0)))
+                        .child(
+                            col().grow(1.0).min_w(0.0).child(name_row).children(
+                                (!detail.is_empty()).then(|| text(detail).font(k.ty.text_small).color(k.c.text_muted).truncate()),
+                            ),
+                        )
+                        .child(mark),
+                );
         }
         widgets::scroll(k, "group-members-scroll", rows)
     };

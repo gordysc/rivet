@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use rivet_core::account::Secret;
 use rivet_core::method::{Scope, WORKSPACE_HEADER};
-use rivet_core::{ApiError, ErrorCode, FileId, Method, WorkspaceId};
+use rivet_core::{ApiError, EmojiId, ErrorCode, FileId, Method, WorkspaceId};
 use url::{Host, Url};
 
 /// How long to wait for a TCP/TLS connection to open.
@@ -277,6 +277,57 @@ impl Api {
             max_bytes,
             ApiError::invalid("The preview image is too large to display."),
             ApiError::new(ErrorCode::Unreachable, "The preview image stopped loading before it finished."),
+        )
+        .await
+    }
+
+    /// Downloads a workspace custom emoji image from `GET /emoji/{id}`, capping the response body
+    /// at `max_bytes` so an oversized reply cannot exhaust memory.
+    ///
+    /// Sends the account bearer token and [`WORKSPACE_HEADER`], matching workspace-scoped RPCs.
+    /// Rejects non-image or SVG content types and caps both image and error bodies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError`] if credentials or workspace are missing, the network fails, the server
+    /// answers with a non-success status, the content type is disallowed, or the response exceeds
+    /// `max_bytes`.
+    pub async fn download_emoji(&self, id: EmojiId, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
+        let token = self.token.as_deref().ok_or_else(|| ApiError::new(ErrorCode::Unauthenticated, "Sign in first."))?;
+        let workspace = self.workspace.ok_or_else(|| ApiError::invalid("Choose a workspace first."))?;
+        let id_str = id.to_string();
+        let mut response = self
+            .http
+            .get(self.endpoint(&["emoji", &id_str]))
+            .timeout(self.timeout)
+            .bearer_auth(token.expose())
+            .header(WORKSPACE_HEADER, workspace.to_string())
+            .send()
+            .await
+            .map_err(transport_error)?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let fallback = ApiError::new(ErrorCode::Unreachable, "Couldn't load that custom emoji image. Try again in a moment.");
+            let error_limit = MAX_ERROR_BODY_BYTES.min(max_bytes);
+            let body = read_bounded(&mut response, error_limit, fallback.clone(), fallback.clone()).await.unwrap_or_default();
+            let error = serde_json::from_slice::<ApiError>(&body).unwrap_or(fallback);
+            return Err(error);
+        }
+
+        if let Some(content_type) = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+            let mime = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            // Never accept active document formats, even if a server mislabels an emoji image.
+            if !mime.starts_with("image/") || mime == "image/svg+xml" {
+                return Err(ApiError::invalid("That custom emoji image has an unsupported file type."));
+            }
+        }
+
+        read_bounded(
+            &mut response,
+            max_bytes,
+            ApiError::invalid("That custom emoji image is too large to load."),
+            ApiError::new(ErrorCode::Unreachable, "The connection to the server was lost before the image finished loading."),
         )
         .await
     }

@@ -318,9 +318,14 @@ fn to_rune_notification(notice: &Notice) -> Notification {
 }
 
 /// Parses a `rune_notify::Click` back into a [`SystemEvent`], returning `None` for malformed data.
+///
+/// A notification that isn't about a message, such as a due reminder, only opens the window.
 #[must_use]
 pub fn parse_click_event(click: &Click) -> Option<SystemEvent> {
-    let workspace = click.get(INFO_WORKSPACE)?.parse::<WorkspaceId>().ok()?;
+    let Some(workspace) = click.get(INFO_WORKSPACE) else {
+        return Some(SystemEvent::OpenWindow { activation_token: click.activation_token().map(str::to_owned) });
+    };
+    let workspace = workspace.parse::<WorkspaceId>().ok()?;
     let channel = click.get(INFO_CHANNEL)?.parse::<ChannelId>().ok()?;
     let message = click.get(INFO_MESSAGE)?.parse::<MessageId>().ok()?;
     let seq = click.get(INFO_SEQ)?.parse::<i64>().ok().map(EventSeq)?;

@@ -239,6 +239,7 @@ impl ChordSpec {
             KeySpec::Char('i') => "I",
             KeySpec::Char('k') => "K",
             KeySpec::Char('l') => "L",
+            KeySpec::Char('m') => "M",
             KeySpec::Char('p') => "P",
             KeySpec::Char('r') => "R",
             KeySpec::Char('t') => "T",
@@ -512,6 +513,20 @@ pub const SHORTCUTS: &[Shortcut] = &[
         group: Group::Messages,
         label: "Pin or unpin message",
         chord: ChordSpec { command: false, shift: false, alt: false, key: KeySpec::Char('p') },
+        handler: Handler::MessageList,
+    },
+    Shortcut {
+        id: ShortcutId::MessageAction(ActionId::Forward),
+        group: Group::Messages,
+        label: "Forward message",
+        chord: ChordSpec { command: false, shift: false, alt: false, key: KeySpec::Char('f') },
+        handler: Handler::MessageList,
+    },
+    Shortcut {
+        id: ShortcutId::MessageAction(ActionId::RemindMe),
+        group: Group::Messages,
+        label: "Remind me about this",
+        chord: ChordSpec { command: false, shift: false, alt: false, key: KeySpec::Char('m') },
         handler: Handler::MessageList,
     },
     Shortcut {

@@ -11,7 +11,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rivet_client::gateway::Update;
 use rivet_client::session::{SavedAccount, SavedDraft, SavedState};
-use rivet_client::store::{Applied, Item, PendingId, Store};
+use rivet_client::store::{Applied, Item, PendingId, ReminderNotice, Store};
 use rivet_core::account::{Account, SignOut};
 use rivet_core::channel::{Channel, ChannelKind, Join, Leave, MarkRead, OpenDirect};
 use rivet_core::event::ClientFrame;
@@ -29,14 +29,19 @@ use uuid::Uuid;
 use crate::attach::{AttachState, UploadState};
 use crate::backend::Backend;
 use crate::compose::{self, ComposerState, Editing};
+use crate::emoji_images::EmojiImages;
+use crate::emoji_manager::EmojiManager;
+use crate::emoji_picker::EmojiPicker;
 use crate::files::{FileBrowserState, FilesState, message_file_ids};
 use crate::find::{DirectoryState, QuickSwitcherState, SearchState, record_recent_search, remove_recent_search};
+use crate::later::{DueToastTarget, LaterState};
 use crate::link_previews::PreviewImageCache;
 use crate::notifications::NotificationsState;
+use crate::pages::apps::AppsState;
 use crate::pages::browse::Browser;
 use crate::pages::details::DetailsUi;
 use crate::pages::groups::GroupsState;
-use crate::pages::message_actions::{JumpTarget, MessageMenu, ReactionPicker};
+use crate::pages::message_actions::{JumpTarget, MessageMenu};
 use crate::pages::profile::ProfileUi;
 use crate::pages::sidebar;
 use crate::pages::sign_in::SignIn;
@@ -46,7 +51,8 @@ use crate::preferences::{Appearance, Density, Preferences, Section, ThemeId};
 use crate::saved;
 use crate::sidebar::SidebarOrg;
 use crate::ui::dialogs::{Confirm, InviteCode, IssuedInvite};
-use crate::ui::markup::Names;
+use crate::ui::emoji;
+use crate::ui::markup::{MarkupEmoji, Names};
 
 /// Messages asked for at a time: about three screens.
 const PAGE: u16 = 60;
@@ -123,6 +129,8 @@ pub struct Toast {
     pub error: bool,
     /// When it goes away.
     pub until: Timestamp,
+    /// Optional reminder or saved-item target offering Open / Complete / Remind me later actions.
+    pub due: Option<DueToastTarget>,
 }
 
 /// Tracks manual "Mark unread" state for one channel so older failed or superseded requests never
@@ -178,10 +186,16 @@ pub struct Home {
     pub sidebar: SidebarOrg,
     /// Open context menu on a message, if any.
     pub message_menu: Option<MessageMenu>,
-    /// Open emoji reaction picker popover on a message, if any.
-    pub reaction_picker: Option<ReactionPicker>,
+    /// Open unified emoji picker popover (for reactions or the composer), if any.
+    pub emoji_picker: Option<EmojiPicker>,
+    /// Decoded custom workspace emoji picture cache and background fetch queue.
+    pub emoji_images: EmojiImages,
+    /// Open custom emoji management dialog state.
+    pub emoji_manager: EmojiManager,
     /// Open group card and user groups management dialog state.
     pub groups: GroupsState,
+    /// Workspace apps, bot tokens, and incoming webhooks management dialog state.
+    pub apps: AppsState,
     /// Thread composers currently checked for "Also send to #channel".
     pub broadcast_places: HashSet<Place>,
     /// Exponential backoff per channel for initial `pins.list` fetches (in-flight or retrying).
@@ -211,6 +225,8 @@ pub struct Home {
     pub previewing: Option<Channel>,
     /// Last joined channel open before entering preview mode, so exiting preview returns cleanly.
     pub(crate) before_preview: Option<ChannelId>,
+    /// Forwarding, reminders, scheduled messages, Later page, and cross-device draft sync state.
+    pub later: LaterState,
 }
 
 impl Home {
@@ -235,8 +251,11 @@ impl Home {
             editing: None,
             sidebar: SidebarOrg::default(),
             message_menu: None,
-            reaction_picker: None,
+            emoji_picker: None,
+            emoji_images: EmojiImages::new(),
+            emoji_manager: EmojiManager::default(),
             groups: GroupsState::default(),
+            apps: AppsState::default(),
             broadcast_places: HashSet::new(),
             pins_retry: HashMap::new(),
             saved_loaded: false,
@@ -251,6 +270,7 @@ impl Home {
             recent_channels,
             previewing: None,
             before_preview: None,
+            later: LaterState::default(),
         }
     }
 
@@ -323,10 +343,12 @@ impl Home {
         self.drafts.entry(place).or_default()
     }
 
-    /// Whether `channel` or any thread in it holds unsent draft text or staged files.
+    /// Whether `channel` or any thread in it holds unsent local or synced draft text or staged files.
     #[must_use]
     pub fn has_draft(&self, channel: ChannelId) -> bool {
-        self.drafts.iter().any(|(place, draft)| place.channel == channel && !draft.text.trim().is_empty()) || self.attach.has_draft(channel)
+        self.drafts.iter().any(|(place, draft)| place.channel == channel && !draft.text.trim().is_empty())
+            || self.attach.has_draft(channel)
+            || self.store.drafts().iter().any(|draft| draft.channel == channel && !draft.text.trim().is_empty())
     }
 
     /// Whether `place` has text or staged files ready to send (or wait for uploads before sending).
@@ -423,6 +445,18 @@ impl Names for Home {
     fn is_me(&self, id: MemberId) -> bool {
         self.store.me().id == id
     }
+
+    fn custom_emoji(&self, name: &str, reduced_motion: bool) -> Option<MarkupEmoji> {
+        match emoji::resolve(self, name, reduced_motion) {
+            emoji::Resolved::Glyph(glyph) => Some(MarkupEmoji::Glyph(glyph)),
+            emoji::Resolved::Image(pixels) => Some(MarkupEmoji::Image(pixels.clone())),
+            emoji::Resolved::Fallback(_) => None,
+        }
+    }
+
+    fn is_bot(&self, id: MemberId) -> bool {
+        self.store.member(id).is_some_and(|m| m.bot)
+    }
 }
 
 /// The whole app.
@@ -512,6 +546,8 @@ pub struct App {
     next_edit_session: u64,
     /// Monotonic counter assigning a unique ID to each request to refine a draft.
     pub(crate) next_refine: u64,
+    /// Monotonic counter assigning a unique ID to each opened emoji picker.
+    next_emoji_picker: u64,
 }
 
 impl App {
@@ -560,7 +596,14 @@ impl App {
             switching: None,
             next_edit_session: 0,
             next_refine: 0,
+            next_emoji_picker: 0,
         }
+    }
+
+    /// Allocates a fresh monotonic ID for an opened emoji picker popover.
+    pub(crate) fn next_emoji_picker_id(&mut self) -> u64 {
+        self.next_emoji_picker += 1;
+        self.next_emoji_picker
     }
 
     /// Configures `path` for background loading and ordered background saving between runs.
@@ -604,16 +647,40 @@ impl App {
     }
 
     /// Whether the main panel is showing a full-page workspace view (search, channel browser,
-    /// people directory, or file browser) instead of a conversation.
+    /// people directory, file browser, or Later) instead of a conversation.
     #[must_use]
     pub fn showing_utility_page(&self) -> bool {
-        self.search.is_page() || self.browser.is_page() || self.directory.open || self.file_browser.open
+        self.search.is_page()
+            || self.browser.is_page()
+            || self.directory.open
+            || self.file_browser.open
+            || self.home.as_ref().is_some_and(|home| home.later.open)
     }
 
     /// Whether the main conversation is currently visible on screen.
     #[must_use]
     pub fn channel_visible(&self) -> bool {
         self.home.is_some() && !self.showing_utility_page() && !self.thread_hides_channel(self.window_width)
+    }
+
+    /// Whether any blocking modal dialog currently owns keyboard focus.
+    #[must_use]
+    pub fn has_blocking_dialog(&self) -> bool {
+        self.confirm.is_some()
+            || self.invite.is_some()
+            || self.preferences_open.is_some()
+            || self.quick_switcher.open
+            || self.browser.is_dialog_open()
+            || self.details.is_open()
+            || self.profile.has_dialog()
+            || self.home.as_ref().is_some_and(|home| {
+                home.sidebar.dialog.is_some()
+                    || home.groups.manager.is_some()
+                    || home.files.viewer.is_some()
+                    || home.apps.is_open()
+                    || home.emoji_manager.is_open()
+                    || home.later.has_blocking_dialog()
+            })
     }
 
     /// Records the laid-out window width in points and updates read state when visibility changes.
@@ -658,6 +725,7 @@ impl App {
         self.mark_read();
         self.request_preview_images();
         self.request_file_previews();
+        self.pump_emoji_images();
         self.sync_notifications_shell();
     }
 
@@ -694,6 +762,34 @@ impl App {
         }
         self.flush_due_find_debounces(now);
         self.flush_due_file_browser_debounce(now);
+        let reminders_due = self
+            .home
+            .as_ref()
+            .and_then(|home| home.later.reminders_retry.filter(|retry| retry.ready(now)).map(|_| home.later.show_completed_reminders));
+        if let Some(include_completed) = reminders_due {
+            self.load_reminders(include_completed);
+        }
+        let scheduled_due = self
+            .home
+            .as_ref()
+            .is_some_and(|home| !home.store.scheduled_loaded() && home.later.scheduled_retry.is_some_and(|r| r.ready(now)));
+        if scheduled_due {
+            self.load_scheduled();
+        }
+        let drafts_due =
+            self.home.as_ref().is_some_and(|home| !home.store.drafts_loaded() && home.later.drafts_retry.is_some_and(|r| r.ready(now)));
+        if drafts_due {
+            self.load_drafts();
+        }
+        let saved_states_due: Vec<core_saved::SavedState> = self
+            .home
+            .as_ref()
+            .map(|home| home.later.saved_state_retry.iter().filter(|(_, retry)| retry.ready(now)).map(|(&state, _)| state).collect())
+            .unwrap_or_default();
+        for state in saved_states_due {
+            self.load_saved_state(state, None);
+        }
+        self.tick_draft_sync();
         if self.home.as_ref().is_some_and(|home| home.drafts_dirty) {
             self.save();
         }
@@ -719,6 +815,7 @@ impl App {
             app.sign_in.busy = false;
             match answer.and_then(Store::new) {
                 Ok(store) => {
+                    app.flush_all_drafts();
                     app.backend.set_workspace(Some(id));
                     if let Some(account) = app.saved_account_mut() {
                         account.last_workspace = Some(id);
@@ -805,10 +902,13 @@ impl App {
             home.drafts = old.drafts;
             home.composers = old.composers;
             home.attach = old.attach;
+            home.emoji_images = old.emoji_images;
+            home.emoji_images.prune_removed(&home.store);
             home.toolbar_visible = old.toolbar_visible;
             home.drafts_dirty = old.drafts_dirty;
             home.editing = old.editing;
             home.sidebar.unread_only = old.sidebar.unread_only;
+            home.later = old.later;
             let thread = old.thread.as_ref().and_then(Transcript::place);
             if home.transcript.place().is_some_and(|shown| thread.is_some_and(|thread| thread.channel == shown.channel)) {
                 home.thread = thread.map(|place| Transcript::new(place, None));
@@ -832,6 +932,9 @@ impl App {
             home.focus(place);
         }
         self.home = Some(home);
+        if !switching_workspace {
+            self.on_workspace_reloaded_status();
+        }
         self.on_workspace_shown_notifications();
         self.changed();
     }
@@ -851,9 +954,11 @@ impl App {
                 if home.saved_retry.is_some_and(|retry| retry.next_at.is_some()) {
                     home.saved_retry = None;
                 }
+                home.later.reset_waiting_retries();
                 home.store.set_active(active);
                 self.load_if_empty();
                 self.on_gateway_online();
+                self.flush_all_drafts();
             }
             Update::Offline { .. } => home.connection = Connection::Offline,
             Update::Signal(signal) => home.store.signal(signal, now),
@@ -886,6 +991,11 @@ impl App {
                     _ => None,
                 };
                 let notify_event = event.clone();
+                let apps_may_have_changed = match &event {
+                    rivet_core::Event::WorkspaceUpdated { .. } => true,
+                    rivet_core::Event::MemberUpdated { member } => member.bot || member.id == home.store.me().id,
+                    _ => false,
+                };
                 let applied = home.store.apply(seq, event);
                 self.react_to(applied.clone());
                 self.on_files_gateway_event(&notify_event, prev_message_files);
@@ -896,6 +1006,10 @@ impl App {
                     self.request_expansions_for(&message);
                 }
                 self.on_gateway_event_notify(&notify_event, &applied, during_catch_up);
+                self.on_gateway_event_status(seq, &notify_event);
+                if apps_may_have_changed {
+                    self.on_apps_workspace_event();
+                }
             }
             Update::Reload => self.reload_workspace(),
             Update::SignedOut(error) => {
@@ -905,9 +1019,19 @@ impl App {
         }
     }
 
-    /// Goes elsewhere when the open channel is gone, and unselects peers who left view.
+    /// Goes elsewhere when the open channel is gone, unselects peers who left view, reconciles
+    /// remote drafts, and shows interactive toasts for due reminders.
     fn react_to(&mut self, applied: Applied) {
+        if let Some(notice) = applied.reminder_due {
+            self.push_due_toast(notice);
+        }
+        if applied.drafts {
+            self.reconcile_remote_drafts();
+        }
         let Some(home) = &mut self.home else { return };
+        if applied.emoji {
+            home.emoji_images.prune_removed(&home.store);
+        }
         if let Some(member) = applied.member
             && home.store.member(member).is_none()
         {
@@ -926,6 +1050,7 @@ impl App {
         if let Some(channel) = applied.channel
             && home.store.channel(channel).is_none()
         {
+            home.later.draft_sync.drop_channel(channel);
             let cancelled_ids = home.attach.drop_channel(channel);
             for id in cancelled_ids {
                 self.backend.cancel_upload(id);
@@ -944,13 +1069,17 @@ impl App {
         }
     }
 
-    /// Shows the reader's workspaces, to choose or add one.
+    /// Shows the reader's workspaces, to choose or add one, flushing unsent drafts first.
     pub fn leave_workspace(&mut self) {
+        self.flush_all_drafts();
         self.save();
         self.switching = None;
         self.sign_in.busy = false;
         self.backend.unfollow();
         self.backend.set_workspace(None);
+        if let Some(home) = &mut self.home {
+            home.apps.clear_secrets();
+        }
         self.home = None;
         self.close_invite();
         self.browser.close();
@@ -1038,6 +1167,9 @@ impl App {
                 },
             );
         }
+        if let Some(home) = &mut self.home {
+            home.apps.clear_secrets();
+        }
         self.home = None;
         self.save();
         self.backend.unfollow();
@@ -1071,6 +1203,11 @@ impl App {
     fn saved_account_mut(&mut self) -> Option<&mut SavedAccount> {
         let (server, id) = (self.saved.last_server.as_ref()?, self.account.as_ref()?.id);
         self.saved.servers.iter_mut().find(|known| known.url == *server)?.accounts.iter_mut().find(|known| known.id == id)
+    }
+
+    /// Crate-visible mutable access to the active [`SavedAccount`], for recent emoji persistence.
+    pub(crate) fn saved_account_mut_pub(&mut self) -> Option<&mut SavedAccount> {
+        self.saved_account_mut()
     }
 
     /// Copies the open workspace's non-empty unsent text drafts into [`Self::saved`].
@@ -1148,15 +1285,26 @@ impl App {
         if self.file_browser.open {
             self.file_browser.close();
         }
+        let leaving: Vec<Place> = self
+            .home
+            .as_ref()
+            .filter(|home| home.transcript.place().is_some_and(|place| place.channel != channel))
+            .map(|home| [home.transcript.place(), home.thread.as_ref().and_then(Transcript::place)].into_iter().flatten().collect())
+            .unwrap_or_default();
+        for place in leaving {
+            self.flush_draft(place);
+        }
         let Some(home) = &mut self.home else { return };
         let Some(entry) = home.store.channel(channel) else {
             self.backend.call(Join { channel }, |app, answer| app.entered(answer.map(|entry| entry.channel.id)));
             return;
         };
         let last_read = entry.membership.last_read;
+        home.later.open = false;
+        home.later.schedule_menu = None;
         home.editing = None;
         home.message_menu = None;
-        home.reaction_picker = None;
+        home.emoji_picker = None;
         home.heading_to = None;
         if home.pending_jump.is_some_and(|jump| jump.place.channel != channel) {
             home.pending_jump = None;
@@ -1249,7 +1397,9 @@ impl App {
         }
         home.editing = None;
         home.message_menu = None;
-        home.reaction_picker = None;
+        home.emoji_picker = None;
+        home.later.open = false;
+        home.later.schedule_menu = None;
         home.thread = None;
         let id = channel.id;
         home.previewing = Some(channel);
@@ -1395,6 +1545,15 @@ impl App {
 
     /// Opens a message's thread beside the conversation.
     pub fn open_thread(&mut self, message: MessageId) {
+        if let Some(prev) = self.home.as_ref().and_then(|h| h.thread.as_ref()).and_then(Transcript::place)
+            && prev.thread != Some(message)
+        {
+            self.flush_draft(prev);
+        }
+        if let Some(home) = &mut self.home {
+            home.later.open = false;
+            home.later.schedule_menu = None;
+        }
         let over_utility = self.showing_utility_page();
         let Some(home) = &mut self.home else { return };
         let Some(place) = home.transcript.place() else { return };
@@ -1410,7 +1569,11 @@ impl App {
     /// Closes the thread.
     pub fn close_thread(&mut self) {
         self.inspector_over_utility = false;
+        if let Some(prev) = self.home.as_ref().and_then(|h| h.thread.as_ref()).and_then(Transcript::place) {
+            self.flush_draft(prev);
+        }
         if let Some(home) = &mut self.home {
+            home.later.schedule_menu = None;
             home.thread = None;
             if let Some(place) = home.transcript.place() {
                 home.focus(place);
@@ -1439,6 +1602,9 @@ impl App {
             .map(|place| place.channel)
             .filter(|channel| !home.store.pins_loaded(*channel) && !home.pins_retry.contains_key(channel));
         let need_saved = !home.saved_loaded && home.saved_retry.is_none();
+        let need_reminders = !home.store.reminders_loaded() && home.later.reminders_retry.is_none();
+        let need_scheduled = !home.store.scheduled_loaded() && home.later.scheduled_retry.is_none();
+        let need_drafts = !home.store.drafts_loaded() && home.later.drafts_retry.is_none();
         for place in empty {
             self.load(place, Anchor::Latest);
         }
@@ -1447,6 +1613,15 @@ impl App {
         }
         if need_saved {
             self.load_saved(None);
+        }
+        if need_reminders {
+            self.load_reminders(false);
+        }
+        if need_scheduled {
+            self.load_scheduled();
+        }
+        if need_drafts {
+            self.load_drafts();
         }
     }
 
@@ -1662,6 +1837,7 @@ impl App {
             transcript.follow();
         }
         self.post(post);
+        self.clear_synced_draft(place);
         self.save();
         self.changed();
     }
@@ -1941,8 +2117,53 @@ impl App {
         let seconds = if error { 8 } else { 4 };
         // The clock is the window's, so a notice in a snapshot stays.
         let until = self.now.saturating_add(jiff::SignedDuration::from_secs(seconds)).unwrap_or(Timestamp::MAX);
-        self.toasts.push(Toast { id: self.next_id, text, error, until });
+        self.toasts.push(Toast { id: self.next_id, text, error, until, due: None });
         // More than a few say nothing that the newest don't.
+        let excess = self.toasts.len().saturating_sub(4);
+        self.toasts.drain(..excess);
+    }
+
+    /// Shows an interactive toast with Open, Complete, and Remind me later buttons when a reminder
+    /// or saved item reaches its due time while the app is open.
+    ///
+    /// A person who is in another app gets a desktop notification too.
+    pub fn push_due_toast(&mut self, notice: ReminderNotice) {
+        self.next_id += 1;
+        let (text, target) = match notice {
+            ReminderNotice::Reminder(r) => {
+                let summary = if !r.text.is_empty() {
+                    r.text.clone()
+                } else {
+                    self.home
+                        .as_ref()
+                        .and_then(|home| {
+                            let (ch, msg_id) = (r.channel?, r.message?);
+                            let msg = home.store.find_message(ch, None, msg_id)?;
+                            Some(format!("{}: {}", home.member_name(msg.author), home.plain(&msg.text)))
+                        })
+                        .unwrap_or_else(|| "Reminder about a message".to_owned())
+                };
+                (summary, DueToastTarget::Reminder { id: r.id, channel: r.channel, message: r.message, text: r.text })
+            }
+            ReminderNotice::SavedItem(entry) => {
+                let summary = self
+                    .home
+                    .as_ref()
+                    .and_then(|home| {
+                        let msg = home
+                            .store
+                            .saved_item(entry.message)
+                            .and_then(|r| r.message.as_ref())
+                            .or_else(|| home.store.find_message(entry.channel, None, entry.message))?;
+                        Some(format!("{}: {}", home.member_name(msg.author), home.plain(&msg.text)))
+                    })
+                    .unwrap_or_else(|| "Saved message is due".to_owned());
+                (summary, DueToastTarget::SavedItem { message: entry.message, channel: entry.channel })
+            }
+        };
+        self.notify_due(&target, &text);
+        let until = self.now.saturating_add(jiff::SignedDuration::from_secs(60)).unwrap_or(Timestamp::MAX);
+        self.toasts.push(Toast { id: self.next_id, text, error: false, until, due: Some(target) });
         let excess = self.toasts.len().saturating_sub(4);
         self.toasts.drain(..excess);
     }
@@ -2125,7 +2346,7 @@ impl App {
     /// 1. Confirmation dialog (`confirm`)
     /// 2. Full-window file viewer (`home.files.viewer`)
     /// 3. Workspace invite dialog (`invite`)
-    /// 4. Status dialog emoji picker (`profile` inner)
+    /// 4. Status dialog inner layer (`profile` inner: date picker popover, emoji picker, cancel confirmation, or scheduled-status edit view)
     /// 5. Status or edit-profile dialog (`profile` dialogs)
     /// 6. Custom notification pause input inside Preferences (`notifications.custom_pause_open`)
     /// 7. Preferences dialog (`preferences_open`)
@@ -2134,29 +2355,34 @@ impl App {
     /// 10. Channel details inner editor or add-people picker (`details` inner)
     /// 11. Channel details dialog (`details`)
     /// 12. User groups dialog, or a group card opened over it (`home.groups.manager`)
-    /// 13. Workspace menu (`workspace_menu`)
-    /// 14. Own-avatar account menu (`profile.self_menu`)
-    /// 15. Search filter or sort menu (`search.menu`)
-    /// 16. File browser filter menu (`file_browser.menu`)
-    /// 17. Reaction picker (`home.reaction_picker`)
-    /// 18. Message context menu (`home.message_menu`)
-    /// 19. Sidebar section dialog (`home.sidebar.dialog`)
-    /// 20. Sidebar context menu (`home.sidebar.menu`)
-    /// 21. File-drop highlight (`home.attach.drop_hover`)
-    /// 22. Member hover card (`profile` hover card)
-    /// 23. Standalone user group card (`home.groups.card`)
-    /// 24. Composer suggestions or link form
-    /// 25. Inline attachment rename (`home.attach.renaming`)
-    /// 26. Waiting-to-send attachment bar (`cancel_active_waiting_send`)
-    /// 27. Inline message edit (`home.editing`)
-    /// 28. Thread pane (`home.thread`)
-    /// 29. Profile pane (`profile.open`)
-    /// 30. Full search page (`search.is_page()`)
-    /// 31. Channel browser page (`browser.is_page()`)
-    /// 32. People directory page (`directory.open`)
-    /// 33. File browser page (`file_browser.open`)
-    /// 34. Read-only channel preview (`home.is_previewing()`)
-    /// 35. Docked search results pane (`search.is_docked()`)
+    /// 13. Forward, Remind, Schedule, or Edit-scheduled dialog (`home.later` dialogs)
+    /// 14. Workspace apps dialog, stepping back one inner layer at a time (`home.apps.manager`)
+    /// 15. Custom emoji management dialog, or its inner form/rename (`home.emoji_manager`)
+    /// 16. Workspace menu (`workspace_menu`)
+    /// 17. Own-avatar account menu (`profile.self_menu`)
+    /// 18. Search filter or sort menu (`search.menu`)
+    /// 19. File browser filter menu (`file_browser.menu`)
+    /// 20. Schedule-send menu (`home.later.schedule_menu`)
+    /// 21. Unified emoji picker (`home.emoji_picker`)
+    /// 22. Message context menu (`home.message_menu`)
+    /// 23. Sidebar section dialog (`home.sidebar.dialog`)
+    /// 24. Sidebar context menu (`home.sidebar.menu`)
+    /// 25. File-drop highlight (`home.attach.drop_hover`)
+    /// 26. Member hover card (`profile` hover card)
+    /// 27. Standalone user group card (`home.groups.card`)
+    /// 28. Composer suggestions or link form
+    /// 29. Inline attachment rename (`home.attach.renaming`)
+    /// 30. Waiting-to-send attachment bar (`cancel_active_waiting_send`)
+    /// 31. Inline message edit (`home.editing`)
+    /// 32. Thread pane (`home.thread`)
+    /// 33. Profile pane (`profile.open`)
+    /// 34. Full search page (`search.is_page()`)
+    /// 35. Channel browser page (`browser.is_page()`)
+    /// 36. People directory page (`directory.open`)
+    /// 37. File browser page (`file_browser.open`)
+    /// 38. Later page (`home.later.open`)
+    /// 39. Read-only channel preview (`home.is_previewing()`)
+    /// 40. Docked search results pane (`search.is_docked()`)
     ///
     /// Restores keyboard focus cleanly on close. Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
@@ -2207,6 +2433,18 @@ impl App {
         if self.close_groups_manager_top(tx) {
             return true;
         }
+        if self.home.as_mut().is_some_and(|home| home.later.close_top_dialog()) {
+            return true;
+        }
+        if self.close_apps_top(tx) {
+            return true;
+        }
+        if self.close_emoji_manager_layer() {
+            if self.home.as_ref().is_none_or(|home| !home.emoji_manager.is_open()) {
+                tx.focus("workspace", false);
+            }
+            return true;
+        }
         if self.workspace_menu {
             self.workspace_menu = false;
             tx.focus("workspace", false);
@@ -2223,8 +2461,11 @@ impl App {
         if self.file_browser.menu.take().is_some() {
             return true;
         }
-        if self.home.as_ref().is_some_and(|home| home.reaction_picker.is_some()) {
-            self.close_reaction_picker();
+        if self.home.as_mut().is_some_and(|home| home.later.close_schedule_menu()) {
+            return true;
+        }
+        if self.home.as_ref().is_some_and(|home| home.emoji_picker.is_some()) {
+            self.close_emoji_picker_with_focus(tx);
             return true;
         }
         if self.home.as_ref().is_some_and(|home| home.message_menu.is_some()) {
@@ -2283,6 +2524,10 @@ impl App {
                 self.close_file_browser(tx);
                 return true;
             }
+            if self.home.as_ref().is_some_and(|home| home.later.open) {
+                self.close_later(tx);
+                return true;
+            }
         }
         if self.home.as_ref().is_some_and(|home| home.thread.is_some()) {
             let main_place = self.home.as_ref().and_then(|home| home.transcript.place());
@@ -2310,6 +2555,10 @@ impl App {
         }
         if self.file_browser.open {
             self.close_file_browser(tx);
+            return true;
+        }
+        if self.home.as_ref().is_some_and(|home| home.later.open) {
+            self.close_later(tx);
             return true;
         }
         if self.home.as_ref().is_some_and(Home::is_previewing) {

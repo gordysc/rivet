@@ -39,6 +39,10 @@ impl App {
         if self.file_browser.open {
             self.file_browser.close();
         }
+        if let Some(home) = &mut self.home {
+            home.later.open = false;
+            home.later.schedule_menu = None;
+        }
         if self.directory.return_focus.is_none() {
             self.directory.return_focus = self.default_return_focus();
         }
@@ -278,8 +282,9 @@ fn person_row(app: &App, home: &Home, member: &Member, selected: bool, compact: 
         .center_y()
         .flex_wrap()
         .child(text(name_text).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+        .children(member.bot.then(|| widgets::app_badge(k)))
         .children(profile::role_badge(k, member));
-    if member.full_name != member.display_name && !member.full_name.is_empty() {
+    if !member.bot && member.full_name != member.display_name && !member.full_name.is_empty() {
         heading = heading.child(text(member.full_name.clone()).font(k.ty.text_small).color(k.c.text_muted).truncate());
     }
 
@@ -289,7 +294,9 @@ fn person_row(app: &App, home: &Home, member: &Member, selected: bool, compact: 
         has_meta = true;
         meta_row = meta_row.child(text(member.title.clone()).font(k.ty.text_small).color(k.c.text_muted).truncate());
     }
-    if let Some(local) = format_member_local_time(member, app.now) {
+    if !member.bot
+        && let Some(local) = format_member_local_time(member, app.now)
+    {
         has_meta = true;
         meta_row = meta_row.child(
             row()
@@ -300,16 +307,8 @@ fn person_row(app: &App, home: &Home, member: &Member, selected: bool, compact: 
         );
     }
 
-    let status_el = member.active_status(app.now).and_then(|st| {
-        let glyph = emoji::glyph(&st.emoji).unwrap_or("");
-        let label = match (glyph.is_empty(), st.text.trim().is_empty()) {
-            (true, true) => return None,
-            (false, true) => glyph.to_owned(),
-            (true, false) => st.text.clone(),
-            (false, false) => format!("{glyph} {}", st.text),
-        };
-        Some(text(label).font(k.ty.text_small).color(k.c.text_base).truncate())
-    });
+    let status_el =
+        (!member.bot).then(|| member.active_status(app.now)).flatten().and_then(|st| emoji::status_row(k, home, st, 14.0, k.c.text_base));
 
     let mut details = col().grow(1.0).min_w(160.0).gap(2.0).child(heading);
     if has_meta {
@@ -319,20 +318,38 @@ fn person_row(app: &App, home: &Home, member: &Member, selected: bool, compact: 
         details = details.child(st);
     }
 
-    let actions = row()
+    let mut actions = row()
         .gap(6.0)
         .center_y()
-        .child(widgets::quiet(k, "Profile", move |s: &mut App| s.open_member_profile(id)).key(format!("directory-profile-{id}")))
-        .child(
+        .child(widgets::quiet(k, "Profile", move |s: &mut App| s.open_member_profile(id)).key(format!("directory-profile-{id}")));
+    if !member.bot {
+        actions = actions.child(
             widgets::secondary(k, "Message", move |s: &mut App| {
                 s.directory.close();
                 s.open_or_start_direct(id);
             })
             .key(format!("directory-message-{id}")),
         );
+    }
 
     let presence_label = if active { "active" } else { "away" };
-    let a11y_label = format!("{}, {}, {presence_label}", member.display_name, profile::role_label(member.role));
+    let a11y_label = if member.bot {
+        format!("{}, App", member.display_name)
+    } else {
+        format!("{}, {}, {presence_label}", member.display_name, profile::role_label(member.role))
+    };
+    let avatar_wrap = row()
+        .size(avatar_size, avatar_size)
+        .center()
+        .child(profile::author_avatar(home, k, id, avatar_size, format!("directory-avatar-{id}")))
+        .children((!member.bot).then(|| {
+            el().pin(None, None, Some(-2.0), Some(-2.0))
+                .padding(1.5)
+                .radius(6.0)
+                .fill(k.c.bg_base)
+                .child(avatar::presence(k, active))
+                .a11y_hidden()
+        }));
     let mut item = row()
         .key(member_row_key(id))
         .w_full()
@@ -349,20 +366,7 @@ fn person_row(app: &App, home: &Home, member: &Member, selected: bool, compact: 
         .label(a11y_label)
         .focusable(true)
         .on_press(move |s: &mut App| s.open_member_profile(id))
-        .child(
-            row()
-                .size(avatar_size, avatar_size)
-                .center()
-                .child(profile::author_avatar(home, k, id, avatar_size, format!("directory-avatar-{id}")))
-                .child(
-                    el().pin(None, None, Some(-2.0), Some(-2.0))
-                        .padding(1.5)
-                        .radius(6.0)
-                        .fill(k.c.bg_base)
-                        .child(avatar::presence(k, active))
-                        .a11y_hidden(),
-                ),
-        )
+        .child(avatar_wrap)
         .child(details)
         .child(actions);
     if selected {

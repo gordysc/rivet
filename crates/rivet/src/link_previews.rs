@@ -16,6 +16,7 @@ use rune::{ImageLimits, Pixels};
 
 use crate::app::{App, Home};
 use crate::find::SearchTab;
+use crate::image_cache::BoundedImageCache;
 use crate::pages::details;
 
 /// Largest encoded preview image downloaded from the server, in bytes (5 MiB).
@@ -74,17 +75,6 @@ pub struct FocusedPreview {
     pub index: usize,
 }
 
-/// One settled cache entry inside [`PreviewImageCache`], tracked with its byte size and recency stamp.
-#[derive(Clone, Debug)]
-struct CacheEntry {
-    /// Settled ready or failed state (never `Loading`; running requests live in `in_flight`).
-    state: PreviewImageState,
-    /// Decoded RGBA byte footprint (`0` when failed).
-    bytes: usize,
-    /// Monotonic touch counter used for least-recently-used eviction.
-    touched: u64,
-}
-
 /// Tracks in-flight and queued `links.expand` calls for one message so edits or deletions during
 /// an active call never apply stale quotes or drop newer links.
 #[derive(Clone, Debug)]
@@ -97,50 +87,51 @@ struct ExpandState {
 
 /// Bounded in-memory cache of decoded link-preview images for the open workspace.
 ///
-/// Running fetches are tracked apart from settled cache entries so cache eviction never drops an
-/// active download. Evicts the least recently used settled entries whenever [`MAX_CACHED_IMAGES`]
-/// or [`MAX_CACHED_BYTES`] would be exceeded, and bumps [`Self::version`] on every state change so
-/// virtualized transcript rows redraw.
-#[derive(Debug, Default)]
+/// Backed by [`BoundedImageCache`] so running fetches stay apart from settled entries and are
+/// never dropped by LRU eviction.
+#[derive(Debug)]
 pub struct PreviewImageCache {
-    /// Settled ready or failed entries keyed by server-relative image path (`/links/images/{id}`).
-    entries: HashMap<String, CacheEntry>,
-    /// Server-relative paths whose image fetches are currently running off the UI thread.
-    in_flight: HashSet<String>,
+    /// Settled ready/failed entries and running fetches keyed by `/links/images/{id}`.
+    cache: BoundedImageCache<String, PreviewImageState>,
     /// Deterministic loading placeholders seeded for demo scenes and snapshot tests.
     demo_loading: HashSet<String>,
-    /// Sum of decoded RGBA bytes across all [`PreviewImageState::Ready`] entries.
-    total_bytes: usize,
-    /// Monotonic counter incremented on every insert or touch for LRU ordering.
-    clock: u64,
-    /// Monotonic version counter included in virtualized transcript row keys.
-    version: u64,
     /// Preview or expansion card that currently holds keyboard focus, so its remove button stays visible.
     focused: Option<FocusedPreview>,
     /// Messages with an in-flight `links.expand` call and any edit queued behind it.
     expanding: HashMap<MessageId, ExpandState>,
 }
 
+impl Default for PreviewImageCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PreviewImageCache {
     /// Creates an empty cache.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            cache: BoundedImageCache::new(MAX_CACHED_IMAGES, MAX_CACHED_BYTES, MAX_IN_FLIGHT_IMAGES),
+            demo_loading: HashSet::new(),
+            focused: None,
+            expanding: HashMap::new(),
+        }
     }
 
     /// Monotonic version counter bumped whenever any image state or focus changes.
     #[must_use]
     pub fn version(&self) -> u64 {
-        self.version
+        self.cache.version()
     }
 
     /// Current loading state for `path`, if known.
     #[must_use]
     pub fn state(&self, path: &str) -> Option<&PreviewImageState> {
-        if self.in_flight.contains(path) || self.demo_loading.contains(path) {
+        if self.cache.is_in_flight(path) || self.demo_loading.contains(path) {
             return Some(&LOADING_STATE);
         }
-        self.entries.get(path).map(|entry| &entry.state)
+        self.cache.get(path)
     }
 
     /// Whether `card` currently contains keyboard focus.
@@ -160,49 +151,44 @@ impl PreviewImageCache {
         };
         if self.focused != next {
             self.focused = next;
-            self.bump();
+            self.cache.bump();
         }
     }
 
     /// Number of settled entries currently stored in the cache.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.cache.len()
     }
 
     /// Whether the cache has no settled entries.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.cache.is_empty()
     }
 
     /// Number of image fetches currently running.
     #[must_use]
     pub fn in_flight_count(&self) -> usize {
-        self.in_flight.len()
+        self.cache.in_flight_count()
     }
 
     /// How many additional concurrent image fetches may start right now.
     #[must_use]
     pub fn remaining_slots(&self) -> usize {
-        MAX_IN_FLIGHT_IMAGES.saturating_sub(self.in_flight.len())
+        self.cache.remaining_slots()
     }
 
     /// Total decoded RGBA bytes currently held by ready entries.
     #[must_use]
     pub fn total_bytes(&self) -> usize {
-        self.total_bytes
+        self.cache.total_bytes()
     }
 
     /// Refreshes the LRU recency stamp of an already-cached `path` so active on-screen entries
     /// stay hot ahead of older off-screen images.
     pub fn touch(&mut self, path: &str) {
-        if self.entries.contains_key(path) {
-            let stamp = self.next_stamp();
-            if let Some(entry) = self.entries.get_mut(path) {
-                entry.touched = stamp;
-            }
-        }
+        self.cache.touch(path);
     }
 
     /// Marks `path` as running if it is not already tracked and concurrency allows another fetch.
@@ -210,114 +196,48 @@ impl PreviewImageCache {
     /// Returns `true` when the caller should start a fetch, or `false` when `path` is already
     /// loading, cached, or the in-flight limit ([`MAX_IN_FLIGHT_IMAGES`]) is full.
     pub fn begin_load(&mut self, path: &str) -> bool {
-        if self.in_flight.len() >= MAX_IN_FLIGHT_IMAGES {
+        if self.demo_loading.contains(path) {
             return false;
         }
-        if self.in_flight.contains(path) || self.demo_loading.contains(path) || self.entries.contains_key(path) {
-            return false;
-        }
-        self.in_flight.insert(path.to_owned());
-        self.bump();
-        true
+        self.cache.begin_load(path.to_owned())
     }
 
     /// Records the finished fetch `result` for `path`, clearing its in-flight slot and enforcing
     /// cache count and byte limits on settled entries only.
     pub fn finish_load(&mut self, path: &str, result: Result<Pixels, ApiError>) {
-        self.in_flight.remove(path);
         self.demo_loading.remove(path);
         match result {
-            Ok(pixels) => self.insert_ready(path.to_owned(), pixels),
-            Err(_) => self.insert_failed(path.to_owned()),
+            Ok(pixels) => {
+                let bytes = pixel_bytes(&pixels);
+                self.cache.insert(path.to_owned(), PreviewImageState::Ready(pixels), bytes);
+            }
+            Err(_) => {
+                self.cache.insert(path.to_owned(), PreviewImageState::Failed, 0);
+            }
         }
     }
 
     /// Seeds `path` as [`PreviewImageState::Loading`], for deterministic demo scenes and tests.
     pub fn seed_loading(&mut self, path: impl Into<String>) {
         let path = path.into();
-        self.remove_existing(&path);
-        self.in_flight.remove(&path);
+        self.cache.remove(&path);
         self.demo_loading.insert(path);
-        self.bump();
+        self.cache.bump();
     }
 
     /// Seeds `path` as [`PreviewImageState::Ready`] with `pixels`, for demo scenes and tests.
     pub fn seed_ready(&mut self, path: impl Into<String>, pixels: Pixels) {
         let path = path.into();
-        self.in_flight.remove(&path);
         self.demo_loading.remove(&path);
-        self.insert_ready(path, pixels);
+        let bytes = pixel_bytes(&pixels);
+        self.cache.insert(path, PreviewImageState::Ready(pixels), bytes);
     }
 
     /// Seeds `path` as [`PreviewImageState::Failed`], for deterministic demo scenes and tests.
     pub fn seed_failed(&mut self, path: impl Into<String>) {
         let path = path.into();
-        self.in_flight.remove(&path);
         self.demo_loading.remove(&path);
-        self.insert_failed(path);
-    }
-
-    /// Inserts a ready bitmap and evicts oldest settled entries until within bounds.
-    fn insert_ready(&mut self, path: String, pixels: Pixels) {
-        self.remove_existing(&path);
-        let bytes = pixel_bytes(&pixels);
-        let stamp = self.next_stamp();
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.entries.insert(path.clone(), CacheEntry { state: PreviewImageState::Ready(pixels), bytes, touched: stamp });
-        self.evict_if_needed(Some(&path));
-        self.bump();
-    }
-
-    /// Inserts a failed marker and evicts oldest settled entries until within bounds.
-    fn insert_failed(&mut self, path: String) {
-        self.remove_existing(&path);
-        let stamp = self.next_stamp();
-        self.entries.insert(path.clone(), CacheEntry { state: PreviewImageState::Failed, bytes: 0, touched: stamp });
-        self.evict_if_needed(Some(&path));
-        self.bump();
-    }
-
-    /// Removes any existing settled entry for `path` and adjusts [`Self::total_bytes`].
-    fn remove_existing(&mut self, path: &str) {
-        if let Some(prev) = self.entries.remove(path) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
-        }
-    }
-
-    /// Evicts least-recently-used settled entries (excluding `keep`) until both entry count and
-    /// byte budget are within limits. Running requests in [`Self::in_flight`] are never evicted.
-    fn evict_if_needed(&mut self, keep: Option<&str>) {
-        while self.entries.len() > MAX_CACHED_IMAGES || self.total_bytes > MAX_CACHED_BYTES {
-            let need_bytes = self.total_bytes > MAX_CACHED_BYTES;
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(key, entry)| keep.is_none_or(|k| k != key.as_str()) && (!need_bytes || entry.bytes > 0))
-                .min_by_key(|(_, entry)| entry.touched)
-                .map(|(key, _)| key.clone())
-                .or_else(|| {
-                    self.entries
-                        .iter()
-                        .filter(|(key, _)| keep.is_none_or(|k| k != key.as_str()))
-                        .min_by_key(|(_, entry)| entry.touched)
-                        .map(|(key, _)| key.clone())
-                });
-            let Some(victim) = victim else { break };
-            if let Some(removed) = self.entries.remove(&victim) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
-            }
-        }
-    }
-
-    /// Advances and returns the next LRU timestamp.
-    fn next_stamp(&mut self) -> u64 {
-        self.clock = self.clock.wrapping_add(1);
-        self.clock
-    }
-
-    /// Advances the redraw version counter.
-    fn bump(&mut self) {
-        self.version = self.version.wrapping_add(1);
+        self.cache.insert(path, PreviewImageState::Failed, 0);
     }
 }
 
