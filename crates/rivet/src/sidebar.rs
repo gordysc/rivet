@@ -74,6 +74,8 @@ pub enum MenuTarget {
 /// Which submenu inside an open [`SidebarMenu`] is currently expanded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarSubmenu {
+    /// The "Notifications" submenu on a conversation context menu.
+    Notifications,
     /// The "Move to" submenu on a conversation context menu.
     MoveTo,
     /// The "Sort" submenu on a section header context menu.
@@ -806,6 +808,8 @@ impl App {
         let Some(pending_id) = home.store.begin_mark_read(channel, newest) else { return };
         home.manual_unread.remove(&channel);
         home.read_told.insert(channel, newest);
+        self.on_channel_marked_read(channel);
+        self.sync_notifications_shell();
         self.backend.call(MarkRead { channel, seq: newest }, move |app, answer| match answer {
             Ok(_) => {
                 if let Some(home) = &mut app.home {

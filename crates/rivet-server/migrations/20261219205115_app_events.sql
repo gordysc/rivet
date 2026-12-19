@@ -40,6 +40,8 @@ create table app_event_subscriptions (
     app_id               uuid primary key references apps on delete cascade,
     workspace_id         uuid not null references workspaces on delete cascade,
     url                  text not null,
+    -- Incremented whenever `url` changes so late responses for an old URL never affect the new one.
+    version              bigint not null default 1 check (version >= 1),
     events               text[] not null,
     cursor_seq           bigint not null default 0,
     consecutive_failures integer not null default 0 check (consecutive_failures >= 0),
