@@ -2332,6 +2332,7 @@ dependencies = [
  "rivet-core",
  "rune",
  "rune-kit",
+ "rune-update",
  "serde",
  "serde_json",
  "tempfile",
@@ -3121,6 +3122,11 @@ source = "git+https://github.com/anomalyco/rune?rev=0e644dd1010392233fd88222abcb
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "rune-update"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=0e644dd1010392233fd88222abcb7eefeab5882f#0e644dd1010392233fd88222abcb7eefeab5882f"
 
 [[package]]
 name = "rune-vector"

@@ -27,7 +27,7 @@ for file in "$tarball" "$deb" "$appimage"; do
 done
 
 tar_list=$(tar -tzf "$tarball")
-for expected in bin/rivet share/applications/dev.rivet.Rivet.desktop share/icons/hicolor/scalable/apps/dev.rivet.Rivet.svg LICENSE THIRD_PARTY_NOTICES.md; do
+for expected in bin/rivet share/applications/dev.rivet.Rivet.desktop share/icons/hicolor/256x256/apps/dev.rivet.Rivet.png LICENSE THIRD_PARTY_NOTICES.md; do
   grep -q "/${expected}$" <<< "$tar_list" || { echo "Tarball is missing ${expected}." >&2; exit 1; }
 done
 mkdir -p "$work/tar"
@@ -36,7 +36,7 @@ test -x "$work"/tar/rivet-*/bin/rivet
 
 dpkg-deb --info "$deb"
 deb_list=$(dpkg-deb --contents "$deb")
-for expected in ./usr/bin/rivet ./usr/share/applications/dev.rivet.Rivet.desktop ./usr/share/icons/hicolor/scalable/apps/dev.rivet.Rivet.svg ./usr/share/doc/rivet/copyright; do
+for expected in ./usr/bin/rivet ./usr/share/applications/dev.rivet.Rivet.desktop ./usr/share/icons/hicolor/256x256/apps/dev.rivet.Rivet.png ./usr/share/doc/rivet/copyright; do
   grep -qF "$expected" <<< "$deb_list" || { echo "Debian package is missing ${expected}." >&2; exit 1; }
 done
 mkdir -p "$work/deb"
@@ -51,7 +51,7 @@ mkdir -p "$work/appimage"
 test -x "$work/appimage/squashfs-root/AppRun"
 test -x "$work/appimage/squashfs-root/usr/bin/rivet"
 test -f "$work/appimage/squashfs-root/dev.rivet.Rivet.desktop"
-test -f "$work/appimage/squashfs-root/dev.rivet.Rivet.svg"
+test -f "$work/appimage/squashfs-root/dev.rivet.Rivet.png"
 
 # Non-Linux package scripts must fail cleanly on Linux.
 if scripts/package-macos.sh >/dev/null 2>&1; then

@@ -150,6 +150,8 @@ The server applies new database migrations automatically on startup. Connected d
 
 Build local packages with `make package/linux`, `make package/macos` or `make package/windows`. Each command runs only on its own operating system and writes files to `target/package/`.
 
+The app icon comes from `docs/assets/logo-flat.png`. After you change the logo, run `scripts/app-icons.sh` and commit the new files in `packaging/icons/`.
+
 In GitHub Actions, pushing a version tag (`v*`) builds the server image and Linux packages. macOS and Windows packages build only when you start the Release workflow by hand and select them.
 
 Rivet does not sign packages yet. Adding signing later needs:

@@ -45,6 +45,12 @@ url.workspace = true
 # Client nonces for optimistic sends and fixed demo IDs (`v4`, `v7`, and `serde`).
 uuid.workspace = true
 
+# Crates compiled only for `build.rs`, never linked into the app binary.
+[build-dependencies]
+# Writes the icon, version and manifest of `rivet.exe` (disables default features, which hold the
+# updater; enables `win-resources`, which needs no other crate).
+rune-update.workspace = true
+
 # Crates compiled only for tests and examples, never linked into the app binary.
 [dev-dependencies]
 # Temporary directories for testing `saved::load` and `saved::save` on disk.

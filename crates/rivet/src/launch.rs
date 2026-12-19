@@ -59,6 +59,28 @@ pub fn spec() -> AppSpec<App> {
     }
 }
 
+/// Gives the app's windows the Rivet logo, also when no package installed it.
+///
+/// On Windows, the logo comes from `rivet.exe`, where `build.rs` put it.
+#[cfg(target_os = "windows")]
+fn set_icon() {
+    // The number that Rune's resource writer gives the icon.
+    rune::set_app_icon_resource(1);
+}
+
+/// Gives the app's windows the Rivet logo, also when no package installed it.
+#[cfg(not(target_os = "windows"))]
+fn set_icon() {
+    // macOS wants a margin around the tile in the Dock, and the full logo has it.
+    #[cfg(target_os = "macos")]
+    let logo = include_bytes!("../../../docs/assets/logo-flat.png").as_slice();
+    #[cfg(not(target_os = "macos"))]
+    let logo = include_bytes!("../../../packaging/icons/256.png").as_slice();
+    if let Err(error) = rune::set_app_icon(logo) {
+        tracing::warn!(%error, "couldn't set the window's icon");
+    }
+}
+
 /// Opens the window, and returns when it's closed.
 pub fn run() {
     tracing_subscriber::fmt()
@@ -73,6 +95,7 @@ pub fn run() {
     }
 
     rune::set_app_id(APP_ID);
+    set_icon();
     let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
         Ok(runtime) => runtime,
         Err(error) => {

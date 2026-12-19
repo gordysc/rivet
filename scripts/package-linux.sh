@@ -58,7 +58,14 @@ if [ ! -x "$bin" ]; then
 fi
 
 desktop=packaging/linux/dev.rivet.Rivet.desktop
-icon=packaging/icon.svg
+
+# install_icons ROOT: puts every size of the app icon in ROOT/icons/hicolor, where desktops look.
+install_icons() {
+  local size
+  for size in 16 24 32 48 64 128 256 512; do
+    install -Dm644 "packaging/icons/$size.png" "$1/icons/hicolor/${size}x${size}/apps/dev.rivet.Rivet.png"
+  done
+}
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -68,7 +75,7 @@ tar_name="rivet-${version}-linux-${arch}"
 tar_root="$work/$tar_name"
 install -Dm755 "$bin" "$tar_root/bin/rivet"
 install -Dm644 "$desktop" "$tar_root/share/applications/dev.rivet.Rivet.desktop"
-install -Dm644 "$icon" "$tar_root/share/icons/hicolor/scalable/apps/dev.rivet.Rivet.svg"
+install_icons "$tar_root/share"
 install -Dm644 LICENSE "$tar_root/LICENSE"
 install -Dm644 THIRD_PARTY_NOTICES.md "$tar_root/THIRD_PARTY_NOTICES.md"
 install -Dm644 README.md "$tar_root/README.md"
@@ -80,7 +87,7 @@ tar --sort=name --owner=0 --group=0 --numeric-owner -C "$work" -czf "$tar_out" "
 deb_root="$work/deb"
 install -Dm755 "$bin" "$deb_root/usr/bin/rivet"
 install -Dm644 "$desktop" "$deb_root/usr/share/applications/dev.rivet.Rivet.desktop"
-install -Dm644 "$icon" "$deb_root/usr/share/icons/hicolor/scalable/apps/dev.rivet.Rivet.svg"
+install_icons "$deb_root/usr/share"
 install -dm755 "$deb_root/usr/share/doc/rivet" "$deb_root/DEBIAN"
 {
   cat LICENSE
@@ -129,12 +136,12 @@ fi
 appdir="$work/Rivet.AppDir"
 install -Dm755 "$bin" "$appdir/usr/bin/rivet"
 install -Dm644 "$desktop" "$appdir/usr/share/applications/dev.rivet.Rivet.desktop"
-install -Dm644 "$icon" "$appdir/usr/share/icons/hicolor/scalable/apps/dev.rivet.Rivet.svg"
+install_icons "$appdir/usr/share"
 install -Dm644 LICENSE "$appdir/usr/share/doc/rivet/LICENSE"
 install -Dm644 THIRD_PARTY_NOTICES.md "$appdir/usr/share/doc/rivet/THIRD_PARTY_NOTICES.md"
 install -Dm644 "$desktop" "$appdir/dev.rivet.Rivet.desktop"
-install -Dm644 "$icon" "$appdir/dev.rivet.Rivet.svg"
-ln -s dev.rivet.Rivet.svg "$appdir/.DirIcon"
+install -Dm644 packaging/icons/256.png "$appdir/dev.rivet.Rivet.png"
+ln -s dev.rivet.Rivet.png "$appdir/.DirIcon"
 
 cat > "$appdir/AppRun" <<'APPRUN'
 #!/bin/sh
