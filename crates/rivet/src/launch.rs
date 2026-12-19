@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use rivet_client::session::SavedState;
 use rune::{AppSpec, Chrome};
 
 use crate::app::App;
@@ -26,6 +27,7 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("thread", demo::thread_scene),
     ("direct", demo::direct_scene),
     ("loading", demo::loading_scene),
+    ("older-failed", demo::older_failed_scene),
     ("empty-channel", demo::empty_channel_scene),
     ("offline", demo::offline_scene),
     ("writing", demo::writing_scene),
@@ -85,18 +87,20 @@ pub fn run() {
     let window = Arc::new(OnceLock::new());
     let backend = Backend::live(runtime.handle().clone(), Arc::clone(&window));
     // `move` transfers `path` and `backend` into the init closure because it runs inside Rune later.
+    // Disk IO stays off the UI thread: `resume` loads `path` on a background worker thread.
     let app = spec()
         .with_init(move || {
-            let state = path.as_deref().map(saved::load).unwrap_or_default();
-            let mut app = App::new(backend, state, Timestamp::now(), TimeZone::system());
-            app.saved_path = path;
+            let mut app = App::new(backend, SavedState::new(), Timestamp::now(), TimeZone::system());
+            if let Some(path) = path {
+                app.configure_saved(path);
+            }
             app
         })
         .on_focus(|s, focused, _| {
             s.focused = focused;
             s.changed();
         })
-        .on_quit(|s, _| s.save());
+        .on_quit(|s, _| s.flush_save());
     let handle = app.handle();
     // Clone `handle` so the spawned clock task can own a `'static` copy while `handle` stays here.
     let clock = handle.clone();

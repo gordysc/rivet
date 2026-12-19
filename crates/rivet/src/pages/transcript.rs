@@ -56,6 +56,8 @@ pub struct Transcript {
     loading: bool,
     /// Why the last page didn't load.
     failed: Option<String>,
+    /// Bumped whenever `loading` or `failed` changes so virtualized `Row::Top` redraws.
+    load_version: u64,
     /// Message currently under the pointer, which reveals its floating action bar.
     hovered: Option<MessageId>,
 }
@@ -127,9 +129,16 @@ impl Transcript {
         !self.loading && self.failed.is_none() && self.place.is_some() && self.timeline(store).is_none()
     }
 
+    /// Whether the last history page request for this transcript failed.
+    #[must_use]
+    pub fn has_failed(&self) -> bool {
+        self.failed.is_some()
+    }
+
     /// Notes that a page is on its way. `false` when one already is.
     pub fn start_loading(&mut self) -> bool {
         self.failed = None;
+        self.load_version = self.load_version.wrapping_add(1);
         // `mem::replace` writes `true` and returns the previous flag in one step.
         !std::mem::replace(&mut self.loading, true)
     }
@@ -138,6 +147,7 @@ impl Transcript {
     pub fn finish_loading(&mut self, failed: Option<String>) {
         self.loading = false;
         self.failed = failed;
+        self.load_version = self.load_version.wrapping_add(1);
     }
 
     /// Returns the loaded [`Timeline`] for this transcript from `store`, if any.
@@ -236,7 +246,7 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
             move |s: &App, i| row_key(s, place, i).into(),
             move |s: &App, i| row_at(s, &kit, place, i),
         )
-        .virtual_rows_version((transcript.version, transcript.rows.len()));
+        .virtual_rows_version((transcript.version, transcript.rows.len(), transcript.load_version));
     let list = col()
         .key(list_key(place))
         .w_full()
@@ -246,7 +256,8 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
         .scroll(ScrollSpec { stick_bottom: true })
         .scroll_anchor()
         .on_near_top_if(600.0, move |s: &mut App, near| {
-            if near {
+            // Do not auto-retry while an older-history error is shown; the reader uses Try again.
+            if near && !s.home.as_ref().and_then(|home| home.transcript_ref_at(place)).is_some_and(Transcript::has_failed) {
                 s.load_older(place);
             }
             false
@@ -343,7 +354,23 @@ fn row_at(app: &App, k: &Kit, place: Place, i: usize) -> El {
 fn top(home: &Home, transcript: &Transcript, k: &Kit, place: Place) -> El {
     let more = transcript.timeline(&home.store).is_some_and(Timeline::more_before);
     if more {
-        return row().w_full().h(48.0).center().no_scroll_anchor().child(widgets::busy(k, "Loading older messages…"));
+        if let Some(reason) = &transcript.failed {
+            return row()
+                .key("older-failed")
+                .w_full()
+                .px(20.0)
+                .py(12.0)
+                .gap(10.0)
+                .center()
+                .no_scroll_anchor()
+                .role("alert")
+                .child(icon(&icons::ALERT, 15.0).color(k.c.danger.icon))
+                .child(
+                    text(format!("Couldn't load older messages. {reason}")).font(k.ty.ui).color(k.c.danger.fg).wrap().shrink().min_w(0.0),
+                )
+                .child(widgets::secondary(k, "Try again", move |s: &mut App| s.load_older(place)).key("retry-older"));
+        }
+        return row().key("older-loading").w_full().h(48.0).center().no_scroll_anchor().child(widgets::busy(k, "Loading older messages…"));
     }
     if place.thread.is_some() {
         return el().h(12.0);
@@ -439,8 +466,8 @@ fn frame(app: &App, home: &Home, k: &Kit, author: MemberId, at: Timestamp, lead:
 fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, place: Place, message: &Message, lead: bool) -> El {
     let id = message.id;
     let mut body = col().w_full().min_w(0.0).gap(6.0);
-    if let Some((_, edit)) = home.editing.as_ref().filter(|(editing, _)| *editing == id) {
-        body = body.child(editor(k, edit));
+    if let Some(editing) = home.editing.as_ref().filter(|editing| editing.message == id) {
+        body = body.child(editor(k, &editing.edit));
     } else if message.deleted {
         body = body.child(text("This message was deleted.").font(k.ty.body).color(k.c.text_faint));
     } else {

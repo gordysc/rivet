@@ -91,8 +91,30 @@ fn address(typed: &str) -> Result<Url, String> {
 }
 
 impl App {
-    /// Signs back in as whoever was last, with the token in the keychain. Does nothing when nobody was.
+    /// Loads saved state off the UI thread if needed, then signs back in as whoever was last.
     pub fn resume(&mut self) {
+        if !self.saved_loaded {
+            if let Some(path) = self.saved_path.clone() {
+                self.sign_in.busy = true;
+                self.backend.background(
+                    move || saved::load(&path),
+                    |app, loaded| {
+                        app.saved = loaded;
+                        app.saved_loaded = true;
+                        app.sign_in.busy = false;
+                        app.resume_with_loaded();
+                    },
+                );
+                return;
+            }
+            self.saved_loaded = true;
+            self.sign_in.busy = false;
+        }
+        self.resume_with_loaded();
+    }
+
+    /// Signs back in as whoever was last in [`App::saved`], reading their token off the UI thread.
+    fn resume_with_loaded(&mut self) {
         let Some(server) = self.saved.last_server.clone() else { return };
         let Some(known) = self.saved.servers.iter().find(|known| known.url == server) else { return };
         self.sign_in.server = TextEdit::new(shown_address(&server));
@@ -107,13 +129,19 @@ impl App {
                 let server = server.clone();
                 move || saved::token(&server, account)
             },
-            move |app, found| match found {
-                Ok(Some(token)) => app.arrive(server, token),
-                Ok(None) => app.sign_in.busy = false,
-                Err(error) => {
-                    tracing::warn!(%error, "couldn't read the keychain");
-                    app.sign_in.busy = false;
-                    app.sign_in.error = Some("Your keychain couldn't be opened, so please sign in again.".into());
+            move |app, found| {
+                // Ignore a late keychain read if the user already started signing in manually.
+                if app.account.is_some() || app.backend.api().is_some() {
+                    return;
+                }
+                match found {
+                    Ok(Some(token)) => app.arrive(server, token),
+                    Ok(None) => app.sign_in.busy = false,
+                    Err(error) => {
+                        tracing::warn!(%error, "couldn't read the keychain");
+                        app.sign_in.busy = false;
+                        app.sign_in.error = Some("Your keychain couldn't be opened, so please sign in again.".into());
+                    }
                 }
             },
         );

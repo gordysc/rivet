@@ -2,7 +2,8 @@
 //! in the system's keychain.
 
 use std::path::{Path, PathBuf};
-use std::{env, fs, io};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::{env, fs, io, thread};
 
 use rivet_client::session::SavedState;
 use rivet_core::AccountId;
@@ -55,6 +56,116 @@ pub fn save(path: &Path, state: &SavedState) -> io::Result<()> {
     // `?` converts `serde_json::Error` into `io::Error` via its `From` implementation.
     fs::write(&temporary, serde_json::to_vec_pretty(state)?)?;
     fs::rename(&temporary, path)
+}
+
+/// Shared state between UI callers and [`Saver`]'s background writer thread.
+struct Queue {
+    /// Newest snapshot waiting to be written, replacing any older unwritten one.
+    pending: Option<SavedState>,
+    /// Monotonic counter incremented each time [`Saver::save`] queues a snapshot.
+    queued: u64,
+    /// Highest `queued` counter whose write has completed on disk.
+    written: u64,
+    /// Tells the writer thread to exit after writing any remaining `pending` snapshot.
+    closing: bool,
+    /// Set once the writer thread has stopped (or failed to start), so [`Saver::flush`] never hangs.
+    stopped: bool,
+}
+
+/// Drop guard that marks [`Queue::stopped`] if the writer thread ever unwinds unexpectedly.
+struct StopGuard {
+    /// Shared queue and condition variable shared with [`Saver`].
+    shared: Arc<(Mutex<Queue>, Condvar)>,
+}
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        let mut queue = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.stopped = true;
+        self.shared.1.notify_all();
+    }
+}
+
+/// Writes [`SavedState`] snapshots to disk on one background thread, in order.
+///
+/// Rapid calls to [`Saver::save`] overwrite any unwritten snapshot so the newest state is always
+/// written last and two writes never race on the same temporary file. Calling [`Saver::flush`] or
+/// dropping the saver waits for the newest queued snapshot to finish writing.
+pub struct Saver {
+    /// Shared queue holding at most one pending snapshot and its write counters.
+    shared: Arc<(Mutex<Queue>, Condvar)>,
+    /// Dedicated background writer thread, joined on drop.
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Saver {
+    /// Starts a background writer that saves snapshots to `path`.
+    #[must_use]
+    pub fn new(path: PathBuf) -> Self {
+        let shared = Arc::new((Mutex::new(Queue { pending: None, queued: 0, written: 0, closing: false, stopped: false }), Condvar::new()));
+        let worker_shared = Arc::clone(&shared);
+        let worker = match thread::Builder::new().name("rivet-save".into()).spawn(move || {
+            let _guard = StopGuard { shared: Arc::clone(&worker_shared) };
+            loop {
+                let (snapshot, version) = {
+                    let mut queue = worker_shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    while queue.pending.is_none() && !queue.closing {
+                        queue = worker_shared.1.wait(queue).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    if let Some(snapshot) = queue.pending.take() {
+                        (snapshot, queue.queued)
+                    } else {
+                        break;
+                    }
+                };
+                if let Err(error) = save(&path, &snapshot) {
+                    tracing::warn!(%error, "couldn't save who's signed in");
+                }
+                let mut queue = worker_shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+                queue.written = queue.written.max(version);
+                worker_shared.1.notify_all();
+            }
+        }) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                tracing::warn!(%error, "couldn't start the background saver thread");
+                let mut queue = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+                queue.stopped = true;
+                None
+            }
+        };
+        Self { shared, worker }
+    }
+
+    /// Queues `state` to be written off the UI thread without blocking on disk IO.
+    pub fn save(&self, state: SavedState) {
+        let mut queue = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+        queue.pending = Some(state);
+        queue.queued = queue.queued.wrapping_add(1);
+        self.shared.1.notify_one();
+    }
+
+    /// Waits until the newest snapshot passed to [`Self::save`] has finished writing to disk.
+    pub fn flush(&self) {
+        let mut queue = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let target = queue.queued;
+        while queue.written < target && !queue.stopped {
+            queue = self.shared.1.wait(queue).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+impl Drop for Saver {
+    fn drop(&mut self) {
+        {
+            let mut queue = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+            queue.closing = true;
+            self.shared.1.notify_all();
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 /// The keychain keeps one entry for each account on each server.
@@ -111,5 +222,26 @@ mod tests {
 
         fs::write(&path, "{ not json").unwrap();
         assert_eq!(load(&path), SavedState::new());
+    }
+
+    /// Checks that queued background saves write the newest state last and flush on drop.
+    #[test]
+    fn background_saver_writes_newest_state_last_and_flushes_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let saver = Saver::new(path.clone());
+
+        for i in 1..=20 {
+            let state =
+                SavedState { last_server: Some(Url::parse(&format!("https://chat-{i}.example.com")).unwrap()), ..SavedState::new() };
+            saver.save(state);
+        }
+        saver.flush();
+        assert_eq!(load(&path).last_server.as_ref().map(Url::as_str), Some("https://chat-20.example.com/"));
+
+        let final_state = SavedState { last_server: Some(Url::parse("https://final.example.com").unwrap()), ..SavedState::new() };
+        saver.save(final_state);
+        drop(saver);
+        assert_eq!(load(&path).last_server.as_ref().map(Url::as_str), Some("https://final.example.com/"));
     }
 }

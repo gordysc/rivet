@@ -260,6 +260,267 @@ fn follow(app: &mut App, id: &str, tx: &mut Tx) {
     }
 }
 
+/// One entity extracted from a message's stored `mrkdwn` so it can be edited in readable form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EditableEntity {
+    /// Human-readable text shown in the editor (such as `@Maya`, `#firmware`, or `[docs](url)`).
+    token: String,
+    /// Exact original stored `mrkdwn` token (such as `<@id>` or `<https://...|docs>`).
+    raw: String,
+    /// Whether the readable token is a `@name` or `#channel` mention needing identifier boundaries.
+    mention_like: bool,
+}
+
+/// Readable editor representation of a stored `mrkdwn` message, plus what's needed to save it back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Editable {
+    /// Human-readable text to put into the inline editor.
+    pub text: String,
+    /// Exact original stored `mrkdwn` text.
+    original: String,
+    /// Entities extracted from `original`, in order of appearance.
+    entities: Vec<EditableEntity>,
+}
+
+impl Editable {
+    /// Converts stored `mrkdwn` `source` into readable editor text while remembering its entities.
+    #[must_use]
+    pub fn from_source(source: &str, names: &dyn Names) -> Self {
+        let mut text = String::with_capacity(source.len());
+        let mut entities = Vec::new();
+        let mut in_fence = false;
+
+        for (i, line) in source.split('\n').enumerate() {
+            if i > 0 {
+                text.push('\n');
+            }
+            if in_fence {
+                if line.trim_end().ends_with("```") {
+                    in_fence = false;
+                }
+                text.push_str(&markup::unescape(line));
+                continue;
+            }
+            if let Some(opening) = line.trim_start().strip_prefix("```") {
+                if opening.strip_suffix("```").filter(|inner| !inner.is_empty()).is_none() {
+                    in_fence = true;
+                }
+                text.push_str(&markup::unescape(line));
+                continue;
+            }
+            expand_line(line, names, &mut text, &mut entities);
+        }
+
+        Self { text, original: source.to_owned(), entities }
+    }
+
+    /// Returns `true` when `edited` has no changes compared to the initial editor text.
+    #[must_use]
+    pub fn is_unchanged(&self, edited: &str) -> bool {
+        edited.trim() == self.text.trim()
+    }
+
+    /// Converts `edited` back into stored `mrkdwn`, restoring mentions, channels, and links.
+    ///
+    /// Returns the exact original `mrkdwn` when `edited` is unchanged.
+    #[must_use]
+    pub fn to_mrkdwn(&self, edited: &str) -> String {
+        if self.is_unchanged(edited) {
+            return self.original.clone();
+        }
+        let trimmed = edited.trim();
+        let mut out = String::with_capacity(trimmed.len());
+        let mut used = vec![false; self.entities.len()];
+        let mut in_fence = false;
+
+        for (i, line) in trimmed.split('\n').enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            if in_fence {
+                if line.trim_end().ends_with("```") {
+                    in_fence = false;
+                }
+                out.push_str(&markup::escape(line));
+                continue;
+            }
+            if let Some(opening) = line.trim_start().strip_prefix("```") {
+                if opening.strip_suffix("```").filter(|inner| !inner.is_empty()).is_none() {
+                    in_fence = true;
+                }
+                out.push_str(&markup::escape(line));
+                continue;
+            }
+            collapse_line(line, &self.entities, &mut used, &mut out);
+        }
+        out
+    }
+}
+
+/// Expands one non-code-fence `mrkdwn` line into readable text, recording each replaced entity.
+fn expand_line(line: &str, names: &dyn Names, out: &mut String, entities: &mut Vec<EditableEntity>) {
+    let mut plain_start = 0;
+    let mut at = 0;
+    while let Some(c) = line[at..].chars().next() {
+        let rest = &line[at..];
+        if c == '`'
+            && let Some(end) = rest[1..].find('`').filter(|&end| end > 0)
+        {
+            out.push_str(&markup::unescape(&line[plain_start..at]));
+            out.push_str(&markup::unescape(&rest[..end + 2]));
+            at += end + 2;
+            plain_start = at;
+            continue;
+        }
+        if c == '<'
+            && let Some((len, entity)) = extract_entity(rest, names)
+        {
+            out.push_str(&markup::unescape(&line[plain_start..at]));
+            out.push_str(&entity.token);
+            entities.push(entity);
+            at += len;
+            plain_start = at;
+            continue;
+        }
+        at += c.len_utf8();
+    }
+    out.push_str(&markup::unescape(&line[plain_start..]));
+}
+
+/// Parses one `<…>` `mrkdwn` entity at the start of `src` into its length and [`EditableEntity`].
+fn extract_entity(src: &str, names: &dyn Names) -> Option<(usize, EditableEntity)> {
+    let end = src[1..].find(['>', '<', '\n'])? + 1;
+    let inside = src[1..end].trim();
+    if !src[end..].starts_with('>') || inside.is_empty() {
+        return None;
+    }
+    let raw = src[..=end].to_owned();
+    let (target, label) = inside.split_once('|').map_or((inside, None), |(t, l)| (t, Some(l)));
+    let entity = if let Some(id) = target.strip_prefix('@') {
+        let member: MemberId = id.parse().ok()?;
+        let name = names.member(member).unwrap_or_else(|| "someone".to_owned());
+        EditableEntity { token: format!("@{name}"), raw, mention_like: true }
+    } else if let Some(id) = target.strip_prefix('#') {
+        let channel: ChannelId = id.parse().ok()?;
+        let name = names.channel(channel).unwrap_or_else(|| "private channel".to_owned());
+        EditableEntity { token: format!("#{name}"), raw, mention_like: true }
+    } else if let Some(word) = target.strip_prefix('!') {
+        let valid = matches!(word, "here" | "channel" | "everyone");
+        valid.then(|| EditableEntity { token: format!("@{word}"), raw, mention_like: true })?
+    } else if ["https://", "http://", "mailto:"].iter().any(|scheme| target.starts_with(scheme)) {
+        let url = markup::unescape(target);
+        let token = match label.filter(|l| !l.is_empty()) {
+            Some(label) => format!("[{}]({url})", markup::unescape(label)),
+            None => url,
+        };
+        EditableEntity { token, raw, mention_like: false }
+    } else {
+        return None;
+    };
+    Some((end + 1, entity))
+}
+
+/// Encodes one non-code-fence edited line back into `mrkdwn`, restoring entities and named links.
+fn collapse_line(line: &str, entities: &[EditableEntity], used: &mut [bool], out: &mut String) {
+    let mut at = 0;
+    while let Some(c) = line[at..].chars().next() {
+        let rest = &line[at..];
+        let before = line[..at].chars().next_back();
+        if c == '`'
+            && let Some(end) = rest[1..].find('`').filter(|&end| end > 0)
+        {
+            out.push_str(&markup::escape(&rest[..end + 2]));
+            at += end + 2;
+            continue;
+        }
+        if let Some(index) = match_entity(rest, before, entities, used) {
+            used[index] = true;
+            out.push_str(&entities[index].raw);
+            at += entities[index].token.len();
+            continue;
+        }
+        if c == '['
+            && let Some((len, url, label)) = parse_markdown_link(rest)
+        {
+            out.push('<');
+            out.push_str(&markup::escape(url));
+            out.push('|');
+            out.push_str(&markup::escape(label));
+            out.push('>');
+            at += len;
+            continue;
+        }
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+        at += c.len_utf8();
+    }
+}
+
+/// Finds the longest unused [`EditableEntity`] matching at the start of `rest` with valid boundaries.
+fn match_entity(rest: &str, before: Option<char>, entities: &[EditableEntity], used: &[bool]) -> Option<usize> {
+    if before.is_some_and(char::is_alphanumeric) {
+        return None;
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for (index, entity) in entities.iter().enumerate() {
+        if used[index] || !rest.starts_with(&entity.token) {
+            continue;
+        }
+        let after = rest[entity.token.len()..].chars().next();
+        let ok_after = if entity.mention_like {
+            after.is_none_or(|a| !a.is_alphanumeric() && a != '-' && a != '_')
+        } else {
+            after.is_none_or(|a| !a.is_alphanumeric())
+        };
+        if !ok_after {
+            continue;
+        }
+        if best.is_none_or(|(_, best_len)| entity.token.len() > best_len) {
+            best = Some((index, entity.token.len()));
+        }
+    }
+    best.map(|(index, _)| index)
+}
+
+/// Parses `[label](url)` at the start of `src` for safe `http://`, `https://`, or `mailto:` URLs.
+fn parse_markdown_link(src: &str) -> Option<(usize, &str, &str)> {
+    let rest = src.strip_prefix('[')?;
+    let label_end = rest.find([']', '\n'])?;
+    if label_end == 0 || !rest[label_end..].starts_with("](") {
+        return None;
+    }
+    let label = &rest[..label_end];
+    let url_start = 1 + label_end + 2;
+    let url_rest = &src[url_start..];
+    let scheme = ["https://", "http://", "mailto:"].into_iter().find(|s| url_rest.starts_with(s))?;
+    let mut depth = 0u32;
+    let mut url_end = None;
+    for (i, c) in url_rest.char_indices() {
+        if c.is_whitespace() || c == '<' || c == '>' {
+            return None;
+        }
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => {
+                url_end = Some(i);
+                break;
+            }
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    let url_end = url_end?;
+    let url = &url_rest[..url_end];
+    if url.len() <= scheme.len() {
+        return None;
+    }
+    Some((url_start + url_end + 1, url, label))
+}
+
 #[cfg(test)]
 mod tests {
     //! Unit tests for link target encoding and jumbo-emoji detection.
@@ -289,5 +550,56 @@ mod tests {
         assert_eq!(of(":tada: done"), None);
         assert_eq!(of(":no_such_emoji:"), None);
         assert_eq!(of(&":tada:".repeat(MAX_JUMBO + 1)), None);
+    }
+
+    /// Minimal [`Names`] implementation for testing editable markup conversion.
+    struct FixedNames {
+        /// Known member ID and display name.
+        member: (MemberId, &'static str),
+        /// Known channel ID and name.
+        channel: (ChannelId, &'static str),
+    }
+
+    impl Names for FixedNames {
+        fn member(&self, id: MemberId) -> Option<String> {
+            (id == self.member.0).then(|| self.member.1.to_owned())
+        }
+
+        fn channel(&self, id: ChannelId) -> Option<String> {
+            (id == self.channel.0).then(|| self.channel.1.to_owned())
+        }
+
+        fn is_me(&self, _id: MemberId) -> bool {
+            false
+        }
+    }
+
+    /// Checks that mentions, channels, broadcast mentions, and links show cleanly in the editor,
+    /// survive edits, keep code blocks escaped, and return the exact original when unchanged.
+    #[test]
+    fn editable_round_trips_mentions_channels_links_and_code() {
+        let member = MemberId::new();
+        let channel = ChannelId::new();
+        let names = FixedNames { member: (member, "Maya"), channel: (channel, "firmware") };
+        let source = format!(
+            "Hi <@{member}>, check <#{channel}> &amp; <!here>: <https://a.b/x_(1)?q=1&amp;r=2|the docs> `&lt;@{member}&gt;` (1 &lt; 2)"
+        );
+
+        let editable = Editable::from_source(&source, &names);
+        assert_eq!(
+            editable.text,
+            format!("Hi @Maya, check #firmware & @here: [the docs](https://a.b/x_(1)?q=1&r=2) `<@{member}>` (1 < 2)")
+        );
+        assert!(editable.is_unchanged(&editable.text));
+        assert_eq!(editable.to_mrkdwn(&editable.text), source);
+
+        let edited = format!("Hello @Maya, check #firmware & @here: [new docs](https://a.b/x_(1)?q=1&r=2) `<@{member}>` (1 < 2)!");
+        assert!(!editable.is_unchanged(&edited));
+        assert_eq!(
+            editable.to_mrkdwn(&edited),
+            format!(
+                "Hello <@{member}>, check <#{channel}> &amp; <!here>: <https://a.b/x_(1)?q=1&amp;r=2|new docs> `&lt;@{member}&gt;` (1 &lt; 2)!"
+            )
+        );
     }
 }

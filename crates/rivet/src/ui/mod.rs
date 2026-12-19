@@ -29,7 +29,7 @@ pub struct Ui<'a> {
 }
 
 /// The narrowest a conversation is drawn, in points.
-const MIN_CONVERSATION: f32 = 360.0;
+pub(crate) const MIN_CONVERSATION: f32 = 360.0;
 
 /// Draws the window.
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
@@ -43,7 +43,11 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     dialogs::invite(app, &mut ui);
     dialogs::confirm(app, &mut ui);
     toasts::view(app, &mut ui);
-    rune_kit::root(body, ui.layer)
+    rune_kit::root(body, ui.layer).chain_on_layout_tx(|s: &mut App, [_, _, width, _], tx| {
+        if !s.set_window_width(width) {
+            tx.live_only();
+        }
+    })
 }
 
 /// Builds the main workspace split view with sidebar, toolbar, conversation, and optional thread.
@@ -51,9 +55,8 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
     // `fold` threads each trailing action through `Toolbar::trailing` without a mutable binding.
     let toolbar = channel::actions(home, ui).into_iter().fold(Toolbar::new().leading(channel::title(home, ui)), Toolbar::trailing);
     // Beside a thread, the conversation may be left too narrow to read. The thread then takes its place.
-    let room = cx.window_size().0 - app.sidebar.shown_width() - app.pane.width();
     let (page, beside) = match channel::thread(app, home, ui) {
-        Some(thread) if room < MIN_CONVERSATION => (col().w_full().h_full().min_h(0.0).child(thread), None),
+        Some(thread) if app.thread_hides_channel(cx.window_size().0) => (col().w_full().h_full().min_h(0.0).child(thread), None),
         thread => (channel::view(app, home, ui), thread),
     };
     let page = page.key("page");
@@ -86,6 +89,7 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if shell::is_sidebar_toggle(event) {
         app.sidebar.toggle();
+        app.changed();
         return true;
     }
     if event.key == Key::Escape && app.home.as_ref().is_some_and(|home| home.thread.is_some()) {

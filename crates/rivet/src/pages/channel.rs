@@ -52,7 +52,14 @@ pub fn actions(home: &Home, ui: &Ui<'_>) -> Vec<El> {
 
 /// The conversation and its composer.
 pub fn view(app: &App, home: &Home, ui: &Ui<'_>) -> El {
-    let mut page = col().key("channel").w_full().h_full().min_h(0.0).border_sides([1.0, 0.0, 0.0, 0.0], ui.k.c.border_weak);
+    let mut page = col()
+        .key("channel")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], ui.k.c.border_weak)
+        // Re-check read state when the channel mounts or changes size (for example after closing a sidebar).
+        .on_layout(|s: &mut App, _| s.changed());
     page = page.child(transcript::view(home, &home.transcript, ui, "transcript").grow(1.0).min_h(0.0));
     if let Some(place) = home.transcript.place() {
         page = page.child(composer::view(app, home, place, ui));

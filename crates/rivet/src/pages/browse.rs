@@ -34,6 +34,8 @@ pub struct Browser {
     query: TextEdit,
     /// Channels returned by the latest `channels.browse` request.
     found: Vec<BrowseEntry>,
+    /// Cursor for loading the next page of channels, or `None` at the end of results.
+    next: Option<String>,
     /// Counts searches, so that a slow answer can't replace a newer one.
     asked: u64,
     /// New channel name in the create-channel dialog.
@@ -46,8 +48,12 @@ pub struct Browser {
     chosen: Vec<MemberId>,
     /// Waiting on a search or create request.
     busy: bool,
+    /// Waiting on a follow-up page of channel search results.
+    loading_more: bool,
     /// Error message from the last failed dialog request.
     error: Option<String>,
+    /// Error message when loading an additional page of channels failed.
+    more_error: Option<String>,
 }
 
 impl Browser {
@@ -98,6 +104,28 @@ impl Browser {
         self.found = found;
         self.busy = false;
     }
+
+    /// Channels currently loaded in the "Find a channel" list.
+    #[must_use]
+    pub fn found(&self) -> &[BrowseEntry] {
+        &self.found
+    }
+
+    /// Whether another page of channel results is available to load.
+    #[must_use]
+    pub fn has_more(&self) -> bool {
+        self.next.is_some()
+    }
+
+    /// Mutable reference to the search filter text field.
+    pub fn query_mut(&mut self) -> &mut TextEdit {
+        &mut self.query
+    }
+
+    /// Drops `member` from the people picker's current selection when they are no longer visible.
+    pub fn forget_chosen(&mut self, member: MemberId) {
+        self.chosen.retain(|id| *id != member);
+    }
 }
 
 impl App {
@@ -105,22 +133,53 @@ impl App {
     pub fn search_channels(&mut self) {
         self.browser.asked += 1;
         self.browser.busy = true;
+        self.browser.loading_more = false;
+        self.browser.next = None;
+        self.browser.more_error = None;
         let asked = self.browser.asked;
         let query = self.browser.query.text.clone();
-        self.backend.call(Browse { query, after: None }, move |app, answer| app.channels_found(asked, answer));
+        self.backend.call(Browse { query, after: None }, move |app, answer| app.channels_found(asked, false, answer));
     }
 
-    /// Stores search results when `asked` still matches the latest request generation.
-    fn channels_found(&mut self, asked: u64, answer: Result<BrowseOutput, ApiError>) {
+    /// Loads the next page of channels for the current search, if one is available.
+    pub fn more_channels(&mut self) {
+        if self.browser.busy || self.browser.loading_more {
+            return;
+        }
+        let Some(after) = self.browser.next.clone() else { return };
+        self.browser.loading_more = true;
+        self.browser.more_error = None;
+        let asked = self.browser.asked;
+        let query = self.browser.query.text.clone();
+        self.backend.call(Browse { query, after: Some(after) }, move |app, answer| app.channels_found(asked, true, answer));
+    }
+
+    /// Stores or appends search results when `asked` still matches the latest request generation.
+    fn channels_found(&mut self, asked: u64, append: bool, answer: Result<BrowseOutput, ApiError>) {
         if self.browser.asked != asked {
             return;
         }
-        self.browser.busy = false;
+        if append {
+            self.browser.loading_more = false;
+        } else {
+            self.browser.busy = false;
+        }
         match answer {
             Ok(page) => {
-                self.browser.found = page.channels;
+                if append {
+                    for entry in page.channels {
+                        if self.browser.found.iter().all(|known| known.channel.id != entry.channel.id) {
+                            self.browser.found.push(entry);
+                        }
+                    }
+                } else {
+                    self.browser.found = page.channels;
+                }
+                self.browser.next = page.next;
                 self.browser.error = None;
+                self.browser.more_error = None;
             }
+            Err(error) if append => self.browser.more_error = Some(error.message),
             Err(error) => self.browser.error = Some(error.message),
         }
     }
@@ -200,7 +259,31 @@ fn find(app: &App, ui: &Ui<'_>) -> El {
     } else if browser.found.is_empty() {
         widgets::empty(k, &icons::HASH, "No channels found", "Try another word, or make the channel yourself.", None)
     } else {
-        let rows = browser.found.iter().fold(col().w_full().gap(1.0).px(12.0).pb(12.0), |list, entry| list.child(found(entry, ui)));
+        let mut rows = browser.found.iter().fold(col().w_full().gap(1.0).px(12.0).pb(12.0), |list, entry| list.child(found(entry, ui)));
+        if browser.loading_more {
+            rows = rows.child(row().key("more-loading").w_full().py(10.0).center().child(widgets::busy(k, "Loading more…")));
+        } else if let Some(error) = &browser.more_error {
+            rows = rows.child(
+                row()
+                    .key("more-error")
+                    .w_full()
+                    .px(8.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(widgets::problem(k, error).grow(1.0).min_w(0.0))
+                    .child(widgets::secondary(k, "Try again", |s: &mut App| s.more_channels()).key("load-more-channels")),
+            );
+        } else if browser.next.is_some() {
+            rows = rows.child(
+                row()
+                    .key("more-channels")
+                    .w_full()
+                    .pt(8.0)
+                    .center()
+                    .child(widgets::secondary(k, "Show more", |s: &mut App| s.more_channels()).key("load-more-channels")),
+            );
+        }
         widgets::scroll(k, "found", rows)
     };
     col().w_full().child(row().w_full().px(20.0).pb(12.0).child(field.grow(1.0))).child(el().w_full().h(list_height(ui)).child(list)).child(

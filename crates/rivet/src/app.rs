@@ -28,7 +28,7 @@ use crate::pages::sign_in::SignIn;
 use crate::pages::transcript::Transcript;
 use crate::saved;
 use crate::ui::dialogs::{Confirm, InviteCode};
-use crate::ui::markup::Names;
+use crate::ui::markup::{Editable, Names};
 
 /// Messages asked for at a time: about three screens.
 const PAGE: u16 = 60;
@@ -38,6 +38,50 @@ const _: () = assert!(PAGE <= MAX_PAGE, "the server refuses larger pages");
 const TYPING_EVERY: i64 = 4;
 /// How long an invite made from the menu lasts.
 const INVITE_DAYS: u16 = 14;
+/// Shortest wait before retrying a failed background call, in seconds.
+const RETRY_BASE_SECS: i64 = 2;
+/// Longest wait before retrying a failed background call, in seconds.
+const RETRY_MAX_SECS: i64 = 60;
+
+/// Exponential backoff state for retrying a failed background call from [`App::tick`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Retry {
+    /// Consecutive failures recorded so far.
+    failures: u32,
+    /// Earliest time the next attempt may start, or `None` while one is currently in flight.
+    next_at: Option<Timestamp>,
+}
+
+impl Retry {
+    /// Starts an in-flight retry tracker with zero failures so far.
+    fn in_flight() -> Self {
+        Self { failures: 0, next_at: None }
+    }
+
+    /// Records a failure at `now` and schedules the next try after a doubled delay, capped at
+    /// [`RETRY_MAX_SECS`].
+    fn failed(&mut self, now: Timestamp) {
+        let shift = self.failures.min(5);
+        let secs = (RETRY_BASE_SECS << shift).min(RETRY_MAX_SECS);
+        self.failures = self.failures.saturating_add(1);
+        self.next_at = Some(now.saturating_add(jiff::SignedDuration::from_secs(secs)).unwrap_or(Timestamp::MAX));
+    }
+
+    /// Returns `true` when the scheduled backoff wait has elapsed at `now`.
+    fn ready(self, now: Timestamp) -> bool {
+        self.next_at.is_some_and(|at| now >= at)
+    }
+}
+
+/// Inline editor state for a message being edited.
+pub struct Editing {
+    /// The message being edited.
+    pub message: MessageId,
+    /// Editable text shown in the inline text area.
+    pub edit: TextEdit,
+    /// Original `mrkdwn` and entity map so mentions, channels, and links survive edits.
+    editable: Editable,
+}
 
 /// Where messages are written and shown: a channel, or a thread in one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -85,12 +129,16 @@ pub struct Home {
     pub thread: Option<Transcript>,
     /// What's been written and not sent, in each place.
     pub drafts: HashMap<Place, TextEdit>,
-    /// The message being edited, and its new text.
-    pub editing: Option<(MessageId, TextEdit)>,
+    /// The message being edited, and its readable text and markup map.
+    pub editing: Option<Editing>,
     /// When the server was last told that the reader is writing, and where.
     typing_told: Option<(Place, Timestamp)>,
     /// Reads sent and not yet confirmed, so that each is sent once.
     read_told: HashMap<ChannelId, EventSeq>,
+    /// Exponential backoff per channel after failed `channels.markRead` calls.
+    read_retry: HashMap<ChannelId, Retry>,
+    /// Exponential backoff for retrying `workspaces.boot` after [`Update::Reload`] fails.
+    reload: Option<Retry>,
     /// A channel just joined or made, to open as soon as the event that adds it arrives.
     heading_to: Option<ChannelId>,
 }
@@ -110,6 +158,8 @@ impl Home {
             editing: None,
             typing_told: None,
             read_told: HashMap::new(),
+            read_retry: HashMap::new(),
+            reload: None,
             heading_to: None,
         }
     }
@@ -154,10 +204,10 @@ impl Home {
         self.store.channel(id).map(|entry| self.channel_title(&entry.channel))
     }
 
-    /// What to call a member, even one this copy hasn't heard of.
+    /// What to call a member, even one who left view or this copy hasn't heard of.
     #[must_use]
     pub fn member_name(&self, id: MemberId) -> &str {
-        self.store.member(id).map_or("Someone", |member| member.display_name.as_str())
+        self.store.member_name(id).unwrap_or("Someone")
     }
 
     /// What's been written in a place and not sent.
@@ -178,12 +228,18 @@ impl Home {
         // Iterating a two-element array of `Option`s and calling `flatten` avoids allocating a `Vec`.
         [Some(&mut self.transcript), self.thread.as_mut()].into_iter().flatten().find(|t| t.place() == Some(place))
     }
+
+    /// Immutable reference to the conversation shown in a place, if one is.
+    #[must_use]
+    pub fn transcript_ref_at(&self, place: Place) -> Option<&Transcript> {
+        [Some(&self.transcript), self.thread.as_ref()].into_iter().flatten().find(|t| t.place() == Some(place))
+    }
 }
 
 // Lets message markup resolve member and channel mentions against the open workspace's `Store`.
 impl Names for Home {
     fn member(&self, id: MemberId) -> Option<String> {
-        self.store.member(id).map(|member| member.display_name.clone())
+        self.store.member_name(id).map(str::to_owned)
     }
 
     fn channel(&self, id: ChannelId) -> Option<String> {
@@ -203,12 +259,19 @@ pub struct App {
     pub saved: SavedState,
     /// Where it's kept. `None` keeps nothing, for snapshots and tests.
     pub saved_path: Option<PathBuf>,
+    /// Background thread that writes `saved` in order off the UI thread.
+    saver: Option<saved::Saver>,
+    /// `false` until startup finishes loading `saved_path` off the UI thread, preventing early saves
+    /// from overwriting the file with empty state.
+    pub(crate) saved_loaded: bool,
     /// The time, moved on every second so that "just now" stays true.
     pub now: Timestamp,
     /// Where the reader is, for showing times.
     pub zone: TimeZone,
     /// Whether the window has the keyboard. Nothing is read while it hasn't.
     pub focused: bool,
+    /// Last laid-out window width in points, used to know when a thread hides the main channel.
+    pub window_width: f32,
     /// Who's signed in.
     pub account: Option<Account>,
     /// The workspaces they're in.
@@ -235,6 +298,10 @@ pub struct App {
     stray: TextEdit,
     /// Monotonic counter assigning a unique ID to each [`Toast`].
     next_id: u64,
+    /// Monotonic counter identifying the newest in-flight workspace switch.
+    switch_id: u64,
+    /// Active workspace-switch attempt ID while `open_workspace` is booting a target workspace.
+    switching: Option<u64>,
 }
 
 impl App {
@@ -245,9 +312,12 @@ impl App {
             backend,
             saved,
             saved_path: None,
+            saver: None,
+            saved_loaded: true,
             now,
             zone,
             focused: true,
+            window_width: crate::launch::DEFAULT_SIZE.0,
             account: None,
             workspaces: Vec::new(),
             home: None,
@@ -261,7 +331,44 @@ impl App {
             workspace_menu: false,
             stray: TextEdit::default(),
             next_id: 0,
+            switch_id: 0,
+            switching: None,
         }
+    }
+
+    /// Configures `path` for background loading and ordered background saving between runs.
+    ///
+    /// Does no file IO on the calling thread; [`Self::resume`] loads `path` in the background.
+    pub fn configure_saved(&mut self, path: PathBuf) {
+        self.saver = Some(saved::Saver::new(path.clone()));
+        self.saved_path = Some(path);
+        self.saved_loaded = false;
+        self.sign_in.busy = true;
+    }
+
+    /// Whether an open thread replaces the main conversation at `window_width`.
+    #[must_use]
+    pub fn thread_hides_channel(&self, window_width: f32) -> bool {
+        let has_thread = self.home.as_ref().is_some_and(|home| home.thread.is_some());
+        has_thread && window_width - self.sidebar.shown_width() - self.pane.width() < crate::ui::MIN_CONVERSATION
+    }
+
+    /// Whether the main conversation is currently visible on screen.
+    #[must_use]
+    pub fn channel_visible(&self) -> bool {
+        self.home.is_some() && !self.thread_hides_channel(self.window_width)
+    }
+
+    /// Records the laid-out window width in points and updates read state when visibility changes.
+    ///
+    /// Returns `true` when the width changed by more than half a point.
+    pub fn set_window_width(&mut self, width: f32) -> bool {
+        if (self.window_width - width).abs() <= 0.5 {
+            return false;
+        }
+        self.window_width = width;
+        self.changed();
+        true
     }
 
     /// Brings what pages derive up to date, and marks what's been seen as read. Call it last in any
@@ -273,8 +380,9 @@ impl App {
             return self.open_channel(channel);
         }
         let zone = self.zone.clone();
+        let channel_visible = self.channel_visible();
         if let Some(home) = &mut self.home {
-            if self.focused {
+            if self.focused && channel_visible {
                 home.transcript.seen(&home.store);
             }
             for transcript in [Some(&mut home.transcript), home.thread.as_mut()].into_iter().flatten() {
@@ -285,34 +393,46 @@ impl App {
         self.mark_read();
     }
 
-    /// Moves the clock on.
+    /// Moves the clock on, expiring old notices and firing due backoff retries.
     pub fn tick(&mut self, now: Timestamp) {
         self.now = now;
         self.toasts.retain(|toast| toast.until > now);
+        if self.home.as_ref().is_some_and(|home| home.reload.is_some_and(|retry| retry.ready(now))) {
+            self.reload_workspace();
+        }
+        let read_due = self.home.as_ref().is_some_and(|home| {
+            home.transcript.place().is_some_and(|place| home.read_retry.get(&place.channel).is_some_and(|retry| retry.ready(now)))
+        });
+        if read_due {
+            self.mark_read();
+        }
     }
 
     // The workspace
 
-    /// Shows a workspace, loading it first.
+    /// Shows a workspace, loading it first without disrupting any open workspace until it succeeds.
     pub fn open_workspace(&mut self, id: WorkspaceId) {
-        if let Some(account) = self.saved_account_mut() {
-            account.last_workspace = Some(id);
+        self.switch_id += 1;
+        let attempt = self.switch_id;
+        self.switching = Some(attempt);
+        if self.home.is_none() {
+            self.sign_in.busy = true;
+            self.sign_in.error = None;
         }
-        self.save();
-        self.browser.close();
-        let api = self.backend.api().map(|api| api.with_workspace(id));
-        self.backend.set_api(api);
-        self.backend.unfollow();
-        self.sign_in.busy = true;
-        self.boot();
-    }
-
-    /// Loads the workspace from the start, and follows it from there.
-    fn boot(&mut self) {
-        self.backend.call(Boot {}, |app, answer| {
+        self.backend.call_in(id, Boot {}, move |app, answer| {
+            if app.switching != Some(attempt) {
+                return;
+            }
+            app.switching = None;
             app.sign_in.busy = false;
             match answer.and_then(Store::new) {
                 Ok(store) => {
+                    app.backend.set_workspace(Some(id));
+                    if let Some(account) = app.saved_account_mut() {
+                        account.last_workspace = Some(id);
+                    }
+                    app.save();
+                    app.browser.close();
                     let seq = store.seq();
                     app.show(store);
                     app.backend.follow(seq);
@@ -324,14 +444,62 @@ impl App {
         });
     }
 
-    /// Shows a workspace that's been loaded. Drafts and the open channel stay when it's the same one.
-    pub fn show(&mut self, store: Store) {
+    /// Reloads the open workspace after [`Update::Reload`], retrying with backoff on failure.
+    fn reload_workspace(&mut self) {
+        let Some(home) = &mut self.home else { return };
+        if home.reload.is_some_and(|retry| retry.next_at.is_none()) {
+            return;
+        }
+        let retry = home.reload.get_or_insert_with(Retry::in_flight);
+        retry.next_at = None;
+        home.connection = Connection::Connecting;
+        self.backend.call(Boot {}, |app, answer| match answer.and_then(Store::new) {
+            Ok(store) => {
+                let seq = store.seq();
+                app.show(store);
+                app.backend.follow(seq);
+            }
+            Err(error) => {
+                let now = app.now;
+                let first_failure = if let Some(home) = &mut app.home {
+                    home.connection = Connection::Offline;
+                    let retry = home.reload.get_or_insert_with(Retry::in_flight);
+                    retry.failed(now);
+                    retry.failures == 1
+                } else {
+                    false
+                };
+                if first_failure {
+                    app.toast_error(error.message);
+                }
+            }
+        });
+    }
+
+    /// Loads the open workspace once after joining a channel offline, without replacing retry state.
+    fn refresh_workspace(&mut self) {
+        self.backend.call(Boot {}, |app, answer| match answer.and_then(Store::new) {
+            Ok(store) => {
+                let seq = store.seq();
+                app.show(store);
+                app.backend.follow(seq);
+            }
+            Err(error) => app.toast_error(error.message),
+        });
+    }
+
+    /// Shows a workspace that's been loaded. Drafts, edits, pending sends, and the open channel
+    /// stay when it's the same workspace.
+    pub fn show(&mut self, mut store: Store) {
         let workspace = store.workspace().id;
         let old = self.home.take().filter(|old| old.store.workspace().id == workspace);
         let last = match &old {
             Some(old) => old.heading_to.or_else(|| old.transcript.place().map(|place| place.channel)),
             None => self.saved_account().and_then(|account| account.last_channels.get(&workspace).copied()),
         };
+        if let Some(old) = &old {
+            store.carry_pending_from(&old.store);
+        }
         let mut home = Home::new(store, last);
         if let Some(old) = old {
             home.drafts = old.drafts;
@@ -356,6 +524,7 @@ impl App {
             Update::Connecting => home.connection = Connection::Connecting,
             Update::Online { active } => {
                 home.connection = Connection::Online;
+                home.reload = None;
                 home.store.set_active(active);
             }
             Update::Offline { .. } => home.connection = Connection::Offline,
@@ -364,7 +533,7 @@ impl App {
                 let applied = home.store.apply(seq, event);
                 self.react_to(applied);
             }
-            Update::Reload => self.boot(),
+            Update::Reload => self.reload_workspace(),
             Update::SignedOut(error) => {
                 self.forget();
                 self.sign_in.error = Some(error.message);
@@ -372,9 +541,14 @@ impl App {
         }
     }
 
-    /// Goes elsewhere when the open channel is gone, after an event.
+    /// Goes elsewhere when the open channel is gone, and unselects peers who left view.
     fn react_to(&mut self, applied: Applied) {
         let Some(home) = &mut self.home else { return };
+        if let Some(member) = applied.member
+            && home.store.member(member).is_none()
+        {
+            self.browser.forget_chosen(member);
+        }
         let shown = home.transcript.place().map(|place| place.channel);
         let gone = shown.is_some() && shown == applied.channel && shown.is_some_and(|id| home.store.channel(id).is_none());
         if !gone {
@@ -390,7 +564,10 @@ impl App {
 
     /// Shows the reader's workspaces, to choose or add one.
     pub fn leave_workspace(&mut self) {
+        self.switching = None;
+        self.sign_in.busy = false;
         self.backend.unfollow();
+        self.backend.set_workspace(None);
         self.home = None;
         self.sign_in.error = None;
     }
@@ -409,7 +586,7 @@ impl App {
     }
 
     /// Ends the session on the server and here.
-    fn sign_out(&mut self) {
+    pub(crate) fn sign_out(&mut self) {
         // Nobody waits for the answer: a session that can't be ended now is useless without its token.
         self.backend.call(SignOut {}, |_, _| {});
         self.forget();
@@ -417,6 +594,7 @@ impl App {
 
     /// Forgets who was signed in, and their token.
     fn forget(&mut self) {
+        self.switching = None;
         if let Some((server, account)) = self.backend.api().map(|api| api.server().clone()).zip(self.account.take()) {
             if let Some(known) = self.saved.servers.iter_mut().find(|known| known.url == server) {
                 known.last_account = None;
@@ -457,11 +635,21 @@ impl App {
         self.saved.servers.iter_mut().find(|known| known.url == *server)?.accounts.iter_mut().find(|known| known.id == id)
     }
 
-    /// Writes down what's kept between runs.
+    /// Queues what's kept between runs to be written off the UI thread.
     pub fn save(&self) {
-        let Some(path) = &self.saved_path else { return };
-        if let Err(error) = saved::save(path, &self.saved) {
-            tracing::warn!(%error, "couldn't save who's signed in");
+        if !self.saved_loaded {
+            return;
+        }
+        if let Some(saver) = &self.saver {
+            saver.save(self.saved.clone());
+        }
+    }
+
+    /// Queues the current saved state and waits for the background writer to finish, for quitting.
+    pub fn flush_save(&self) {
+        self.save();
+        if let Some(saver) = &self.saver {
+            saver.flush();
         }
     }
 
@@ -507,7 +695,11 @@ impl App {
                 home.heading_to = Some(channel);
                 // Without the gateway no event comes, so this loads the workspace with the channel in it.
                 if home.connection != Connection::Online {
-                    self.boot();
+                    if home.reload.is_some() {
+                        self.reload_workspace();
+                    } else {
+                        self.refresh_workspace();
+                    }
                 }
             }
             Err(error) => self.toast_error(error.message),
@@ -538,6 +730,7 @@ impl App {
                 home.focus(place);
             }
         }
+        self.changed();
     }
 
     // Messages
@@ -606,7 +799,7 @@ impl App {
         *draft = TextEdit::default();
         draft.focused = focused;
         home.typing_told = None;
-        let post = Post { channel: place.channel, text, thread: place.thread, broadcast: false, nonce: Uuid::new_v4() };
+        let post = Post { channel: place.channel, text, thread: place.thread, broadcast: false, nonce: Uuid::new_v4(), files: Vec::new() };
         home.store.post_started(&post, now);
         if let Some(transcript) = home.transcript_at(place) {
             transcript.follow();
@@ -632,7 +825,7 @@ impl App {
         if let Some(home) = &mut self.home {
             home.store.post_retried(nonce);
         }
-        self.post(Post { channel: place.channel, text, thread: place.thread, broadcast: false, nonce });
+        self.post(Post { channel: place.channel, text, thread: place.thread, broadcast: false, nonce, files: Vec::new() });
         self.changed();
     }
 
@@ -651,25 +844,26 @@ impl App {
 
     /// What the field over a message being edited edits.
     pub fn editing(&mut self) -> &mut TextEdit {
-        self.home.as_mut().and_then(|home| home.editing.as_mut()).map_or(&mut self.stray, |(_, edit)| edit)
+        self.home.as_mut().and_then(|home| home.editing.as_mut()).map_or(&mut self.stray, |editing| &mut editing.edit)
     }
 
-    /// Starts editing a message, with its text as it was typed.
+    /// Starts editing a message, showing mentions, channels, and links in readable form.
     pub fn start_editing(&mut self, message: &Message) {
         let Some(home) = &mut self.home else { return };
-        let mut edit = TextEdit::new(rivet_core::markup::unescape(&message.text));
+        let editable = Editable::from_source(&message.text, home);
+        let mut edit = TextEdit::new(editable.text.clone());
         edit.focused = true;
-        home.editing = Some((message.id, edit));
+        home.editing = Some(Editing { message: message.id, edit, editable });
     }
 
-    /// Saves the message being edited.
+    /// Saves the message being edited, or does nothing when the text is unchanged.
     pub fn finish_editing(&mut self) {
-        let Some((message, edit)) = self.home.as_mut().and_then(|home| home.editing.take()) else { return };
-        let text = rivet_core::markup::escape(edit.text.trim());
-        if text.is_empty() {
-            self.ask_to_delete(message);
-        } else {
-            self.backend.call(Edit { message, text }, |app, answer| app.report(answer));
+        let Some(editing) = self.home.as_mut().and_then(|home| home.editing.take()) else { return };
+        if editing.edit.text.trim().is_empty() {
+            self.ask_to_delete(editing.message);
+        } else if !editing.editable.is_unchanged(&editing.edit.text) {
+            let text = editing.editable.to_mrkdwn(&editing.edit.text);
+            self.backend.call(Edit { message: editing.message, text }, |app, answer| app.report(answer));
         }
     }
 
@@ -701,11 +895,12 @@ impl App {
         self.backend.tell(ClientFrame::Typing { channel: place.channel, thread: place.thread });
     }
 
-    /// Marks the open channel as read while the reader is looking at its newest message.
+    /// Marks the open channel as read while it is on screen and the reader is at its newest message.
     fn mark_read(&mut self) {
-        if !self.focused {
+        if !self.focused || !self.channel_visible() {
             return;
         }
+        let now = self.now;
         let Some(home) = &mut self.home else { return };
         if !home.transcript.at_end() {
             return;
@@ -713,16 +908,29 @@ impl App {
         let Some(entry) = home.transcript.place().and_then(|place| home.store.channel(place.channel)) else { return };
         let (channel, newest, read) = (entry.channel.id, entry.channel.last_seq, entry.membership.last_read);
         let shown = home.store.timeline(channel).is_some_and(|timeline| !timeline.more_after());
-        if !shown || newest <= read || home.read_told.get(&channel).is_some_and(|told| *told >= newest) {
+        if !shown
+            || newest <= read
+            || home.read_told.get(&channel).is_some_and(|told| *told >= newest)
+            || home.read_retry.get(&channel).is_some_and(|retry| !retry.ready(now))
+        {
             return;
         }
         home.read_told.insert(channel, newest);
+        if let Some(retry) = home.read_retry.get_mut(&channel) {
+            retry.next_at = None;
+        }
         self.backend.call(MarkRead { channel, seq: newest }, move |app, answer| {
-            // A read that failed is sent again with the next change.
-            if answer.is_err()
-                && let Some(home) = &mut app.home
-            {
-                home.read_told.remove(&channel);
+            let Some(home) = &mut app.home else { return };
+            match answer {
+                Ok(_) => {
+                    home.read_retry.remove(&channel);
+                }
+                Err(_) => {
+                    if home.read_told.get(&channel) == Some(&newest) {
+                        home.read_told.remove(&channel);
+                    }
+                    home.read_retry.entry(channel).or_insert_with(Retry::in_flight).failed(app.now);
+                }
             }
         });
     }

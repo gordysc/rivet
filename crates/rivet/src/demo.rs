@@ -8,8 +8,9 @@ use rivet_client::store::Store;
 use rivet_core::account::{Account, Secret};
 use rivet_core::channel::{BrowseEntry, Channel, ChannelEntry, ChannelKind, Membership};
 use rivet_core::event::{Presence, Signal};
+use rivet_core::member::Member;
 use rivet_core::message::{Anchor, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post, Reaction, ThreadSummary};
-use rivet_core::workspace::{BootOutput, Member, Role, Workspace, WorkspaceEntry};
+use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceEntry};
 use rivet_core::{AccountId, ApiError, ChannelId, ErrorCode, EventSeq, MemberId, MessageId, OrgId, WorkspaceId};
 use rune::TextEdit;
 use uuid::Uuid;
@@ -90,6 +91,12 @@ fn members() -> Vec<Member> {
             display_name: (*display_name).into(),
             full_name: (*full_name).into(),
             title: (*title).into(),
+            pronouns: String::new(),
+            phone: String::new(),
+            time_zone: None,
+            status: None,
+            paused_until: None,
+            dnd_schedule: None,
             role: if n == MAYA { Role::Owner } else { Role::Member },
             deactivated: false,
             joined_at: ago(60 * 24 * 90),
@@ -185,6 +192,7 @@ fn message(n: u128, channel: u128, author: u128, minutes: i64, text: &str) -> Me
         broadcast: false,
         replies: None,
         reactions: Vec::new(),
+        files: Vec::new(),
         created_at: ago(minutes),
         edited_at: None,
         deleted: false,
@@ -304,7 +312,7 @@ fn store() -> Option<Store> {
         slug: "northwind".into(),
         created_at: ago(60 * 24 * 90),
     };
-    let boot = BootOutput { workspace, me: member_id(MAYA), members: members(), channels: channels(), seq: EventSeq(1_000) };
+    let boot = BootOutput { workspace, me: member_id(MAYA), away: false, members: members(), channels: channels(), seq: EventSeq(1_000) };
     let mut store = Store::new(boot).ok()?;
     let pages = [
         (LAUNCH, None, launch_messages()),
@@ -325,10 +333,14 @@ fn store() -> Option<Store> {
 pub fn app(backend: Backend) -> App {
     let mut app = signed_out(backend);
     let Some(store) = store() else { return app };
+    let workspace = store.workspace().id;
+    let seq = store.seq();
     app.account = Some(account());
     app.workspaces = workspaces();
+    app.backend.set_workspace(Some(workspace));
     app.show(store);
     app.open_channel(channel_id(LAUNCH));
+    app.backend.follow(seq);
     if let Some(home) = &mut app.home {
         home.connection = Connection::Online;
     }
@@ -394,6 +406,23 @@ pub fn loading_scene(app: &mut App) {
     app.open_channel(channel_id(3));
 }
 
+/// A channel whose older history failed to load, showing the error and a retry button at the top.
+pub fn older_failed_scene(app: &mut App) {
+    let channel = channel_id(5);
+    let messages = vec![
+        message(60, 5, AMARA, 320, "Lead time on the revised connectors moved to three weeks."),
+        message(61, 5, INGRID, 140, "Locked in the backup supplier so June production stays on schedule."),
+    ];
+    let request = History { channel, thread: None, from: Anchor::Latest, limit: MAX_PAGE };
+    if let Some(home) = &mut app.home {
+        home.store.add_page(request, HistoryOutput { messages, more_before: true, more_after: false, seq: EventSeq(1_000) });
+    }
+    app.open_channel(channel);
+    if let Some(home) = &mut app.home {
+        home.transcript.finish_loading(Some("The server can't be reached.".into()));
+    }
+}
+
 /// A channel without a single message.
 pub fn empty_channel_scene(app: &mut App) {
     let request = History { channel: channel_id(5), thread: None, from: Anchor::Latest, limit: MAX_PAGE };
@@ -407,7 +436,14 @@ pub fn empty_channel_scene(app: &mut App) {
 pub fn offline_scene(app: &mut App) {
     let now = app.now;
     let place = Place { channel: channel_id(LAUNCH), thread: None };
-    let post = |n, text: &str| Post { channel: place.channel, text: text.into(), thread: None, broadcast: false, nonce: id(4, n) };
+    let post = |n, text: &str| Post {
+        channel: place.channel,
+        text: text.into(),
+        thread: None,
+        broadcast: false,
+        nonce: id(4, n),
+        files: Vec::new(),
+    };
     if let Some(home) = &mut app.home {
         home.connection = Connection::Offline;
         home.store.signal(Signal::Presence { member: member_id(TOMAS), presence: Presence::Away }, now);

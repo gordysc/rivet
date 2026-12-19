@@ -1,13 +1,22 @@
 //! Every scene lays out, in both themes, at the usual size and the smallest, and the app answers to
 //! the pointer and keyboard.
 
+use jiff::SignedDuration;
+use rivet::app::Connection;
+use rivet::backend::Backend;
+use rivet::demo;
 use rivet::launch::{DEFAULT_SIZE, MIN_SIZE, SCENES, spec};
+use rivet::saved;
 use rivet_client::gateway::Update;
+use rivet_client::session::SavedState;
 use rivet_client::store::Item;
+use rivet_core::channel::{Browse, BrowseEntry, BrowseOutput, Channel, ChannelKind, MarkRead, Membership};
 use rivet_core::event::{Event, Mentions};
-use rivet_core::message::MessageKind;
-use rivet_core::{ChannelId, EventSeq, MessageId};
+use rivet_core::message::{Edit, History, HistoryOutput, MessageKind, Post};
+use rivet_core::workspace::{Boot, BootOutput, CreateInvite, Invite};
+use rivet_core::{ApiError, ChannelId, ErrorCode, EventSeq, InviteId, MessageId, Method, WorkspaceId};
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
+use url::Url;
 
 /// Checks that every registered demo scene renders a `"page"` element at both sizes and themes.
 #[test]
@@ -196,4 +205,443 @@ fn a_channel_that_was_just_made_opens_when_its_event_arrives() {
     });
     settle(&mut runtime);
     assert_eq!(shown(&runtime), Some(made));
+}
+
+/// Builds a [`BootOutput`] cloned from `app`'s current workspace, optionally replacing its ID and cursor.
+fn boot_output_from(app: &rivet::app::App, workspace_id: WorkspaceId, seq: EventSeq) -> BootOutput {
+    let home = app.home.as_ref().expect("signed in");
+    let mut workspace = home.store.workspace().clone();
+    workspace.id = workspace_id;
+    BootOutput {
+        away: false,
+        workspace,
+        me: home.store.me().id,
+        members: home.store.members().cloned().collect(),
+        channels: home.store.channels().cloned().collect(),
+        seq,
+    }
+}
+
+/// Builds a [`BrowseEntry`] with a fresh channel ID and `name`.
+fn browse_entry(name: &str, now: jiff::Timestamp) -> BrowseEntry {
+    BrowseEntry {
+        channel: Channel {
+            id: ChannelId::new(),
+            kind: ChannelKind::Public,
+            name: name.into(),
+            topic: String::new(),
+            purpose: String::new(),
+            created_by: None,
+            created_at: now,
+            archived: false,
+            is_default: false,
+            member_count: 3,
+            dm_members: Vec::new(),
+            last_seq: EventSeq(1),
+        },
+        joined: false,
+    }
+}
+
+/// Finding 1: Late answers from an old session or workspace are ignored centrally by `Backend`.
+#[test]
+fn late_answers_after_sign_out_or_workspace_switch_are_ignored() {
+    let mut app = demo::app(Backend::null());
+    let other_ws = app.workspaces[1].workspace.id;
+    let other_boot = boot_output_from(&app, other_ws, EventSeq(1_000));
+    app.backend.clear_pending();
+
+    // Start switching workspaces, then sign out before Boot finishes.
+    app.open_workspace(other_ws);
+    let stale_boot = app.backend.take_call(Boot::NAME).expect("boot started");
+    app.apply(Update::SignedOut(ApiError::new(ErrorCode::Unauthenticated, "Session ended.")));
+    assert!(app.home.is_none());
+
+    // Delivering the late Boot answer must NOT reopen the signed-out workspace.
+    stale_boot.deliver(&mut app, Ok(other_boot));
+    assert!(app.home.is_none(), "signed-out boot answer must be ignored");
+
+    // Switching workspaces must also ignore in-flight answers from the previous workspace.
+    let mut app = demo::app(Backend::null());
+    let other_ws = app.workspaces[1].workspace.id;
+    let other_boot = boot_output_from(&app, other_ws, EventSeq(1_005));
+    app.backend.clear_pending();
+
+    app.invite();
+    let old_invite = app.backend.take_call(CreateInvite::NAME).expect("invite started");
+    app.open_workspace(other_ws);
+    let switch_boot = app.backend.take_call(Boot::NAME).expect("switch boot started");
+    switch_boot.deliver(&mut app, Ok(other_boot));
+    assert_eq!(app.home.as_ref().expect("switched").store.workspace().id, other_ws);
+
+    let expires_at = app.now;
+    old_invite
+        .deliver(&mut app, Ok(Invite { id: InviteId::new(), code: rivet_core::account::Secret::new("stale-invite-code"), expires_at }));
+    assert!(app.invite.is_none(), "old workspace invite answer must be ignored");
+}
+
+/// Finding 2: A workspace switch keeps the open workspace's API and gateway working until Boot succeeds.
+#[test]
+fn failed_workspace_switch_keeps_open_workspace_connected_and_usable() {
+    let mut app = demo::app(Backend::null());
+    let first_ws = app.workspaces[0].workspace.id;
+    let second_ws = app.workspaces[1].workspace.id;
+    let third_ws = WorkspaceId::new();
+    let place = app.home.as_ref().and_then(|home| home.transcript.place()).expect("channel open");
+    app.backend.clear_pending();
+
+    assert_eq!(app.backend.workspace(), Some(first_ws));
+    assert_eq!(app.backend.following(), Some((Some(first_ws), EventSeq(1_000))));
+
+    // Starting a switch to second_ws leaves first_ws connected and targeted by the composer.
+    app.open_workspace(second_ws);
+    let boot = app.backend.take_call(Boot::NAME).expect("boot called");
+    assert_eq!(boot.workspace, Some(second_ws));
+    assert_eq!(app.backend.workspace(), Some(first_ws));
+    assert_eq!(app.backend.following(), Some((Some(first_ws), EventSeq(1_000))));
+
+    *app.draft(place) = TextEdit::new("Still in first workspace");
+    app.send(place);
+    let post = app.backend.take_call(Post::NAME).expect("post sent");
+    assert_eq!(post.workspace, Some(first_ws), "composer must still send to the open workspace");
+
+    // Failing the switch leaves the first workspace connected and reports the error.
+    boot.deliver_err(&mut app, ApiError::new(ErrorCode::Unreachable, "Can't reach workspace."));
+    assert_eq!(app.home.as_ref().expect("still open").store.workspace().id, first_ws);
+    assert_eq!(app.backend.workspace(), Some(first_ws));
+    assert_eq!(app.backend.following(), Some((Some(first_ws), EventSeq(1_000))));
+    assert!(app.toasts.iter().any(|toast| toast.error));
+
+    // Starting another switch before the first answers ignores the superseded switch.
+    let second_boot_out = boot_output_from(&app, second_ws, EventSeq(1_001));
+    let third_boot_out = boot_output_from(&app, third_ws, EventSeq(1_002));
+    app.open_workspace(second_ws);
+    let boot_b = app.backend.take_call(Boot::NAME).expect("boot b");
+    app.open_workspace(third_ws);
+    let boot_c = app.backend.take_call(Boot::NAME).expect("boot c");
+
+    boot_b.deliver(&mut app, Ok(second_boot_out));
+    assert_eq!(app.home.as_ref().expect("still first").store.workspace().id, first_ws);
+
+    boot_c.deliver(&mut app, Ok(third_boot_out));
+    assert_eq!(app.home.as_ref().expect("now third").store.workspace().id, third_ws);
+    assert_eq!(app.backend.workspace(), Some(third_ws));
+    assert_eq!(app.backend.following(), Some((Some(third_ws), EventSeq(1_002))));
+}
+
+/// Finding 3: Reloading the same workspace preserves pending and failed messages without duplicating.
+#[test]
+fn reloading_same_workspace_carries_pending_and_failed_messages() {
+    let mut app = demo::app(Backend::null());
+    let ws = app.workspaces[0].workspace.id;
+    let place = app.home.as_ref().and_then(|home| home.transcript.place()).expect("channel open");
+    let reload_boot = boot_output_from(&app, ws, EventSeq(1_005));
+    app.backend.clear_pending();
+
+    *app.draft(place) = TextEdit::new("Failed before reload");
+    app.send(place);
+    let failed_call = app.backend.take_call(Post::NAME).expect("failed post");
+    failed_call.deliver_err(&mut app, ApiError::new(ErrorCode::Unreachable, "Offline"));
+
+    *app.draft(place) = TextEdit::new("In flight across reload");
+    app.send(place);
+    let inflight_call = app.backend.take_call(Post::NAME).expect("in-flight post");
+
+    app.apply(Update::Reload);
+    let boot = app.backend.take_call(Boot::NAME).expect("reload boot");
+    boot.deliver(&mut app, Ok(reload_boot));
+
+    let history = app.backend.take_call(History::NAME).expect("history after reload");
+    history.deliver(&mut app, Ok(HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(1_005) }));
+
+    let items = app.home.as_ref().unwrap().store.timeline(place.channel).unwrap().items();
+    assert_eq!(items.len(), 2);
+    assert!(matches!(&items[0], Item::Pending { text, failed: Some(_), .. } if text == "Failed before reload"));
+    assert!(matches!(&items[1], Item::Pending { text, failed: None, .. } if text == "In flight across reload"));
+
+    // When the in-flight send settles after reload, it replaces its carried pending item cleanly.
+    let confirmed = rivet_core::message::Message {
+        files: Vec::new(),
+        id: MessageId::new(),
+        channel: place.channel,
+        seq: EventSeq(1_006),
+        author: app.home.as_ref().unwrap().store.me().id,
+        text: "In flight across reload".into(),
+        kind: MessageKind::Text,
+        thread: None,
+        broadcast: false,
+        replies: None,
+        reactions: Vec::new(),
+        created_at: app.now,
+        edited_at: None,
+        deleted: false,
+    };
+    inflight_call.deliver(&mut app, Ok(confirmed));
+    let items = app.home.as_ref().unwrap().store.timeline(place.channel).unwrap().items();
+    assert_eq!(items.len(), 2);
+    assert!(matches!(&items[0], Item::Message(m) if m.text == "In flight across reload"));
+    assert!(matches!(&items[1], Item::Pending { text, failed: Some(_), .. } if text == "Failed before reload"));
+}
+
+/// Finding 4: A failed reload shows offline state and retries with a growing delay via `tick`.
+#[test]
+fn failed_reload_shows_offline_and_retries_with_growing_delay() {
+    let mut app = demo::app(Backend::null());
+    let ws = app.workspaces[0].workspace.id;
+    let boot_ok = boot_output_from(&app, ws, EventSeq(1_010));
+    let t0 = app.now;
+    app.backend.clear_pending();
+
+    app.apply(Update::Reload);
+    assert_eq!(app.home.as_ref().unwrap().connection, Connection::Connecting);
+    let call1 = app.backend.take_call(Boot::NAME).expect("first reload boot");
+    call1.deliver_err(&mut app, ApiError::new(ErrorCode::Unreachable, "Server unreachable."));
+
+    assert_eq!(app.home.as_ref().unwrap().connection, Connection::Offline);
+    assert_eq!(app.backend.pending_count(Boot::NAME), 0);
+
+    // First backoff wait is 2 seconds.
+    app.tick(t0.checked_add(SignedDuration::from_secs(1)).unwrap());
+    assert_eq!(app.backend.pending_count(Boot::NAME), 0);
+
+    let t1 = t0.checked_add(SignedDuration::from_secs(2)).unwrap();
+    app.tick(t1);
+    assert_eq!(app.home.as_ref().unwrap().connection, Connection::Connecting);
+    let call2 = app.backend.take_call(Boot::NAME).expect("second reload boot");
+    call2.deliver_err(&mut app, ApiError::new(ErrorCode::Unreachable, "Still unreachable."));
+    assert_eq!(app.home.as_ref().unwrap().connection, Connection::Offline);
+
+    // Second backoff wait grows to 4 seconds.
+    app.tick(t1.checked_add(SignedDuration::from_secs(3)).unwrap());
+    assert_eq!(app.backend.pending_count(Boot::NAME), 0);
+
+    let t2 = t1.checked_add(SignedDuration::from_secs(4)).unwrap();
+    app.tick(t2);
+    let call3 = app.backend.take_call(Boot::NAME).expect("third reload boot");
+    call3.deliver(&mut app, Ok(boot_ok));
+    assert_eq!(app.backend.following(), Some((Some(ws), EventSeq(1_010))));
+}
+
+/// Finding 5: In a narrow window where a thread hides the channel, messages aren't marked read until shown.
+#[test]
+fn hidden_channel_behind_thread_is_not_marked_read_until_shown() {
+    let mut narrow = window("thread", MIN_SIZE);
+    assert!(narrow.find("reply-field").is_some());
+    assert!(narrow.find("message-field").is_none());
+    assert!(!narrow.state.channel_visible());
+    narrow.state.backend.clear_pending();
+
+    hear(&mut narrow, MessageKind::Text);
+    assert_eq!(narrow.state.backend.pending_count(MarkRead::NAME), 0, "hidden channel must not be marked read");
+
+    press(&mut narrow, "close-thread");
+    assert!(narrow.state.channel_visible());
+    let read = narrow.state.backend.take_call(MarkRead::NAME).expect("marked read once channel is visible");
+    assert_eq!(read.request["seq"], 1_001);
+
+    // In a wide window both panes are visible, so new channel messages are marked read right away.
+    let mut wide = window("thread", DEFAULT_SIZE);
+    assert!(wide.state.channel_visible());
+    wide.state.backend.clear_pending();
+    hear(&mut wide, MessageKind::Text);
+    assert_eq!(wide.state.backend.pending_count(MarkRead::NAME), 1);
+}
+
+/// Finding 6: Startup loads `state.json` off the UI thread, and quitting flushes the newest state.
+#[test]
+fn startup_loads_saved_state_off_ui_thread_and_flush_saves_on_quit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state.json");
+    let initial = SavedState { last_server: Some(Url::parse("https://saved.example.com").unwrap()), ..SavedState::new() };
+    saved::save(&path, &initial).unwrap();
+
+    let mut app = rivet::app::App::new(Backend::null(), SavedState::new(), jiff::Timestamp::UNIX_EPOCH, jiff::tz::TimeZone::UTC);
+    app.configure_saved(path.clone());
+    assert!(app.saved.last_server.is_none(), "init must not read disk synchronously");
+    assert!(app.sign_in.busy);
+
+    // Saving before startup load finishes must not clobber the existing file with empty state.
+    app.flush_save();
+    assert_eq!(saved::load(&path), initial);
+
+    app.resume();
+    assert_eq!(app.backend.background_count(), 1, "load runs on a background worker");
+    let job = app.backend.take_background().expect("background load job");
+    job(&mut app);
+    assert_eq!(app.saved, initial);
+    assert!(!app.sign_in.busy);
+
+    app.saved.last_server = Some(Url::parse("https://updated.example.com").unwrap());
+    app.flush_save();
+    assert_eq!(saved::load(&path).last_server.as_ref().map(Url::as_str), Some("https://updated.example.com/"));
+}
+
+/// Finding 7: A failed `channels.markRead` backs off and retries via `tick` instead of looping.
+#[test]
+fn failed_mark_read_waits_with_growing_delay_before_retrying() {
+    let mut app = demo::app(Backend::null());
+    let t0 = app.now;
+    let first = app.backend.take_call(MarkRead::NAME).expect("initial unread channel marks read");
+    assert_eq!(app.backend.pending_count(MarkRead::NAME), 0);
+
+    first.deliver_err(&mut app, ApiError::new(ErrorCode::Unreachable, "Offline"));
+    assert_eq!(app.backend.pending_count(MarkRead::NAME), 0, "must not immediately retry in a loop");
+
+    app.changed();
+    assert_eq!(app.backend.pending_count(MarkRead::NAME), 0);
+
+    // Waits 2 seconds before retrying.
+    app.tick(t0.checked_add(SignedDuration::from_secs(1)).unwrap());
+    assert_eq!(app.backend.pending_count(MarkRead::NAME), 0);
+
+    let t1 = t0.checked_add(SignedDuration::from_secs(2)).unwrap();
+    app.tick(t1);
+    let second = app.backend.take_call(MarkRead::NAME).expect("first retry after 2s");
+    second.deliver_err(&mut app, ApiError::new(ErrorCode::Unreachable, "Still offline"));
+    assert_eq!(app.backend.pending_count(MarkRead::NAME), 0);
+
+    // Second failure grows wait to 4 seconds.
+    app.tick(t1.checked_add(SignedDuration::from_secs(3)).unwrap());
+    assert_eq!(app.backend.pending_count(MarkRead::NAME), 0);
+
+    let t2 = t1.checked_add(SignedDuration::from_secs(4)).unwrap();
+    app.tick(t2);
+    let third = app.backend.take_call(MarkRead::NAME).expect("second retry after 4s");
+    third.deliver(&mut app, Ok(Membership { last_read: EventSeq(1_000), mentions: 0, muted: false, starred: true }));
+    assert_eq!(app.backend.pending_count(MarkRead::NAME), 0);
+}
+
+/// Finding 8: Older history failures render an error with a Try again button instead of a spinner.
+#[test]
+fn older_history_failure_shows_error_with_retry_button() {
+    let mut runtime = window("older-failed", DEFAULT_SIZE);
+    assert!(runtime.find("older-failed").is_some(), "top row shows the error");
+    assert!(runtime.find("older-loading").is_none(), "error must not look like loading");
+    assert!(runtime.find("retry-older").is_some(), "retry button is shown");
+
+    runtime.state.backend.clear_pending();
+    press(&mut runtime, "retry-older");
+    assert!(runtime.find("older-loading").is_some(), "pressing Try again returns to loading");
+    let call = runtime.state.backend.take_call(History::NAME).expect("retry requests older history");
+    assert!(call.request["from"].get("before").is_some(), "expected Anchor::Before, got {:?}", call.request["from"]);
+
+    runtime.update(|s, _| call.deliver_err(s, ApiError::new(ErrorCode::Unreachable, "Still offline.")));
+    settle(&mut runtime);
+    assert!(runtime.find("older-failed").is_some(), "failing again restores the error");
+    assert!(runtime.find("retry-older").is_some());
+}
+
+/// Finding 9: Editing shows mentions, channels, and links readably and preserves them on save.
+#[test]
+fn editing_preserves_mentions_channels_links_and_skips_unchanged_saves() {
+    let mut app = demo::app(Backend::null());
+    let place = app.home.as_ref().and_then(|home| home.transcript.place()).expect("launch open");
+    let messages: Vec<_> = app
+        .home
+        .as_ref()
+        .unwrap()
+        .store
+        .timeline(place.channel)
+        .unwrap()
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            Item::Message(message) => Some(message.clone()),
+            Item::Pending { .. } => None,
+        })
+        .collect();
+    let with_mention = messages.iter().find(|m| m.text.contains("<@")).expect("demo message with mention");
+    let with_link = messages.iter().find(|m| m.text.contains("|proof photos>")).expect("demo message with named link");
+    app.backend.clear_pending();
+
+    // Unchanged save sends nothing.
+    app.start_editing(with_mention);
+    assert!(app.editing().text.contains("@Maya"));
+    assert!(!app.editing().text.contains("<@"));
+    app.finish_editing();
+    assert_eq!(app.backend.pending_count(Edit::NAME), 0, "unchanged save must not send an edit");
+
+    // Edited message keeps the original mention intact instead of escaping it.
+    app.start_editing(with_mention);
+    app.editing().text.push_str(" Please confirm.");
+    app.finish_editing();
+    let edit_call = app.backend.take_call(Edit::NAME).expect("edit sent");
+    let sent = edit_call.request["text"].as_str().expect("text string");
+    let raw_mention = format!("<@{}>", app.home.as_ref().unwrap().store.me().id);
+    assert!(sent.contains(&raw_mention), "mention must survive editing: {sent}");
+    assert!(!sent.contains("&lt;@"), "mention must not be escaped: {sent}");
+    assert!(sent.ends_with("Please confirm."));
+
+    // Named links display as markdown links and save back as `mrkdwn` links.
+    app.start_editing(with_link);
+    assert!(app.editing().text.contains("[proof photos](https://files.northwind.example/mk2/proofs)"));
+    app.editing().text = app.editing().text.replace("proof photos", "updated proofs");
+    app.finish_editing();
+    let link_edit = app.backend.take_call(Edit::NAME).expect("link edit sent");
+    assert!(link_edit.request["text"].as_str().unwrap().contains("<https://files.northwind.example/mk2/proofs|updated proofs>"));
+}
+
+/// Finding 10: Channel browse loads subsequent pages via `page.next` and ignores stale searches.
+#[test]
+fn channel_search_loads_next_pages_and_ignores_stale_searches() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    let now = runtime.state.now;
+    let ch1 = browse_entry("alpha", now);
+    let ch2 = browse_entry("beta", now);
+    let ch_stale = browse_entry("gamma-stale", now);
+    let ch_ops = browse_entry("ops", now);
+    runtime.state.backend.clear_pending();
+
+    runtime.update(|s, tx| {
+        s.browser.find(tx);
+        s.search_channels();
+    });
+    settle(&mut runtime);
+
+    let page1 = runtime.state.backend.take_call(Browse::NAME).expect("first browse page");
+    assert!(page1.request["after"].is_null());
+    runtime.update(|s, _| {
+        page1.deliver(s, Ok(BrowseOutput { channels: vec![ch1.clone()], next: Some("cursor-1".into()) }));
+    });
+    settle(&mut runtime);
+    assert_eq!(runtime.state.browser.found().len(), 1);
+    assert!(runtime.state.browser.has_more());
+    assert!(runtime.find("load-more-channels").is_some());
+
+    // Load page 2 via the Show more button.
+    press(&mut runtime, "load-more-channels");
+    let page2 = runtime.state.backend.take_call(Browse::NAME).expect("second browse page");
+    assert_eq!(page2.request["after"], "cursor-1");
+    runtime.update(|s, _| {
+        page2.deliver(s, Ok(BrowseOutput { channels: vec![ch2.clone()], next: Some("cursor-2".into()) }));
+    });
+    settle(&mut runtime);
+    assert_eq!(runtime.state.browser.found().len(), 2);
+
+    // Start page 3, then change the query before page 3 returns; stale page 3 must be ignored.
+    press(&mut runtime, "load-more-channels");
+    let stale_page3 = runtime.state.backend.take_call(Browse::NAME).expect("third browse page");
+    assert_eq!(stale_page3.request["after"], "cursor-2");
+
+    runtime.update(|s, _| {
+        *s.browser.query_mut() = TextEdit::new("ops");
+        s.search_channels();
+    });
+    let ops_search = runtime.state.backend.take_call(Browse::NAME).expect("new ops search");
+    assert_eq!(ops_search.request["query"], "ops");
+    assert!(ops_search.request["after"].is_null());
+
+    runtime.update(|s, _| {
+        stale_page3.deliver(s, Ok(BrowseOutput { channels: vec![ch_stale.clone()], next: None }));
+    });
+    assert!(runtime.state.browser.found().iter().all(|entry| entry.channel.id != ch_stale.channel.id));
+
+    runtime.update(|s, _| {
+        ops_search.deliver(s, Ok(BrowseOutput { channels: vec![ch_ops.clone()], next: None }));
+    });
+    settle(&mut runtime);
+    assert_eq!(runtime.state.browser.found().len(), 1);
+    assert_eq!(runtime.state.browser.found()[0].channel.id, ch_ops.channel.id);
+    assert!(!runtime.state.browser.has_more());
+    assert!(runtime.find("load-more-channels").is_none());
 }
