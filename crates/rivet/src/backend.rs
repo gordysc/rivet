@@ -11,7 +11,7 @@ use rivet_client::upload::{self, UploadEvent, UploadHandle, UploadProgress, Uplo
 use rivet_core::event::ClientFrame;
 use rivet_core::file::File;
 use rivet_core::{ApiError, EventSeq, Method, WorkspaceId};
-use rune::AppHandle;
+use rune::{AppHandle, Pixels};
 use serde::Serialize;
 use tokio::runtime::Handle;
 
@@ -143,10 +143,63 @@ impl PendingUpload {
     }
 }
 
+/// One delayed callback queued by [`Backend::delay`] on [`Backend::Null`] so tests can fire
+/// timer callbacks alongside [`App::tick`] without wall-clock sleeps.
+pub struct DelayedTask {
+    /// Session generation captured when the timer was scheduled.
+    session: u64,
+    /// Callback to run on the UI thread when the timer fires.
+    run: Box<dyn FnOnce(&mut App) + Send>,
+}
+
+impl DelayedTask {
+    /// Runs the delayed callback against `app` when the session that scheduled it is still current.
+    pub fn run(self, app: &mut App) {
+        if app.backend.is_session(self.session) {
+            (self.run)(app);
+            app.changed();
+        }
+    }
+}
+
+/// Type-erased callback for a held-back [`Backend::Null`] preview-image fetch.
+type DeliverImage = Box<dyn FnOnce(&mut App, Result<Pixels, ApiError>) + Send>;
+
+/// One preview-image fetch held back by [`Backend::Null`] so tests can deliver decoded pixels or
+/// simulate a failure without talking to a server.
+pub struct PendingImage {
+    /// Server-relative preview image path, such as `/links/images/{id}`.
+    pub path: String,
+    /// Workspace targeted by the fetch.
+    pub workspace: Option<WorkspaceId>,
+    /// Session generation captured when the fetch started.
+    session: u64,
+    /// Callback invoked on the UI thread with the decoded pixels or an error.
+    deliver: DeliverImage,
+}
+
+impl fmt::Debug for PendingImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingImage").field("workspace", &self.workspace).field("session", &self.session).finish_non_exhaustive()
+    }
+}
+
+impl PendingImage {
+    /// Delivers `answer` to `app` when the session that started this fetch is still current.
+    pub fn deliver(self, app: &mut App, answer: Result<Pixels, ApiError>) {
+        if !app.backend.is_session(self.session) {
+            return;
+        }
+        (self.deliver)(app, answer);
+        app.changed();
+    }
+}
+
 /// Offline backend used by snapshots, demos, and tests.
 ///
-/// Records method names, pending API calls, gateway follow state, streaming uploads, and
-/// background jobs so tests can inspect requests and deliver answers in any order.
+/// Records method names, pending API calls, gateway follow state, streaming uploads, preview image
+/// fetches, delayed timers, and background jobs so tests can inspect requests and deliver answers
+/// in any order.
 #[derive(Default)]
 pub struct Null {
     /// What was called, oldest first.
@@ -163,8 +216,12 @@ pub struct Null {
     uploads: Vec<PendingUpload>,
     /// Active upload cancellation flags indexed by attachment ID.
     upload_cancels: HashMap<u64, Arc<AtomicBool>>,
+    /// In-flight preview-image fetches waiting for a test to inspect or deliver them.
+    images: Vec<PendingImage>,
     /// Background closures queued by [`Backend::background`] for tests to run on demand.
     background: Vec<BackgroundJob>,
+    /// Delayed callbacks queued by [`Backend::delay`] for tests to fire deterministically.
+    delayed: Vec<DelayedTask>,
 }
 
 /// Where calls go.
@@ -535,6 +592,64 @@ impl Backend {
         }
     }
 
+    /// Fetches a stored preview image from `path` with the signed-in [`Api`], decodes it off the
+    /// UI thread with `decode`, and delivers the result to `done` on the UI thread when the
+    /// session is still current.
+    ///
+    /// Both the HTTP download (capped at `max_bytes`) and raster decoding run off the window's
+    /// thread so images never stall rendering.
+    pub fn fetch_image(
+        &mut self,
+        path: String,
+        max_bytes: usize,
+        decode: fn(&[u8]) -> Result<Pixels, ApiError>,
+        done: impl FnOnce(&mut App, Result<Pixels, ApiError>) + Send + 'static,
+    ) {
+        match self {
+            Self::Null(null) => {
+                null.images.push(PendingImage { path, workspace: null.workspace, session: null.session, deliver: Box::new(done) });
+            }
+            Self::Live(live) => {
+                let Some(api) = live.api.clone() else { return };
+                let session = live.session;
+                let window = Arc::clone(&live.window);
+                let runtime = live.runtime.clone();
+                live.runtime.spawn(async move {
+                    let answer = match api.get_preview_image(&path, max_bytes).await {
+                        Ok(bytes) => match runtime.spawn_blocking(move || decode(&bytes)).await {
+                            Ok(decoded) => decoded,
+                            Err(_) => Err(ApiError::new(rivet_core::ErrorCode::Unreachable, "Couldn't decode the preview image.")),
+                        },
+                        Err(error) => Err(error),
+                    };
+                    if let Some(window) = window.get() {
+                        window.update(move |app, _| {
+                            if app.backend.is_session(session) {
+                                done(app, answer);
+                                app.changed();
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    }
+
+    /// Removes and returns the oldest held-back preview-image fetch on [`Backend::Null`].
+    pub fn take_image(&mut self) -> Option<PendingImage> {
+        let Self::Null(null) = self else { return None };
+        if null.images.is_empty() { None } else { Some(null.images.remove(0)) }
+    }
+
+    /// How many held-back preview-image fetches are waiting on [`Backend::Null`].
+    #[must_use]
+    pub fn image_count(&self) -> usize {
+        match self {
+            Self::Null(null) => null.images.len(),
+            Self::Live(_) => 0,
+        }
+    }
+
     /// Tells the gateway something, if it's connected.
     pub fn tell(&self, frame: ClientFrame) {
         if let Self::Live(Live { gateway: Some(gateway), .. }) = self {
@@ -597,6 +712,34 @@ impl Backend {
         });
     }
 
+    /// Runs `done` on the UI thread after `delay`, provided the current session has not changed.
+    ///
+    /// Used for short typing debounces so the live app responds in a fraction of a second while
+    /// [`Backend::Null`] holds the callback for deterministic test execution via
+    /// [`Backend::take_delayed`].
+    pub fn delay(&mut self, delay: std::time::Duration, done: impl FnOnce(&mut App) + Send + 'static) {
+        match self {
+            Self::Null(null) => {
+                null.delayed.push(DelayedTask { session: null.session, run: Box::new(done) });
+            }
+            Self::Live(live) => {
+                let session = live.session;
+                let window = Arc::clone(&live.window);
+                live.runtime.spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    if let Some(window) = window.get() {
+                        window.update(move |app, _| {
+                            if app.backend.is_session(session) {
+                                done(app);
+                                app.changed();
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    }
+
     /// Method names recorded on [`Backend::Null`], oldest first. Empty for [`Backend::Live`].
     #[must_use]
     pub fn called(&self) -> &[&'static str] {
@@ -622,14 +765,23 @@ impl Backend {
         }
     }
 
-    /// Drops all recorded pending calls, uploads, and method names on [`Backend::Null`].
+    /// Drops all recorded pending calls, uploads, preview-image fetches, delayed timers, and method names on
+    /// [`Backend::Null`].
     pub fn clear_pending(&mut self) {
         if let Self::Null(null) = self {
             null.called.clear();
             null.pending.clear();
             null.uploads.clear();
             null.upload_cancels.clear();
+            null.delayed.clear();
+            null.images.clear();
         }
+    }
+
+    /// Removes and returns the oldest queued delayed callback on [`Backend::Null`].
+    pub fn take_delayed(&mut self) -> Option<DelayedTask> {
+        let Self::Null(null) = self else { return None };
+        if null.delayed.is_empty() { None } else { Some(null.delayed.remove(0)) }
     }
 
     /// Active gateway subscription recorded on [`Backend::Null`] as `(workspace, from_seq)`.

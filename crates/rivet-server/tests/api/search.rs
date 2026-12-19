@@ -759,3 +759,48 @@ async fn search_timeout_returns_friendly_error_and_leaves_pool_clean(db: PgPool)
     blocker.rollback().await.unwrap();
     assert_eq!(find_ids(&ada, "ordinary").await, [msg.id]);
 }
+
+/// `search.files` includes the carrying message's `thread` root and `seq` in both relevance and
+/// newest sort orders so clients can jump directly to older channel messages and thread replies.
+#[sqlx::test]
+async fn file_search_returns_message_thread_and_sequence(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let general = ada.channel("general").await;
+
+    let root = ada.post(general, "thread root for files").await;
+    let top_file = ada.upload("schematic-top.pdf", b"top".to_vec()).await;
+    let reply_file = ada.upload("schematic-reply.pdf", b"reply".to_vec()).await;
+
+    let top_msg = ada
+        .call(Post {
+            channel: general,
+            text: "top".into(),
+            thread: None,
+            broadcast: false,
+            nonce: Uuid::new_v4(),
+            files: vec![top_file.id],
+        })
+        .await
+        .unwrap();
+    let reply_msg = ada
+        .call(Post {
+            channel: general,
+            text: "reply".into(),
+            thread: Some(root.id),
+            broadcast: false,
+            nonce: Uuid::new_v4(),
+            files: vec![reply_file.id],
+        })
+        .await
+        .unwrap();
+
+    for sort in [Sort::Relevance, Sort::Newest] {
+        let hits = ada.call(Files { query: "schematic".into(), zone: None, sort, after: None, limit: Some(10) }).await.unwrap().hits;
+        let top_hit = hits.iter().find(|h| h.file.id == top_file.id).expect("top file hit");
+        assert_eq!((top_hit.message, top_hit.thread, top_hit.seq), (top_msg.id, None, Some(top_msg.seq)));
+
+        let reply_hit = hits.iter().find(|h| h.file.id == reply_file.id).expect("reply file hit");
+        assert_eq!((reply_hit.message, reply_hit.thread, reply_hit.seq), (reply_msg.id, Some(root.id), Some(reply_msg.seq)));
+    }
+}

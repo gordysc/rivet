@@ -353,6 +353,17 @@ pub enum Suggestion {
         /// Whether the member is currently active.
         active: bool,
     },
+    /// An enabled user group mentioned with `@`.
+    Group {
+        /// Group ID written into `<!subteam^id>` on send.
+        id: GroupId,
+        /// Mention handle without `@`.
+        handle: String,
+        /// Display name shown alongside the handle.
+        name: String,
+        /// Number of members in the group.
+        member_count: i64,
+    },
     /// A broadcast mention (`@channel` or `@here`).
     Special {
         /// Broadcast scope written into `<!channel>` or `<!here>`.
@@ -388,6 +399,7 @@ impl Suggestion {
     pub fn id(&self) -> String {
         match self {
             Self::Member { id, .. } => format!("member-{id}"),
+            Self::Group { id, .. } => format!("group-{id}"),
             Self::Special { label, .. } => format!("special-{label}"),
             Self::Channel { id, .. } => format!("channel-{id}"),
             Self::Emoji { shortcode, .. } => format!("emoji-{shortcode}"),
@@ -1506,7 +1518,9 @@ pub fn suggestions_for(store: &Store, trigger: &Trigger) -> Vec<Suggestion> {
     }
 }
 
-/// Collects and ranks `@` member, `@channel`, and `@here` suggestions.
+/// Collects and ranks `@` member, enabled user group, `@channel`, and `@here` suggestions.
+///
+/// Groups rank below people that match equally well so typing `@de` puts `Dev` ahead of `@design`.
 fn mention_suggestions(store: &Store, query: &str) -> Vec<Suggestion> {
     let empty_query = query.trim().is_empty();
     let mut ranked: Vec<(u8, u8, String, Suggestion)> = Vec::new();
@@ -1521,10 +1535,22 @@ fn mention_suggestions(store: &Store, query: &str) -> Vec<Suggestion> {
         let sort_name = member.display_name.to_lowercase();
         ranked.push((
             rank,
-            // When query is empty, show active members first, then @channel/@here, then away members.
-            if empty_query { if active { 0 } else { 2 } } else { 0 },
+            // When query is empty, show active members first, then groups, then @channel/@here, then away members.
+            if empty_query { if active { 0 } else { 3 } } else { 0 },
             sort_name,
             Suggestion::Member { id: member.id, display_name: member.display_name.clone(), detail, active },
+        ));
+    }
+
+    for group in store.groups().filter(|g| !g.disabled) {
+        let rank = match_rank(&group.handle, query).into_iter().chain(match_rank(&group.name, query)).min();
+        let Some(rank) = rank else { continue };
+        let sort_name = group.handle.to_lowercase();
+        ranked.push((
+            rank,
+            1,
+            sort_name,
+            Suggestion::Group { id: group.id, handle: group.handle.clone(), name: group.name.clone(), member_count: group.member_count },
         ));
     }
 
@@ -1532,7 +1558,7 @@ fn mention_suggestions(store: &Store, query: &str) -> Vec<Suggestion> {
         [(Reach::Channel, "channel", "Notify everyone in this channel"), (Reach::Here, "here", "Notify active members here")]
     {
         let Some(rank) = match_rank(label, query) else { continue };
-        ranked.push((rank, u8::from(empty_query), label.to_owned(), Suggestion::Special { reach, label, detail }));
+        ranked.push((rank, 2, label.to_owned(), Suggestion::Special { reach, label, detail }));
     }
 
     ranked.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
@@ -1581,6 +1607,12 @@ pub fn accept_suggestion(edit: &mut TextEdit, trigger: &Trigger, suggestion: &Su
     edit.undo_group(|e| match suggestion {
         Suggestion::Member { id, display_name, .. } => {
             e.replace_with_pill(start..end, format!("@{id}"), &format!("@{display_name}"));
+            if needs_space {
+                e.insert(" ");
+            }
+        }
+        Suggestion::Group { id, handle, .. } => {
+            e.replace_with_pill(start..end, format!("!{GROUP_PREFIX}{id}"), &format!("@{handle}"));
             if needs_space {
                 e.insert(" ");
             }
@@ -2652,5 +2684,59 @@ mod tests {
     fn clean_paste_keeps_plain_text_and_line_breaks() {
         assert_eq!(clean_paste("a\r\nb\rc\u{2028}d\u{2029}e"), "a\nb\nc\nd\ne");
         assert_eq!(clean_paste("🎉 café\r\nمرحبا"), "🎉 café\nمرحبا");
+    }
+
+    /// Checks enabled user groups rank below equally-matching people, disabled groups stay hidden,
+    /// and accepting a group suggestion emits the `<!subteam^id>` token the server reads.
+    #[test]
+    fn group_suggestions_rank_below_equal_people_skip_disabled_and_emit_subteam_token() {
+        use rivet_core::Event;
+        use rivet_core::group::Group;
+
+        let (mut store, _, _, _, _, _) = sample_store();
+        let dev = MemberId::new();
+        store.apply(
+            rivet_core::EventSeq(10),
+            Event::MemberUpdated {
+                member: Member {
+                    id: dev,
+                    display_name: "Dev".into(),
+                    full_name: "Dev Patel".into(),
+                    title: "Firmware".into(),
+                    ..samples::member()
+                },
+            },
+        );
+        let design = Group { id: GroupId::new(), description: "Enclosures and print".into(), member_count: 3, ..samples::group() };
+        let legacy = Group {
+            id: GroupId::new(),
+            name: "Deprecated".into(),
+            handle: "deprecated".into(),
+            member_count: 2,
+            disabled: true,
+            ..samples::group()
+        };
+        store.apply(rivet_core::EventSeq(11), Event::GroupUpdated { group: design.clone() });
+        store.apply(rivet_core::EventSeq(12), Event::GroupUpdated { group: legacy.clone() });
+
+        // `@de` matches both person `Dev` and group `@design` at rank 0; `Dev` comes first, and
+        // disabled `@deprecated` is omitted.
+        let mut edit = TextEdit::new("Looping in @de");
+        let trigger = detect_trigger(&edit).expect("mention trigger");
+        let list = suggestions_for(&store, &trigger);
+        assert!(matches!(list.first(), Some(Suggestion::Member { id, .. }) if *id == dev), "expected Dev first: {list:?}");
+        assert!(
+            matches!(
+                list.get(1),
+                Some(Suggestion::Group { id, handle, name, member_count })
+                    if *id == design.id && handle == "design" && name == "Design" && *member_count == 3
+            ),
+            "expected @design second: {list:?}"
+        );
+        assert!(!list.iter().any(|s| matches!(s, Suggestion::Group { id, .. } if *id == legacy.id)));
+
+        accept_suggestion(&mut edit, &trigger, &list[1]);
+        assert_eq!(edit.text, "Looping in @design ");
+        assert_eq!(to_markup(&edit), format!("Looping in <!subteam^{}> ", design.id));
     }
 }

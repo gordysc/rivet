@@ -3,7 +3,7 @@
 mod manage;
 mod membership;
 
-use rivet_core::channel::{Browse, ChannelKind, Create, Join, Leave, MarkRead, OpenDirect};
+use rivet_core::channel::{Archive, Browse, BrowseFilter, ChannelKind, Create, Join, Leave, MarkRead, OpenDirect};
 use rivet_core::message::{Anchor, History, Message, MessageKind};
 use rivet_core::workspace::Role;
 use rivet_core::{ChannelId, ErrorCode, EventSeq};
@@ -32,7 +32,7 @@ async fn public_channels_can_be_found_and_private_ones_cannot(db: PgPool) {
     assert_eq!(ada.refused(channel("design-crit", false)).await, ErrorCode::Conflict);
 
     let names = async |person: &Person| {
-        let found = person.call(Browse { query: "design".into(), after: None }).await.unwrap().channels;
+        let found = person.call(Browse { query: "design".into(), ..Browse::default() }).await.unwrap().channels;
         found.into_iter().map(|c| (c.channel.name, c.joined)).collect::<Vec<_>>()
     };
     assert_eq!(names(&bob).await, [("design-crit".to_owned(), false)]);
@@ -101,4 +101,77 @@ async fn unread_and_mention_counts(db: PgPool) {
     ada.post(direct, "psst").await;
     let entry = bob.boot().await.channels.into_iter().find(|c| c.channel.id == direct).unwrap();
     assert_eq!(entry.membership.mentions, 1);
+}
+
+#[sqlx::test]
+async fn archived_channels_can_be_browsed_when_requested(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+
+    let open = ada.call(channel("legacy-open", false)).await.unwrap().channel;
+    let secret = ada.call(channel("legacy-secret", true)).await.unwrap().channel;
+    ada.call(Archive { channel: open.id }).await.unwrap();
+    ada.call(Archive { channel: secret.id }).await.unwrap();
+
+    let default_browse = ada.call(Browse { query: "legacy".into(), ..Browse::default() }).await.unwrap().channels;
+    assert!(default_browse.is_empty());
+
+    let ada_all: Vec<(String, bool, bool)> = ada
+        .call(Browse { query: "legacy".into(), include_archived: true, ..Browse::default() })
+        .await
+        .unwrap()
+        .channels
+        .into_iter()
+        .map(|entry| (entry.channel.name, entry.joined, entry.channel.archived))
+        .collect();
+    assert_eq!(ada_all, [("legacy-open".to_owned(), true, true), ("legacy-secret".to_owned(), true, true)]);
+
+    // Bob sees the archived public channel, never the archived private channel he isn't in.
+    let bob_all: Vec<(String, bool, bool)> = bob
+        .call(Browse { query: "legacy".into(), include_archived: true, ..Browse::default() })
+        .await
+        .unwrap()
+        .channels
+        .into_iter()
+        .map(|entry| (entry.channel.name, entry.joined, entry.channel.archived))
+        .collect();
+    assert_eq!(bob_all, [("legacy-open".to_owned(), false, true)]);
+}
+
+#[sqlx::test]
+async fn browse_filters_on_server_by_membership_privacy_and_archive(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+
+    let open_joined = ada.call(channel("flt-open-joined", false)).await.unwrap().channel;
+    let _open_unjoined = ada.call(channel("flt-open-unjoined", false)).await.unwrap().channel;
+    let _secret = ada.call(channel("flt-secret", true)).await.unwrap().channel;
+    let archived = ada.call(channel("flt-archived", false)).await.unwrap().channel;
+    ada.call(Archive { channel: archived.id }).await.unwrap();
+    bob.call(Join { channel: open_joined.id }).await.unwrap();
+
+    let names = async |person: &Person, filter: BrowseFilter| -> Vec<String> {
+        person
+            .call(Browse { query: "flt-".into(), filter, ..Browse::default() })
+            .await
+            .unwrap()
+            .channels
+            .into_iter()
+            .map(|entry| entry.channel.name)
+            .collect()
+    };
+
+    assert_eq!(names(&ada, BrowseFilter::All).await, ["flt-open-joined", "flt-open-unjoined", "flt-secret"]);
+    assert_eq!(names(&ada, BrowseFilter::Mine).await, ["flt-open-joined", "flt-open-unjoined", "flt-secret"]);
+    assert_eq!(names(&ada, BrowseFilter::NotJoined).await, Vec::<String>::new());
+    assert_eq!(names(&ada, BrowseFilter::Private).await, ["flt-secret"]);
+    assert_eq!(names(&ada, BrowseFilter::Archived).await, ["flt-archived"]);
+
+    assert_eq!(names(&bob, BrowseFilter::All).await, ["flt-open-joined", "flt-open-unjoined"]);
+    assert_eq!(names(&bob, BrowseFilter::Mine).await, ["flt-open-joined"]);
+    assert_eq!(names(&bob, BrowseFilter::NotJoined).await, ["flt-open-unjoined"]);
+    assert_eq!(names(&bob, BrowseFilter::Private).await, Vec::<String>::new());
+    assert_eq!(names(&bob, BrowseFilter::Archived).await, ["flt-archived"]);
 }
