@@ -33,6 +33,7 @@ Use `make dev/down` to stop Postgres and Redis.
 7. Clear the filter and select **Resume** to return to live traffic.
 
 **Problems** shows unsuccessful requests, interrupted responses, gateway failures, warnings and errors.
+A **Partial** response keeps the status from its headers, even if the body fails after an HTTP 200.
 Select **Follow this socket** on a gateway frame to include its handshake and other frames.
 Search for a method, frame name, direction, severity or status. Use `#12` for exchange 12 or `@5000` for events within two seconds of startup time 5 s.
 
@@ -57,6 +58,8 @@ Replace the example path with the absolute path to your build. On Windows, inclu
 Start the console with `make dev/diagnostics` under the same user account.
 If you change `RIVET_PROXY_PORT`, set it to the same value for the agent and console.
 Each tool call connects to the console through a local socket or Windows named pipe.
+On Linux and macOS, both processes must see the same private directory at `/tmp/rivet-diagnostics-<uid>`.
+Only the user who runs Diagnostics can access this directory.
 Agents can discover the tools before the console starts and reconnect after a restart.
 
 Try asking the agent to find the slowest HTTP method and check for CPU or traffic spikes during its slowest calls.

@@ -46,6 +46,10 @@ tempfile.workspace = true
 reqwest.workspace = true
 futures-util.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# The process feature exposes the effective user ID for the private socket directory.
+rustix = { version = "1", features = ["process"] }
+
 [target.'cfg(windows)'.dependencies]
 # Pass an owner-only pipe descriptor to Windows in UTF-16.
 widestring = "1"

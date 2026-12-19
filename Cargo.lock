@@ -2598,6 +2598,7 @@ dependencies = [
  "rmcp",
  "rune",
  "rune-kit",
+ "rustix",
  "serde",
  "serde_json",
  "sysinfo",

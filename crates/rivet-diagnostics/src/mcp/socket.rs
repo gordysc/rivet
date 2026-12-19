@@ -16,19 +16,33 @@ use crate::capture::Monitor;
 /// A slow or stale peer cannot hold a request open indefinitely.
 const TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Uses a private directory because some Unix systems ignore socket file permissions.
+/// Keeps the socket path short even when the home and configuration paths are long.
 #[cfg(unix)]
 fn name(port: u16) -> io::Result<Name<'static>> {
     use interprocess::local_socket::GenericFilePath;
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-    let path = rivet::saved::folder().ok_or(io::ErrorKind::NotFound)?.join("diagnostics");
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&path)?;
+    // The agent and the console can inherit different temporary and runtime directories.
+    let uid = rustix::process::geteuid().as_raw();
+    let path = std::path::PathBuf::from(format!("/tmp/rivet-diagnostics-{uid}"));
+    private_directory(&path, uid)?;
+    path.join(format!("{port}.sock")).to_fs_name::<GenericFilePath>()
+}
+
+/// Rejects symlinks, other owners and shared directories before either peer uses the socket.
+#[cfg(unix)]
+fn private_directory(path: &std::path::Path, uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    if let Err(error) = std::fs::DirBuilder::new().mode(0o700).create(path)
+        && error.kind() != io::ErrorKind::AlreadyExists
+    {
+        return Err(error);
+    }
     let metadata = path.symlink_metadata()?;
-    if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    path.join(format!("{port}.sock")).to_fs_name::<GenericFilePath>()
+    Ok(())
 }
 
 /// Windows uses a local named pipe with an owner-only access list.
@@ -72,6 +86,10 @@ async fn write(stream: &mut Stream, data: impl Serialize) -> io::Result<()> {
 }
 
 /// Opens a fresh connection so the same agent can follow console restarts.
+///
+/// # Errors
+///
+/// Returns an error if the console is unavailable, times out or sends an invalid reply.
 pub(super) async fn request(port: u16, query: Query) -> io::Result<Value> {
     timeout(TIMEOUT, async {
         let mut stream = Stream::connect(name(port)?).await?;
@@ -82,6 +100,10 @@ pub(super) async fn request(port: u16, query: Query) -> io::Result<Value> {
 }
 
 /// Limits concurrent snapshots even when many agents query the same console.
+///
+/// # Errors
+///
+/// Returns an error if the listener cannot bind or accept another connection.
 pub async fn listen(port: u16, monitor: Monitor) -> io::Result<()> {
     let listener = bind(port)?;
     let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
@@ -102,5 +124,54 @@ pub async fn listen(port: u16, monitor: Monitor) -> io::Result<()> {
             })
             .await;
         });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Checks the access rules even when a directory already exists.
+    #[test]
+    fn socket_directory_must_be_private_and_owned_by_the_user() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("private");
+        let uid = rustix::process::geteuid().as_raw();
+        private_directory(&directory, uid).unwrap();
+        assert!(private_directory(&directory, uid ^ 1).is_err());
+        let link = root.path().join("link");
+        symlink(&directory, &link).unwrap();
+        assert!(private_directory(&link, uid).is_err());
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(private_directory(&directory, uid).is_err());
+    }
+
+    /// Both ends must work with configuration paths longer than a Unix socket address.
+    #[tokio::test]
+    async fn long_configuration_paths_allow_agent_connections() {
+        // Only the child gets the long paths. Other tests can read their environment concurrently.
+        if std::env::var_os("RIVET_TEST_LONG_HOME").is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let home = root.path().join("a".repeat(150));
+            std::fs::create_dir(&home).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "mcp::socket::tests::long_configuration_paths_allow_agent_connections"])
+                .env("RIVET_TEST_LONG_HOME", "1")
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &home)
+                .env("XDG_RUNTIME_DIR", &home)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = proxy.local_addr().unwrap().port();
+        let listener = bind(port).unwrap();
+        let _agent = Stream::connect(name(port).unwrap()).await.unwrap();
+        timeout(TIMEOUT, listener.accept()).await.unwrap().unwrap();
     }
 }
