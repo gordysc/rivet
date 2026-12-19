@@ -104,6 +104,8 @@ pub struct AppOptions {
     pub storage: Storage,
     /// Largest file upload accepted, in bytes.
     pub max_file_bytes: u64,
+    /// Maximum time a search transaction may spend on a single SQL statement.
+    pub search_timeout: Duration,
 }
 
 impl Default for AppOptions {
@@ -119,6 +121,7 @@ impl Default for AppOptions {
             presence: PresenceTimings::default(),
             storage: Storage::memory(),
             max_file_bytes: 1024 * 1024 * 1024,
+            search_timeout: Duration::from_secs(3),
         }
     }
 }
@@ -154,6 +157,8 @@ pub struct App {
     pub thumbnail_slots: Arc<Semaphore>,
     /// How long an upload waits for its thumbnail before answering without it.
     pub thumbnail_wait: Duration,
+    /// Maximum time a search transaction may spend on a single SQL statement.
+    pub search_timeout: Duration,
 }
 
 impl App {
@@ -220,6 +225,7 @@ impl App {
             max_file_bytes: options.max_file_bytes,
             thumbnail_slots: Arc::new(Semaphore::new(files::MAX_THUMBNAIL_JOBS)),
             thumbnail_wait: files::THUMBNAIL_WAIT,
+            search_timeout: options.search_timeout,
         };
         // Clone the cheap shared handles into the spawned task so the future is `Send + 'static`.
         tokio::spawn(members::expire_statuses(app.clone()));

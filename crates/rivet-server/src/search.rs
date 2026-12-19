@@ -27,8 +27,6 @@ use crate::messages as msg_store;
 use crate::rpc::Rpc;
 use crate::{App, Error, Result};
 
-/// Per-branch candidate cap for `search.quick` so the final rank stays tiny even at 50,000 members.
-const QUICK_CANDIDATES: i64 = 40;
 /// Target character length of a search excerpt window.
 const EXCERPT_CHARS: usize = 200;
 /// Characters of context kept before the first match when windowing a long message.
@@ -63,12 +61,21 @@ fn push_readable_channel(qb: &mut QueryBuilder<Postgres>, actor: &Actor, alias: 
     }
 }
 
-/// Turns a Postgres `statement_timeout` cancellation into a message for the caller.
-fn map_query_error(error: sqlx::Error) -> Error {
-    if error.as_database_error().is_some_and(|e| e.code().as_deref() == Some("57014")) {
+/// Converts a Postgres `statement_timeout` cancellation (`57014`) raised anywhere inside a search
+/// handler — including shared helpers such as `messages::fetch_many` or `members::visible_ids` —
+/// into an actionable message for the caller.
+fn map_search_error(error: Error) -> Error {
+    if let Error::Internal(ref inner) = error
+        && inner.chain().any(|cause| {
+            cause
+                .downcast_ref::<sqlx::Error>()
+                .and_then(sqlx::Error::as_database_error)
+                .is_some_and(|db| db.code().as_deref() == Some("57014"))
+        })
+    {
         return ApiError::invalid("That search took too long. Try a narrower query.").into();
     }
-    error.into()
+    error
 }
 
 /// Opens a repeatable-read, read-only snapshot via [`App::snapshot`] and sets a local statement
@@ -76,7 +83,8 @@ fn map_query_error(error: sqlx::Error) -> Error {
 /// stay bounded.
 async fn begin_search(app: &App) -> Result<Transaction<'static, Postgres>> {
     let mut tx = app.snapshot().await?;
-    sqlx::query("set local statement_timeout = '3000'").execute(&mut *tx).await?;
+    let timeout_ms = app.search_timeout.as_millis().clamp(1, u128::from(i32::MAX.unsigned_abs())).to_string();
+    sqlx::query("select set_config('statement_timeout', $1, true)").bind(timeout_ms).execute(&mut *tx).await?;
     Ok(tx)
 }
 
@@ -310,6 +318,11 @@ fn prepare_query(raw: &str, zone: Option<&str>, limit: Option<u16>, now: Timesta
 
 /// Handles `search.messages`: full-text and filtered message search in one repeatable-read snapshot.
 async fn messages(app: App, actor: Actor, req: Messages) -> Result<MessagesOutput> {
+    messages_inner(app, actor, req).await.map_err(map_search_error)
+}
+
+/// Inner implementation of [`messages`] so any timeout from any statement converts at the handler edge.
+async fn messages_inner(app: App, actor: Actor, req: Messages) -> Result<MessagesOutput> {
     let cursor = req.after.as_deref().map(|c| MessageCursor::decode(c, req.sort)).transpose()?;
     let Some(prepared) = prepare_query(&req.query, req.zone.as_deref(), req.limit, app.now())? else {
         return Ok(MessagesOutput { hits: Vec::new(), next: None });
@@ -319,10 +332,12 @@ async fn messages(app: App, actor: Actor, req: Messages) -> Result<MessagesOutpu
 
     let authors = resolve_authors(&mut tx, &actor, &prepared.query.from).await?;
     if authors.as_ref().is_some_and(Vec::is_empty) {
+        tx.commit().await?;
         return Ok(MessagesOutput { hits: Vec::new(), next: None });
     }
     let channels = resolve_channels(&mut tx, &actor, &prepared.query.r#in).await?;
     if channels.as_ref().is_some_and(Vec::is_empty) {
+        tx.commit().await?;
         return Ok(MessagesOutput { hits: Vec::new(), next: None });
     }
 
@@ -339,6 +354,7 @@ async fn messages(app: App, actor: Actor, req: Messages) -> Result<MessagesOutpu
     let more = matches.len() > prepared.limit;
     matches.truncate(prepared.limit);
     if matches.is_empty() {
+        tx.commit().await?;
         return Ok(MessagesOutput { hits: Vec::new(), next: None });
     }
 
@@ -379,6 +395,11 @@ async fn messages(app: App, actor: Actor, req: Messages) -> Result<MessagesOutpu
 
 /// Handles `search.files`: finds shared files by name in channels the caller may read.
 async fn files(app: App, actor: Actor, req: Files) -> Result<FilesOutput> {
+    files_inner(app, actor, req).await.map_err(map_search_error)
+}
+
+/// Inner implementation of [`files`] so any timeout from any statement converts at the handler edge.
+async fn files_inner(app: App, actor: Actor, req: Files) -> Result<FilesOutput> {
     let cursor = req.after.as_deref().map(|c| FileCursor::decode(c, req.sort)).transpose()?;
     let Some(prepared) = prepare_query(&req.query, req.zone.as_deref(), req.limit, app.now())? else {
         return Ok(FilesOutput { hits: Vec::new(), next: None });
@@ -388,10 +409,12 @@ async fn files(app: App, actor: Actor, req: Files) -> Result<FilesOutput> {
 
     let authors = resolve_authors(&mut tx, &actor, &prepared.query.from).await?;
     if authors.as_ref().is_some_and(Vec::is_empty) {
+        tx.commit().await?;
         return Ok(FilesOutput { hits: Vec::new(), next: None });
     }
     let channels = resolve_channels(&mut tx, &actor, &prepared.query.r#in).await?;
     if channels.as_ref().is_some_and(Vec::is_empty) {
+        tx.commit().await?;
         return Ok(FilesOutput { hits: Vec::new(), next: None });
     }
 
@@ -408,6 +431,7 @@ async fn files(app: App, actor: Actor, req: Files) -> Result<FilesOutput> {
     let more = matches.len() > prepared.limit;
     matches.truncate(prepared.limit);
     if matches.is_empty() {
+        tx.commit().await?;
         return Ok(FilesOutput { hits: Vec::new(), next: None });
     }
 
@@ -445,8 +469,7 @@ async fn fetch_channels(db: &mut PgConnection, ids: &[ChannelId]) -> Result<Hash
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<ChannelRow> =
-        sqlx::query_as("select * from channel_view where id = any($1)").bind(ids).fetch_all(db).await.map_err(map_query_error)?;
+    let rows: Vec<ChannelRow> = sqlx::query_as("select * from channel_view where id = any($1)").bind(ids).fetch_all(db).await?;
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -468,8 +491,7 @@ async fn fetch_files(db: &mut PgConnection, ids: &[FileId]) -> Result<HashMap<Fi
     )
     .bind(ids)
     .fetch_all(db)
-    .await
-    .map_err(map_query_error)?;
+    .await?;
     Ok(rows
         .into_iter()
         .map(|row| {
@@ -582,7 +604,7 @@ async fn find_message_ids(db: &mut PgConnection, actor: &Actor, filter: &Message
     let fetch = i64::try_from(filter.limit + 1).unwrap_or(i64::from(MAX_PAGE) + 1);
     qb.push(" limit ").push_bind(fetch);
 
-    qb.build_query_as::<MatchRow>().fetch_all(db).await.map_err(map_query_error)
+    Ok(qb.build_query_as::<MatchRow>().fetch_all(db).await?)
 }
 
 /// One matching row from the file search query before hydrating full views.
@@ -624,7 +646,7 @@ async fn find_file_ids(db: &mut PgConnection, actor: &Actor, filter: &FileFilter
     let has_positive = !query.words.is_empty() || !query.phrases.is_empty();
     let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("select f.id, f.channel_id, f.message_id, ");
     if has_positive && filter.sort == Sort::Relevance {
-        qb.push("ts_rank_cd(f.name_tsv, search_build_query(")
+        qb.push("ts_rank_cd(f.name_tsv, search_build_file_query(")
             .push_bind(query.words.clone())
             .push(", ")
             .push_bind(query.phrases.clone())
@@ -643,14 +665,14 @@ async fn find_file_ids(db: &mut PgConnection, actor: &Actor, filter: &FileFilter
     push_readable_channel(&mut qb, actor, "c");
 
     if has_positive {
-        qb.push(" and f.name_tsv @@ search_build_query(")
+        qb.push(" and f.name_tsv @@ search_build_file_query(")
             .push_bind(query.words.clone())
             .push(", ")
             .push_bind(query.phrases.clone())
             .push(")");
     }
     if !query.excluded.is_empty() {
-        qb.push(" and not coalesce(f.name_tsv @@ search_build_excluded(").push_bind(query.excluded.clone()).push("), false)");
+        qb.push(" and not coalesce(f.name_tsv @@ search_build_file_excluded(").push_bind(query.excluded.clone()).push("), false)");
     }
     if let Some(authors) = filter.authors {
         qb.push(" and f.uploaded_by = any(").push_bind(authors.to_vec()).push(")");
@@ -669,7 +691,7 @@ async fn find_file_ids(db: &mut PgConnection, actor: &Actor, filter: &FileFilter
     match (filter.sort, filter.cursor) {
         (Sort::Relevance, Some(FileCursor::Relevance { rank, id })) => {
             if has_positive {
-                qb.push(" and (ts_rank_cd(f.name_tsv, search_build_query(")
+                qb.push(" and (ts_rank_cd(f.name_tsv, search_build_file_query(")
                     .push_bind(query.words.clone())
                     .push(", ")
                     .push_bind(query.phrases.clone())
@@ -695,7 +717,7 @@ async fn find_file_ids(db: &mut PgConnection, actor: &Actor, filter: &FileFilter
     let fetch = i64::try_from(filter.limit + 1).unwrap_or(i64::from(MAX_PAGE) + 1);
     qb.push(" limit ").push_bind(fetch);
 
-    qb.build_query_as::<FileMatchRow>().fetch_all(db).await.map_err(map_query_error)
+    Ok(qb.build_query_as::<FileMatchRow>().fetch_all(db).await?)
 }
 
 /// Appends `has:` and `is:` predicates against the joined `messages` table `m`.
@@ -756,7 +778,7 @@ async fn resolve_member_name(db: &mut PgConnection, actor: &Actor, name: &str) -
     let mut exact: QueryBuilder<Postgres> = QueryBuilder::new("select m.id from members m where ");
     members::push_visible_filter(&mut exact, actor, "m");
     exact.push(" and (search_fold(m.display_name) collate \"C\") = search_fold(").push_bind(name.to_owned()).push(")");
-    let found: Vec<MemberId> = exact.build_query_scalar().fetch_all(&mut *db).await.map_err(map_query_error)?;
+    let found: Vec<MemberId> = exact.build_query_scalar().fetch_all(&mut *db).await?;
     if !found.is_empty() {
         return Ok(found);
     }
@@ -765,7 +787,7 @@ async fn resolve_member_name(db: &mut PgConnection, actor: &Actor, name: &str) -
     members::push_visible_filter(&mut prefix, actor, "m");
     prefix.push(" and ");
     push_prefix_cond(&mut prefix, "m.display_name", name);
-    prefix.build_query_scalar().fetch_all(db).await.map_err(map_query_error)
+    Ok(prefix.build_query_scalar().fetch_all(db).await?)
 }
 
 /// Resolves `in:` filters to readable channel IDs. Returns `None` when no `in:` filter was given.
@@ -796,7 +818,7 @@ async fn resolve_channels(db: &mut PgConnection, actor: &Actor, filters: &[InFil
                 let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("select c.id from channels c where ");
                 push_readable_channel(&mut qb, actor, "c");
                 qb.push(" and c.kind = 'dm' and c.dm_key = any(").push_bind(keys).push(")");
-                let dms: Vec<ChannelId> = qb.build_query_scalar().fetch_all(&mut *db).await.map_err(map_query_error)?;
+                let dms: Vec<ChannelId> = qb.build_query_scalar().fetch_all(&mut *db).await?;
                 ids.extend(dms);
             }
         }
@@ -814,7 +836,7 @@ async fn resolve_channel_name(db: &mut PgConnection, actor: &Actor, name: &str) 
         .push(" and c.kind in ('public', 'private') and (search_fold(c.name) collate \"C\") = search_fold(")
         .push_bind(name.to_owned())
         .push(")");
-    let found: Vec<ChannelId> = exact.build_query_scalar().fetch_all(&mut *db).await.map_err(map_query_error)?;
+    let found: Vec<ChannelId> = exact.build_query_scalar().fetch_all(&mut *db).await?;
     if !found.is_empty() {
         return Ok(found);
     }
@@ -823,7 +845,7 @@ async fn resolve_channel_name(db: &mut PgConnection, actor: &Actor, name: &str) 
     push_readable_channel(&mut prefix, actor, "c");
     prefix.push(" and c.kind in ('public', 'private') and ");
     push_prefix_cond(&mut prefix, "c.name", name);
-    prefix.build_query_scalar().fetch_all(db).await.map_err(map_query_error)
+    Ok(prefix.build_query_scalar().fetch_all(db).await?)
 }
 
 /// Display names for mentioned members and channels, restricted to what `actor` may know about.
@@ -850,11 +872,8 @@ async fn load_mention_names<'a>(db: &mut PgConnection, actor: &Actor, messages: 
         let ids: Vec<MemberId> = member_ids.into_iter().collect();
         let visible = members::visible_ids(&mut *db, actor, &ids).await?;
         if !visible.is_empty() {
-            let rows: Vec<(MemberId, String)> = sqlx::query_as("select id, display_name from members where id = any($1)")
-                .bind(visible)
-                .fetch_all(&mut *db)
-                .await
-                .map_err(map_query_error)?;
+            let rows: Vec<(MemberId, String)> =
+                sqlx::query_as("select id, display_name from members where id = any($1)").bind(visible).fetch_all(&mut *db).await?;
             names.members = rows.into_iter().collect();
         }
     }
@@ -863,7 +882,7 @@ async fn load_mention_names<'a>(db: &mut PgConnection, actor: &Actor, messages: 
         let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("select c.id, c.name from channels c where ");
         push_readable_channel(&mut qb, actor, "c");
         qb.push(" and c.id = any(").push_bind(ids).push(")");
-        let rows: Vec<(ChannelId, String)> = qb.build_query_as().fetch_all(&mut *db).await.map_err(map_query_error)?;
+        let rows: Vec<(ChannelId, String)> = qb.build_query_as().fetch_all(&mut *db).await?;
         names.channels = rows.into_iter().collect();
     }
     Ok(names)
@@ -891,13 +910,18 @@ fn collect_mentions(block: &Block, members: &mut HashSet<MemberId>, channels: &m
 
 /// Handles `search.quick`: ranked channels and active people for the switcher.
 async fn quick(app: App, actor: Actor, req: Quick) -> Result<QuickOutput> {
+    quick_inner(app, actor, req).await.map_err(map_search_error)
+}
+
+/// Inner implementation of [`quick`] so any timeout from any statement converts at the handler edge.
+async fn quick_inner(app: App, actor: Actor, req: Quick) -> Result<QuickOutput> {
     if req.text.contains('\0') {
         return Err(ApiError::invalid("Search text can't contain null bytes.").into());
     }
     if req.text.chars().count() > MAX_QUERY {
         return Err(ApiError::invalid(format!("Search text can be up to {MAX_QUERY} characters.")).into());
     }
-    let limit = i64::from(req.limit.unwrap_or(DEFAULT_QUICK_PAGE).clamp(1, MAX_QUICK_PAGE));
+    let limit = usize::from(req.limit.unwrap_or(DEFAULT_QUICK_PAGE).clamp(1, MAX_QUICK_PAGE));
     let trimmed = req.text.trim();
     let channel_term = trimmed.strip_prefix('#').unwrap_or(trimmed).trim();
     let member_term = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
@@ -913,7 +937,7 @@ async fn quick(app: App, actor: Actor, req: Quick) -> Result<QuickOutput> {
     Ok(QuickOutput { channels, members })
 }
 
-/// Channel row paired with whether the caller has joined it, for [`quick_channels`].
+/// Channel row paired with whether the caller has joined it, for empty-query [`quick_channels`].
 #[derive(Debug, sqlx::FromRow)]
 struct QuickChannelRow {
     /// Embedded `channel_view` columns.
@@ -923,69 +947,246 @@ struct QuickChannelRow {
     joined: bool,
 }
 
+/// Channel row paired with its ranking keys so joined and unjoined branches merge in exact order.
+#[derive(Debug, sqlx::FromRow)]
+struct RankedChannelRow {
+    /// Embedded `channel_view` columns.
+    #[sqlx(flatten)]
+    channel: ChannelRow,
+    /// Whether `actor.member` is in `channel_members`.
+    joined: bool,
+    /// Match tier: `0` exact, `1` prefix, `2` word prefix, `3` trigram similarity.
+    tier: i32,
+    /// `word_similarity` score for tiers 2–3 when `char_len >= 3`, or `0.0` for name-ordered tiers.
+    sim: f32,
+    /// Accent-folded lowercase channel name for C-collation tie-breaking.
+    folded: String,
+}
+
+/// Decoded [`RankedChannelRow`] ready for merging joined and unjoined channel hits.
+struct RankedChannel {
+    /// Decoded channel.
+    channel: Channel,
+    /// Whether the caller is in this channel.
+    joined: bool,
+    /// Match tier (`0..=3`).
+    tier: i32,
+    /// Similarity score (`0.0` for exact/prefix tiers so B-tree name order matches final order).
+    sim: f32,
+    /// Folded name matching Postgres `collate "C"`.
+    folded: String,
+}
+
+impl From<RankedChannelRow> for RankedChannel {
+    fn from(row: RankedChannelRow) -> Self {
+        Self { channel: row.channel.into(), joined: row.joined, tier: row.tier, sim: row.sim, folded: row.folded }
+    }
+}
+
 /// Finds readable non-archived public/private channels ranked by exact, prefix, word prefix and
-/// `pg_trgm` similarity, placing joined channels above unjoined ones within each tier.
-async fn quick_channels(db: &mut PgConnection, actor: &Actor, term: &str, limit: i64) -> Result<Vec<QuickChannel>> {
+/// `pg_trgm` similarity, with joined channels above unjoined ones within each tier.
+///
+/// Joined channels are queried first from `channel_members` so a joined channel late in the
+/// alphabet is never pushed out by unjoined prefix matches. Unjoined public channels then run
+/// tier by tier, stopping as soon as higher tiers already supply `limit` rows so common short
+/// prefixes never scan lower tiers.
+async fn quick_channels(db: &mut PgConnection, actor: &Actor, term: &str, limit: usize) -> Result<Vec<QuickChannel>> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::from(MAX_QUICK_PAGE));
     if term.is_empty() {
         let mut qb: QueryBuilder<Postgres> =
             QueryBuilder::new("select c.*, exists (select 1 from channel_members cm where cm.channel_id = c.id and cm.member_id = ");
         qb.push_bind(actor.member).push(") as joined from channel_view c where ");
         push_readable_channel(&mut qb, actor, "c");
-        qb.push(" and c.kind in ('public', 'private') and not c.archived order by joined desc, search_fold(c.name), c.id limit ")
-            .push_bind(limit);
-        let rows: Vec<QuickChannelRow> = qb.build_query_as().fetch_all(db).await.map_err(map_query_error)?;
+        qb.push(
+            " and c.kind in ('public', 'private') and not c.archived order by joined desc, search_fold(c.name) collate \"C\", c.id limit ",
+        )
+        .push_bind(limit_i64);
+        let rows: Vec<QuickChannelRow> = qb.build_query_as().fetch_all(db).await?;
         return Ok(rows.into_iter().map(|r| QuickChannel { channel: r.channel.into(), joined: r.joined }).collect());
     }
 
     let char_len = term.chars().count();
-    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("with candidates as ((select c.id from channels c where ");
-    push_readable_channel(&mut qb, actor, "c");
-    qb.push(" and c.kind in ('public', 'private') and c.archived_at is null and ");
-    push_prefix_cond(&mut qb, "c.name", term);
-    qb.push(" order by search_fold(c.name) collate \"C\" limit ").push_bind(QUICK_CANDIDATES).push(")");
-
-    if char_len >= 2 {
-        qb.push(" union (select c.id from channels c where ");
-        push_readable_channel(&mut qb, actor, "c");
-        qb.push(" and c.kind in ('public', 'private') and c.archived_at is null and ");
-        push_word_prefix_cond(&mut qb, "c.name", term);
-        qb.push(" limit ").push_bind(QUICK_CANDIDATES).push(")");
+    let joined = quick_channels_joined(db, actor, term, char_len, limit_i64).await?;
+    if actor.role == Role::Guest {
+        return Ok(joined.into_iter().map(|r| QuickChannel { channel: r.channel, joined: r.joined }).collect());
     }
 
-    if char_len >= 3 {
-        qb.push(" union (select c.id from channels c where ");
-        push_readable_channel(&mut qb, actor, "c");
-        qb.push(" and c.kind in ('public', 'private') and c.archived_at is null and search_words(")
+    let joined_le = |max_tier: i32| joined.iter().filter(|r| r.tier <= max_tier).count();
+    let mut unjoined: Vec<RankedChannel> = Vec::new();
+
+    // Tier 0: unjoined exact match (B-tree point lookup).
+    if let Some(need) = remaining(limit, joined_le(0)) {
+        let mut qb: QueryBuilder<Postgres> =
+            QueryBuilder::new("with picked as (select c.id, 0::real as sim, search_fold(c.name) as folded from channels c where ");
+        push_unjoined_public_channel(&mut qb, actor);
+        qb.push(" and (search_fold(c.name) collate \"C\") = search_fold(")
             .push_bind(term.to_owned())
-            .push(") <% search_words(c.name) limit ")
-            .push_bind(QUICK_CANDIDATES)
-            .push(")");
+            .push(") order by search_fold(c.name) collate \"C\", c.id limit ")
+            .push_bind(need)
+            .push(") select cv.*, false as joined, 0::int4 as tier, p.sim, p.folded from picked p join channel_view cv on cv.id = p.id");
+        let rows: Vec<RankedChannelRow> = qb.build_query_as().fetch_all(&mut *db).await?;
+        unjoined.extend(rows.into_iter().map(Into::into));
     }
 
-    qb.push(") select c.*, exists (select 1 from channel_members cm where cm.channel_id = c.id and cm.member_id = ")
-        .push_bind(actor.member)
-        .push(
-            ") as joined from candidates cand join channel_view c on c.id = cand.id order by case when search_fold(c.name) = search_fold(",
-        )
-        .push_bind(term.to_owned())
-        .push(") then 0 when ");
-    push_prefix_cond(&mut qb, "c.name", term);
-    qb.push(" then 1 when ");
-    push_word_prefix_cond(&mut qb, "c.name", term);
-    qb.push(" then 2 else 3 end, joined desc, word_similarity(search_words(")
-        .push_bind(term.to_owned())
-        .push("), search_words(c.name)) desc, search_fold(c.name), c.id limit ")
-        .push_bind(limit);
+    // Tier 1: unjoined prefix match (B-tree index-order scan, stopping at `need`).
+    if let Some(need) = remaining(limit, joined_le(1) + unjoined.len()) {
+        let mut qb: QueryBuilder<Postgres> =
+            QueryBuilder::new("with picked as (select c.id, 0::real as sim, search_fold(c.name) as folded from channels c where ");
+        push_unjoined_public_channel(&mut qb, actor);
+        qb.push(" and ");
+        push_prefix_cond(&mut qb, "c.name", term);
+        qb.push(" and (search_fold(c.name) collate \"C\") <> search_fold(")
+            .push_bind(term.to_owned())
+            .push(") order by search_fold(c.name) collate \"C\", c.id limit ")
+            .push_bind(need)
+            .push(") select cv.*, false as joined, 1::int4 as tier, p.sim, p.folded from picked p join channel_view cv on cv.id = p.id");
+        let rows: Vec<RankedChannelRow> = qb.build_query_as().fetch_all(&mut *db).await?;
+        unjoined.extend(rows.into_iter().map(Into::into));
+    }
 
-    let rows: Vec<QuickChannelRow> = qb.build_query_as().fetch_all(db).await.map_err(map_query_error)?;
-    Ok(rows.into_iter().map(|r| QuickChannel { channel: r.channel.into(), joined: r.joined }).collect())
+    // Tier 2: unjoined word-prefix match (GIN trigram index, ordered by similarity when `char_len >= 3`).
+    if char_len >= 2
+        && let Some(need) = remaining(limit, joined_le(2) + unjoined.len())
+    {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("with picked as (select c.id, ");
+        if char_len >= 3 {
+            qb.push("word_similarity(search_words(").push_bind(term.to_owned()).push("), search_words(c.name))::real as sim");
+        } else {
+            qb.push("0::real as sim");
+        }
+        qb.push(", search_fold(c.name) as folded from channels c where ");
+        push_unjoined_public_channel(&mut qb, actor);
+        qb.push(" and ");
+        push_word_prefix_cond(&mut qb, "c.name", term);
+        qb.push(" and not ");
+        push_prefix_cond(&mut qb, "c.name", term);
+        qb.push(" order by ");
+        if char_len >= 3 {
+            qb.push("sim desc, ");
+        }
+        qb.push("search_fold(c.name) collate \"C\", c.id limit ")
+            .push_bind(need)
+            .push(") select cv.*, false as joined, 2::int4 as tier, p.sim, p.folded from picked p join channel_view cv on cv.id = p.id");
+        let rows: Vec<RankedChannelRow> = qb.build_query_as().fetch_all(&mut *db).await?;
+        unjoined.extend(rows.into_iter().map(Into::into));
+    }
+
+    // Tier 3: unjoined `pg_trgm` similarity match (GIN trigram index, ordered by `word_similarity`).
+    if char_len >= 3
+        && let Some(need) = remaining(limit, joined_le(3) + unjoined.len())
+    {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("with picked as (select c.id, word_similarity(search_words(");
+        qb.push_bind(term.to_owned()).push("), search_words(c.name))::real as sim, search_fold(c.name) as folded from channels c where ");
+        push_unjoined_public_channel(&mut qb, actor);
+        qb.push(" and search_words(").push_bind(term.to_owned()).push(") <% search_words(c.name) and not ");
+        push_prefix_cond(&mut qb, "c.name", term);
+        qb.push(" and not ");
+        push_word_prefix_cond(&mut qb, "c.name", term);
+        qb.push(" order by sim desc, search_fold(c.name) collate \"C\", c.id limit ")
+            .push_bind(need)
+            .push(") select cv.*, false as joined, 3::int4 as tier, p.sim, p.folded from picked p join channel_view cv on cv.id = p.id");
+        let rows: Vec<RankedChannelRow> = qb.build_query_as().fetch_all(db).await?;
+        unjoined.extend(rows.into_iter().map(Into::into));
+    }
+
+    let mut all = joined;
+    all.extend(unjoined);
+    all.sort_by(|a, b| {
+        a.tier
+            .cmp(&b.tier)
+            .then_with(|| b.joined.cmp(&a.joined))
+            .then_with(|| b.sim.total_cmp(&a.sim))
+            .then_with(|| a.folded.cmp(&b.folded))
+            .then_with(|| a.channel.id.cmp(&b.channel.id))
+    });
+    all.truncate(limit);
+    Ok(all.into_iter().map(|r| QuickChannel { channel: r.channel, joined: r.joined }).collect())
+}
+
+/// Scans only the caller's joined non-archived channels via `channel_members`, ranked across all
+/// tiers so no joined match can ever be displaced by unjoined channels.
+async fn quick_channels_joined(
+    db: &mut PgConnection,
+    actor: &Actor,
+    term: &str,
+    char_len: usize,
+    limit: i64,
+) -> Result<Vec<RankedChannel>> {
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+        "with picked as (\
+           select c.id, \
+                  case when (search_fold(c.name) collate \"C\") = search_fold(",
+    );
+    qb.push_bind(term.to_owned()).push(") then 0::int4 when ");
+    push_prefix_cond(&mut qb, "c.name", term);
+    qb.push(" then 1::int4");
+    if char_len >= 2 {
+        qb.push(" when ");
+        push_word_prefix_cond(&mut qb, "c.name", term);
+        qb.push(" then 2::int4");
+    }
+    qb.push(" else 3::int4 end as tier, ");
+    if char_len >= 3 {
+        qb.push("case when ");
+        push_prefix_cond(&mut qb, "c.name", term);
+        qb.push(" then 0::real else word_similarity(search_words(")
+            .push_bind(term.to_owned())
+            .push("), search_words(c.name))::real end as sim");
+    } else {
+        qb.push("0::real as sim");
+    }
+    qb.push(
+        ", search_fold(c.name) as folded \
+           from channel_members cm \
+           join channels c on c.id = cm.channel_id \
+          where cm.member_id = ",
+    )
+    .push_bind(actor.member)
+    .push(" and c.workspace_id = ")
+    .push_bind(actor.workspace)
+    .push(" and c.kind in ('public', 'private') and c.archived_at is null and (");
+    push_prefix_cond(&mut qb, "c.name", term);
+    if char_len >= 2 {
+        qb.push(" or ");
+        push_word_prefix_cond(&mut qb, "c.name", term);
+    }
+    if char_len >= 3 {
+        qb.push(" or search_words(").push_bind(term.to_owned()).push(") <% search_words(c.name)");
+    }
+    qb.push(") order by tier, sim desc, search_fold(c.name) collate \"C\", c.id limit ")
+        .push_bind(limit)
+        .push(") select cv.*, true as joined, p.tier, p.sim, p.folded from picked p join channel_view cv on cv.id = p.id");
+    let rows: Vec<RankedChannelRow> = qb.build_query_as().fetch_all(db).await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+/// Appends filters matching non-archived public channels in `actor.workspace` that `actor` hasn't joined.
+fn push_unjoined_public_channel(qb: &mut QueryBuilder<Postgres>, actor: &Actor) {
+    qb.push("c.workspace_id = ")
+        .push_bind(actor.workspace)
+        .push(" and c.kind = 'public' and c.archived_at is null and not exists (select 1 from channel_members cm where cm.channel_id = c.id and cm.member_id = ")
+        .push_bind(actor.member)
+        .push(")");
+}
+
+/// Returns how many more rows are needed to reach `limit`, or `None` once full.
+fn remaining(limit: usize, have: usize) -> Option<i64> {
+    let need = limit.saturating_sub(have);
+    (need > 0).then(|| i64::try_from(need).unwrap_or(i64::from(MAX_QUICK_PAGE)))
 }
 
 /// Finds active visible members ranked by exact, prefix, word prefix and `pg_trgm` similarity.
 /// Deactivated members are omitted.
-async fn quick_members(db: &mut PgConnection, actor: &Actor, term: &str, limit: i64, now: Timestamp) -> Result<Vec<Member>> {
+///
+/// Full-member searches run tier by tier and stop once `limit` rows are filled: exact and prefix
+/// tiers stream in `collate "C"` order straight from the partial B-tree indexes so common
+/// two-letter prefixes return in O(log N + limit) without touching lower tiers or computing
+/// `word_similarity` over thousands of rows. Word-prefix and similarity tiers only run when higher
+/// tiers come up short, ordering similarity matches by `word_similarity` before `limit`.
+async fn quick_members(db: &mut PgConnection, actor: &Actor, term: &str, limit: usize, now: Timestamp) -> Result<Vec<Member>> {
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::from(MAX_QUICK_PAGE));
     if actor.role == Role::Guest {
-        return quick_members_guest(db, actor, term, limit, now).await;
+        return quick_members_guest(db, actor, term, limit_i64, now).await;
     }
 
     if term.is_empty() {
@@ -996,47 +1197,114 @@ async fn quick_members(db: &mut PgConnection, actor: &Actor, term: &str, limit: 
              order by search_fold(display_name) collate \"C\", id limit $2"
         ))
         .bind(actor.workspace)
-        .bind(limit)
+        .bind(limit_i64)
         .fetch_all(db)
-        .await
-        .map_err(map_query_error)?;
+        .await?;
         return Ok(rows.into_iter().map(|row| row.into_member(now)).collect());
     }
 
     let char_len = term.chars().count();
-    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("with candidates as ((select id from members where workspace_id = ");
-    qb.push_bind(actor.workspace).push(" and deactivated_at is null and ");
-    push_prefix_cond(&mut qb, "display_name", term);
-    qb.push(" order by search_fold(display_name) collate \"C\" limit ")
-        .push_bind(QUICK_CANDIDATES)
-        .push(") union (select id from members where workspace_id = ")
-        .push_bind(actor.workspace)
-        .push(" and deactivated_at is null and ");
-    push_prefix_cond(&mut qb, "full_name", term);
-    qb.push(" order by search_fold(full_name) collate \"C\" limit ").push_bind(QUICK_CANDIDATES).push(")");
+    let mut found: Vec<Member> = Vec::with_capacity(limit);
+    let mut seen: Vec<MemberId> = Vec::with_capacity(limit);
 
-    if char_len >= 2 {
-        qb.push(" union (select id from members where workspace_id = ").push_bind(actor.workspace).push(" and deactivated_at is null and ");
-        push_word_prefix_cond(&mut qb, "display_name || ' ' || full_name", term);
-        qb.push(" limit ").push_bind(QUICK_CANDIDATES).push(")");
+    // Tier 0: exact match on `display_name` or `full_name` (two B-tree point lookups).
+    {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "with exact as (\
+               (select id from members where workspace_id = ",
+        );
+        qb.push_bind(actor.workspace)
+            .push(" and deactivated_at is null and (search_fold(display_name) collate \"C\") = search_fold(")
+            .push_bind(term.to_owned())
+            .push(")) union (select id from members where workspace_id = ")
+            .push_bind(actor.workspace)
+            .push(" and deactivated_at is null and (search_fold(full_name) collate \"C\") = search_fold(")
+            .push_bind(term.to_owned())
+            .push(concat!(
+                "))) select ",
+                member_columns!("m."),
+                " from exact e join members m on m.id = e.id order by search_fold(m.display_name) collate \"C\", m.id limit "
+            ))
+            .push_bind(limit_i64);
+        append_members(qb.build_query_as().fetch_all(&mut *db).await?, now, &mut found, &mut seen);
     }
 
-    if char_len >= 3 {
-        qb.push(" union (select id from members where workspace_id = ")
-            .push_bind(actor.workspace)
+    // Tier 1a: `display_name` prefix in B-tree index order.
+    if let Some(need) = remaining(limit, found.len()) {
+        let mut qb: QueryBuilder<Postgres> =
+            QueryBuilder::new(concat!("select ", member_columns!(), " from members where workspace_id = "));
+        qb.push_bind(actor.workspace).push(" and deactivated_at is null and ");
+        push_prefix_cond(&mut qb, "display_name", term);
+        push_not_seen(&mut qb, "id", &seen);
+        qb.push(" order by search_fold(display_name) collate \"C\", id limit ").push_bind(need);
+        append_members(qb.build_query_as().fetch_all(&mut *db).await?, now, &mut found, &mut seen);
+    }
+
+    // Tier 1b: `full_name` prefix in B-tree index order.
+    if let Some(need) = remaining(limit, found.len()) {
+        let mut qb: QueryBuilder<Postgres> =
+            QueryBuilder::new(concat!("select ", member_columns!(), " from members where workspace_id = "));
+        qb.push_bind(actor.workspace).push(" and deactivated_at is null and ");
+        push_prefix_cond(&mut qb, "full_name", term);
+        push_not_seen(&mut qb, "id", &seen);
+        qb.push(" order by search_fold(full_name) collate \"C\", id limit ").push_bind(need);
+        append_members(qb.build_query_as().fetch_all(&mut *db).await?, now, &mut found, &mut seen);
+    }
+
+    // Tier 2: word prefix via `members_workspace_quick_trgm` (ordered by similarity when `char_len >= 3`).
+    if char_len >= 2
+        && let Some(need) = remaining(limit, found.len())
+    {
+        let mut qb: QueryBuilder<Postgres> =
+            QueryBuilder::new(concat!("select ", member_columns!(), " from members where workspace_id = "));
+        qb.push_bind(actor.workspace).push(" and deactivated_at is null and ");
+        push_word_prefix_cond(&mut qb, "display_name || ' ' || full_name", term);
+        push_not_seen(&mut qb, "id", &seen);
+        qb.push(" order by ");
+        if char_len >= 3 {
+            qb.push("word_similarity(search_words(")
+                .push_bind(term.to_owned())
+                .push("), search_words(display_name || ' ' || full_name)) desc, ");
+        }
+        qb.push("search_fold(display_name) collate \"C\", id limit ").push_bind(need);
+        append_members(qb.build_query_as().fetch_all(&mut *db).await?, now, &mut found, &mut seen);
+    }
+
+    // Tier 3: `pg_trgm` similarity via `members_workspace_quick_trgm`, ordered by `word_similarity`.
+    if char_len >= 3
+        && let Some(need) = remaining(limit, found.len())
+    {
+        let mut qb: QueryBuilder<Postgres> =
+            QueryBuilder::new(concat!("select ", member_columns!(), " from members where workspace_id = "));
+        qb.push_bind(actor.workspace)
             .push(" and deactivated_at is null and search_words(")
             .push_bind(term.to_owned())
-            .push(") <% search_words(display_name || ' ' || full_name) limit ")
-            .push_bind(QUICK_CANDIDATES)
-            .push(")");
+            .push(") <% search_words(display_name || ' ' || full_name)");
+        push_not_seen(&mut qb, "id", &seen);
+        qb.push(" order by word_similarity(search_words(")
+            .push_bind(term.to_owned())
+            .push("), search_words(display_name || ' ' || full_name)) desc, search_fold(display_name) collate \"C\", id limit ")
+            .push_bind(need);
+        append_members(qb.build_query_as().fetch_all(db).await?, now, &mut found, &mut seen);
     }
 
-    qb.push(concat!(") select ", member_columns!("m."), " from candidates cand join members m on m.id = cand.id order by "));
-    push_member_rank_order(&mut qb, term);
-    qb.push(" limit ").push_bind(limit);
+    Ok(found)
+}
 
-    let rows: Vec<MemberRow> = qb.build_query_as().fetch_all(db).await.map_err(map_query_error)?;
-    Ok(rows.into_iter().map(|row| row.into_member(now)).collect())
+/// Converts fetched [`MemberRow`]s into [`Member`]s and records their IDs in `seen`.
+fn append_members(rows: Vec<MemberRow>, now: Timestamp, out: &mut Vec<Member>, seen: &mut Vec<MemberId>) {
+    for row in rows {
+        let member = row.into_member(now);
+        seen.push(member.id);
+        out.push(member);
+    }
+}
+
+/// Excludes member IDs already selected by an earlier tier.
+fn push_not_seen(qb: &mut QueryBuilder<Postgres>, col: &'static str, seen: &[MemberId]) {
+    if !seen.is_empty() {
+        qb.push(" and not (").push(col).push(" = any(").push_bind(seen.to_vec()).push("))");
+    }
 }
 
 /// Guest variant of [`quick_members`], using [`members::push_visible_filter`] so guests only see
@@ -1061,12 +1329,34 @@ async fn quick_members_guest(db: &mut PgConnection, actor: &Actor, term: &str, l
         if char_len >= 3 {
             qb.push(" or search_words(").push_bind(term.to_owned()).push(") <% search_words(m.display_name || ' ' || m.full_name)");
         }
-        qb.push(") order by ");
-        push_member_rank_order(&mut qb, term);
-        qb.push(" limit ").push_bind(limit);
+        qb.push(") order by case when (search_fold(m.display_name) collate \"C\") = search_fold(")
+            .push_bind(term.to_owned())
+            .push(") or (search_fold(m.full_name) collate \"C\") = search_fold(")
+            .push_bind(term.to_owned())
+            .push(") then 0 when ");
+        push_prefix_cond(&mut qb, "m.display_name", term);
+        qb.push(" then 1 when ");
+        push_prefix_cond(&mut qb, "m.full_name", term);
+        qb.push(" then 2");
+        if char_len >= 2 {
+            qb.push(" when ");
+            push_word_prefix_cond(&mut qb, "m.display_name || ' ' || m.full_name", term);
+            qb.push(" then 3");
+        }
+        qb.push(" else 4 end");
+        if char_len >= 3 {
+            qb.push(", case when ");
+            push_prefix_cond(&mut qb, "m.display_name", term);
+            qb.push(" or ");
+            push_prefix_cond(&mut qb, "m.full_name", term);
+            qb.push(" then 0::real else word_similarity(search_words(")
+                .push_bind(term.to_owned())
+                .push("), search_words(m.display_name || ' ' || m.full_name))::real end desc");
+        }
+        qb.push(", search_fold(m.display_name) collate \"C\", m.id limit ").push_bind(limit);
     }
 
-    let rows: Vec<MemberRow> = qb.build_query_as().fetch_all(db).await.map_err(map_query_error)?;
+    let rows: Vec<MemberRow> = qb.build_query_as().fetch_all(db).await?;
     Ok(rows.into_iter().map(|row| row.into_member(now)).collect())
 }
 
@@ -1090,24 +1380,6 @@ fn push_word_prefix_cond(qb: &mut QueryBuilder<Postgres>, expr: &'static str, te
         .push(") like '% ' || replace(replace(replace(search_words(")
         .push_bind(term.to_owned())
         .push("), '\\', '\\\\'), '%', '\\%'), '_', '\\_') || '%'");
-}
-
-/// Appends the `order by` expression ranking members by exact, prefix, word prefix, then trigram
-/// similarity.
-fn push_member_rank_order(qb: &mut QueryBuilder<Postgres>, term: &str) {
-    qb.push("case when search_fold(m.display_name) = search_fold(")
-        .push_bind(term.to_owned())
-        .push(") or search_fold(m.full_name) = search_fold(")
-        .push_bind(term.to_owned())
-        .push(") then 0 when ");
-    push_prefix_cond(qb, "m.display_name", term);
-    qb.push(" or ");
-    push_prefix_cond(qb, "m.full_name", term);
-    qb.push(" then 1 when ");
-    push_word_prefix_cond(qb, "m.display_name || ' ' || m.full_name", term);
-    qb.push(" then 2 else 3 end, word_similarity(search_words(")
-        .push_bind(term.to_owned())
-        .push("), search_words(m.display_name || ' ' || m.full_name)) desc, search_fold(m.display_name), m.id");
 }
 
 /// One folded word token inside plain text, with its original UTF-8 byte span.
@@ -1316,6 +1588,18 @@ mod tests {
         let ex = build_excerpt("the quick brown fox jumps over the quick red fox", &[], &["quick brown".into()]);
         let pieces: Vec<&str> = ex.highlights.iter().map(|h| &ex.text[h.start..h.end]).collect();
         assert_eq!(pieces, ["quick brown"]);
+
+        let ex = build_excerpt("report_v2.pdf", &["report_v2.pdf".into()], &[]);
+        let pieces: Vec<&str> = ex.highlights.iter().map(|h| &ex.text[h.start..h.end]).collect();
+        assert_eq!(pieces, ["report", "v2", "pdf"]);
+
+        let ex = build_excerpt("Q1_budget-final-2026.pdf", &["budget-final".into()], &[]);
+        let pieces: Vec<&str> = ex.highlights.iter().map(|h| &ex.text[h.start..h.end]).collect();
+        assert_eq!(pieces, ["budget", "final"]);
+
+        let ex = build_excerpt("Q1_budget-final-2026.pdf", &[], &["budget-final 2026".into()]);
+        let pieces: Vec<&str> = ex.highlights.iter().map(|h| &ex.text[h.start..h.end]).collect();
+        assert_eq!(pieces, ["budget-final-2026"]);
     }
 
     /// Long plain text windows around the first match with ellipses and shifted highlight ranges.

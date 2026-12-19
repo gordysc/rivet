@@ -1,18 +1,21 @@
 //! Message search, file search, and the quick switcher.
 
-use rivet_core::channel::{Create as CreateChannel, Join, Leave, OpenDirect};
+use std::time::Duration;
+
+use rivet_core::channel::{Create as CreateChannel, Join, OpenDirect};
 use rivet_core::file::{Delete as DeleteFile, Rename as RenameFile};
 use rivet_core::message::{Delete, Edit, Post, React};
 use rivet_core::search::{
     FileHit, Files, FilesOutput, MAX_FILTERS, MAX_QUERY, MAX_TERMS, MessageHit, Messages, MessagesOutput, Quick, Sort,
 };
 use rivet_core::workspace::Role;
-use rivet_core::{ChannelId, ErrorCode, FileId, MessageId};
+use rivet_core::{ChannelId, ErrorCode, FileId, MessageId, markup};
+use rivet_server::app::AppOptions;
 use rivet_server::bus::Bus;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::harness::{Person, serve};
+use crate::harness::{Person, serve, serve_with};
 
 /// Builds a default relevance-sorted `search.messages` request.
 fn search_req(query: &str) -> Messages {
@@ -575,7 +578,6 @@ async fn quick_switcher_ranks_matches_and_respects_membership_guests_and_deactiv
 
     // Bob joins only `design-crit` (so `design-crit` is joined, `design-alpha` is not; `design-secret` is hidden).
     bob.call(Join { channel: c_prefix_joined }).await.unwrap();
-    bob.call(Leave { channel: bob.channel("general").await }).await.unwrap();
 
     let res = bob.call(Quick { text: "design".into(), limit: Some(10) }).await.unwrap();
     let chan_names: Vec<&str> = res.channels.iter().map(|c| c.channel.name.as_str()).collect();
@@ -609,4 +611,151 @@ async fn quick_switcher_ranks_matches_and_respects_membership_guests_and_deactiv
     let gary_search = gary.call(Quick { text: "design".into(), limit: Some(10) }).await.unwrap();
     assert!(gary_search.channels.is_empty());
     assert!(gary_search.members.is_empty());
+}
+
+/// File-name search applies the same separator splitting (`-`, `_`, `.`) to queries, phrases,
+/// exclusions and excerpt highlights as `files.name_tsv`.
+#[sqlx::test]
+async fn file_search_handles_separators_in_queries_and_highlights(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let general = ada.channel("general").await;
+
+    let f_report = ada.upload("report_v2.pdf", b"%PDF-1.4 report".to_vec()).await;
+    let f_budget_2026 = ada.upload("Q1_budget-final-2026.pdf", b"%PDF-1.4 q1".to_vec()).await;
+    let f_budget_other = ada.upload("2026_budget-final.pdf", b"%PDF-1.4 other".to_vec()).await;
+    let f_notes_draft = ada.upload("notes-draft.txt", b"draft notes".to_vec()).await;
+
+    for file in [&f_report, &f_budget_2026, &f_budget_other, &f_notes_draft] {
+        ada.call(Post {
+            channel: general,
+            text: String::new(),
+            thread: None,
+            broadcast: false,
+            nonce: Uuid::new_v4(),
+            files: vec![file.id],
+        })
+        .await
+        .unwrap();
+    }
+
+    let report_hits = ada.call(files_req("report_v2.pdf")).await.unwrap().hits;
+    assert_eq!(report_hits.len(), 1);
+    assert_eq!(report_hits[0].file.id, f_report.id);
+    let report_marks: Vec<&str> = report_hits[0].excerpt.highlights.iter().map(|h| &report_hits[0].excerpt.text[h.start..h.end]).collect();
+    assert_eq!(report_marks, ["report", "v2", "pdf"]);
+
+    let budget_hits = ada.call(files_req("budget-final")).await.unwrap().hits;
+    let budget_ids: Vec<FileId> = budget_hits.iter().map(|h| h.file.id).collect();
+    assert_eq!(budget_ids.len(), 2);
+    assert!(budget_ids.contains(&f_budget_2026.id) && budget_ids.contains(&f_budget_other.id));
+    let q1_hit = budget_hits.iter().find(|h| h.file.id == f_budget_2026.id).unwrap();
+    let q1_marks: Vec<&str> = q1_hit.excerpt.highlights.iter().map(|h| &q1_hit.excerpt.text[h.start..h.end]).collect();
+    assert_eq!(q1_marks, ["budget", "final"]);
+
+    let phrase_hits = ada.call(files_req(r#""budget-final 2026""#)).await.unwrap().hits;
+    assert_eq!(phrase_hits.len(), 1);
+    assert_eq!(phrase_hits[0].file.id, f_budget_2026.id);
+    let phrase_marks: Vec<&str> = phrase_hits[0].excerpt.highlights.iter().map(|h| &phrase_hits[0].excerpt.text[h.start..h.end]).collect();
+    assert_eq!(phrase_marks, ["budget-final-2026"]);
+
+    assert_eq!(find_file_ids(&ada, "notes -draft").await, []);
+    assert_eq!(find_file_ids(&ada, "txt -notes-draft").await, []);
+    assert_eq!(find_file_ids(&ada, "budget -q1").await, [f_budget_other.id]);
+}
+
+/// With more than 40 prefix or similarity matches, a joined channel late in the alphabet and the
+/// highest-similarity match are never displaced by earlier candidates.
+#[sqlx::test]
+async fn quick_switcher_keeps_late_joined_channel_and_highest_similarity_past_forty_matches(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+
+    let mut late_joined = None;
+    for i in 1..=45 {
+        let name = format!("proj-{i:02}");
+        let created = ada.call(CreateChannel { name, purpose: String::new(), private: false }).await.unwrap().channel.id;
+        if i == 45 {
+            late_joined = Some(created);
+        }
+    }
+    bob.call(Join { channel: late_joined.unwrap() }).await.unwrap();
+
+    let prefix_res = bob.call(Quick { text: "proj".into(), limit: Some(10) }).await.unwrap();
+    let prefix_names: Vec<&str> = prefix_res.channels.iter().map(|c| c.channel.name.as_str()).collect();
+    assert_eq!(
+        prefix_names,
+        ["proj-45", "proj-01", "proj-02", "proj-03", "proj-04", "proj-05", "proj-06", "proj-07", "proj-08", "proj-09"]
+    );
+    assert!(prefix_res.channels[0].joined);
+    assert!(prefix_res.channels[1..].iter().all(|c| !c.joined));
+
+    // Create 42 moderate-similarity channels early in the alphabet and 1 closer match late in the alphabet.
+    for i in 1..=42 {
+        let name = format!("aa-{i:02}-zephyxx");
+        ada.call(CreateChannel { name, purpose: String::new(), private: false }).await.unwrap();
+    }
+    ada.call(CreateChannel { name: "zz-zephyr".into(), purpose: String::new(), private: false }).await.unwrap();
+
+    let sim_res = bob.call(Quick { text: "zephyrs".into(), limit: Some(5) }).await.unwrap();
+    assert_eq!(sim_res.channels[0].channel.name, "zz-zephyr");
+}
+
+/// The SQL `has_link` backfill helper agrees with `rivet_core::markup::has_link` on links, unsafe
+/// schemes, inline backticks and fenced code blocks.
+#[sqlx::test]
+async fn has_link_backfill_matches_markup_rules(db: PgPool) {
+    let cases = [
+        "see https://example.com/docs",
+        "see http://example.com/path",
+        "<mailto:ada@example.com|Ada>",
+        "<https://example.com/a|the guide>",
+        "`https://example.com`",
+        "```\nhttps://example.com\n```",
+        "```rust\nlet url = \"https://example.com\";\n```",
+        "```https://example.com```",
+        "```\nhttps://unclosed.example",
+        "```\nhttps://a.example\n```\nreal https://b.example\n```\nhttps://c.example\n```",
+        "`code` and https://real.example",
+        "`unclosed https://real.example",
+        "<javascript:alert(1)|click>",
+        "<file:///etc/passwd>",
+        "foohttps://not-a-boundary.example",
+        "mailto:ada@example.com",
+        "> quoted https://example.com",
+        "plain text without any links",
+    ];
+    for sample in cases {
+        let sql_found: bool = sqlx::query_scalar("select message_text_has_link($1)").bind(sample).fetch_one(&db).await.unwrap();
+        assert_eq!(sql_found, markup::has_link(sample), "SQL backfill disagreed with markup::has_link on {sample:?}");
+    }
+}
+
+/// A statement timeout inside a shared helper (`messages::fetch_many`) returns the friendly search
+/// timeout error and leaves the snapshot transaction and connection pool clean.
+#[sqlx::test]
+async fn search_timeout_returns_friendly_error_and_leaves_pool_clean(db: PgPool) {
+    let options = AppOptions {
+        limit_prefix: format!("rivet:limit:test:{}", Uuid::now_v7().simple()),
+        search_timeout: Duration::from_millis(50),
+        ..AppOptions::default()
+    };
+    let address = serve_with(db.clone(), Bus::local(), options).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let general = ada.channel("general").await;
+    let msg = ada.post(general, "ordinary timeout target").await;
+
+    // `find_message_ids` reads only `messages` and `channels`, whereas `messages::fetch_many` reads
+    // `message_view` which queries `reactions`; locking `reactions` deterministically triggers a
+    // 50 ms statement timeout inside `messages::fetch_many`.
+    let mut blocker = db.begin().await.unwrap();
+    sqlx::query("lock table reactions in access exclusive mode").execute(&mut *blocker).await.unwrap();
+
+    let err = ada.call(search_req("ordinary")).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Invalid);
+    assert!(err.message.contains("took too long"), "unexpected error message: {}", err.message);
+
+    blocker.rollback().await.unwrap();
+    assert_eq!(find_ids(&ada, "ordinary").await, [msg.id]);
 }

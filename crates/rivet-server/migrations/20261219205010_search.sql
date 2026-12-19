@@ -110,9 +110,65 @@ language sql immutable parallel safe as $$
     where q is not null
 $$;
 
+-- Builds the positive tsquery for file names, applying `search_words` so index and query split
+-- `-`, `_` and `.` identically.
+create function search_build_file_query(words text[], phrases text[]) returns tsquery
+language sql immutable parallel safe as $$
+    select public.search_build_query(
+        coalesce((select array_agg(public.search_words(w)) from unnest(words) as w), '{}'::text[]),
+        coalesce((select array_agg(public.search_words(p)) from unnest(phrases) as p), '{}'::text[])
+    )
+$$;
+
+-- Builds the excluded tsquery for file names, applying `search_words` to match `files.name_tsv`.
+create function search_build_file_excluded(excluded text[]) returns tsquery
+language sql immutable parallel safe as $$
+    select public.search_build_excluded(
+        coalesce((select array_agg(public.search_words(e)) from unnest(excluded) as e), '{}'::text[])
+    )
+$$;
+
+-- Approximates `rivet_core::markup::has_link` in SQL for backfilling existing messages: removes
+-- single-line fenced blocks, closed multi-line fenced blocks (using a leading non-greedy
+-- quantifier so PostgreSQL ARE stays non-greedy), unclosed fenced blocks, and matched single-line
+-- inline backtick pairs, then checks for an angle-bracket `http`/`https`/`mailto` link or a bare
+-- `http`/`https` URL at a word boundary.
+--
+-- Live posts and edits always use `rivet_core::markup::has_link` in Rust. This SQL helper can
+-- still differ on rare edge cases: backticks inside an angle-bracket link label, a bare URL
+-- immediately followed by an escaped entity such as `https://&gt;`, or a bare scheme followed only
+-- by unmatched closing parentheses.
+create function message_text_has_link(raw text) returns boolean
+language sql immutable parallel safe as $$
+    select stripped ~ '<(?:https?://|mailto:)[^<>\n]+>'
+        or stripped ~ '(^|[^[:alnum:]])https?://[^[:space:]<>.,;:?!''"*_~)]'
+      from (
+          select regexp_replace(
+              regexp_replace(
+                  regexp_replace(
+                      regexp_replace(
+                          raw,
+                          '^[ \t]*```[^\n]+```[ \t]*$',
+                          '',
+                          'gn'
+                      ),
+                      '(^|\n)[ \t]*?```.*?\n[^\n]*?```[ \t]*(?=\n|$)',
+                      E'\n',
+                      'g'
+                  ),
+                  '(^|\n)[ \t]*```.*$',
+                  E'\n'
+              ),
+              '`[^`\n]+`',
+              ' ',
+              'g'
+          ) as stripped
+      ) cleaned
+$$;
+
 alter table messages add column has_link boolean not null default false;
 update messages
-   set has_link = (text ~* '(^|[^[:alnum:]])https?://[^[:space:]<>]+|<mailto:[^[:space:]<>]+>')
+   set has_link = public.message_text_has_link(text)
  where deleted_at is null and text <> '';
 
 alter table messages
