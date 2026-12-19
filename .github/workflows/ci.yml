@@ -45,7 +45,7 @@ jobs:
           rust=false
           if grep -qvE '^docs/|\.md$' <<< "$files"; then rust=true; fi
           packaging=false
-          if [ "$files" = everything ] || grep -qE '^(Dockerfile|\.dockerignore|deploy/|packaging/|scripts/package-|scripts/check-packaging\.sh|\.github/workflows/release\.yml)' <<< "$files"; then
+          if [ "$files" = everything ] || grep -qE '^(Dockerfile|\.dockerignore|deploy/|packaging/|scripts/package-|scripts/check-(server-image|desktop-packages)\.sh|\.github/workflows/release\.yml)' <<< "$files"; then
             packaging=true
           fi
           echo "rust=$rust" | tee -a "$GITHUB_OUTPUT"
@@ -105,8 +105,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test $FAST_BUILD --workspace --locked
 
-  packaging:
-    name: Packaging (Linux)
+  server-image:
+    name: Server image (Linux)
     needs: changes
     if: needs.changes.outputs.packaging == 'true'
     runs-on: ubuntu-latest
@@ -121,6 +121,18 @@ jobs:
           tags: rivet-server:ci
           cache-from: type=gha,scope=server-image
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=server-image' || '' }}
+      - env:
+          RIVET_IMAGE: rivet-server:ci
+        run: scripts/check-server-image.sh
+
+  desktop-packages:
+    name: Desktop packages (Linux)
+    needs: changes
+    if: needs.changes.outputs.packaging == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev
       - run: rustup toolchain install
       # Only main saves, and every branch reads what it saved. Copies for each PR would push it out.
@@ -128,14 +140,12 @@ jobs:
         with:
           key: package-linux
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - env:
-          RIVET_IMAGE: rivet-server:ci
-        run: scripts/check-packaging.sh
+      - run: scripts/check-desktop-packages.sh
 
   # One name for branch protection to require, however the jobs change.
   ci:
     name: CI
-    needs: [changes, lint, test, packaging]
+    needs: [changes, lint, test, server-image, desktop-packages]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -143,5 +153,5 @@ jobs:
           PASSED: >-
             ${{ needs.changes.result == 'success'
             && (needs.changes.outputs.rust == 'false' || (needs.lint.result == 'success' && needs.test.result == 'success'))
-            && (needs.changes.outputs.packaging == 'false' || needs.packaging.result == 'success') }}
+            && (needs.changes.outputs.packaging == 'false' || (needs.server-image.result == 'success' && needs.desktop-packages.result == 'success')) }}
         run: test "$PASSED" = true

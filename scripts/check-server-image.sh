@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Verifies the server container image, the deploy/ TLS stack and the Linux desktop packages.
+# Verifies the server container image and the deploy/ TLS stack.
 #
 # Intended for CI on Linux. Builds the server image unless RIVET_IMAGE is already set, brings up
-# deploy/compose.yaml on spare localhost ports, verifies HTTPS /health, sign-up, /gateway WebSocket
-# and persistence across restart, then builds and inspects the Linux packages.
+# deploy/compose.yaml on spare localhost ports, and verifies HTTPS /health, sign-up, the /gateway
+# WebSocket and persistence across restart.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
@@ -55,10 +55,11 @@ docker compose -p "$project" --env-file "$env_file" -f deploy/compose.yaml confi
 stack_started=1
 docker compose -p "$project" --env-file "$env_file" -f deploy/compose.yaml up --detach --wait
 
-# Postgres, Redis and the server must not publish host ports.
+# Postgres, Redis and the server must not publish host ports. Docker also lists a port that an image
+# only exposes to other containers, with 0 as the published port.
 for svc in postgres redis server; do
   ports=$(docker compose -p "$project" --env-file "$env_file" -f deploy/compose.yaml ps --format json "$svc" \
-    | python3 -c 'import json, sys; raw = sys.stdin.read().strip(); items = json.loads(raw) if raw.startswith("[") else [json.loads(l) for l in raw.splitlines() if l.strip()]; print(sum(len(d.get("Publishers") or []) for d in items))')
+    | python3 -c 'import json, sys; raw = sys.stdin.read().strip(); items = json.loads(raw) if raw.startswith("[") else [json.loads(l) for l in raw.splitlines() if l.strip()]; print(sum(1 for d in items for p in d.get("Publishers") or [] if p.get("PublishedPort")))')
   if [ "$ports" != "0" ]; then
     echo "Service $svc unexpectedly published host ports." >&2
     exit 1
@@ -284,63 +285,4 @@ if last_err is not None:
 print("Data persisted across stack restart.")
 PY
 
-# Take down the compose stack before building desktop packages to free memory.
-docker compose -p "$project" --env-file "$env_file" -f deploy/compose.yaml down --volumes --remove-orphans
-stack_started=0
-
-# 5. Build Linux desktop packages and inspect their contents.
-make package/linux
-
-target=${CARGO_TARGET_DIR:-target}
-pkg_dir=$(cd "$target/package" && pwd)
-ls -lh "$pkg_dir"
-
-tarball=$(find "$pkg_dir" -maxdepth 1 -name 'rivet-*-linux-*.tar.gz' | head -n 1)
-deb=$(find "$pkg_dir" -maxdepth 1 -name 'rivet_*_*.deb' | head -n 1)
-appimage=$(find "$pkg_dir" -maxdepth 1 -name 'Rivet-*-*.AppImage' | head -n 1)
-
-for file in "$tarball" "$deb" "$appimage"; do
-  if [ -z "$file" ] || [ ! -s "$file" ]; then
-    echo "Expected package file is missing or empty." >&2
-    exit 1
-  fi
-done
-
-tar_list=$(tar -tzf "$tarball")
-for expected in bin/rivet share/applications/dev.rivet.Rivet.desktop share/icons/hicolor/scalable/apps/dev.rivet.Rivet.svg LICENSE THIRD_PARTY_NOTICES.md; do
-  grep -q "/${expected}$" <<< "$tar_list" || { echo "Tarball is missing ${expected}." >&2; exit 1; }
-done
-mkdir -p "$work/tar"
-tar -xzf "$tarball" -C "$work/tar"
-test -x "$work"/tar/rivet-*/bin/rivet
-
-dpkg-deb --info "$deb"
-deb_list=$(dpkg-deb --contents "$deb")
-for expected in ./usr/bin/rivet ./usr/share/applications/dev.rivet.Rivet.desktop ./usr/share/icons/hicolor/scalable/apps/dev.rivet.Rivet.svg ./usr/share/doc/rivet/copyright; do
-  grep -qF "$expected" <<< "$deb_list" || { echo "Debian package is missing ${expected}." >&2; exit 1; }
-done
-mkdir -p "$work/deb"
-dpkg-deb -x "$deb" "$work/deb"
-test -x "$work/deb/usr/bin/rivet"
-
-mkdir -p "$work/appimage"
-(
-  cd "$work/appimage"
-  APPIMAGE_EXTRACT_AND_RUN=1 "$appimage" --appimage-extract >/dev/null
-)
-test -x "$work/appimage/squashfs-root/AppRun"
-test -x "$work/appimage/squashfs-root/usr/bin/rivet"
-test -f "$work/appimage/squashfs-root/dev.rivet.Rivet.desktop"
-test -f "$work/appimage/squashfs-root/dev.rivet.Rivet.svg"
-
-# Non-Linux package scripts must fail cleanly on Linux.
-if scripts/package-macos.sh >/dev/null 2>&1; then
-  echo "package-macos.sh unexpectedly succeeded on Linux." >&2
-  exit 1
-fi
-if scripts/package-windows.sh >/dev/null 2>&1; then
-  echo "package-windows.sh unexpectedly succeeded on Linux." >&2
-  exit 1
-fi
-
-echo "All packaging checks succeeded."
+echo "The server image and its stack passed every check."
