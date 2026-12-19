@@ -1,5 +1,8 @@
 //! Who's calling: tokens, passwords, and the members and accounts behind them.
 
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
 use anyhow::anyhow;
 use argon2::Argon2;
 use argon2::password_hash::phc::PasswordHash;
@@ -8,23 +11,34 @@ use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use jiff::{SignedDuration, Timestamp};
 use rivet_core::account::Secret;
 use rivet_core::method::{Scope, WORKSPACE_HEADER};
 use rivet_core::workspace::Role;
-use rivet_core::{AccountId, ApiError, ErrorCode, MemberId, WorkspaceId};
+use rivet_core::{AccountId, ApiError, ErrorCode, MemberId, SessionId, WorkspaceId};
 use sha2::{Digest as _, Sha256};
 use sqlx::PgPool;
-use tokio::task;
-use uuid::Uuid;
+use tokio::sync::Semaphore;
+use tokio::{task, time};
 
 use crate::rpc::Caller;
 use crate::{App, Error, Result};
+
+/// How long a request waits for a password-hashing slot before shedding load.
+const HASH_WAIT: Duration = Duration::from_secs(10);
+
+/// Caps concurrent Argon2id hashes so a flood of sign-ins cannot exhaust memory (each hash uses
+/// ~19 MiB). Permits are held inside the blocking closure until hashing actually finishes.
+static HASH_SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+    let slots = std::thread::available_parallelism().map(usize::from).unwrap_or(4).clamp(1, 8);
+    Arc::new(Semaphore::new(slots))
+});
 
 /// A signed-in account: the caller of a [`Scope::Account`] method.
 #[derive(Clone, Copy, Debug)]
 pub struct SignedIn {
     /// The session the call was made with.
-    pub session: Uuid,
+    pub session: SessionId,
     /// Whose session it is.
     pub account: AccountId,
 }
@@ -42,30 +56,38 @@ impl FromRequestParts<App> for SignedIn {
             .get("authorization")
             .and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "))
             .ok_or_else(|| ApiError::new(ErrorCode::Unauthenticated, "Sign in first."))?;
-        Self::from_token(&app.db, token).await
+        Self::from_token(&app.db, token, app.now(), app.timing.session_touch_interval).await
     }
 }
 
 impl SignedIn {
-    /// Finds the session a token belongs to, and notes that it was used.
+    /// Finds the session a token belongs to, and updates `last_used_at` at most once per
+    /// `touch_interval` so ordinary requests do no database write.
     ///
     /// # Errors
     ///
     /// When there's no such session, or it has expired.
-    pub async fn from_token(db: &PgPool, token: &str) -> Result<Self> {
+    pub async fn from_token(db: &PgPool, token: &str, now: Timestamp, touch_interval: Duration) -> Result<Self> {
         let hash = token_hash(token);
-        let found: Option<(Uuid, AccountId)> =
-            sqlx::query_as("select id, account_id from sessions where token_hash = $1 and expires_at > now()")
+        let now_sql = jiff_sqlx::Timestamp::from(now);
+        let found: Option<(SessionId, AccountId, jiff_sqlx::Timestamp)> =
+            sqlx::query_as("select id, account_id, last_used_at from sessions where token_hash = $1 and expires_at > $2")
                 .bind(&hash[..])
+                .bind(now_sql)
                 .fetch_optional(db)
                 .await?;
-        let (session, account) =
+        let (session, account, last_used_at) =
             found.ok_or_else(|| ApiError::new(ErrorCode::Unauthenticated, "Your session has ended. Sign in again."))?;
-        // Once an hour is enough to show when a device was last used, and spares a write each call.
-        sqlx::query("update sessions set last_used_at = now() where id = $1 and last_used_at < now() - interval '1 hour'")
-            .bind(session)
-            .execute(db)
-            .await?;
+        let interval = SignedDuration::try_from(touch_interval).unwrap_or(SignedDuration::from_secs(60));
+        if now.duration_since(last_used_at.to_jiff()) >= interval {
+            let cutoff = now.checked_sub(interval).unwrap_or(now);
+            sqlx::query("update sessions set last_used_at = $2 where id = $1 and last_used_at <= $3")
+                .bind(session)
+                .bind(now_sql)
+                .bind(jiff_sqlx::Timestamp::from(cutoff))
+                .execute(db)
+                .await?;
+        }
         Ok(Self { session, account })
     }
 }
@@ -150,13 +172,20 @@ pub fn token_hash(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-/// Hashes a password to store it, off the async threads since it's slow on purpose.
+/// Hashes a password to store it, off the async threads and bounded in concurrency.
 ///
 /// # Errors
 ///
-/// When hashing fails, which it shouldn't.
+/// When the hashing queue is full or hashing fails.
 pub async fn hash_password(password: Secret) -> Result<String> {
-    let hashed = task::spawn_blocking(move || Argon2::default().hash_password(password.expose().as_bytes()).map(|h| h.to_string())).await;
+    let permit = acquire_hash_slot(&HASH_SLOTS, HASH_WAIT).await?;
+    // Move `permit` into the blocking closure so it stays held until Argon2 finishes freeing its
+    // memory, even if the caller's request future is dropped mid-hash.
+    let hashed = task::spawn_blocking(move || {
+        let _permit = permit;
+        Argon2::default().hash_password(password.expose().as_bytes()).map(|h| h.to_string())
+    })
+    .await;
     Ok(hashed.map_err(anyhow::Error::from)?.map_err(|e| anyhow!("couldn't hash a password: {e}"))?)
 }
 
@@ -165,11 +194,13 @@ pub async fn hash_password(password: Secret) -> Result<String> {
 ///
 /// # Errors
 ///
-/// When the check can't run, which it always should.
+/// When the hashing queue is full or the check cannot run.
 pub async fn check_password(password: Secret, hash: Option<String>) -> Result<bool> {
     /// The hash of a password nobody has, made with the settings used above.
     const NOBODY: &str = "$argon2id$v=19$m=19456,t=2,p=1$cml2ZXQtbm9ib2R5LXNhbHQ$qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo";
+    let permit = acquire_hash_slot(&HASH_SLOTS, HASH_WAIT).await?;
     let checked = task::spawn_blocking(move || {
+        let _permit = permit;
         let known = hash.is_some();
         let hash = hash.as_deref().unwrap_or(NOBODY);
         let matches =
@@ -177,6 +208,15 @@ pub async fn check_password(password: Secret, hash: Option<String>) -> Result<bo
         known && matches
     });
     Ok(checked.await.map_err(anyhow::Error::from)?)
+}
+
+/// Waits up to `wait` for one Argon2 concurrency permit, shedding excess load with `RateLimited`.
+async fn acquire_hash_slot(slots: &Arc<Semaphore>, wait: Duration) -> Result<tokio::sync::OwnedSemaphorePermit> {
+    // `acquire_owned` returns a `'static` permit that can be moved into `spawn_blocking`.
+    let acquired = time::timeout(wait, Arc::clone(slots).acquire_owned())
+        .await
+        .map_err(|_| ApiError::new(ErrorCode::RateLimited, "The server is busy. Try again in a moment."))?;
+    Ok(acquired.map_err(|e| anyhow!("password hashing is unavailable: {e}"))?)
 }
 
 #[cfg(test)]
@@ -198,5 +238,13 @@ mod tests {
             PasswordHash::new("$argon2id$v=19$m=19456,t=2,p=1$cml2ZXQtbm9ib2R5LXNhbHQ$qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqo");
         let real = Argon2::default().hash_password(b"x").unwrap();
         assert_eq!(nobody.unwrap().params, real.params);
+    }
+
+    #[tokio::test]
+    async fn full_hashing_slots_shed_load_with_rate_limited() {
+        let slots = Arc::new(Semaphore::new(1));
+        let _held = acquire_hash_slot(&slots, Duration::from_secs(1)).await.unwrap();
+        let err = acquire_hash_slot(&slots, Duration::from_millis(5)).await.unwrap_err();
+        assert!(matches!(err, Error::Api(api) if api.code == ErrorCode::RateLimited));
     }
 }

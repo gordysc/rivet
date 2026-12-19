@@ -1,5 +1,7 @@
 //! A server, and people who use it.
 
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -11,6 +13,7 @@ use rivet_core::method::WORKSPACE_HEADER;
 use rivet_core::workspace::{AcceptInvite, Boot, BootOutput, Create, CreateInvite, Role, WorkspaceEntry};
 use rivet_core::{ApiError, ChannelId, ErrorCode, Event, EventSeq, MemberId, Method};
 use rivet_server::App;
+use rivet_server::app::AppOptions;
 use rivet_server::bus::Bus;
 use sqlx::PgPool;
 use tokio::net::{TcpListener, TcpStream};
@@ -20,27 +23,147 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 
+/// Default password used by test accounts.
 pub const PASSWORD: &str = "correct horse battery";
+/// Test `RIVET_SECRET_KEY` (at least 32 bytes) for encrypting two-factor secrets.
+pub const SECRET_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// Starts a server and returns its address, such as `127.0.0.1:4000`.
 pub async fn serve(db: PgPool, bus: Bus) -> String {
+    let options = AppOptions { limit_prefix: format!("rivet:limit:test:{}", Uuid::now_v7().simple()), ..AppOptions::default() };
+    serve_with(db, bus, options).await
+}
+
+/// Starts a server with custom options and returns its address.
+pub async fn serve_with(db: PgPool, bus: Bus, options: AppOptions) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
-    let app = App::new(db, bus);
-    tokio::spawn(async move { axum::serve(listener, app.router()).await.unwrap() });
+    let app = App::with_options(db, bus, options);
+    tokio::spawn(async move {
+        axum::serve(listener, app.router().into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+    });
     address
+}
+
+/// Waits until Postgres reports another transaction blocked on the uncommitted update in `xid`.
+pub async fn wait_for_xact_lock_waiter(db: &PgPool, xid: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "select exists(select from pg_locks where not granted and locktype = 'transactionid' and transactionid::text = $1)",
+        )
+        .bind(xid)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        if waiting {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "expected a request to wait on transaction {xid}");
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A per-test mail folder that cleans itself up when dropped.
+pub struct MailBox {
+    /// Temporary directory owned by this test.
+    dir: PathBuf,
+    /// Finalised `.eml` paths already returned by [`Self::next_email`].
+    seen: std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+}
+
+impl MailBox {
+    /// Creates an empty temporary mail folder unique to this test.
+    pub fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("rivet-test-mail-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self { dir, seen: std::sync::Mutex::default() }
+    }
+
+    /// Path to pass into [`rivet_server::mail::Mailer::folder`].
+    pub fn path(&self) -> PathBuf {
+        self.dir.clone()
+    }
+
+    /// Waits for the next `.eml` file written to this folder and returns its raw text.
+    pub async fn next_email(&self) -> String {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(found) = self.take_unseen() {
+                return found;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "expected an email in {}", self.dir.display());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Number of finalized `.eml` files currently in the folder.
+    pub fn count(&self) -> usize {
+        eml_files(&self.dir).len()
+    }
+
+    /// Returns the raw text of the earliest `.eml` file not yet seen, if any.
+    fn take_unseen(&self) -> Option<String> {
+        let mut seen = self.seen.lock().unwrap();
+        for path in eml_files(&self.dir) {
+            if seen.insert(path.clone()) {
+                return Some(std::fs::read_to_string(&path).unwrap());
+            }
+        }
+        None
+    }
+}
+
+impl Drop for MailBox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Lists finalized `.eml` files in `dir` sorted chronologically by their UUIDv7 filename.
+fn eml_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("eml"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Extracts the `XXXX-XXXX` code from a verification or password reset email.
+pub fn extract_code(email_text: &str) -> String {
+    email_text
+        .lines()
+        .map(str::trim)
+        .find(|line| {
+            let bytes = line.as_bytes();
+            bytes.len() == 9
+                && bytes[4] == b'-'
+                && bytes[..4].iter().all(u8::is_ascii_alphanumeric)
+                && bytes[5..].iter().all(u8::is_ascii_alphanumeric)
+        })
+        .unwrap_or_else(|| panic!("no code found in email:\n{email_text}"))
+        .to_owned()
 }
 
 /// Someone using the API. They can be signed in, and in a workspace.
 #[derive(Clone, Debug)]
 pub struct Person {
+    /// HTTP client reused across calls.
     pub http: reqwest::Client,
+    /// Target server `host:port`.
     pub address: String,
+    /// Active bearer token, if signed in.
     pub token: Option<Secret>,
+    /// Selected workspace header, if in a workspace.
     pub workspace: Option<WorkspaceEntry>,
 }
 
 impl Person {
+    /// An unauthenticated caller pointed at `address`.
     pub fn stranger(address: &str) -> Self {
         Self { http: reqwest::Client::new(), address: address.into(), token: None, workspace: None }
     }
@@ -74,13 +197,22 @@ impl Person {
         Self { address: address.into(), ..self.clone() }
     }
 
+    /// Calls a method with the caller's bearer token and workspace header, if set.
     pub async fn call<M: Method>(&self, request: M) -> Result<M::Output, ApiError> {
+        self.call_with_headers(request, &[]).await
+    }
+
+    /// Calls a method with extra HTTP headers, such as `User-Agent` or `X-Forwarded-For`.
+    pub async fn call_with_headers<M: Method>(&self, request: M, headers: &[(&str, &str)]) -> Result<M::Output, ApiError> {
         let mut call = self.http.post(format!("http://{}/api/{}", self.address, M::NAME)).json(&request);
         if let Some(token) = &self.token {
             call = call.bearer_auth(token.expose());
         }
         if let Some(entry) = &self.workspace {
             call = call.header(WORKSPACE_HEADER, entry.workspace.id.to_string());
+        }
+        for (name, value) in headers {
+            call = call.header(*name, *value);
         }
         let response = call.send().await.unwrap();
         if response.status().is_success() { Ok(response.json().await.unwrap()) } else { Err(response.json().await.unwrap()) }
@@ -94,10 +226,12 @@ impl Person {
         }
     }
 
+    /// Loads the workspace snapshot for this caller.
     pub async fn boot(&self) -> BootOutput {
         self.call(Boot {}).await.unwrap()
     }
 
+    /// The caller's member ID in their active workspace.
     pub fn member(&self) -> MemberId {
         self.workspace.as_ref().unwrap().member_id
     }
@@ -107,18 +241,24 @@ impl Person {
         self.boot().await.channels.into_iter().find(|c| c.channel.name == name).unwrap().channel.id
     }
 
+    /// Posts a plain text message in `channel`.
     pub async fn post(&self, channel: ChannelId, text: &str) -> Message {
         self.call(Post { channel, text: text.into(), thread: None, broadcast: false, nonce: Uuid::new_v4() }).await.unwrap()
     }
 
-    /// Opens the gateway and says hello.
-    pub async fn connect(&self, seq: EventSeq) -> Gateway {
+    /// Opens the gateway without saying hello.
+    pub async fn open(&self) -> Gateway {
         let mut request = format!("ws://{}/gateway", self.address).into_client_request().unwrap();
         let headers = request.headers_mut();
         headers.insert("authorization", format!("Bearer {}", self.token.as_ref().unwrap().expose()).parse().unwrap());
         headers.insert(WORKSPACE_HEADER, self.workspace.as_ref().unwrap().workspace.id.to_string().parse().unwrap());
         let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-        let mut gateway = Gateway { socket, person: self.clone() };
+        Gateway { socket, person: self.clone() }
+    }
+
+    /// Opens the gateway and says hello.
+    pub async fn connect(&self, seq: EventSeq) -> Gateway {
+        let mut gateway = self.open().await;
         gateway.send(&ClientFrame::Hello { seq }).await;
         gateway
     }
@@ -133,11 +273,14 @@ impl Person {
 
 /// An open gateway connection.
 pub struct Gateway {
+    /// Active WebSocket stream connected to `/gateway`.
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    /// Caller identity used by [`Self::assert_quiet`] to emit a self-only fence event.
     person: Person,
 }
 
 impl Gateway {
+    /// Serialises and sends one [`ClientFrame`] over the WebSocket.
     pub async fn send(&mut self, frame: &ClientFrame) {
         self.socket.send(Frame::text(serde_json::to_string(frame).unwrap())).await.unwrap();
     }

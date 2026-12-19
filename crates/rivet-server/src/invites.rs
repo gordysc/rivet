@@ -5,6 +5,7 @@ use rivet_core::{ApiError, InviteId, WorkspaceId};
 
 use crate::auth::{Actor, SignedIn, new_token, token_hash};
 use crate::change::Change;
+use crate::limits::Bucket;
 use crate::rpc::Rpc;
 use crate::{App, Result, workspaces};
 
@@ -27,6 +28,7 @@ async fn create(app: App, actor: Actor, req: CreateInvite) -> Result<Invite> {
     if !(1..=365).contains(&req.expires_in_days) || req.max_uses.is_some_and(|n| n < 1) {
         return Err(ApiError::invalid("An invite lasts 1 to 365 days and lets in at least one person.").into());
     }
+    app.limits.check(Bucket::InviteAccount, &actor.signed_in.account.to_string()).await?;
     let (id, code) = (InviteId::new(), new_token("rvi"));
     let mut change = Change::begin(&app, actor.workspace).await?;
     let expires_at: jiff_sqlx::Timestamp = sqlx::query_scalar(
@@ -54,6 +56,7 @@ async fn create(app: App, actor: Actor, req: CreateInvite) -> Result<Invite> {
 /// When the invite is unknown, used up, revoked or too old. The answer is the same for all four, so
 /// it doesn't tell a stranger which codes exist. Also when the caller is already a member.
 async fn accept(app: App, caller: SignedIn, req: AcceptInvite) -> Result<WorkspaceEntry> {
+    app.limits.check(Bucket::InviteAccount, &caller.account.to_string()).await?;
     let hash = token_hash(req.code.expose().trim());
     let used_up = || ApiError::not_found("That invite doesn't work any more. Ask for a new one.");
     let workspace: WorkspaceId = sqlx::query_scalar("select workspace_id from invites where code_hash = $1")

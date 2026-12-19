@@ -1,11 +1,13 @@
 //! What every request shares, and how the server starts.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use axum::Router;
 use axum::routing::get;
+use jiff::{SignedDuration, Timestamp};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Postgres, Transaction};
 use tower_http::catch_panic::CatchPanicLayer;
@@ -15,8 +17,99 @@ use tower_http::trace::TraceLayer;
 use crate::bus::Bus;
 use crate::config::Config;
 use crate::gateway::{self, Hub};
+use crate::limits::{LimitRules, Limiter};
+use crate::mail::Mailer;
 use crate::rpc::Rpc;
+use crate::totp::SecretKey;
 use crate::{accounts, channels, invites, messages, workspaces};
+
+/// The server's clock. Production uses wall time; tests can advance it without sleeping.
+#[derive(Clone, Debug, Default)]
+pub struct Clock {
+    /// Milliseconds added to wall time; zero in production and shared across clones via `Arc`.
+    offset_ms: Arc<AtomicI64>,
+}
+
+impl Clock {
+    /// The current time.
+    #[must_use]
+    pub fn now(&self) -> Timestamp {
+        let offset = self.offset_ms.load(Ordering::Relaxed);
+        Timestamp::now().checked_add(SignedDuration::from_millis(offset)).unwrap_or_else(|_| Timestamp::now())
+    }
+
+    /// Moves this clock forward by `duration`.
+    pub fn advance(&self, duration: Duration) {
+        let ms = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
+        self.offset_ms.fetch_add(ms, Ordering::Relaxed);
+    }
+}
+
+/// Lifetimes and attempt limits for sign-in flows. Tests can shorten or tighten them.
+#[derive(Clone, Copy, Debug)]
+pub struct AuthTiming {
+    /// How long an email verification or password reset code stays valid.
+    pub code_ttl: Duration,
+    /// How many wrong guesses a single email or reset code allows before it is closed.
+    pub code_max_attempts: i32,
+    /// How long a two-factor sign-in challenge stays valid.
+    pub challenge_ttl: Duration,
+    /// How many wrong guesses a two-factor challenge allows.
+    pub challenge_max_attempts: i32,
+    /// How long an unconfirmed two-factor setup stays valid.
+    pub totp_setup_ttl: Duration,
+    /// How long a signed-in session stays valid.
+    pub session_ttl: Duration,
+    /// Minimum time between `last_used_at` updates for a session.
+    pub session_touch_interval: Duration,
+}
+
+impl Default for AuthTiming {
+    fn default() -> Self {
+        Self {
+            code_ttl: Duration::from_secs(15 * 60),
+            code_max_attempts: 5,
+            challenge_ttl: Duration::from_secs(5 * 60),
+            challenge_max_attempts: 5,
+            totp_setup_ttl: Duration::from_secs(15 * 60),
+            session_ttl: Duration::from_secs(90 * 24 * 60 * 60),
+            session_touch_interval: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Optional settings for [`App::with_options`].
+#[derive(Clone, Debug)]
+pub struct AppOptions {
+    /// Rate-limit windows and caps.
+    pub limits: LimitRules,
+    /// Prefix for Redis rate-limit keys.
+    pub limit_prefix: String,
+    /// Outgoing mail transport.
+    pub mailer: Mailer,
+    /// Key for encrypting two-factor secrets at rest.
+    pub secret_key: Option<SecretKey>,
+    /// How many reverse proxies sit in front of this server.
+    pub trusted_proxies: usize,
+    /// Server clock.
+    pub clock: Clock,
+    /// Sign-in lifetimes and attempt limits.
+    pub timing: AuthTiming,
+}
+
+impl Default for AppOptions {
+    fn default() -> Self {
+        Self {
+            limits: LimitRules::default(),
+            limit_prefix: "rivet:limit".into(),
+            mailer: Mailer::discard(),
+            secret_key: None,
+            trusted_proxies: 0,
+            clock: Clock::default(),
+            timing: AuthTiming::default(),
+        }
+    }
+}
 
 /// The server's connections. Clones are cheap and share them.
 #[derive(Clone, Debug)]
@@ -27,6 +120,18 @@ pub struct App {
     pub bus: Bus,
     /// The clients connected to this one.
     pub hub: Arc<Hub>,
+    /// Rate limits, shared through Redis when configured.
+    pub limits: Limiter,
+    /// Outgoing mail, over SMTP or into a folder.
+    pub mailer: Mailer,
+    /// Key for encrypting two-factor secrets at rest, when configured.
+    pub secret_key: Option<SecretKey>,
+    /// How many reverse proxies sit in front of this server.
+    pub trusted_proxies: usize,
+    /// The server's clock.
+    pub clock: Clock,
+    /// Lifetimes and attempt limits for sign-in flows.
+    pub timing: AuthTiming,
 }
 
 impl App {
@@ -34,8 +139,10 @@ impl App {
     ///
     /// # Errors
     ///
-    /// When Postgres or Redis can't be reached, or a migration fails.
+    /// When Postgres or Redis can't be reached, a migration fails, or configuration is invalid.
     pub async fn start(config: &Config) -> anyhow::Result<Self> {
+        let secret_key = config.secret_key.as_ref().map(SecretKey::from_secret).transpose()?;
+        let mailer = Mailer::from_config(config)?;
         let db = PgPoolOptions::new()
             .max_connections(config.database_connections)
             .acquire_timeout(Duration::from_secs(10))
@@ -47,15 +154,47 @@ impl App {
             Some(url) => Bus::redis(url.expose()).await.context("couldn't connect to Redis")?,
             None => Bus::local(),
         };
-        Ok(Self::new(db, bus))
+        let options = AppOptions {
+            limits: LimitRules::from_config(config),
+            mailer,
+            secret_key,
+            trusted_proxies: config.trusted_proxies,
+            ..AppOptions::default()
+        };
+        Ok(Self::with_options(db, bus, options))
     }
 
-    /// An app over a database that's already up to date. Must be called inside a Tokio runtime.
+    /// An app over a database that's already up to date, with default options. Must be called
+    /// inside a Tokio runtime.
     #[must_use]
     pub fn new(db: PgPool, bus: Bus) -> Self {
+        Self::with_options(db, bus, AppOptions::default())
+    }
+
+    /// An app over a database that's already up to date, with custom options. Must be called
+    /// inside a Tokio runtime.
+    #[must_use]
+    pub fn with_options(db: PgPool, bus: Bus, options: AppOptions) -> Self {
         let hub = Arc::new(Hub::new(db.clone()));
+        let limits = Limiter::with_prefix(bus.redis_connection(), options.limit_prefix, options.clock.clone(), options.limits);
         tokio::spawn(gateway::listen(bus.clone(), Arc::clone(&hub)));
-        Self { db, bus, hub }
+        Self {
+            db,
+            bus,
+            hub,
+            limits,
+            mailer: options.mailer,
+            secret_key: options.secret_key,
+            trusted_proxies: options.trusted_proxies,
+            clock: options.clock,
+            timing: options.timing,
+        }
+    }
+
+    /// The current time according to this server's clock.
+    #[must_use]
+    pub fn now(&self) -> Timestamp {
+        self.clock.now()
     }
 
     /// Starts a read-only, repeatable-read transaction so an access check and the reads that follow

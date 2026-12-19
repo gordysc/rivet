@@ -1,5 +1,7 @@
 //! Starts the server.
 
+use std::net::SocketAddr;
+
 use anyhow::Context as _;
 use clap::Parser as _;
 use rivet_server::App;
@@ -22,7 +24,7 @@ async fn main() -> anyhow::Result<()> {
     let app = App::start(&config).await?;
     let listener = TcpListener::bind(config.listen).await.with_context(|| format!("couldn't listen on {}", config.listen))?;
     tracing::info!(address = %config.listen, "listening");
-    axum::serve(listener, app.router()).with_graceful_shutdown(stopped()).await?;
+    axum::serve(listener, app.router().into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(stopped()).await?;
     Ok(())
 }
 

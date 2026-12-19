@@ -8,5 +8,8 @@ mod accounts;
 mod channels;
 mod gateway;
 mod harness;
+mod limits;
 mod messages;
+mod sessions;
+mod two_factor;
 mod workspaces;

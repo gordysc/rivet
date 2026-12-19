@@ -1,6 +1,7 @@
 //! Turns [`Method`]s into routes.
 
 use std::future::Future;
+use std::net::IpAddr;
 
 use axum::Router;
 use axum::body::Bytes;
@@ -11,7 +12,7 @@ use axum::routing::post;
 use rivet_core::method::Scope;
 use rivet_core::{ApiError, Method};
 
-use crate::{App, Error, Result};
+use crate::{App, Error, Result, limits};
 
 /// The largest request a method takes. Files have routes of their own.
 const MAX_BODY: usize = 1024 * 1024;
@@ -27,6 +28,8 @@ pub trait Caller: FromRequestParts<App, Rejection = Error> + Send + 'static {
 pub struct Anyone {
     /// What their client calls itself. Nothing checks it.
     pub user_agent: String,
+    /// Where the request came from, after accounting for configured reverse proxies.
+    pub ip: IpAddr,
 }
 
 impl Caller for Anyone {
@@ -36,9 +39,10 @@ impl Caller for Anyone {
 impl FromRequestParts<App> for Anyone {
     type Rejection = Error;
 
-    async fn from_request_parts(parts: &mut Parts, _: &App) -> Result<Self> {
+    async fn from_request_parts(parts: &mut Parts, app: &App) -> Result<Self> {
         let user_agent = parts.headers.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or_default();
-        Ok(Self { user_agent: user_agent.chars().take(200).collect() })
+        let ip = limits::client_ip(parts, app.trusted_proxies);
+        Ok(Self { user_agent: user_agent.chars().take(200).collect(), ip })
     }
 }
 
