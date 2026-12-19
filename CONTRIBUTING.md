@@ -7,7 +7,7 @@ issue first so we can agree on the shape.
 
 1. Install [Rust](https://rustup.rs). The right toolchain installs itself.
 2. Install Docker, which runs the Postgres and Redis that the server needs.
-3. `make server/run` starts them and the server.
+3. `make dev/run` starts them, the server and the app. `make server/run` leaves out the app.
 
 `make` lists everyday commands, and `make check/help` shows one section. Each prints the command it
 runs, so you can also run that yourself.

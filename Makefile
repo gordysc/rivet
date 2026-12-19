@@ -66,6 +66,11 @@ dev/help server/help worktree/help app/help package/help check/help: %/help:
 
 ## dev/help: show the help for the dev section
 
+## dev/run: run the server and the app together, and stop both when the app closes
+.PHONY: dev/run
+dev/run: dev/up
+	@scripts/dev-run.sh
+
 ## dev/up: start the Postgres and Redis that the server and its tests use
 .PHONY: dev/up
 dev/up:
