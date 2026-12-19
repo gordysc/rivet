@@ -1,0 +1,14 @@
+{
+  "type": "bookmark_updated",
+  "bookmark": {
+    "id": "019ae000-0000-7000-8000-000000000051",
+    "channel": "019ae000-0000-7000-8000-000000000021",
+    "title": "Crater seven map",
+    "url": "https://example.com/craters?view=seven",
+    "emoji": null,
+    "position": 1,
+    "created_by": "019ae000-0000-7000-8000-000000000011",
+    "created_at": "2026-12-18T10:20:00Z",
+    "updated_at": "2026-12-18T10:21:00.000001Z"
+  }
+}

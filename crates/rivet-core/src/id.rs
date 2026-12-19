@@ -58,6 +58,8 @@ ids! {
     ChannelId,
     /// A message, or a reply in a thread.
     MessageId,
+    /// A link pinned to the top of a channel.
+    BookmarkId,
     /// A link that lets people join a workspace.
     InviteId,
 }

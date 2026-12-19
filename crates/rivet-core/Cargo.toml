@@ -18,6 +18,8 @@ serde.workspace = true
 # Lets IDs and enums be read from and written to Postgres. Only the server turns it on.
 sqlx = { workspace = true, optional = true }
 thiserror.workspace = true
+# Validates bookmark links so only `http` and `https` URLs are accepted.
+url.workspace = true
 uuid.workspace = true
 
 [features]

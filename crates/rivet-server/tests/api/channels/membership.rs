@@ -3,12 +3,13 @@
 use std::time::Instant;
 
 use rivet_core::account::{Secret, SignIn, SignInOutput};
-use rivet_core::channel::{Invite, Members, Remove, SetPreferences};
-use rivet_core::message::MessageKind;
+use rivet_core::channel::{Archive, Invite, MarkRead, MarkUnread, Members, Remove, SetPreferences};
+use rivet_core::message::{Delete, MessageKind, Post};
 use rivet_core::workspace::Role;
-use rivet_core::{ErrorCode, Event, MemberId};
+use rivet_core::{ErrorCode, Event, EventSeq, MemberId};
 use rivet_server::bus::Bus;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use super::{channel, history};
 use crate::harness::{PASSWORD, Person, serve};
@@ -258,4 +259,75 @@ async fn set_preferences_reaches_only_callers_own_devices_and_keeps_mentions(db:
     ada.post(general, &format!("<@{}> ping", bob.member())).await;
     let bobs_general = bob.boot().await.channels.into_iter().find(|c| c.channel.id == general).unwrap();
     assert!((bobs_general.membership.muted, bobs_general.membership.mentions) == (true, 1));
+}
+
+/// Marking a message unread moves the caller's read position to just before it on all devices.
+#[sqlx::test]
+async fn mark_unread_moves_read_position_before_message_on_all_devices(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let guest = ada.invite("Gus", Role::Guest).await;
+    let eve = Person::founder(&address, "Eve").await;
+    let general = ada.channel("general").await;
+    let open = ada.call(channel("open-read", false)).await.unwrap().channel.id;
+    let secret = ada.call(channel("secret-read", true)).await.unwrap().channel.id;
+
+    let m1 = ada.post(general, "first").await;
+    let m2 = ada.post(general, &format!("<@{}> second", bob.member())).await;
+    let m3 = ada.post(general, &format!("<@{}> third", bob.member())).await;
+    let plain_reply = ada
+        .call(Post { channel: general, text: "thread only".into(), thread: Some(m1.id), broadcast: false, nonce: Uuid::new_v4() })
+        .await
+        .unwrap();
+    let broadcast = ada
+        .call(Post { channel: general, text: "thread broadcast".into(), thread: Some(m1.id), broadcast: true, nonce: Uuid::new_v4() })
+        .await
+        .unwrap();
+
+    // Bob reads everything first.
+    let caught_up = bob.call(MarkRead { channel: general, seq: broadcast.seq }).await.unwrap();
+    assert_eq!((caught_up.last_read, caught_up.mentions), (broadcast.seq, 0));
+
+    // Sign Bob in on a second device so we verify MembershipUpdated reaches all his devices only.
+    let SignInOutput::SignedIn { session: phone_session } =
+        Person::stranger(&address).call(SignIn { email: "bob@example.com".into(), password: Secret::new(PASSWORD) }).await.unwrap()
+    else {
+        panic!("expected direct sign-in");
+    };
+    let bobs_phone = Person { token: Some(phone_session.token), ..bob.clone() };
+    let (mut phone_ws, mut ada_ws) = (bobs_phone.listen().await, ada.listen().await);
+
+    let unread = bob.call(MarkUnread { message: m2.id }).await.unwrap();
+    assert_eq!(unread.last_read, EventSeq(m2.seq.0 - 1));
+    assert_eq!(unread.mentions, 2);
+    assert_eq!(phone_ws.event().await.1, Event::MembershipUpdated { channel: general, membership: unread.clone() });
+    ada_ws.assert_quiet().await;
+
+    // Marking the same message unread again is a no-op with no extra event.
+    assert_eq!(bob.call(MarkUnread { message: m2.id }).await.unwrap(), unread);
+    phone_ws.assert_quiet().await;
+
+    // Broadcast replies can be marked unread; non-broadcast thread replies cannot.
+    let from_broadcast = bob.call(MarkUnread { message: broadcast.id }).await.unwrap();
+    assert_eq!(from_broadcast.last_read, EventSeq(broadcast.seq.0 - 1));
+    assert_eq!(bob.refused(MarkUnread { message: plain_reply.id }).await, ErrorCode::Invalid);
+
+    // Deleted messages, unjoined channels, private channels and other workspaces get NotFound.
+    let open_msg = ada.post(open, "unjoined").await;
+    let secret_msg = ada.post(secret, "private").await;
+    assert_eq!(bob.refused(MarkUnread { message: open_msg.id }).await, ErrorCode::NotFound);
+    assert_eq!(bob.refused(MarkUnread { message: secret_msg.id }).await, ErrorCode::NotFound);
+    assert_eq!(guest.refused(MarkUnread { message: m1.id }).await, ErrorCode::NotFound);
+    assert_eq!(eve.refused(MarkUnread { message: m1.id }).await, ErrorCode::NotFound);
+
+    ada.call(Delete { message: m3.id }).await.unwrap();
+    assert_eq!(bob.refused(MarkUnread { message: m3.id }).await, ErrorCode::NotFound);
+
+    // Archived channels still allow marking unread, and notices cannot be marked unread.
+    ada.call(Archive { channel: open }).await.unwrap();
+    let archived_unread = ada.call(MarkUnread { message: open_msg.id }).await.unwrap();
+    assert_eq!(archived_unread.last_read, EventSeq(open_msg.seq.0 - 1));
+    let notice = history(&ada, open).await.into_iter().find(|m| m.kind == MessageKind::Notice).unwrap();
+    assert_eq!(ada.refused(MarkUnread { message: notice.id }).await, ErrorCode::Invalid);
 }

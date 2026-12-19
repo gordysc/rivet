@@ -12,6 +12,7 @@
 pub mod accounts;
 pub mod app;
 pub mod auth;
+pub mod bookmarks;
 pub mod bus;
 pub mod change;
 pub mod channels;
@@ -23,8 +24,10 @@ pub mod limits;
 pub mod mail;
 pub mod members;
 pub mod messages;
+pub mod pins;
 pub mod presence;
 pub mod rpc;
+pub mod saved;
 pub mod totp;
 pub mod workspaces;
 

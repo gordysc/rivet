@@ -2,7 +2,7 @@
 
 #![allow(clippy::missing_docs_in_private_items, reason = "not documented in full yet: #44")]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rivet_core::channel::Membership;
 use rivet_core::event::Mentions;
@@ -93,10 +93,27 @@ impl From<MessageRow> for Message {
     }
 }
 
-/// Loads one message from `message_view` by ID.
-async fn fetch(db: &mut PgConnection, id: MessageId) -> Result<Message> {
+/// Fetches one message with its reactions and thread summary from `message_view`.
+///
+/// # Errors
+///
+/// When the message doesn't exist or the database fails.
+pub(crate) async fn fetch(db: &mut PgConnection, id: MessageId) -> Result<Message> {
     let row: MessageRow = sqlx::query_as("select * from message_view where id = $1").bind(id).fetch_one(db).await?;
     Ok(row.into())
+}
+
+/// Fetches a batch of messages by ID from `message_view`, keyed by [`MessageId`].
+///
+/// # Errors
+///
+/// When the database does.
+pub(crate) async fn fetch_many(db: &mut PgConnection, ids: &[MessageId]) -> Result<HashMap<MessageId, Message>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<MessageRow> = sqlx::query_as("select * from message_view where id = any($1)").bind(ids).fetch_all(db).await?;
+    Ok(rows.into_iter().map(|row| (row.id, row.into())).collect())
 }
 
 /// Finds a message in a channel the caller may read.
@@ -464,6 +481,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
         .await?;
     sqlx::query("delete from mentions where message_id = $1").bind(before.id).execute(change.db()).await?;
     sqlx::query("delete from reactions where message_id = $1").bind(before.id).execute(change.db()).await?;
+    crate::pins::drop_for_message(&mut change, before.channel, before.id).await?;
     let message = fetch(change.db(), before.id).await?;
     change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message }).await?;
     if let Some(root) = before.thread {

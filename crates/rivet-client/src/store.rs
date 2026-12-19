@@ -6,12 +6,15 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use jiff::{SignedDuration, Timestamp};
-use rivet_core::channel::ChannelEntry;
+use rivet_core::bookmarks::{self, Bookmark};
+use rivet_core::channel::{ChannelEntry, ChannelKind};
 use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::member::Member;
 use rivet_core::message::{Anchor, History, HistoryOutput, Message, MessageKind, Post, Reaction};
-use rivet_core::workspace::{BootOutput, Workspace};
-use rivet_core::{ApiError, ChannelId, ErrorCode, Event, EventSeq, MemberId, MessageId};
+use rivet_core::pins::{self, Pin};
+use rivet_core::saved::{self, SavedEntry, SavedState};
+use rivet_core::workspace::{BootOutput, Role, Workspace};
+use rivet_core::{ApiError, BookmarkId, ChannelId, ErrorCode, Event, EventSeq, MemberId, MessageId};
 use uuid::Uuid;
 
 /// How long a typing indicator stays visible without being refreshed.
@@ -50,8 +53,23 @@ pub struct Applied {
     pub channel: Option<ChannelId>,
     /// A thread's timeline changed.
     pub thread: Option<MessageId>,
+    /// One of the current member's saved items changed.
+    pub saved: bool,
     /// A message that calls for the current member in an unmuted channel.
     pub notify: Option<Notify>,
+}
+
+/// One of the current member's saved items held in [`Store`].
+///
+/// Gateway events carry only [`SavedEntry`] metadata so message text from a channel the member
+/// later loses access to is never replayed from the event log. `message` is populated when loaded
+/// through [`Store::add_saved_page`] or when the message is already present in a loaded timeline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedRecord {
+    /// The saved item's state, due time and timestamps.
+    pub entry: SavedEntry,
+    /// The message itself, when loaded locally.
+    pub message: Option<Message>,
 }
 
 /// One entry in a [`Timeline`]: either a message from the server or one still being sent.
@@ -350,6 +368,42 @@ enum RecentEvent {
     },
     /// A member added or removed a reaction on a message.
     Reaction(ReactionChange),
+    /// A message was pinned to a channel.
+    PinAdded {
+        /// The newly added pin.
+        pin: Pin,
+    },
+    /// A message was unpinned from a channel.
+    PinRemoved {
+        /// The channel the pin belonged to.
+        channel: ChannelId,
+        /// The unpinned message's ID.
+        message: MessageId,
+    },
+    /// A bookmark was added to a channel.
+    BookmarkAdded {
+        /// The newly added bookmark.
+        bookmark: Bookmark,
+    },
+    /// A channel bookmark changed.
+    BookmarkUpdated {
+        /// The updated bookmark.
+        bookmark: Bookmark,
+    },
+    /// A bookmark was removed from a channel.
+    BookmarkRemoved {
+        /// The channel it belonged to.
+        channel: ChannelId,
+        /// The removed bookmark's ID.
+        bookmark: BookmarkId,
+    },
+    /// A channel's bookmarks changed order.
+    BookmarksReordered {
+        /// The channel whose bookmarks moved.
+        channel: ChannelId,
+        /// Bookmark IDs in their new display order.
+        order: Vec<BookmarkId>,
+    },
 }
 
 /// One workspace as the app sees it.
@@ -383,6 +437,24 @@ pub struct Store {
     threads: HashMap<MessageId, Timeline>,
     /// Maps a reply's ID to its thread root when that thread is loaded, for O(1) reaction routing.
     message_threads: HashMap<MessageId, MessageId>,
+    /// Loaded pinned messages per channel, newest pin first.
+    pins: HashMap<ChannelId, Vec<Pin>>,
+    /// Highest event position reflected by each loaded channel's pin list.
+    pins_seq: HashMap<ChannelId, EventSeq>,
+    /// Loaded bookmarks per channel, ordered by position.
+    bookmarks: HashMap<ChannelId, Vec<Bookmark>>,
+    /// Highest event position reflected by each loaded channel's bookmark list.
+    bookmarks_seq: HashMap<ChannelId, EventSeq>,
+    /// The current member's saved items, keyed by message ID.
+    saved: HashMap<MessageId, SavedRecord>,
+    /// Highest event position reflected by each saved item's entry (or removal).
+    saved_known_at: HashMap<MessageId, EventSeq>,
+    /// Event position when a saved item was removed, blocking older pages from reviving it.
+    saved_removed_at: HashMap<MessageId, EventSeq>,
+    /// Highest event position reflected by each saved item's cached [`Message`] body.
+    saved_msg_known_at: HashMap<MessageId, EventSeq>,
+    /// Event position when the member lost read access to a channel, blocking older saved pages.
+    saved_access_revoked_at: HashMap<ChannelId, EventSeq>,
     /// This device's own outstanding sends, keyed by client nonce.
     pending: HashMap<Uuid, PendingPost>,
     /// Next monotonic sequence value assigned to a new [`PendingPost`].
@@ -425,6 +497,15 @@ impl Store {
             timelines: HashMap::new(),
             threads: HashMap::new(),
             message_threads: HashMap::new(),
+            pins: HashMap::new(),
+            pins_seq: HashMap::new(),
+            bookmarks: HashMap::new(),
+            bookmarks_seq: HashMap::new(),
+            saved: HashMap::new(),
+            saved_known_at: HashMap::new(),
+            saved_removed_at: HashMap::new(),
+            saved_msg_known_at: HashMap::new(),
+            saved_access_revoked_at: HashMap::new(),
             pending: HashMap::new(),
             next_pending_order: 0,
             removed_channels: HashMap::new(),
@@ -565,6 +646,196 @@ impl Store {
         self.threads.get(&message)
     }
 
+    /// Loaded pinned messages for `channel`, newest pin first, or `None` if not loaded yet.
+    #[must_use]
+    pub fn pins(&self, channel: ChannelId) -> Option<&[Pin]> {
+        self.pins.get(&channel).map(Vec::as_slice)
+    }
+
+    /// Stores the loaded pinned messages for `channel` from `pins.list`, replaying any newer
+    /// buffered events on top.
+    ///
+    /// Returns `false` without changing state when `channel` was left or deleted at or after
+    /// `output.seq`, when a newer pin snapshot is already loaded, or when buffered events after
+    /// `output.seq` have been evicted (ask the server for a fresh list).
+    pub fn set_pins(&mut self, channel: ChannelId, output: pins::ListOutput) -> bool {
+        if self.removed_channels.get(&channel).is_some_and(|&removed_at| output.seq <= removed_at) {
+            return false;
+        }
+        if self.pins_seq.get(&channel).is_some_and(|&loaded| output.seq < loaded) {
+            return false;
+        }
+        if output.seq < self.seq && output.seq < self.recent_floor {
+            return false;
+        }
+        let mut pins = output.pins;
+        for &(ev_seq, ref event) in &self.recent_events {
+            if ev_seq <= output.seq {
+                continue;
+            }
+            match event {
+                RecentEvent::PinAdded { pin } if pin.channel == channel => apply_pin_added_to(&mut pins, pin.clone()),
+                RecentEvent::PinRemoved { channel: ev_channel, message } if *ev_channel == channel => {
+                    apply_pin_removed_to(&mut pins, *message);
+                }
+                RecentEvent::Updated { message } if message.channel == channel => apply_pin_message_updated(&mut pins, message),
+                RecentEvent::Reaction(change) if change.channel == channel => {
+                    apply_pin_reaction(&mut pins, change);
+                }
+                _ => {}
+            }
+        }
+        let known = if self.channels.contains_key(&channel) { self.seq.max(output.seq) } else { output.seq };
+        self.pins.insert(channel, pins);
+        self.pins_seq.insert(channel, known);
+        true
+    }
+
+    /// Loaded bookmarks for `channel` in display order, or `None` if not loaded yet.
+    #[must_use]
+    pub fn bookmarks(&self, channel: ChannelId) -> Option<&[Bookmark]> {
+        self.bookmarks.get(&channel).map(Vec::as_slice)
+    }
+
+    /// Stores the loaded bookmarks for `channel` from `bookmarks.list` or `bookmarks.move`,
+    /// replaying any newer buffered events on top.
+    ///
+    /// Returns `false` without changing state when `channel` was left or deleted at or after
+    /// `output.seq`, when a newer bookmark snapshot is already loaded, or when buffered events
+    /// after `output.seq` have been evicted.
+    pub fn set_bookmarks(&mut self, channel: ChannelId, output: bookmarks::ListOutput) -> bool {
+        if self.removed_channels.get(&channel).is_some_and(|&removed_at| output.seq <= removed_at) {
+            return false;
+        }
+        if self.bookmarks_seq.get(&channel).is_some_and(|&loaded| output.seq < loaded) {
+            return false;
+        }
+        if output.seq < self.seq && output.seq < self.recent_floor {
+            return false;
+        }
+        let mut list = output.bookmarks;
+        list.sort_by_key(|bookmark| bookmark.position);
+        for &(ev_seq, ref event) in &self.recent_events {
+            if ev_seq <= output.seq {
+                continue;
+            }
+            match event {
+                RecentEvent::BookmarkAdded { bookmark } if bookmark.channel == channel => {
+                    apply_bookmark_added_to(&mut list, bookmark.clone());
+                }
+                RecentEvent::BookmarkUpdated { bookmark } if bookmark.channel == channel => {
+                    apply_bookmark_updated_to(&mut list, bookmark.clone());
+                }
+                RecentEvent::BookmarkRemoved { channel: ev_channel, bookmark } if *ev_channel == channel => {
+                    apply_bookmark_removed_to(&mut list, *bookmark);
+                }
+                RecentEvent::BookmarksReordered { channel: ev_channel, order } if *ev_channel == channel => {
+                    apply_bookmarks_reordered_to(&mut list, order);
+                }
+                _ => {}
+            }
+        }
+        let known = if self.channels.contains_key(&channel) { self.seq.max(output.seq) } else { output.seq };
+        self.bookmarks.insert(channel, list);
+        self.bookmarks_seq.insert(channel, known);
+        true
+    }
+
+    /// Looks up one of the current member's saved items by message ID.
+    #[must_use]
+    pub fn saved_item(&self, message: MessageId) -> Option<&SavedRecord> {
+        self.saved.get(&message)
+    }
+
+    /// Cached saved items in `state`, ordered most recently updated first.
+    #[must_use]
+    pub fn saved_items(&self, state: SavedState) -> Vec<&SavedRecord> {
+        let mut items: Vec<&SavedRecord> = self.saved.values().filter(|record| record.entry.state == state).collect();
+        items.sort_by(|a, b| {
+            (b.entry.updated_at, b.entry.saved_at, b.entry.message).cmp(&(a.entry.updated_at, a.entry.saved_at, a.entry.message))
+        });
+        items
+    }
+
+    /// Merges a page returned by `saved.list` into the store's cached saved items without letting
+    /// an older snapshot undo newer gateway events.
+    ///
+    /// Returns `false` without changing state when buffered events after `output.seq` have been
+    /// evicted (ask the server for a fresh page). Items removed or from channels whose access ended
+    /// at or after `output.seq` are skipped, and newer state or message updates already applied are
+    /// preserved.
+    pub fn add_saved_page(&mut self, output: saved::ListOutput) -> bool {
+        if output.seq < self.seq && output.seq < self.recent_floor {
+            return false;
+        }
+        for item in output.items {
+            let id = item.message.id;
+            let channel = item.message.channel;
+            if self.saved_access_revoked_at.get(&channel).is_some_and(|&at| output.seq <= at) {
+                continue;
+            }
+            if self.me.role == Role::Guest && !self.channels.contains_key(&channel) {
+                continue;
+            }
+            if self.saved_removed_at.get(&id).is_some_and(|&at| output.seq <= at) {
+                continue;
+            }
+
+            let incoming_entry = item.entry();
+            let entry = if self.saved_known_at.get(&id).is_some_and(|&known| known > output.seq) {
+                let Some(existing) = self.saved.get(&id) else {
+                    continue;
+                };
+                existing.entry.clone()
+            } else {
+                self.saved_known_at.insert(id, output.seq);
+                self.saved_removed_at.remove(&id);
+                incoming_entry
+            };
+
+            let left_since = self.removed_channels.get(&channel).is_some_and(|&at| output.seq <= at);
+            let message = if left_since {
+                // Updates for this channel stopped at `at`, so never restore pre-leave text.
+                self.saved.get(&id).and_then(|existing| existing.message.clone())
+            } else if self.saved_msg_known_at.get(&id).is_some_and(|&known| known > output.seq)
+                && let Some(existing_msg) = self.saved.get(&id).and_then(|existing| existing.message.clone())
+            {
+                Some(existing_msg)
+            } else {
+                let mut msg = item.message;
+                let joined = self.channels.contains_key(&channel);
+                if joined {
+                    // Replay any live edits, deletes or reactions that arrived while `saved.list` was in flight.
+                    for &(ev_seq, ref event) in &self.recent_events {
+                        if ev_seq <= output.seq {
+                            continue;
+                        }
+                        match event {
+                            RecentEvent::Updated { message: updated } if updated.id == id => {
+                                if !(msg.deleted && !updated.deleted) {
+                                    msg = updated.clone();
+                                }
+                            }
+                            RecentEvent::Reaction(change) if change.message == id => {
+                                apply_reaction(&mut msg.reactions, &change.emoji, change.member, change.on);
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.saved_msg_known_at.insert(id, self.seq.max(output.seq));
+                } else {
+                    // Without live channel events, record only the snapshot's own position so a later
+                    // `saved.list` refreshes the message body cleanly.
+                    self.saved_msg_known_at.insert(id, output.seq);
+                }
+                Some(msg)
+            };
+
+            self.saved.insert(id, SavedRecord { entry, message });
+        }
+        true
+    }
+
     /// Applies one durable gateway event at `seq`.
     ///
     /// Events with `seq <= self.seq()` are ignored without changing state.
@@ -584,6 +855,22 @@ impl Store {
                 let id = member.id;
                 if id == self.me.id {
                     self.me = member.clone();
+                    // A member downgraded to guest can no longer read public channels they aren't in.
+                    if self.me.role == Role::Guest {
+                        let dropped: Vec<MessageId> = self
+                            .saved
+                            .iter()
+                            .filter(|(_, record)| !self.channels.contains_key(&record.entry.channel))
+                            .map(|(&msg_id, _)| msg_id)
+                            .collect();
+                        if !dropped.is_empty() {
+                            for msg_id in dropped {
+                                self.saved.remove(&msg_id);
+                                self.saved_msg_known_at.remove(&msg_id);
+                            }
+                            applied.saved = true;
+                        }
+                    }
                 }
                 self.removed_names.remove(&id);
                 self.members.insert(id, member);
@@ -613,9 +900,26 @@ impl Store {
             Event::ChannelJoined { entry } => {
                 let id = entry.channel.id;
                 self.channels.insert(id, entry);
+                // Drop any cached message text on saved items from before joining, because edits or
+                // deletes could have happened while channel events were not being delivered.
+                for (&msg_id, record) in &mut self.saved {
+                    if record.entry.channel == id
+                        && self.saved_msg_known_at.get(&msg_id).is_none_or(|&known| known < seq)
+                        && record.message.take().is_some()
+                    {
+                        self.saved_msg_known_at.remove(&msg_id);
+                        applied.saved = true;
+                    }
+                }
                 applied.channel = Some(id);
             }
-            Event::ChannelLeft { channel } | Event::ChannelDeleted { channel } => self.remove_channel(channel, seq, &mut applied),
+            Event::ChannelLeft { channel } => {
+                // Leaving a private channel (or any channel as a guest) revokes access to its messages.
+                let lost_access =
+                    self.me.role == Role::Guest || self.channels.get(&channel).is_none_or(|e| e.channel.kind != ChannelKind::Public);
+                self.remove_channel(channel, seq, lost_access, &mut applied);
+            }
+            Event::ChannelDeleted { channel } => self.remove_channel(channel, seq, true, &mut applied),
             Event::MembershipUpdated { channel, membership } => {
                 if let Some(entry) = self.channels.get_mut(&channel) {
                     entry.membership = membership;
@@ -639,6 +943,32 @@ impl Store {
                 self.record_recent(seq, RecentEvent::Reaction(change.clone()));
                 self.apply_reaction_updated(seq, &change, &mut applied);
             }
+            Event::PinAdded { pin } => {
+                self.record_recent(seq, RecentEvent::PinAdded { pin: pin.clone() });
+                self.apply_pin_added(seq, pin, &mut applied);
+            }
+            Event::PinRemoved { channel, message } => {
+                self.record_recent(seq, RecentEvent::PinRemoved { channel, message });
+                self.apply_pin_removed(seq, channel, message, &mut applied);
+            }
+            Event::BookmarkAdded { bookmark } => {
+                self.record_recent(seq, RecentEvent::BookmarkAdded { bookmark: bookmark.clone() });
+                self.apply_bookmark_added(seq, bookmark, &mut applied);
+            }
+            Event::BookmarkUpdated { bookmark } => {
+                self.record_recent(seq, RecentEvent::BookmarkUpdated { bookmark: bookmark.clone() });
+                self.apply_bookmark_updated(seq, bookmark, &mut applied);
+            }
+            Event::BookmarkRemoved { channel, bookmark } => {
+                self.record_recent(seq, RecentEvent::BookmarkRemoved { channel, bookmark });
+                self.apply_bookmark_removed(seq, channel, bookmark, &mut applied);
+            }
+            Event::BookmarksReordered { channel, order } => {
+                self.record_recent(seq, RecentEvent::BookmarksReordered { channel, order: order.clone() });
+                self.apply_bookmarks_reordered(seq, channel, &order, &mut applied);
+            }
+            Event::SavedItemUpdated { item } => self.apply_saved_updated(seq, item, &mut applied),
+            Event::SavedItemRemoved { message } => self.apply_saved_removed(seq, message, &mut applied),
             Event::Unknown => {
                 // We couldn't decode this event, so buffered history before it may be incomplete.
                 self.recent_floor = self.recent_floor.max(seq);
@@ -939,12 +1269,21 @@ impl Store {
         }
     }
 
-    /// Drops a channel and all its cached timelines, typing entries, pending posts, and threads,
-    /// recording `at` so late history answers from before the removal can't revive it.
-    fn remove_channel(&mut self, channel: ChannelId, at: EventSeq, applied: &mut Applied) {
+    /// Drops a channel and all its cached timelines, typing entries, pending posts, pins, bookmarks
+    /// and threads, recording `at` so late HTTP answers from before the removal can't revive them.
+    ///
+    /// When `drop_saved` is `true` (access to the channel ended), saved items for the channel are
+    /// removed completely; otherwise (a regular member left a public channel), saved entries stay
+    /// but their cached message bodies are dropped because `MessageUpdated` events for that channel
+    /// will no longer arrive.
+    fn remove_channel(&mut self, channel: ChannelId, at: EventSeq, drop_saved: bool, applied: &mut Applied) {
         self.removed_channels.insert(channel, at);
         self.channels.remove(&channel);
         self.timelines.remove(&channel);
+        self.pins.remove(&channel);
+        self.pins_seq.remove(&channel);
+        self.bookmarks.remove(&channel);
+        self.bookmarks_seq.remove(&channel);
         self.typing.retain(|&(ch, _), _| ch != channel);
         self.pending.retain(|_, post| post.channel != channel);
         // Collect thread roots first because we cannot remove from `self.threads` while iterating it.
@@ -955,7 +1294,123 @@ impl Store {
                 self.unindex_thread(&tl);
             }
         }
+        if drop_saved {
+            self.saved_access_revoked_at.insert(channel, at);
+            let dropped: Vec<MessageId> =
+                self.saved.iter().filter(|(_, record)| record.entry.channel == channel).map(|(&id, _)| id).collect();
+            if !dropped.is_empty() {
+                for id in dropped {
+                    self.saved.remove(&id);
+                    self.saved_msg_known_at.remove(&id);
+                }
+                applied.saved = true;
+            }
+        } else {
+            for (&id, record) in &mut self.saved {
+                if record.entry.channel == channel && record.message.take().is_some() {
+                    self.saved_msg_known_at.remove(&id);
+                    applied.saved = true;
+                }
+            }
+        }
         applied.channel = Some(channel);
+    }
+
+    /// Inserts a newly pinned message at the front of `pin.channel`'s loaded pin list.
+    fn apply_pin_added(&mut self, seq: EventSeq, pin: Pin, applied: &mut Applied) {
+        let channel = pin.channel;
+        if let Some(list) = self.pins.get_mut(&channel) {
+            apply_pin_added_to(list, pin);
+            self.pins_seq.insert(channel, seq);
+        }
+        applied.channel = Some(channel);
+    }
+
+    /// Removes `message` from `channel`'s loaded pin list.
+    fn apply_pin_removed(&mut self, seq: EventSeq, channel: ChannelId, message: MessageId, applied: &mut Applied) {
+        if let Some(list) = self.pins.get_mut(&channel) {
+            apply_pin_removed_to(list, message);
+            self.pins_seq.insert(channel, seq);
+        }
+        applied.channel = Some(channel);
+    }
+
+    /// Adds a bookmark to `bookmark.channel`'s loaded bookmark list, keeping position order.
+    fn apply_bookmark_added(&mut self, seq: EventSeq, bookmark: Bookmark, applied: &mut Applied) {
+        let channel = bookmark.channel;
+        if let Some(list) = self.bookmarks.get_mut(&channel) {
+            apply_bookmark_added_to(list, bookmark);
+            self.bookmarks_seq.insert(channel, seq);
+        }
+        applied.channel = Some(channel);
+    }
+
+    /// Replaces a bookmark in `bookmark.channel`'s loaded bookmark list.
+    fn apply_bookmark_updated(&mut self, seq: EventSeq, bookmark: Bookmark, applied: &mut Applied) {
+        let channel = bookmark.channel;
+        if let Some(list) = self.bookmarks.get_mut(&channel) {
+            apply_bookmark_updated_to(list, bookmark);
+            self.bookmarks_seq.insert(channel, seq);
+        }
+        applied.channel = Some(channel);
+    }
+
+    /// Removes `bookmark` from `channel`'s loaded bookmark list and compacts remaining positions.
+    fn apply_bookmark_removed(&mut self, seq: EventSeq, channel: ChannelId, bookmark: BookmarkId, applied: &mut Applied) {
+        if let Some(list) = self.bookmarks.get_mut(&channel) {
+            apply_bookmark_removed_to(list, bookmark);
+            self.bookmarks_seq.insert(channel, seq);
+        }
+        applied.channel = Some(channel);
+    }
+
+    /// Reorders `channel`'s loaded bookmarks to match `order` and updates each bookmark's position.
+    fn apply_bookmarks_reordered(&mut self, seq: EventSeq, channel: ChannelId, order: &[BookmarkId], applied: &mut Applied) {
+        if let Some(list) = self.bookmarks.get_mut(&channel) {
+            apply_bookmarks_reordered_to(list, order);
+            self.bookmarks_seq.insert(channel, seq);
+        }
+        applied.channel = Some(channel);
+    }
+
+    /// Updates or inserts a saved item entry, reusing any locally cached message body.
+    fn apply_saved_updated(&mut self, seq: EventSeq, entry: SavedEntry, applied: &mut Applied) {
+        self.saved_removed_at.remove(&entry.message);
+        self.saved_known_at.insert(entry.message, seq);
+        let existing_msg = self.saved.get(&entry.message).and_then(|existing| existing.message.clone());
+        let message = match existing_msg {
+            Some(msg) => Some(msg),
+            None if self.channels.contains_key(&entry.channel) => {
+                let loaded = self.find_loaded_message(entry.channel, entry.message);
+                if loaded.is_some() {
+                    self.saved_msg_known_at.insert(entry.message, seq);
+                }
+                loaded
+            }
+            None => None,
+        };
+        self.saved.insert(entry.message, SavedRecord { entry, message });
+        applied.saved = true;
+    }
+
+    /// Removes `message` from the member's cached saved items.
+    fn apply_saved_removed(&mut self, seq: EventSeq, message: MessageId, applied: &mut Applied) {
+        self.saved.remove(&message);
+        self.saved_msg_known_at.remove(&message);
+        self.saved_known_at.insert(message, seq);
+        self.saved_removed_at.insert(message, seq);
+        applied.saved = true;
+    }
+
+    /// Finds a confirmed message already loaded in a channel or thread timeline.
+    fn find_loaded_message(&self, channel: ChannelId, message: MessageId) -> Option<Message> {
+        if let Some(tl) = self.timelines.get(&channel)
+            && let Some(found) = tl.confirmed_messages().find(|m| m.id == message)
+        {
+            return Some(found.clone());
+        }
+        let thread_root = self.message_threads.get(&message).copied().or_else(|| self.threads.contains_key(&message).then_some(message));
+        thread_root.and_then(|root| self.threads.get(&root)).and_then(|tl| tl.confirmed_messages().find(|m| m.id == message)).cloned()
     }
 
     /// Appends a message event to the replay buffer, advancing `recent_floor` when old entries evict.
@@ -1002,6 +1457,17 @@ impl Store {
             }
         }
 
+        if let Some(list) = self.pins.get_mut(&channel) {
+            apply_pin_message_updated(list, &message);
+            self.pins_seq.insert(channel, seq);
+        }
+        if let Some(record) = self.saved.get_mut(&message.id) {
+            let id = message.id;
+            record.message = Some(message);
+            self.saved_msg_known_at.insert(id, seq);
+            applied.saved = true;
+        }
+
         if channel_changed || self.channels.contains_key(&channel) {
             applied.channel = Some(channel);
         }
@@ -1019,6 +1485,19 @@ impl Store {
             if !tl.more_after {
                 tl.tail_seq = tl.tail_seq.max(seq);
             }
+        }
+        if let Some(list) = self.pins.get_mut(&change.channel) {
+            if apply_pin_reaction(list, change) {
+                applied.channel = Some(change.channel);
+            }
+            self.pins_seq.insert(change.channel, seq);
+        }
+        if let Some(record) = self.saved.get_mut(&change.message)
+            && let Some(msg) = &mut record.message
+            && apply_reaction(&mut msg.reactions, &change.emoji, change.member, change.on)
+        {
+            self.saved_msg_known_at.insert(change.message, seq);
+            applied.saved = true;
         }
         // `copied()` turns `Option<&MessageId>` into `Option<MessageId>` since IDs are `Copy`.
         let thread_root = self
@@ -1257,7 +1736,79 @@ fn replay_recent(
                     }
                 }
             }
+            RecentEvent::PinAdded { .. }
+            | RecentEvent::PinRemoved { .. }
+            | RecentEvent::BookmarkAdded { .. }
+            | RecentEvent::BookmarkUpdated { .. }
+            | RecentEvent::BookmarkRemoved { .. }
+            | RecentEvent::BookmarksReordered { .. } => {}
         }
+    }
+}
+
+/// Inserts `pin` at the front of `list`, replacing any prior pin for the same message.
+fn apply_pin_added_to(list: &mut Vec<Pin>, pin: Pin) {
+    list.retain(|existing| existing.message.id != pin.message.id);
+    list.insert(0, pin);
+}
+
+/// Removes any pin for `message` from `list`.
+fn apply_pin_removed_to(list: &mut Vec<Pin>, message: MessageId) {
+    list.retain(|existing| existing.message.id != message);
+}
+
+/// Updates or drops a pinned message in `list` when `message` is edited or deleted.
+fn apply_pin_message_updated(list: &mut Vec<Pin>, message: &Message) {
+    if message.deleted {
+        list.retain(|pin| pin.message.id != message.id);
+    } else if let Some(pin) = list.iter_mut().find(|pin| pin.message.id == message.id) {
+        pin.message = message.clone();
+    }
+}
+
+/// Applies `change` to any pinned message in `list`, returning whether it changed.
+fn apply_pin_reaction(list: &mut [Pin], change: &ReactionChange) -> bool {
+    list.iter_mut()
+        .find(|pin| pin.message.id == change.message)
+        .is_some_and(|pin| apply_reaction(&mut pin.message.reactions, &change.emoji, change.member, change.on))
+}
+
+/// Adds or replaces `bookmark` in `list` while keeping position order.
+fn apply_bookmark_added_to(list: &mut Vec<Bookmark>, bookmark: Bookmark) {
+    list.retain(|existing| existing.id != bookmark.id);
+    list.push(bookmark);
+    list.sort_by_key(|item| item.position);
+}
+
+/// Replaces an existing bookmark in `list` while keeping position order.
+fn apply_bookmark_updated_to(list: &mut [Bookmark], bookmark: Bookmark) {
+    if let Some(slot) = list.iter_mut().find(|existing| existing.id == bookmark.id) {
+        *slot = bookmark;
+        list.sort_by_key(|item| item.position);
+    }
+}
+
+/// Removes `bookmark` from `list` and compacts remaining positions to `0..len`.
+fn apply_bookmark_removed_to(list: &mut Vec<Bookmark>, bookmark: BookmarkId) {
+    list.retain(|existing| existing.id != bookmark);
+    for (index, item) in list.iter_mut().enumerate() {
+        item.position = u32::try_from(index).unwrap_or(u32::MAX);
+    }
+}
+
+/// Reorders `list` to match `order` and renumbers positions to `0..len`.
+fn apply_bookmarks_reordered_to(list: &mut Vec<Bookmark>, order: &[BookmarkId]) {
+    let mut by_id: HashMap<BookmarkId, Bookmark> = list.drain(..).map(|b| (b.id, b)).collect();
+    for &id in order {
+        if let Some(bookmark) = by_id.remove(&id) {
+            list.push(bookmark);
+        }
+    }
+    let mut leftover: Vec<Bookmark> = by_id.into_values().collect();
+    leftover.sort_by_key(|b| b.position);
+    list.extend(leftover);
+    for (index, item) in list.iter_mut().enumerate() {
+        item.position = u32::try_from(index).unwrap_or(u32::MAX);
     }
 }
 
@@ -2366,5 +2917,380 @@ mod tests {
         // The caller's own record is never dropped even if a stray event names it.
         store.apply(EventSeq(8), Event::MemberRemoved { member: me.id });
         assert_eq!(store.member(me.id), Some(&me));
+    }
+
+    /// Pins stay newest-first across pin, edit, react, delete, unpin and channel removal events.
+    #[test]
+    fn pins_follow_gateway_events() {
+        let (mut store, me, bob, general, _) = fixture();
+        assert!(store.pins(general).is_none());
+
+        let m1 = msg(general, me.id, 3, "first");
+        let m2 = msg(general, bob.id, 4, "second");
+        let p1 = Pin { channel: general, message: m1.clone(), pinned_by: me.id, pinned_at: ts(3) };
+        let p2 = Pin { channel: general, message: m2.clone(), pinned_by: bob.id, pinned_at: ts(4) };
+
+        assert!(store.set_pins(general, pins::ListOutput { pins: vec![p1.clone()], seq: EventSeq(5) }));
+        assert_eq!(store.pins(general).unwrap(), std::slice::from_ref(&p1));
+
+        // Adding p2 places it ahead of p1; adding p2 again deduplicates.
+        let applied = store.apply(EventSeq(6), Event::PinAdded { pin: p2.clone() });
+        assert_eq!(applied.channel, Some(general));
+        assert_eq!(store.pins(general).unwrap(), &[p2.clone(), p1.clone()]);
+        store.apply(EventSeq(7), Event::PinAdded { pin: p2 });
+        assert_eq!(store.pins(general).unwrap().len(), 2);
+
+        // Message edits and reactions keep cached pins fresh.
+        let mut edited_m2 = m2.clone();
+        edited_m2.text = "second edited".into();
+        store.apply(EventSeq(8), Event::MessageUpdated { message: edited_m2 });
+        assert_eq!(store.pins(general).unwrap()[0].message.text, "second edited");
+        store
+            .apply(EventSeq(9), Event::ReactionUpdated { channel: general, message: m2.id, emoji: "tada".into(), member: me.id, on: true });
+        assert_eq!(store.pins(general).unwrap()[0].message.reactions.len(), 1);
+
+        // Deleting a pinned message removes it from pins; PinRemoved removes m1.
+        let mut deleted_m2 = m2;
+        deleted_m2.deleted = true;
+        deleted_m2.text.clear();
+        store.apply(EventSeq(10), Event::MessageUpdated { message: deleted_m2 });
+        assert_eq!(store.pins(general).unwrap().len(), 1);
+        store.apply(EventSeq(11), Event::PinRemoved { channel: general, message: m1.id });
+        assert!(store.pins(general).unwrap().is_empty());
+
+        // Leaving or deleting a channel drops its cached pins.
+        store.apply(EventSeq(12), Event::ChannelDeleted { channel: general });
+        assert!(store.pins(general).is_none());
+    }
+
+    /// Bookmarks stay ordered across add, update, reorder, remove and channel deletion events.
+    #[test]
+    fn bookmarks_follow_gateway_events() {
+        let (mut store, me, _, general, _) = fixture();
+        assert!(store.bookmarks(general).is_none());
+
+        let bm = |position: u32, title: &str| Bookmark {
+            id: BookmarkId::new(),
+            channel: general,
+            title: title.into(),
+            url: format!("https://example.com/{position}"),
+            emoji: None,
+            position,
+            created_by: me.id,
+            created_at: ts(1),
+            updated_at: ts(1),
+        };
+        let a = bm(0, "A");
+        let b = bm(1, "B");
+        let c = bm(2, "C");
+
+        assert!(store.set_bookmarks(general, bookmarks::ListOutput { bookmarks: vec![b.clone(), a.clone()], seq: EventSeq(5) }));
+        assert_eq!(store.bookmarks(general).unwrap(), &[a.clone(), b.clone()]);
+
+        let applied = store.apply(EventSeq(6), Event::BookmarkAdded { bookmark: c.clone() });
+        assert_eq!(applied.channel, Some(general));
+        assert_eq!(store.bookmarks(general).unwrap().iter().map(|i| i.id).collect::<Vec<_>>(), [a.id, b.id, c.id]);
+
+        let mut edited_b = b.clone();
+        edited_b.title = "B2".into();
+        edited_b.emoji = Some("book".into());
+        store.apply(EventSeq(7), Event::BookmarkUpdated { bookmark: edited_b });
+        assert_eq!(store.bookmarks(general).unwrap()[1].title, "B2");
+        assert_eq!(store.bookmarks(general).unwrap()[1].emoji.as_deref(), Some("book"));
+
+        store.apply(EventSeq(8), Event::BookmarksReordered { channel: general, order: vec![c.id, a.id, b.id] });
+        let reordered: Vec<(BookmarkId, u32)> = store.bookmarks(general).unwrap().iter().map(|i| (i.id, i.position)).collect();
+        assert_eq!(reordered, [(c.id, 0), (a.id, 1), (b.id, 2)]);
+
+        store.apply(EventSeq(9), Event::BookmarkRemoved { channel: general, bookmark: a.id });
+        let compacted: Vec<(BookmarkId, u32)> = store.bookmarks(general).unwrap().iter().map(|i| (i.id, i.position)).collect();
+        assert_eq!(compacted, [(c.id, 0), (b.id, 1)]);
+
+        store.apply(EventSeq(10), Event::ChannelLeft { channel: general });
+        assert!(store.bookmarks(general).is_none());
+    }
+
+    /// Saved items track states, due times, timelines and drop entries when channel access ends.
+    #[test]
+    fn saved_items_follow_events_and_drop_on_lost_channel_access() {
+        let (mut store, me, bob, general, dm) = fixture();
+        let secret = channel_entry(ChannelKind::Private, "secret", 5, 5, 0, false);
+        let secret_id = secret.channel.id;
+        store.apply(EventSeq(6), Event::ChannelJoined { entry: secret });
+
+        let pub_msg = msg(general, bob.id, 4, "public");
+        let priv_msg = msg(secret_id, bob.id, 5, "top secret");
+        store.add_page(
+            History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
+            HistoryOutput { messages: vec![pub_msg.clone()], more_before: false, more_after: false, seq: EventSeq(6) },
+        );
+
+        // SavedItemUpdated picks up an already-loaded message from the channel timeline.
+        let pub_entry = SavedEntry {
+            message: pub_msg.id,
+            channel: general,
+            state: SavedState::InProgress,
+            due_at: Some(ts(100)),
+            saved_at: ts(10),
+            updated_at: ts(10),
+        };
+        let applied = store.apply(EventSeq(7), Event::SavedItemUpdated { item: pub_entry.clone() });
+        assert!(applied.saved);
+        let cached = store.saved_item(pub_msg.id).unwrap();
+        assert_eq!(cached.entry, pub_entry);
+        assert_eq!(cached.message.as_ref().map(|m| m.text.as_str()), Some("public"));
+
+        // Loading a saved page populates a saved item whose channel timeline wasn't loaded.
+        let priv_item = saved::SavedItem {
+            message: priv_msg.clone(),
+            state: SavedState::InProgress,
+            due_at: None,
+            saved_at: ts(11),
+            updated_at: ts(11),
+        };
+        assert!(store.add_saved_page(saved::ListOutput { items: vec![priv_item], next: None, seq: EventSeq(7) }));
+        let in_progress: Vec<MessageId> = store.saved_items(SavedState::InProgress).into_iter().map(|r| r.entry.message).collect();
+        assert_eq!(in_progress, [priv_msg.id, pub_msg.id]);
+
+        // Leaving a private channel drops saved items from it so message text can no longer be read.
+        let left_priv = store.apply(EventSeq(8), Event::ChannelLeft { channel: secret_id });
+        assert!(left_priv.saved);
+        assert!(store.saved_item(priv_msg.id).is_none());
+
+        // Leaving a public channel as a regular member keeps the entry but clears its cached text.
+        let left_pub = store.apply(EventSeq(9), Event::ChannelLeft { channel: general });
+        assert!(left_pub.saved);
+        let kept = store.saved_item(pub_msg.id).unwrap();
+        assert_eq!(kept.entry, pub_entry);
+        assert!(kept.message.is_none());
+
+        // Becoming a guest drops saved items from public channels the member is no longer in.
+        let mut guest_me = me;
+        guest_me.role = Role::Guest;
+        let downgraded = store.apply(EventSeq(10), Event::MemberUpdated { member: guest_me });
+        assert!(downgraded.saved);
+        assert!(store.saved_item(pub_msg.id).is_none());
+
+        // Marking a DM unread via MembershipUpdated restores unread and mention counts.
+        let unread_dm = Membership { last_read: EventSeq(2), mentions: 2, muted: false, starred: false };
+        store.apply(EventSeq(11), Event::MembershipUpdated { channel: dm, membership: unread_dm });
+        assert_eq!(store.unread(dm), Unread { has_unread: true, mentions: 2 });
+        assert_eq!(store.total_mentions(), 2);
+
+        // Removing a saved item clears it from the store.
+        let dm_msg = msg(dm, bob.id, 5, "ping");
+        let dm_entry = SavedEntry {
+            message: dm_msg.id,
+            channel: dm,
+            state: SavedState::Completed,
+            due_at: None,
+            saved_at: ts(12),
+            updated_at: ts(12),
+        };
+        store.apply(EventSeq(12), Event::SavedItemUpdated { item: dm_entry });
+        assert_eq!(store.saved_items(SavedState::Completed).len(), 1);
+        let removed = store.apply(EventSeq(13), Event::SavedItemRemoved { message: dm_msg.id });
+        assert!(removed.saved);
+        assert!(store.saved_item(dm_msg.id).is_none());
+    }
+
+    /// Late `pins.list` and `bookmarks.list` answers replay newer events or are rejected when stale.
+    #[test]
+    fn late_pin_and_bookmark_loads_do_not_undo_newer_events() {
+        let (mut store, me, bob, general, dm) = fixture();
+
+        // Pins: request at seq 5 is in flight while PinAdded (6), PinRemoved (7) and edit (8) arrive.
+        let m1 = msg(general, me.id, 3, "first");
+        let m2 = msg(general, bob.id, 4, "second");
+        let p1 = Pin { channel: general, message: m1.clone(), pinned_by: me.id, pinned_at: ts(3) };
+        let p2 = Pin { channel: general, message: m2.clone(), pinned_by: bob.id, pinned_at: ts(4) };
+        let mut m2_edited = m2;
+        m2_edited.text = "second v2".into();
+
+        store.apply(EventSeq(6), Event::PinAdded { pin: p2 });
+        store.apply(EventSeq(7), Event::PinRemoved { channel: general, message: m1.id });
+        store.apply(EventSeq(8), Event::MessageUpdated { message: m2_edited });
+
+        // First load from seq 5 replays events 6..=8 rather than reverting to `[p1]`.
+        assert!(store.set_pins(general, pins::ListOutput { pins: vec![p1.clone()], seq: EventSeq(5) }));
+        let loaded_pins = store.pins(general).unwrap();
+        assert_eq!(loaded_pins.len(), 1);
+        assert_eq!(loaded_pins[0].message.text, "second v2");
+
+        // An even later answer from seq 6 is rejected because the store already reflects seq 8.
+        assert!(!store.set_pins(general, pins::ListOutput { pins: vec![p1.clone()], seq: EventSeq(6) }));
+        assert_eq!(store.pins(general).unwrap()[0].message.text, "second v2");
+
+        // Bookmarks: request at seq 8 is in flight while add (9), edit (10), reorder (11) and remove (12) arrive.
+        let mk_bm = |position: u32, title: &str| Bookmark {
+            id: BookmarkId::new(),
+            channel: general,
+            title: title.into(),
+            url: format!("https://example.com/{position}"),
+            emoji: None,
+            position,
+            created_by: me.id,
+            created_at: ts(1),
+            updated_at: ts(1),
+        };
+        let a = mk_bm(0, "A");
+        let b = mk_bm(1, "B");
+        let mut b_edited = b.clone();
+        b_edited.title = "B v2".into();
+
+        store.apply(EventSeq(9), Event::BookmarkAdded { bookmark: b.clone() });
+        store.apply(EventSeq(10), Event::BookmarkUpdated { bookmark: b_edited });
+        store.apply(EventSeq(11), Event::BookmarksReordered { channel: general, order: vec![b.id, a.id] });
+        store.apply(EventSeq(12), Event::BookmarkRemoved { channel: general, bookmark: a.id });
+
+        assert!(store.set_bookmarks(general, bookmarks::ListOutput { bookmarks: vec![a.clone()], seq: EventSeq(8) }));
+        let loaded_bms = store.bookmarks(general).unwrap();
+        assert_eq!(loaded_bms.len(), 1);
+        assert_eq!((loaded_bms[0].id, loaded_bms[0].title.as_str(), loaded_bms[0].position), (b.id, "B v2", 0));
+
+        // Older bookmark response is rejected once a newer state is loaded.
+        assert!(!store.set_bookmarks(general, bookmarks::ListOutput { bookmarks: vec![a.clone()], seq: EventSeq(10) }));
+        assert_eq!(store.bookmarks(general).unwrap().len(), 1);
+
+        // After leaving the channel at seq 13, late pin/bookmark answers from seq <= 13 are rejected.
+        store.apply(EventSeq(13), Event::ChannelLeft { channel: general });
+        assert!(!store.set_pins(general, pins::ListOutput { pins: vec![p1], seq: EventSeq(13) }));
+        assert!(!store.set_bookmarks(general, bookmarks::ListOutput { bookmarks: vec![a], seq: EventSeq(13) }));
+        assert!(store.pins(general).is_none());
+        assert!(store.bookmarks(general).is_none());
+
+        // An unknown event advances `recent_floor`, causing loads from before it to be rejected.
+        store.apply(EventSeq(14), Event::Unknown);
+        assert!(!store.set_pins(dm, pins::ListOutput { pins: Vec::new(), seq: EventSeq(13) }));
+        assert!(!store.set_bookmarks(dm, bookmarks::ListOutput { bookmarks: Vec::new(), seq: EventSeq(13) }));
+    }
+
+    /// Late `saved.list` pages cannot resurrect removed items, undo state changes or restore revoked channels.
+    #[test]
+    fn late_saved_page_does_not_undo_removals_state_changes_edits_or_revoked_access() {
+        let (mut store, me, bob, general, _) = fixture();
+        let secret = channel_entry(ChannelKind::Private, "secret", 5, 5, 0, false);
+        let secret_id = secret.channel.id;
+        store.apply(EventSeq(6), Event::ChannelJoined { entry: secret });
+
+        let m_removed = msg(general, bob.id, 2, "will be removed");
+        let m_changed = msg(general, bob.id, 3, "v1");
+        let m_secret = msg(secret_id, bob.id, 4, "top secret");
+
+        let mk_item =
+            |message: Message, state: SavedState| saved::SavedItem { message, state, due_at: None, saved_at: ts(5), updated_at: ts(5) };
+        let late_page = saved::ListOutput {
+            items: vec![
+                mk_item(m_removed.clone(), SavedState::InProgress),
+                mk_item(m_changed.clone(), SavedState::InProgress),
+                mk_item(m_secret.clone(), SavedState::InProgress),
+            ],
+            next: None,
+            seq: EventSeq(6),
+        };
+
+        // Newer events arrive while `late_page` (at seq 6) is still in flight.
+        store.apply(EventSeq(7), Event::SavedItemRemoved { message: m_removed.id });
+        store.apply(
+            EventSeq(8),
+            Event::SavedItemUpdated {
+                item: SavedEntry {
+                    message: m_changed.id,
+                    channel: general,
+                    state: SavedState::Completed,
+                    due_at: Some(ts(200)),
+                    saved_at: ts(5),
+                    updated_at: ts(8),
+                },
+            },
+        );
+        let mut m_changed_v2 = m_changed.clone();
+        m_changed_v2.text = "v2".into();
+        store.apply(EventSeq(9), Event::MessageUpdated { message: m_changed_v2 });
+        store.apply(EventSeq(10), Event::ChannelLeft { channel: secret_id });
+
+        // Now the late page from seq 6 arrives.
+        assert!(store.add_saved_page(late_page));
+        assert!(store.saved_item(m_removed.id).is_none(), "removed item must not come back");
+        assert!(store.saved_item(m_secret.id).is_none(), "revoked private channel item must not come back");
+        let kept = store.saved_item(m_changed.id).unwrap();
+        assert_eq!(kept.entry.state, SavedState::Completed, "newer state must not revert");
+        assert_eq!(kept.entry.due_at, Some(ts(200)));
+        assert_eq!(kept.message.as_ref().map(|m| m.text.as_str()), Some("v2"), "newer message edit must not revert");
+
+        // A late page from before a guest downgrade cannot restore an unjoined public channel's saved item.
+        let open_id = ChannelId::new();
+        let m_open = msg(open_id, bob.id, 5, "open msg");
+        let mut guest_me = me;
+        guest_me.role = Role::Guest;
+        store.apply(EventSeq(11), Event::MemberUpdated { member: guest_me });
+        assert!(store.add_saved_page(saved::ListOutput {
+            items: vec![mk_item(m_open.clone(), SavedState::InProgress)],
+            next: None,
+            seq: EventSeq(10),
+        }));
+        assert!(store.saved_item(m_open.id).is_none());
+
+        // Pages older than `recent_floor` are rejected wholesale.
+        store.apply(EventSeq(12), Event::Unknown);
+        assert!(!store.add_saved_page(saved::ListOutput { items: Vec::new(), next: None, seq: EventSeq(11) }));
+    }
+
+    /// Leaving a public channel drops cached saved message text so stale or deleted text never lingers,
+    /// and a fresh `saved.list` reloads it on demand.
+    #[test]
+    fn leaving_public_channel_drops_saved_text_until_reloaded() {
+        let (mut store, _, bob, general, dm) = fixture();
+        let m1 = msg(general, bob.id, 4, "original");
+        let item_v1 =
+            saved::SavedItem { message: m1.clone(), state: SavedState::InProgress, due_at: None, saved_at: ts(5), updated_at: ts(5) };
+        assert!(store.add_saved_page(saved::ListOutput { items: vec![item_v1.clone()], next: None, seq: EventSeq(6) }));
+        assert_eq!(store.saved_item(m1.id).unwrap().message.as_ref().map(|m| m.text.as_str()), Some("original"));
+
+        // Leaving the public channel stops `MessageUpdated` delivery, so cached text is dropped immediately.
+        let left = store.apply(EventSeq(8), Event::ChannelLeft { channel: general });
+        assert!(left.saved);
+        assert!(store.saved_item(m1.id).unwrap().message.is_none());
+
+        // A late pre-leave page (seq 7 <= 8) cannot put the stale pre-leave text back.
+        assert!(store.add_saved_page(saved::ListOutput { items: vec![item_v1], next: None, seq: EventSeq(7) }));
+        assert!(store.saved_item(m1.id).unwrap().message.is_none());
+
+        // Meanwhile another channel advances `store.seq()` to 12.
+        let dm_msg = msg(dm, bob.id, 12, "elsewhere");
+        store.apply(EventSeq(12), Event::MessagePosted { message: dm_msg, mentions: Mentions::default(), nonce: None });
+
+        // Reloading the saved list after leaving (seq 10 > 8) brings in the server's fresh deleted snapshot.
+        let mut m1_deleted = m1.clone();
+        m1_deleted.deleted = true;
+        m1_deleted.text.clear();
+        let item_deleted =
+            saved::SavedItem { message: m1_deleted, state: SavedState::InProgress, due_at: None, saved_at: ts(5), updated_at: ts(5) };
+        assert!(store.add_saved_page(saved::ListOutput { items: vec![item_deleted], next: None, seq: EventSeq(10) }));
+        let reloaded = store.saved_item(m1.id).unwrap().message.as_ref().unwrap();
+        assert!(reloaded.deleted && reloaded.text.is_empty());
+
+        // A newer reload while still unjoined (seq 11 > 10, even though `store.seq()` is 12) still updates cleanly.
+        let mut m1_refreshed = m1.clone();
+        m1_refreshed.text = "fresh".into();
+        assert!(store.add_saved_page(saved::ListOutput {
+            items: vec![saved::SavedItem {
+                message: m1_refreshed,
+                state: SavedState::InProgress,
+                due_at: None,
+                saved_at: ts(5),
+                updated_at: ts(5),
+            }],
+            next: None,
+            seq: EventSeq(11),
+        }));
+        assert_eq!(store.saved_item(m1.id).unwrap().message.as_ref().map(|m| m.text.as_str()), Some("fresh"));
+
+        // Re-joining the public channel at seq 15 clears stale pre-join text so it won't masquerade as live.
+        let mut rejoined = channel_entry(ChannelKind::Public, "general", 15, 15, 0, false);
+        rejoined.channel.id = general;
+        let joined = store.apply(EventSeq(15), Event::ChannelJoined { entry: rejoined });
+        assert!(joined.saved);
+        assert!(store.saved_item(m1.id).unwrap().message.is_none());
     }
 }

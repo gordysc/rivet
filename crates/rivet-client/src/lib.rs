@@ -12,5 +12,5 @@ pub mod store;
 
 pub use api::{Api, ClientError};
 pub use gateway::{GatewayHandle, Update};
-pub use store::{Applied, Item, Notify, Store, Timeline, Unread};
+pub use store::{Applied, Item, Notify, SavedRecord, Store, Timeline, Unread};
 pub use url::Url;

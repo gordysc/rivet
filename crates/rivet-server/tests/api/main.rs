@@ -5,13 +5,16 @@
 #![expect(clippy::unwrap_used, reason = "a failed unwrap is a failed test")]
 
 mod accounts;
+mod bookmarks;
 mod channels;
 mod gateway;
 mod harness;
 mod limits;
 mod members;
 mod messages;
+mod pins;
 mod presence;
+mod saved;
 mod sessions;
 mod two_factor;
 mod workspaces;

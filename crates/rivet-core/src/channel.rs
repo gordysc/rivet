@@ -4,7 +4,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::workspace::Role;
-use crate::{ApiError, ChannelId, Empty, EventSeq, MemberId, method};
+use crate::{ApiError, ChannelId, Empty, EventSeq, MemberId, MessageId, method};
 
 /// Who a channel is open to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -243,6 +243,15 @@ pub struct MarkRead {
     pub seq: EventSeq,
 }
 method!(MarkRead, "channels.markRead" => Membership);
+
+/// Marks a channel unread starting from `message`, moving the caller's read position to just
+/// before it on all their devices.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MarkUnread {
+    /// The first message to treat as unread.
+    pub message: MessageId,
+}
+method!(MarkUnread, "channels.markUnread" => Membership);
 
 /// Changes a channel's name, topic or purpose. `None` leaves a field alone.
 #[derive(Clone, Debug, Serialize, Deserialize)]

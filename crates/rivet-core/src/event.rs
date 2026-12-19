@@ -8,10 +8,13 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::bookmarks::Bookmark;
 use crate::channel::{Channel, ChannelEntry, Membership};
 use crate::message::Message;
+use crate::pins::Pin;
+use crate::saved::SavedEntry;
 use crate::workspace::{Member, Workspace};
-use crate::{ApiError, ChannelId, EventSeq, MemberId, MessageId};
+use crate::{ApiError, BookmarkId, ChannelId, EventSeq, MemberId, MessageId};
 
 /// Something that changed for good. It's in the workspace's log, at one position.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -93,6 +96,52 @@ pub enum Event {
         member: MemberId,
         /// Whether their reaction is there now.
         on: bool,
+    },
+    /// A message was pinned to a channel.
+    PinAdded {
+        /// The pin and its message.
+        pin: Pin,
+    },
+    /// A message was unpinned from a channel, or deleted while pinned.
+    PinRemoved {
+        /// The channel the pin belonged to.
+        channel: ChannelId,
+        /// The message that is no longer pinned.
+        message: MessageId,
+    },
+    /// A bookmark was added to a channel.
+    BookmarkAdded {
+        /// The new bookmark.
+        bookmark: Bookmark,
+    },
+    /// A channel bookmark's title, link or emoji changed.
+    BookmarkUpdated {
+        /// The bookmark as it is now.
+        bookmark: Bookmark,
+    },
+    /// A bookmark was removed from a channel.
+    BookmarkRemoved {
+        /// The channel it belonged to.
+        channel: ChannelId,
+        /// The removed bookmark's ID.
+        bookmark: BookmarkId,
+    },
+    /// A channel's bookmarks changed order.
+    BookmarksReordered {
+        /// The channel whose bookmarks moved.
+        channel: ChannelId,
+        /// Bookmark IDs in their new display order.
+        order: Vec<BookmarkId>,
+    },
+    /// One of the member's own saved items was created or changed, perhaps on another device.
+    SavedItemUpdated {
+        /// The item's status and timestamps, without the message's text.
+        item: SavedEntry,
+    },
+    /// One of the member's own saved items was removed.
+    SavedItemRemoved {
+        /// The message that is no longer saved.
+        message: MessageId,
     },
     /// From a newer server. The position still counts.
     #[serde(other)]
@@ -220,5 +269,36 @@ mod tests {
     fn events_from_a_newer_server_are_skipped_without_losing_their_place() {
         let frame: ServerFrame = serde_json::from_str(r#"{"type":"event","seq":7,"event":{"type":"hologram","x":1}}"#).unwrap();
         assert_eq!(frame, ServerFrame::Event { seq: EventSeq(7), event: Event::Unknown });
+    }
+
+    /// Checks JSON tags and round-trips for pin, bookmark and saved-item events.
+    #[test]
+    fn pin_bookmark_and_saved_events_round_trip() {
+        use jiff::Timestamp;
+
+        use crate::saved::SavedState;
+
+        let now = Timestamp::from_second(1_700_000_000).unwrap();
+        let events = [
+            Event::PinRemoved { channel: ChannelId::new(), message: MessageId::new() },
+            Event::BookmarkRemoved { channel: ChannelId::new(), bookmark: BookmarkId::new() },
+            Event::BookmarksReordered { channel: ChannelId::new(), order: vec![BookmarkId::new()] },
+            Event::SavedItemUpdated {
+                item: SavedEntry {
+                    message: MessageId::new(),
+                    channel: ChannelId::new(),
+                    state: SavedState::InProgress,
+                    due_at: Some(now),
+                    saved_at: now,
+                    updated_at: now,
+                },
+            },
+            Event::SavedItemRemoved { message: MessageId::new() },
+        ];
+        for event in events {
+            let json = serde_json::to_string(&event).unwrap();
+            let decoded: Event = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, event);
+        }
     }
 }
