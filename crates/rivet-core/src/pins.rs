@@ -49,7 +49,7 @@ pub struct List {
     /// The channel to list pins for.
     pub channel: ChannelId,
 }
-method!(List, "pins.list" => ListOutput);
+method!(List, "pins.list", bot: MessagesRead => ListOutput);
 
 /// Every pin in a channel, newest first.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

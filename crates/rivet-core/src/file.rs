@@ -100,7 +100,7 @@ pub struct List {
     #[serde(default)]
     pub after: Option<FileId>,
 }
-method!(List, "files.list" => ListOutput);
+method!(List, "files.list", bot: FilesRead => ListOutput);
 
 /// A page of files.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,7 +117,7 @@ pub struct Delete {
     /// The file to delete.
     pub file: FileId,
 }
-method!(Delete, "files.delete" => Empty);
+method!(Delete, "files.delete", bot: FilesWrite => Empty);
 
 /// Gives a file a new name: the uploader's own, or anyone's for an admin.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -127,7 +127,7 @@ pub struct Rename {
     /// What to call it instead.
     pub name: String,
 }
-method!(Rename, "files.rename" => File);
+method!(Rename, "files.rename", bot: FilesWrite => File);
 
 /// Unit tests for filename sanitisation.
 #[cfg(test)]

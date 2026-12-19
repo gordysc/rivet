@@ -68,6 +68,8 @@ ids! {
     FileId,
     /// A stored image copy fetched for a link preview.
     PreviewImageId,
+    /// A custom emoji or alias in a workspace.
+    EmojiId,
     /// One entry in a workspace's administrative audit log.
     AuditLogId,
     /// A mentionable group of members in a workspace, such as `@design`.
@@ -76,6 +78,12 @@ ids! {
     ReminderId,
     /// A message scheduled to be posted later.
     ScheduledMessageId,
+    /// An app installed in a workspace, owning one bot member, tokens, and webhooks.
+    BotAppId,
+    /// One scoped bearer token issued for an app's bot.
+    BotTokenId,
+    /// One incoming webhook that posts into a fixed channel as an app's bot.
+    WebhookId,
 }
 
 /// A position in a workspace's event log.

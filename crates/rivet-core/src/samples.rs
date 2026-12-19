@@ -31,6 +31,7 @@ pub fn member() -> Member {
         paused_until: None,
         dnd_schedule: None,
         role: Role::Member,
+        bot: false,
         deactivated: false,
         guest_expires_at: None,
         joined_at: Timestamp::UNIX_EPOCH,
@@ -73,7 +74,16 @@ pub fn channel() -> Channel {
 /// A channel that the caller has read up to its latest message.
 #[must_use]
 pub fn channel_entry(channel: Channel) -> ChannelEntry {
-    ChannelEntry { membership: Membership { last_read: channel.last_seq, mentions: 0, muted: false, starred: false }, channel }
+    ChannelEntry {
+        membership: Membership {
+            last_read: channel.last_seq,
+            mentions: 0,
+            muted: false,
+            starred: false,
+            notifications: Default::default(),
+        },
+        channel,
+    }
 }
 
 /// A top-level text message from the sample member in the sample channel.
@@ -113,6 +123,8 @@ pub fn boot() -> BootOutput {
         followed_threads: Vec::new(),
         sections: Default::default(),
         max_file_bytes: None,
+        emoji: Vec::new(),
+        notifications: Default::default(),
         seq: EventSeq(1),
     }
 }

@@ -6,9 +6,11 @@
 
 mod accounts;
 mod admin;
+mod apps;
 mod bookmarks;
 mod channels;
 mod drafts;
+mod emoji;
 mod files;
 mod forward;
 mod gateway;
@@ -18,6 +20,7 @@ mod limits;
 mod links;
 mod members;
 mod messages;
+mod notify;
 mod pins;
 mod presence;
 mod reminders;

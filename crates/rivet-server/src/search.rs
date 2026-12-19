@@ -15,7 +15,6 @@ use rivet_core::search::{
     AuthorFilter, DEFAULT_PAGE, DEFAULT_QUICK_PAGE, Day, Excerpt, FileHit, Files, FilesOutput, Has, Highlight, InFilter, Is, MAX_FILTERS,
     MAX_PAGE, MAX_QUERY, MAX_QUICK_PAGE, MAX_TERMS, MessageHit, Messages, MessagesOutput, Query, Quick, QuickChannel, QuickOutput, Sort,
 };
-use rivet_core::workspace::Role;
 use rivet_core::{ApiError, ChannelId, EventSeq, FileId, GroupId, MemberId, MessageId};
 use sqlx::{PgConnection, Postgres, QueryBuilder, Transaction};
 
@@ -44,7 +43,7 @@ pub fn routes(rpc: Rpc) -> Rpc {
 /// they're in, plus public channels when they aren't a guest.
 fn push_readable_channel(qb: &mut QueryBuilder<Postgres>, actor: &Actor, alias: &'static str) {
     qb.push(alias).push(".workspace_id = ").push_bind(actor.workspace);
-    if actor.role > Role::Guest {
+    if actor.can_read_public_channels() {
         qb.push(" and (")
             .push(alias)
             .push(".kind = 'public' or exists (select 1 from channel_members cm where cm.channel_id = ")
@@ -1133,7 +1132,7 @@ async fn quick_channels(db: &mut PgConnection, actor: &Actor, term: &str, limit:
 
     let char_len = term.chars().count();
     let joined = quick_channels_joined(db, actor, term, char_len, limit_i64).await?;
-    if actor.role == Role::Guest {
+    if !actor.can_read_public_channels() {
         return Ok(joined.into_iter().map(|r| QuickChannel { channel: r.channel, joined: r.joined }).collect());
     }
 
@@ -1311,7 +1310,7 @@ fn remaining(limit: usize, have: usize) -> Option<i64> {
 /// tiers come up short, ordering similarity matches by `word_similarity` before `limit`.
 async fn quick_members(db: &mut PgConnection, actor: &Actor, term: &str, limit: usize, now: Timestamp) -> Result<Vec<Member>> {
     let limit_i64 = i64::try_from(limit).unwrap_or(i64::from(MAX_QUICK_PAGE));
-    if actor.role == Role::Guest {
+    if !actor.can_read_all_members() {
         return quick_members_guest(db, actor, term, limit_i64, now).await;
     }
 

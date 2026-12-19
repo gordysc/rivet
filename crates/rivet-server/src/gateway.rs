@@ -17,16 +17,17 @@ use axum::extract::State;
 use axum::extract::ws::{Message as Frame, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
 use jiff::Timestamp;
+use rivet_core::apps::{BotScope, BotScopes};
 use rivet_core::event::{ClientFrame, Presence, ServerFrame, Signal};
 use rivet_core::workspace::Role;
-use rivet_core::{ApiError, ChannelId, ErrorCode, Event, EventSeq, MemberId, SessionId, WorkspaceId};
+use rivet_core::{ApiError, BotAppId, BotTokenId, ChannelId, ErrorCode, Event, EventSeq, MemberId, SessionId, WorkspaceId};
 use sqlx::PgPool;
 use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::AbortHandle;
 use tokio::time::{self, Instant, MissedTickBehavior};
 use uuid::Uuid;
 
-use crate::auth::Actor;
+use crate::auth::{Actor, ActorAuth, BotAuth};
 use crate::bus::{Bus, Notice, SignalAudience};
 use crate::change::Audience;
 use crate::{App, Error, Result, members, rpc};
@@ -60,6 +61,10 @@ pub struct Hub {
     /// Open connections keyed by `(workspace, member)`, so deactivating a member closes only their
     /// sockets in that workspace without ending their sessions in other workspaces.
     members: Mutex<HashMap<(WorkspaceId, MemberId), watch::Sender<bool>>>,
+    /// Open connections keyed by bot token, so revoking one token closes its sockets immediately.
+    bot_tokens: Mutex<HashMap<BotTokenId, watch::Sender<bool>>>,
+    /// Open connections keyed by bot app, bumped when app scopes change so sockets reload.
+    bot_apps: Mutex<HashMap<BotAppId, watch::Sender<u64>>>,
     /// Background bus-listener task, aborted when the hub drops so its `PgPool` clone is released.
     listener: Mutex<Option<AbortHandle>>,
 }
@@ -132,6 +137,62 @@ impl Drop for MemberWatch {
     }
 }
 
+/// Watches whether a bot token has been revoked, cleaning up the hub entry on drop.
+struct BotTokenWatch {
+    /// Owning hub whose `bot_tokens` map this guard cleans up on drop.
+    hub: Arc<Hub>,
+    /// The bot token ID being watched.
+    token: BotTokenId,
+    /// Level-triggered receiver: becomes `true` once the token is revoked.
+    ended: watch::Receiver<bool>,
+}
+
+impl BotTokenWatch {
+    /// Resolves once the bot token has been revoked.
+    async fn wait_ended(&mut self) {
+        if self.ended.wait_for(|ended| *ended).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl Drop for BotTokenWatch {
+    fn drop(&mut self) {
+        let mut tokens = self.hub.bot_tokens.lock().expect("the bot_tokens lock is never poisoned");
+        if tokens.get(&self.token).is_some_and(|tx| tx.receiver_count() <= 1) {
+            tokens.remove(&self.token);
+        }
+    }
+}
+
+/// Watches whether a bot app's scopes changed, so open gateway connections reload immediately.
+struct BotAppWatch {
+    /// Owning hub whose `bot_apps` map this guard cleans up on drop.
+    hub: Arc<Hub>,
+    /// The app ID being watched.
+    app: BotAppId,
+    /// Generation counter incremented whenever the app's scopes change.
+    changed: watch::Receiver<u64>,
+}
+
+impl BotAppWatch {
+    /// Resolves when the app's scopes change after this watch was registered.
+    async fn wait_changed(&mut self) {
+        if self.changed.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl Drop for BotAppWatch {
+    fn drop(&mut self) {
+        let mut apps = self.hub.bot_apps.lock().expect("the bot_apps lock is never poisoned");
+        if apps.get(&self.app).is_some_and(|tx| tx.receiver_count() <= 1) {
+            apps.remove(&self.app);
+        }
+    }
+}
+
 /// One workspace's events, as they happen. It stops when the last connection lets go of it.
 #[derive(Debug)]
 struct Feed {
@@ -157,6 +218,9 @@ struct Item {
     target: Target,
     /// Whether this item is a durable log event or an ephemeral signal.
     kind: ItemKind,
+    /// Required [`BotScope`] for a bot connection to receive this frame, or `None` when bots
+    /// never receive it (denied by default).
+    bot_scope: Option<BotScope>,
     /// A whole [`ServerFrame`], as JSON.
     frame: Utf8Bytes,
 }
@@ -217,7 +281,15 @@ impl Hub {
     /// A hub with nobody connected.
     #[must_use]
     pub fn new(db: PgPool) -> Self {
-        Self { db, feeds: Mutex::default(), sessions: Mutex::default(), members: Mutex::default(), listener: Mutex::default() }
+        Self {
+            db,
+            feeds: Mutex::default(),
+            sessions: Mutex::default(),
+            members: Mutex::default(),
+            bot_tokens: Mutex::default(),
+            bot_apps: Mutex::default(),
+            listener: Mutex::default(),
+        }
     }
 
     /// Starts forwarding bus notices into this hub until the hub is dropped.
@@ -259,9 +331,46 @@ impl Hub {
 
     /// Signals every open gateway connection for `member` in `workspace` to close.
     fn end_member(&self, workspace: WorkspaceId, member: MemberId) {
-        let mut members = self.members.lock().expect("the members lock is never poisoned");
+        let mut members = self.hub_members();
         if let Some(tx) = members.remove(&(workspace, member)) {
             let _ = tx.send(true);
+        }
+    }
+
+    /// Locks the `members` map cleanly.
+    fn hub_members(&self) -> std::sync::MutexGuard<'_, HashMap<(WorkspaceId, MemberId), watch::Sender<bool>>> {
+        self.members.lock().expect("the members lock is never poisoned")
+    }
+
+    /// Registers a gateway connection for a bot `token` so it closes if that token is revoked.
+    fn watch_bot_token(self: &Arc<Self>, token: BotTokenId) -> BotTokenWatch {
+        let mut tokens = self.bot_tokens.lock().expect("the bot_tokens lock is never poisoned");
+        let ended = tokens.entry(token).or_insert_with(|| watch::channel(false).0).subscribe();
+        BotTokenWatch { hub: Arc::clone(self), token, ended }
+    }
+
+    /// Signals every open gateway connection using `token` to close.
+    fn end_bot_token(&self, token: BotTokenId) {
+        let mut tokens = self.bot_tokens.lock().expect("the bot_tokens lock is never poisoned");
+        if let Some(tx) = tokens.remove(&token) {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Registers a gateway connection for a bot `app` so it reloads if the app's scopes change.
+    fn watch_bot_app(self: &Arc<Self>, app: BotAppId) -> BotAppWatch {
+        let mut apps = self.bot_apps.lock().expect("the bot_apps lock is never poisoned");
+        let mut changed = apps.entry(app).or_insert_with(|| watch::channel(0).0).subscribe();
+        // Mark the current generation as seen so only updates after subscription trigger reload.
+        changed.borrow_and_update();
+        BotAppWatch { hub: Arc::clone(self), app, changed }
+    }
+
+    /// Notifies open gateway connections for `app` that its scopes changed.
+    fn update_bot_app(&self, app: BotAppId) {
+        let apps = self.bot_apps.lock().expect("the bot_apps lock is never poisoned");
+        if let Some(tx) = apps.get(&app) {
+            tx.send_modify(|revision| *revision = revision.wrapping_add(1));
         }
     }
 
@@ -329,10 +438,16 @@ async fn listen_weak(bus: Bus, hub: Weak<Hub>) {
                     {
                         continue;
                     }
+                    let bot_scope = match &signal {
+                        Signal::Typing { .. } => Some(BotScope::MessagesRead),
+                        Signal::Presence { .. } => Some(BotScope::PeopleRead),
+                        Signal::Unknown => None,
+                    };
                     match to_frame(&ServerFrame::Signal { signal }) {
                         Ok(frame) => drop(feed.items.send(Item {
                             target: Target::Signal(audience),
                             kind: ItemKind::Signal { skip_member, skip_connection, presence },
+                            bot_scope,
                             frame,
                         })),
                         Err(error) => tracing::error!(%error, "couldn't pass on a signal"),
@@ -346,6 +461,14 @@ async fn listen_weak(bus: Bus, hub: Weak<Hub>) {
             Ok(Notice::MemberEnded { workspace, member }) => {
                 let Some(hub) = hub.upgrade() else { return };
                 hub.end_member(workspace, member);
+            }
+            Ok(Notice::BotTokenEnded { token }) => {
+                let Some(hub) = hub.upgrade() else { return };
+                hub.end_bot_token(token);
+            }
+            Ok(Notice::BotAppUpdated { app }) => {
+                let Some(hub) = hub.upgrade() else { return };
+                hub.update_bot_app(app);
             }
             // Each feed looks at its log by itself before long.
             Err(broadcast::error::RecvError::Lagged(missed)) => tracing::warn!(missed, "fell behind the bus"),
@@ -404,12 +527,14 @@ impl Logged {
         });
         // Channel-scoped events are mostly messages and reactions; only `channel_updated` can
         // signal that another member joined a channel a guest is already in.
+        let tag = event_tag(&self.payload);
+        let bot_scope = tag.and_then(bot_scope_for_event_tag);
         let effect = match audience {
-            Audience::Channel(channel) if is_channel_updated(&self.payload) => Effect::ChannelUpdated(channel),
+            Audience::Channel(channel) if tag == Some("channel_updated") => Effect::ChannelUpdated(channel),
             Audience::Channel(_) => Effect::Nothing,
             _ => effect(&self.payload),
         };
-        Item { target: Target::Event(audience), kind: ItemKind::Event(self.seq, effect), frame: self.frame() }
+        Item { target: Target::Event(audience), kind: ItemKind::Event(self.seq, effect), bot_scope, frame: self.frame() }
     }
 
     /// The event as a [`ServerFrame::Event`], without reading it and writing it again.
@@ -418,9 +543,8 @@ impl Logged {
     }
 }
 
-/// Reads only the `"type"` tag of a channel-scoped event to detect `Event::ChannelUpdated`
-/// without deserialising full message or reaction payloads.
-fn is_channel_updated(payload: &str) -> bool {
+/// Reads only the `"type"` tag of a stored event JSON object without deserialising its full body.
+fn event_tag(payload: &str) -> Option<&str> {
     /// Minimal view of an event JSON object borrowing its `"type"` tag directly from `payload`.
     #[derive(serde::Deserialize)]
     struct Tag<'a> {
@@ -428,7 +552,34 @@ fn is_channel_updated(payload: &str) -> bool {
         #[serde(rename = "type")]
         kind: &'a str,
     }
-    matches!(serde_json::from_str::<Tag<'_>>(payload), Ok(Tag { kind: "channel_updated" }))
+    serde_json::from_str::<Tag<'_>>(payload).ok().map(|tag| tag.kind)
+}
+
+/// Maps a stored event's `"type"` tag to the [`BotScope`] required to deliver it to a bot gateway
+/// connection. Unlisted and personal events return `None` (denied by default).
+fn bot_scope_for_event_tag(tag: &str) -> Option<BotScope> {
+    match tag {
+        "message_posted"
+        | "message_updated"
+        | "link_previews_updated"
+        | "reaction_updated"
+        | "pin_added"
+        | "pin_removed"
+        | "thread_updated"
+        | "emoji_added"
+        | "emoji_updated"
+        | "emoji_removed" => Some(BotScope::MessagesRead),
+        "channel_updated"
+        | "channel_joined"
+        | "channel_left"
+        | "channel_deleted"
+        | "bookmark_added"
+        | "bookmark_updated"
+        | "bookmark_removed"
+        | "bookmarks_reordered" => Some(BotScope::ChannelsRead),
+        "member_updated" | "member_removed" => Some(BotScope::PeopleRead),
+        _ => None,
+    }
 }
 
 /// Inspects an event's JSON payload for changes to channel membership or member roles.
@@ -523,6 +674,16 @@ fn member_ended() -> ApiError {
     ApiError::forbidden("You're no longer a member of this workspace.")
 }
 
+/// The error a bot client gets when its token was revoked.
+fn bot_token_ended() -> ApiError {
+    ApiError::new(ErrorCode::Unauthenticated, "That bot token is no longer valid.")
+}
+
+/// The error a bot client gets when its app was disabled.
+fn app_disabled() -> ApiError {
+    ApiError::forbidden("This app has been disabled.")
+}
+
 /// One client's WebSocket.
 struct Connection {
     /// Identifies this connection's row in the `connections` table.
@@ -558,21 +719,47 @@ impl Connection {
         self.actor.role == Role::Guest && self.guest_expires_at.is_some_and(|until| now >= until)
     }
 
-    /// Serves the client until the socket, workspace access, or session ends.
+    /// Serves the client until the socket, workspace access, or session/token ends.
     async fn run(&mut self, app: &App) -> Result<(), Ended> {
         // Watch before checking the database so a notice arriving during the upgrade handshake
         // cannot be missed.
-        let mut session_watch = app.hub.watch_session(self.actor.signed_in.session);
         let mut member_watch = app.hub.watch_member(self.actor.workspace, self.actor.member);
-        self.check_session(&app.db, app.now()).await?;
+        match self.actor.auth {
+            ActorAuth::Session(signed_in) => {
+                let mut session_watch = app.hub.watch_session(signed_in.session);
+                self.check_session(&app.db, app.now()).await?;
 
-        // Ending the session or workspace membership drops `serve` wherever it waits. `biased`
-        // checks termination watches first each time there's something to do.
-        tokio::select! {
-            biased;
-            () = session_watch.wait_ended() => Err(session_ended().into()),
-            () = member_watch.wait_ended() => Err(member_ended().into()),
-            result = self.serve(app) => result,
+                // Ending the session or workspace membership drops `serve` wherever it waits.
+                // `biased` checks termination watches first each time there's something to do.
+                tokio::select! {
+                    biased;
+                    () = session_watch.wait_ended() => Err(session_ended().into()),
+                    () = member_watch.wait_ended() => Err(member_ended().into()),
+                    result = self.serve(app) => result,
+                }
+            }
+            ActorAuth::Bot(bot) => {
+                let mut token_watch = app.hub.watch_bot_token(bot.token);
+                let mut app_watch = app.hub.watch_bot_app(bot.app);
+                self.check_session(&app.db, app.now()).await?;
+
+                tokio::select! {
+                    biased;
+                    () = token_watch.wait_ended() => Err(bot_token_ended().into()),
+                    () = member_watch.wait_ended() => Err(app_disabled().into()),
+                    () = app_watch.wait_changed() => Err(Ended::Reload),
+                    result = self.serve(app) => result,
+                }
+            }
+        }
+    }
+
+    /// Returns whether this connection's bot scopes allow sending an event or signal requiring
+    /// `required`. Human connections always return `true`.
+    fn bot_allows_scope(&self, required: Option<BotScope>) -> bool {
+        match self.actor.auth {
+            ActorAuth::Session(_) => true,
+            ActorAuth::Bot(bot) => required.is_some_and(|scope| bot.scopes.contains(scope)),
         }
     }
 
@@ -591,9 +778,13 @@ impl Connection {
         // Listen before catching up, so there's no gap between the two.
         let mut items = feed.items.subscribe();
         self.catch_up(app).await?;
-        self.registered = true;
-        app.presence.connect(self.id, self.actor.workspace, self.actor.member).await?;
-        let active = app.presence.active(&self.actor, &self.channels).await?;
+        // Bots do not appear in human presence lists.
+        if !self.actor.is_bot() {
+            self.registered = true;
+            app.presence.connect(self.id, self.actor.workspace, self.actor.member).await?;
+        }
+        let active =
+            if self.actor.has_scope(BotScope::PeopleRead) { app.presence.active(&self.actor, &self.channels).await? } else { Vec::new() };
         if self.actor.role == Role::Guest {
             self.known_active = active.iter().copied().collect();
         }
@@ -675,8 +866,26 @@ impl Connection {
         .fetch_optional(&mut *tx)
         .await?;
         let Some((now, role, guest_expires_at, channels, oldest)) = found else {
-            return Err(member_ended().into());
+            return Err(if self.actor.is_bot() { app_disabled().into() } else { member_ended().into() });
         };
+        if let ActorAuth::Bot(bot) = self.actor.auth {
+            let live_scopes: Option<Vec<String>> = sqlx::query_scalar(
+                "select a.scopes
+                   from bot_tokens bt
+                   join apps a on a.id = bt.app_id
+                  where bt.id = $1 and a.id = $2 and a.workspace_id = $3
+                    and bt.revoked_at is null and a.disabled_at is null",
+            )
+            .bind(bot.token)
+            .bind(bot.app)
+            .bind(self.actor.workspace)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(live_scopes) = live_scopes else {
+                return Err(bot_token_ended().into());
+            };
+            self.actor.auth = ActorAuth::Bot(BotAuth { scopes: BotScopes::from_strings(&live_scopes), ..bot });
+        }
         self.actor.role = role;
         self.guest_expires_at = (role == Role::Guest).then_some(guest_expires_at.map(|t| t.to_jiff())).flatten();
         self.channels = channels.into_iter().collect();
@@ -721,6 +930,9 @@ impl Connection {
             if self.is_expired(app.now()) {
                 return Err(member_ended().into());
             }
+            if self.actor.is_bot() && !self.bot_allows_scope(event_tag(&event.payload).and_then(bot_scope_for_event_tag)) {
+                continue;
+            }
             if let Some(peers) = &visible_peers
                 && is_hidden_member_update(&event, peers)
             {
@@ -744,7 +956,7 @@ impl Connection {
             ItemKind::Event(seq, _) if seq <= self.seq => return Ok(()),
             // Stop before forwarding the event itself so the client immediately receives `Closing`.
             ItemKind::Event(_, Effect::Member { id, deactivated: true, .. }) if id == self.actor.member => {
-                return Err(member_ended().into());
+                return Err(if self.actor.is_bot() { app_disabled().into() } else { member_ended().into() });
             }
             ItemKind::Event(..) => true,
             ItemKind::Signal { skip_member, skip_connection, .. } => {
@@ -764,7 +976,7 @@ impl Connection {
             }
         }
         let visible = self.may_see(&item.target) && !self.is_hidden_workspace_member(&item);
-        if wanted && visible {
+        if wanted && visible && self.bot_allows_scope(item.bot_scope) {
             self.send_text(item.frame).await?;
             if self.actor.role == Role::Guest
                 && let ItemKind::Signal { presence: Some((member, state)), .. } = item.kind
@@ -879,6 +1091,9 @@ impl Connection {
             ClientFrame::Hello { .. } => return Err(ApiError::invalid("You've already said hello.").into()),
             ClientFrame::Ping => self.send(&ServerFrame::Pong).await?,
             ClientFrame::Typing { channel, thread } => {
+                if self.actor.is_bot() && !self.actor.has_scope(BotScope::MessagesWrite) {
+                    return Ok(());
+                }
                 let soon = self.typed.is_some_and(|at| at.elapsed() < TYPING_GAP);
                 if !soon && self.channels.contains(&channel) {
                     self.typed = Some(Instant::now());
@@ -897,6 +1112,9 @@ impl Connection {
                 }
             }
             ClientFrame::Presence { presence } => {
+                if self.actor.is_bot() {
+                    return Ok(());
+                }
                 let active = presence == Presence::Active;
                 let current = self.presence_pending.unwrap_or(self.presence_applied);
                 if active == current {
@@ -931,39 +1149,75 @@ impl Connection {
         Ok(())
     }
 
-    /// Ends the connection once its session ends or the member loses access to this workspace, and
-    /// reconciles the cached guest end date from Postgres.
+    /// Ends the connection once its session or bot token ends or the member loses access to this
+    /// workspace, and reconciles cached guest end dates or bot scopes from Postgres.
     async fn check_session(&mut self, db: &PgPool, now: Timestamp) -> Result<(), Ended> {
         let now_sql = jiff_sqlx::Timestamp::from(now);
-        let (session_alive, role, guest_expires_at): (bool, Option<Role>, Option<jiff_sqlx::Timestamp>) = sqlx::query_as(
-            "select exists(select from sessions where id = $1 and expires_at > $4),
-                    m.role,
-                    m.guest_expires_at
-               from (select 1) as probe
-               left join members m
-                 on m.workspace_id = $2
-                and m.id = $3
-                and m.deactivated_at is null
-                and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $4)",
-        )
-        .bind(self.actor.signed_in.session)
-        .bind(self.actor.workspace)
-        .bind(self.actor.member)
-        .bind(now_sql)
-        .fetch_one(db)
-        .await?;
-        if !session_alive {
-            return Err(session_ended().into());
+        match self.actor.auth {
+            ActorAuth::Session(signed_in) => {
+                let (session_alive, role, guest_expires_at): (bool, Option<Role>, Option<jiff_sqlx::Timestamp>) = sqlx::query_as(
+                    "select exists(select from sessions where id = $1 and expires_at > $4),
+                            m.role,
+                            m.guest_expires_at
+                       from (select 1) as probe
+                       left join members m
+                         on m.workspace_id = $2
+                        and m.id = $3
+                        and not m.is_bot
+                        and m.deactivated_at is null
+                        and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $4)",
+                )
+                .bind(signed_in.session)
+                .bind(self.actor.workspace)
+                .bind(self.actor.member)
+                .bind(now_sql)
+                .fetch_one(db)
+                .await?;
+                if !session_alive {
+                    return Err(session_ended().into());
+                }
+                let Some(role) = role else {
+                    return Err(member_ended().into());
+                };
+                if self.registered && (role == Role::Guest) != (self.actor.role == Role::Guest) {
+                    return Err(Ended::Reload);
+                }
+                self.actor.role = role;
+                self.guest_expires_at = (role == Role::Guest).then_some(guest_expires_at.map(|t| t.to_jiff())).flatten();
+                Ok(())
+            }
+            ActorAuth::Bot(bot) => {
+                let found: Option<(bool, bool, Vec<String>)> = sqlx::query_as(
+                    "select bt.revoked_at is null,
+                            a.disabled_at is null and m.deactivated_at is null and m.is_bot,
+                            a.scopes
+                       from bot_tokens bt
+                       join apps a on a.id = bt.app_id
+                       join members m on m.id = a.bot_member_id
+                      where bt.id = $1 and a.id = $2 and a.workspace_id = $3 and m.id = $4",
+                )
+                .bind(bot.token)
+                .bind(bot.app)
+                .bind(self.actor.workspace)
+                .bind(self.actor.member)
+                .fetch_optional(db)
+                .await?;
+                let Some((token_alive, app_enabled, live_scopes)) = found else {
+                    return Err(bot_token_ended().into());
+                };
+                if !token_alive {
+                    return Err(bot_token_ended().into());
+                }
+                if !app_enabled {
+                    return Err(app_disabled().into());
+                }
+                let live_scopes = BotScopes::from_strings(&live_scopes);
+                if live_scopes != bot.scopes {
+                    return Err(Ended::Reload);
+                }
+                Ok(())
+            }
         }
-        let Some(role) = role else {
-            return Err(member_ended().into());
-        };
-        if self.registered && (role == Role::Guest) != (self.actor.role == Role::Guest) {
-            return Err(Ended::Reload);
-        }
-        self.actor.role = role;
-        self.guest_expires_at = (role == Role::Guest).then_some(guest_expires_at.map(|t| t.to_jiff())).flatten();
-        Ok(())
     }
 
     /// The client's next frame. Dropping this before it finishes loses nothing.

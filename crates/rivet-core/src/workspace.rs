@@ -5,8 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::account::Secret;
 use crate::channel::ChannelEntry;
+use crate::emoji::CustomEmoji;
 use crate::group::Group;
 pub use crate::member::Member;
+use crate::notify;
 use crate::sections::SidebarSections;
 use crate::thread::FollowedThread;
 use crate::{EventSeq, FileId, InviteId, MemberId, OrgId, WorkspaceId, method};
@@ -93,6 +95,11 @@ const fn default_manage_groups() -> WhoCan {
     WhoCan::Admins
 }
 
+/// Default policy for [`WorkspaceSettings::manage_apps`]: admins and owners.
+const fn default_manage_apps() -> WhoCan {
+    WhoCan::Admins
+}
+
 /// Default `true` helper for serde fields added to stored workspace settings.
 const fn default_true() -> bool {
     true
@@ -113,6 +120,13 @@ pub struct WorkspaceSettings {
     /// Who may create, edit, enable, disable and change members of user groups.
     #[serde(default = "default_manage_groups")]
     pub manage_groups: WhoCan,
+    /// Who may add custom emoji and aliases.
+    #[serde(default)]
+    pub add_emoji: WhoCan,
+    /// Who may create and manage workspace apps, bot tokens, and incoming webhooks. Defaults to
+    /// [`WhoCan::Admins`].
+    #[serde(default = "default_manage_apps")]
+    pub manage_apps: WhoCan,
     /// How long after posting a member may edit their own message.
     #[serde(default)]
     pub message_edit_window: EditWindow,
@@ -131,6 +145,8 @@ impl Default for WorkspaceSettings {
             invite_members: WhoCan::Members,
             mention_everyone: WhoCan::Members,
             manage_groups: default_manage_groups(),
+            add_emoji: WhoCan::Members,
+            manage_apps: default_manage_apps(),
             message_edit_window: EditWindow::Always,
             allowed_domains: Vec::new(),
             link_previews: true,
@@ -232,6 +248,12 @@ pub struct BootOutput {
     /// Largest file upload the server accepts, in bytes, or `None` from an older server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_file_bytes: Option<u64>,
+    /// Custom emoji and aliases in this workspace, ordered by name.
+    #[serde(default)]
+    pub emoji: Vec<CustomEmoji>,
+    /// The caller's private workspace-wide notification preferences.
+    #[serde(default)]
+    pub notifications: notify::Preferences,
     /// Where the log stood when this was read. The gateway resumes from here, so nothing is missed.
     pub seq: EventSeq,
 }

@@ -9,9 +9,11 @@
 
 pub mod account;
 pub mod admin;
+pub mod apps;
 pub mod bookmarks;
 pub mod channel;
 pub mod drafts;
+pub mod emoji;
 pub mod error;
 pub mod event;
 pub mod file;
@@ -22,6 +24,7 @@ pub mod markup;
 pub mod member;
 pub mod message;
 pub mod method;
+pub mod notify;
 pub mod pins;
 pub mod presence;
 pub mod reminders;
@@ -37,7 +40,7 @@ pub mod workspace;
 pub use error::{ApiError, ErrorCode};
 pub use event::Event;
 pub use id::{
-    AccountId, AuditLogId, BookmarkId, ChannelId, EventSeq, FileId, GroupId, InviteId, MemberId, MessageId, OrgId, PreviewImageId,
-    ReminderId, ScheduledMessageId, SectionId, SessionId, WorkspaceId,
+    AccountId, AuditLogId, BookmarkId, BotAppId, BotTokenId, ChannelId, EmojiId, EventSeq, FileId, GroupId, InviteId, MemberId, MessageId,
+    OrgId, PreviewImageId, ReminderId, ScheduledMessageId, SectionId, SessionId, WebhookId, WorkspaceId,
 };
 pub use method::{Empty, Method};

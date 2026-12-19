@@ -1,11 +1,13 @@
 //! What every request shares, and how the server starts.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use axum::Router;
+use axum::http::{Request, Uri};
 use axum::routing::get;
 use jiff::{SignedDuration, Timestamp};
 use sqlx::postgres::PgPoolOptions;
@@ -26,8 +28,8 @@ use crate::rpc::Rpc;
 use crate::storage::Storage;
 use crate::totp::SecretKey;
 use crate::{
-    accounts, admin, bookmarks, channels, drafts, files, groups, invites, links, members, messages, pins, presence, reminders, saved,
-    scheduled, search, sections, threads, workspaces,
+    accounts, admin, apps, bookmarks, channels, drafts, emoji, files, groups, invites, links, members, messages, notify, pins, presence,
+    reminders, saved, scheduled, search, sections, threads, workspaces,
 };
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
@@ -112,6 +114,8 @@ pub struct AuthTiming {
     pub session_ttl: Duration,
     /// Minimum time between `last_used_at` updates for a session.
     pub session_touch_interval: Duration,
+    /// Minimum time between `last_used_at` updates for a bot token or webhook.
+    pub bot_token_touch_interval: Duration,
 }
 
 impl Default for AuthTiming {
@@ -124,6 +128,7 @@ impl Default for AuthTiming {
             totp_setup_ttl: Duration::from_secs(15 * 60),
             session_ttl: Duration::from_secs(90 * 24 * 60 * 60),
             session_touch_interval: Duration::from_secs(60),
+            bot_token_touch_interval: Duration::from_secs(5 * 60),
         }
     }
 }
@@ -305,17 +310,23 @@ impl App {
         Ok(tx)
     }
 
-    /// Everything the server answers.
-    pub fn router(self) -> Router {
+    /// Builds the RPC router with every registered API method.
+    ///
+    /// Exposed separately from [`router`](Self::router) so tests can inspect every method's
+    /// declared bot scope without starting a database.
+    #[must_use]
+    pub fn rpc_routes() -> Rpc {
         let rpc = Rpc::default();
         let rpc = accounts::routes(rpc);
         let rpc = workspaces::routes(rpc);
         let rpc = admin::routes(rpc);
+        let rpc = apps::routes(rpc);
         let rpc = invites::routes(rpc);
         let rpc = members::routes(rpc);
         let rpc = groups::routes(rpc);
         let rpc = channels::routes(rpc);
         let rpc = messages::routes(rpc);
+        let rpc = notify::routes(rpc);
         let rpc = presence::routes(rpc);
         let rpc = pins::routes(rpc);
         let rpc = bookmarks::routes(rpc);
@@ -326,23 +337,118 @@ impl App {
         let rpc = drafts::routes(rpc);
         let rpc = files::routes(rpc);
         let rpc = links::routes(rpc);
+        let rpc = emoji::routes(rpc);
         let rpc = threads::routes(rpc);
-        let rpc = search::routes(rpc);
+        search::routes(rpc)
+    }
+
+    /// Everything the server answers.
+    pub fn router(self) -> Router {
+        let rpc = Self::rpc_routes();
         Router::new()
             .route("/health", get(health))
             .route("/gateway", get(gateway::connect))
-            // Keep gzip off `/files` and `/links/images` so streamed downloads and byte ranges keep exact lengths.
+            // Keep gzip off `/files`, `/links/images`, and `/emoji` so streamed downloads and byte ranges keep exact lengths.
             .merge(rpc.into_router().layer(CompressionLayer::new()))
+            .merge(apps::http_routes())
             .merge(files::http_routes())
             .merge(links::http_routes())
+            .merge(emoji::http_routes())
             .layer(CatchPanicLayer::new())
-            .layer(TraceLayer::new_for_http())
+            .layer(TraceLayer::new_for_http().make_span_with(make_http_span))
             .with_state(self)
     }
+}
+
+/// Builds the tracing span for an incoming HTTP request, redacting webhook secrets from `/hooks/`
+/// URIs so secrets never reach application or access logs.
+fn make_http_span<B>(request: &Request<B>) -> tracing::Span {
+    let uri = redact_uri(request.uri());
+    tracing::info_span!(
+        "request",
+        method = %request.method(),
+        uri = %uri,
+        version = ?request.version(),
+    )
+}
+
+/// Strips the secret path segment and any query string from `/hooks/...` request URIs before
+/// logging. All other paths are returned without allocation.
+pub(crate) fn redact_uri(uri: &Uri) -> Cow<'_, str> {
+    let path = uri.path();
+    if let Some(rest) = path.strip_prefix("/hooks/") {
+        let id = rest.split('/').next().unwrap_or("");
+        if id.is_empty() {
+            return Cow::Borrowed("/hooks/[redacted]");
+        }
+        return Cow::Owned(format!("/hooks/{id}/[redacted]"));
+    }
+    Cow::Borrowed(path)
 }
 
 /// Says whether this server can do its job, for a load balancer to ask.
 async fn health(axum::extract::State(app): axum::extract::State<App>) -> crate::Result<&'static str> {
     sqlx::query("select 1").execute(&app.db).await?;
     Ok("ok")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    /// In-memory `MakeWriter` capturing formatted tracing lines for span-redaction assertions.
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Verifies `/hooks/{id}/{secret}` never logs its secret segment or query parameters.
+    #[test]
+    fn redact_uri_and_http_span_hide_webhook_secrets() {
+        let secret = "rvw_super_secret_value";
+        let uri: Uri = format!("/hooks/019ae000-0000-7000-8000-000000000001/{secret}?token=leak").parse().unwrap();
+        let redacted = redact_uri(&uri);
+        assert_eq!(redacted, "/hooks/019ae000-0000-7000-8000-000000000001/[redacted]");
+        assert!(!redacted.contains(secret));
+        assert!(!redacted.contains("leak"));
+
+        let request = Request::builder().method("POST").uri(uri).body(()).unwrap();
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(buffer.clone()).finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let span = make_http_span(&request);
+            let _entered = span.enter();
+            tracing::info!("handled webhook request");
+        });
+        let logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("/hooks/019ae000-0000-7000-8000-000000000001/[redacted]"), "missing redacted path: {logged}");
+        assert!(!logged.contains(secret), "request span leaked webhook secret: {logged}");
+        assert!(!logged.contains("leak"), "request span leaked query string: {logged}");
+
+        let api: Uri = "/api/messages.post".parse().unwrap();
+        assert_eq!(redact_uri(&api), "/api/messages.post");
+
+        let bare: Uri = "/hooks/".parse().unwrap();
+        assert_eq!(redact_uri(&bare), "/hooks/[redacted]");
+    }
 }

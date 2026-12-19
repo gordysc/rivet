@@ -171,7 +171,7 @@ pub struct List {
     /// The channel to list bookmarks for.
     pub channel: ChannelId,
 }
-method!(List, "bookmarks.list" => ListOutput);
+method!(List, "bookmarks.list", bot: ChannelsRead => ListOutput);
 
 /// A channel's bookmarks in display order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

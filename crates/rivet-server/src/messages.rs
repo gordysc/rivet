@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use jiff::Timestamp;
+use rivet_core::apps::BotScope;
 use rivet_core::channel::{ChannelKind, Membership};
 use rivet_core::event::Mentions;
 use rivet_core::file::{File, MAX_PER_MESSAGE};
@@ -11,6 +12,7 @@ use rivet_core::message::{
     Anchor, Delete, Edit, Forward, Forwarded, History, HistoryOutput, MAX_PAGE, MAX_TEXT, Message, MessageKind, Post, React, Reaction,
     ThreadSummary,
 };
+use rivet_core::notify::{ChannelLevel, ChannelOverride};
 use rivet_core::workspace::{EditWindow, Role};
 use rivet_core::{ApiError, ChannelId, Empty, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, markup};
 use sqlx::PgConnection;
@@ -235,7 +237,8 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
 
 /// Handles `messages.forward`, copying a snapshot of a readable message (or its innermost original)
 /// into another channel, DM or thread, deduplicating retries by `(author, nonce)`.
-async fn forward(app: App, actor: Actor, req: Forward) -> Result<Message> {
+async fn forward(app: App, mut actor: Actor, req: Forward) -> Result<Message> {
+    actor.require_scope_for(BotScope::MessagesRead, "read the message to forward")?;
     let text = check_text(&req.text, true)?;
     // Mentions inside the forwarded text notify nobody; only the caller's own text is scanned.
     let mut mentions = markup::mentions(text);
@@ -457,6 +460,35 @@ pub(crate) async fn post_scheduled(
 pub async fn record(change: &mut Change, actor: &Actor, channel: ChannelId, kind: MessageKind, text: &str) -> Result<Message> {
     let new = New { kind, text, thread: None, broadcast: false, nonce: Uuid::now_v7(), client_nonce: None, files: &[], forwarded: None };
     insert(change, actor, channel, &new, &mut Mentions::default(), Timestamp::now()).await
+}
+
+/// Posts a text message inside an existing [`Change`] on behalf of an incoming webhook's bot.
+///
+/// The caller must already have verified the webhook, app, bot membership, channel state, and
+/// mention permissions under the workspace lock.
+///
+/// # Errors
+///
+/// When the database fails.
+pub(crate) async fn post_from_webhook(
+    change: &mut Change,
+    actor: &Actor,
+    channel: ChannelId,
+    text: &str,
+    mentions: &mut Mentions,
+    now: Timestamp,
+) -> Result<Message> {
+    let new = New {
+        kind: MessageKind::Text,
+        text,
+        thread: None,
+        broadcast: false,
+        nonce: Uuid::now_v7(),
+        client_nonce: None,
+        files: &[],
+        forwarded: None,
+    };
+    insert(change, actor, channel, &new, mentions, now).await
 }
 
 /// Adds a message, and updates everything that counts messages. `mentions` is cut down to people in
@@ -709,6 +741,10 @@ struct MemberMembershipRow {
     muted: bool,
     /// Whether the member starred the channel.
     starred: bool,
+    /// Per-channel notification level override for this member.
+    notify_level: ChannelLevel,
+    /// Whether `@channel`, `@here`, and `@everyone` notify this member here.
+    notify_everyone: bool,
 }
 
 /// Logs `MembershipUpdated` to each affected member whose `last_read` is behind `msg_seq`.
@@ -729,7 +765,7 @@ async fn notify_mention_changes(
     }
     let rows: Vec<MemberMembershipRow> = if all_unread {
         sqlx::query_as(
-            "select cm.member_id, cm.last_read, cm.muted, cm.starred,
+            "select cm.member_id, cm.last_read, cm.muted, cm.starred, cm.notify_level, cm.notify_everyone,
                     unread_mentions(cm.channel_id, cm.member_id, cm.last_read) as mentions
                from channel_members cm
               where cm.channel_id = $1 and cm.last_read < $2 and cm.member_id <> $3
@@ -744,7 +780,7 @@ async fn notify_mention_changes(
         .await?
     } else {
         sqlx::query_as(
-            "select cm.member_id, cm.last_read, cm.muted, cm.starred,
+            "select cm.member_id, cm.last_read, cm.muted, cm.starred, cm.notify_level, cm.notify_everyone,
                     unread_mentions(cm.channel_id, cm.member_id, cm.last_read) as mentions
                from channel_members cm
               where cm.channel_id = $1 and cm.last_read < $2 and cm.member_id <> $3
@@ -759,7 +795,13 @@ async fn notify_mention_changes(
         .await?
     };
     for row in rows {
-        let membership = Membership { last_read: row.last_read, mentions: row.mentions, muted: row.muted, starred: row.starred };
+        let membership = Membership {
+            last_read: row.last_read,
+            mentions: row.mentions,
+            muted: row.muted,
+            starred: row.starred,
+            notifications: ChannelOverride { level: row.notify_level, mention_everyone: row.notify_everyone },
+        };
         change.log(Audience::Member(row.member_id), &Event::MembershipUpdated { channel, membership }).await?;
     }
     Ok(())

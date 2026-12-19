@@ -1,0 +1,10 @@
+{
+  "type": "notifications_updated",
+  "preferences": {
+    "level": "all",
+    "thread_replies": false,
+    "keywords": [],
+    "show_preview": false,
+    "sound": false
+  }
+}

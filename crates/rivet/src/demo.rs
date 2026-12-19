@@ -116,6 +116,7 @@ fn members() -> Vec<Member> {
             paused_until: None,
             dnd_schedule: None,
             role: if n == MAYA { Role::Owner } else { Role::Member },
+            bot: false,
             deactivated: false,
             guest_expires_at: None,
             joined_at: ago(60 * 24 * 90),
@@ -160,6 +161,7 @@ fn channel(n: u128, kind: ChannelKind, name: &str, about: (&str, &str), standing
             mentions: if let Standing::Mentions(count) = standing { count } else { 0 },
             muted: matches!(standing, Standing::Muted),
             starred: n == LAUNCH,
+            notifications: rivet_core::notify::ChannelOverride::default(),
         },
     }
 }
@@ -393,6 +395,8 @@ fn store() -> Option<Store> {
         followed_threads: Vec::new(),
         sections: demo_sections(),
         max_file_bytes: Some(rivet_core::file::DEFAULT_MAX_FILE_BYTES),
+        emoji: Vec::new(),
+        notifications: rivet_core::notify::Preferences::default(),
         seq: EventSeq(1_000),
     };
     let mut store = Store::new(boot).ok()?;

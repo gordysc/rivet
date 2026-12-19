@@ -97,7 +97,8 @@ async fn create(app: App, actor: Actor, req: CreateInvite) -> Result<Invite> {
     if !(1..=365).contains(&req.expires_in_days) || req.max_uses.is_some_and(|n| n < 1) {
         return Err(ApiError::invalid("An invite lasts 1 to 365 days and lets in at least one person.").into());
     }
-    app.limits.check(Bucket::InviteAccount, &actor.signed_in.account.to_string()).await?;
+    let signed_in = actor.require_human("create workspace invites")?;
+    app.limits.check(Bucket::InviteAccount, &signed_in.account.to_string()).await?;
     let now = app.now();
     let expires_at = now + SignedDuration::from_hours(i64::from(req.expires_in_days) * 24);
     let (id, code) = (InviteId::new(), new_token("rvi"));
@@ -153,7 +154,8 @@ async fn send(app: App, actor: Actor, req: SendInvite) -> Result<InviteInfo> {
         return Err(ApiError::invalid("Channels and end dates apply only to guest invites.").into());
     }
     let guest_expires_at = check_future_expiry(req.guest_expires_at, now)?;
-    app.limits.check(Bucket::InviteAccount, &actor.signed_in.account.to_string()).await?;
+    let signed_in = actor.require_human("send workspace invites")?;
+    app.limits.check(Bucket::InviteAccount, &signed_in.account.to_string()).await?;
 
     let expires_at = now + SignedDuration::from_hours(i64::from(req.expires_in_days) * 24);
     let (id, code) = (InviteId::new(), new_token("rvi"));

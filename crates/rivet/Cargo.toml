@@ -24,7 +24,7 @@ rivet-core.workspace = true
 # `rt-tokio` for timeouts and retries on Tokio).
 anthropic.workspace = true
 # Maps emoji shortcodes and skin-tone modifiers to Unicode characters.
-emojis = "0.9"
+emojis.workspace = true
 # Timestamps, calendar dates, and local time zones (`serde` for JSON).
 jiff.workspace = true
 # Native windowing, layout, and rendering toolkit (`native-file-dialog` for OS pickers).

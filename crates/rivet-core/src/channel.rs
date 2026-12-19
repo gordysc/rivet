@@ -3,6 +3,7 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::notify::ChannelOverride;
 use crate::workspace::Role;
 use crate::{ApiError, ChannelId, Empty, EventSeq, MemberId, MessageId, method};
 
@@ -76,10 +77,15 @@ pub struct Membership {
     pub last_read: EventSeq,
     /// Unread messages that mention the member, or any unread message in a direct message.
     pub mentions: i64,
-    /// It doesn't notify them, and sits quietly in the sidebar.
+    /// Sits quietly in the sidebar and notifies only for direct mentions of the member (unless
+    /// [`notifications`](Self::notifications) disables notifications completely).
     pub muted: bool,
     /// It's kept at the top of their sidebar.
     pub starred: bool,
+    /// Per-channel notification overrides for this member.
+    // Events logged before this field existed omit it.
+    #[serde(default)]
+    pub notifications: ChannelOverride,
 }
 
 /// The longest name a channel can have, in characters.
@@ -190,7 +196,7 @@ pub struct Browse {
     /// Where the last page stopped.
     pub after: Option<String>,
 }
-method!(Browse, "channels.browse" => BrowseOutput);
+method!(Browse, "channels.browse", bot: ChannelsRead => BrowseOutput);
 
 /// A page of channels.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -332,7 +338,7 @@ pub struct Members {
     /// Where the last page stopped.
     pub after: Option<String>,
 }
-method!(Members, "channels.members" => MembersOutput);
+method!(Members, "channels.members", bot: ChannelsRead => MembersOutput);
 
 /// A page of a channel's members.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

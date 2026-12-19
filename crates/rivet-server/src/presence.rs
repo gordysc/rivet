@@ -439,6 +439,7 @@ impl Presence {
                ) active
                join members m on m.id = active.member_id
               where not m.away
+                and not m.is_bot
                 and m.deactivated_at is null
                 and (
                     $3
@@ -476,6 +477,7 @@ impl Presence {
                join members m on m.id = active.member_id
                join channel_members cm on cm.member_id = active.member_id and cm.channel_id = $3
               where not m.away
+                and not m.is_bot
                 and m.deactivated_at is null",
         )
         .bind(workspace)
@@ -857,7 +859,7 @@ async fn member_status(
     stale: Duration,
 ) -> sqlx::Result<Option<(bool, bool)>> {
     sqlx::query_as(
-        "select not m.away and m.deactivated_at is null,
+        "select not m.away and not m.is_bot and m.deactivated_at is null,
                 exists(
                     select from connections c
                      where c.workspace_id = $1

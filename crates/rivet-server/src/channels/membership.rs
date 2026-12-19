@@ -6,6 +6,7 @@ use rivet_core::channel::{
     ChannelEntry, Invite, Join, Leave, MarkRead, MarkUnread, Members, MembersOutput, Membership, Permissions, Remove, SetPreferences,
 };
 use rivet_core::message::MessageKind;
+use rivet_core::notify::ChannelOverride;
 use rivet_core::workspace::Role;
 use rivet_core::{ApiError, Empty, Event, EventSeq, MemberId};
 use uuid::Uuid;
@@ -114,7 +115,8 @@ pub(super) async fn invite(app: App, actor: Actor, req: Invite) -> Result<Empty>
     members::introduce_on_join(&mut change, channel.id, &to_add).await?;
 
     let updated = fetch(change.db(), channel.id).await?;
-    let membership = Membership { last_read: updated.last_seq, mentions: 0, muted: false, starred: false };
+    let membership =
+        Membership { last_read: updated.last_seq, mentions: 0, muted: false, starred: false, notifications: ChannelOverride::default() };
     for &member in &to_add {
         let entry = ChannelEntry { channel: updated.clone(), membership: membership.clone() };
         change.log(Audience::Member(member), &Event::ChannelJoined { entry }).await?;
@@ -185,6 +187,7 @@ fn parse_cursor(after: Option<&str>) -> Result<(String, MemberId)> {
 pub(super) async fn members(app: App, actor: Actor, req: Members) -> Result<MembersOutput> {
     let (after_name, after_id) = parse_cursor(req.after.as_deref())?;
     let mut tx = app.snapshot().await?;
+    let actor = actor.refresh(&mut tx, app.now()).await?;
     access(&mut tx, &actor, req.channel).await?;
 
     /// One member row returned by the channel-members paging query.

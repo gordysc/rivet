@@ -454,7 +454,8 @@ async fn fire_due_reminders_in_change(
     now: Timestamp,
     now_sql: jiff_sqlx::Timestamp,
 ) -> Result<WorkspaceOutcome> {
-    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(concat!("select ", reminder_columns!("r."), ", r.member_id, ("));
+    let mut qb: QueryBuilder<Postgres> =
+        QueryBuilder::new(concat!("select ", reminder_columns!("r."), ", r.member_id, (not m.is_bot and "));
     members::push_active_filter(&mut qb, "m", now);
     qb.push(
         ") as active from reminders r join members m on m.id = r.member_id and m.workspace_id = r.workspace_id \
@@ -591,8 +592,9 @@ async fn fire_due_saved_in_change(
     now: Timestamp,
     now_sql: jiff_sqlx::Timestamp,
 ) -> Result<WorkspaceOutcome> {
-    let mut qb: QueryBuilder<Postgres> =
-        QueryBuilder::new("select s.member_id, s.message_id, m.channel_id, s.state, s.due_at, s.saved_at, s.updated_at, ((");
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+        "select s.member_id, s.message_id, m.channel_id, s.state, s.due_at, s.saved_at, s.updated_at, ((not mem.is_bot and ",
+    );
     members::push_active_filter(&mut qb, "mem", now);
     qb.push(
         ") and (exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = s.member_id) \
