@@ -216,3 +216,39 @@ async fn editing_and_deleting_messages_updates_affected_members_mentions_only(db
     let (_, ev) = bobs.event().await;
     assert!(matches!(ev, Event::MembershipUpdated { channel, membership } if channel == dm && membership.mentions == 0));
 }
+
+#[sqlx::test]
+async fn broadcast_reply_marks_channel_read_only_when_author_had_nothing_unread(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let general = ada.channel("general").await;
+
+    let entry_of = async |person: &Person| person.boot().await.channels.into_iter().find(|c| c.channel.id == general).unwrap();
+
+    // Case 1: Ada is up to date when she posts a broadcast reply; her own reply does not make #general unread.
+    let root = ada.post(general, "root").await;
+    let bc1 = ada.call(reply(general, root.id, "broadcast while caught up", true)).await.unwrap();
+    let entry = entry_of(&ada).await;
+    assert_eq!(entry.channel.last_seq, bc1.seq);
+    assert_eq!(entry.membership.last_read, bc1.seq);
+    assert_eq!(entry.membership.mentions, 0);
+
+    // Case 2: Bob posts an unread message in #general, then Ada broadcasts a reply; Ada's last_read must stay behind.
+    let unread_msg = bob.post(general, "for Ada to read later").await;
+    let bc2 = ada.call(reply(general, root.id, "broadcast with unread message", true)).await.unwrap();
+    let entry = entry_of(&ada).await;
+    assert_eq!(entry.channel.last_seq, bc2.seq);
+    assert_eq!(entry.membership.last_read, bc1.seq);
+    assert!(entry.membership.last_read < unread_msg.seq);
+
+    // Case 3: Ada catches up on #general, then Bob mentions Ada in a non-broadcast thread reply.
+    // Ada's last_read >= last_seq, but she has an unread mention, so her broadcast reply must keep both last_read and mentions.
+    ada.call(MarkRead { channel: general, seq: bc2.seq }).await.unwrap();
+    let _thread_mention = bob.call(reply(general, root.id, &format!("hey <@{}>", ada.member()), false)).await.unwrap();
+    let bc3 = ada.call(reply(general, root.id, "broadcast with unread thread mention", true)).await.unwrap();
+    let entry = entry_of(&ada).await;
+    assert_eq!(entry.channel.last_seq, bc3.seq);
+    assert_eq!(entry.membership.last_read, bc2.seq);
+    assert_eq!(entry.membership.mentions, 1);
+}

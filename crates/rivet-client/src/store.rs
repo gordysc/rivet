@@ -871,7 +871,7 @@ impl Store {
         if message.kind == MessageKind::Text
             && let Some(entry) = self.channels.get_mut(&message.channel)
         {
-            let was_unread = entry.channel.last_seq > entry.membership.last_read;
+            let was_unread = entry.channel.last_seq > entry.membership.last_read || entry.membership.mentions > 0;
             if in_channel && message.seq > entry.channel.last_seq {
                 entry.channel.last_seq = message.seq;
             }
@@ -930,13 +930,13 @@ impl Store {
 
     /// Applies an edited, deleted, or summary-updated message to its channel and thread timelines.
     fn apply_message_updated(&mut self, seq: EventSeq, message: Message, applied: &mut Applied) {
-        let keep_tombstone = !message.deleted || message.replies.as_ref().is_some_and(|r| r.count > 0);
+        let keep_in_channel = !message.deleted || message.replies.as_ref().is_some_and(|r| r.count > 0);
         let channel = message.channel;
         let thread_target = message.thread.or_else(|| self.threads.contains_key(&message.id).then_some(message.id));
 
         let mut channel_changed = false;
         if let Some(tl) = self.timelines.get_mut(&channel) {
-            channel_changed = if keep_tombstone { tl.replace_message(message.clone(), seq) } else { tl.remove_message(message.id, seq) };
+            channel_changed = if keep_in_channel { tl.replace_message(message.clone(), seq) } else { tl.remove_message(message.id, seq) };
             if !tl.more_after {
                 tl.tail_seq = tl.tail_seq.max(seq);
             }
@@ -945,7 +945,10 @@ impl Store {
         if let Some(root) = thread_target
             && let Some(tl) = self.threads.get_mut(&root)
         {
-            thread_changed = if keep_tombstone {
+            // Thread history on the server always returns the root message even when deleted with
+            // no replies; deleted replies still leave the thread.
+            let keep_in_thread = !message.deleted || message.id == root;
+            thread_changed = if keep_in_thread {
                 tl.replace_message(message.clone(), seq)
             } else {
                 let removed = tl.remove_message(message.id, seq);
@@ -1188,8 +1191,11 @@ fn replay_recent(
                 if !belongs {
                     continue;
                 }
-                let keep_tombstone = !message.deleted || message.replies.as_ref().is_some_and(|r| r.count > 0);
-                if keep_tombstone {
+                let keep = match thread {
+                    None => !message.deleted || message.replies.as_ref().is_some_and(|r| r.count > 0),
+                    Some(root) => !message.deleted || message.id == root,
+                };
+                if keep {
                     let already_deleted =
                         timeline.items.iter().any(|item| matches!(item, Item::Message(m) if m.id == message.id && m.deleted));
                     if already_deleted && !message.deleted {
@@ -2129,5 +2135,94 @@ mod tests {
         m4_v3.edited_at = Some(ts(13));
         store.apply(EventSeq(13), Event::MessageUpdated { message: m4_v3 });
         assert_eq!(texts(store.timeline(general).unwrap()), ["v3"]);
+    }
+
+    #[test]
+    fn own_broadcast_reply_advances_last_read_only_when_nothing_was_unread() {
+        let (mut store, me, bob, general, _) = fixture();
+        let root = msg(general, me.id, 6, "root");
+        store.apply(EventSeq(6), Event::MessagePosted { message: root.clone(), mentions: Mentions::default(), nonce: None });
+
+        // Case 1: Up to date -> own broadcast reply keeps the channel read.
+        let mut bc1 = msg(general, me.id, 7, "bc1");
+        bc1.thread = Some(root.id);
+        bc1.broadcast = true;
+        store.apply(EventSeq(7), Event::MessagePosted { message: bc1, mentions: Mentions::default(), nonce: None });
+        assert_eq!(store.unread(general), Unread { has_unread: false, mentions: 0 });
+        assert_eq!(store.channel(general).unwrap().membership.last_read, EventSeq(7));
+
+        // Case 2: Unread channel message -> own broadcast reply does NOT advance last_read.
+        let bob_msg = msg(general, bob.id, 8, "unread");
+        store.apply(EventSeq(8), Event::MessagePosted { message: bob_msg, mentions: Mentions::default(), nonce: None });
+        let mut bc2 = msg(general, me.id, 9, "bc2");
+        bc2.thread = Some(root.id);
+        bc2.broadcast = true;
+        store.apply(EventSeq(9), Event::MessagePosted { message: bc2, mentions: Mentions::default(), nonce: None });
+        assert_eq!(store.channel(general).unwrap().membership.last_read, EventSeq(7));
+        assert!(store.unread(general).has_unread);
+
+        // Case 3: Caught up on last_seq, but unread mention in a thread -> own broadcast reply keeps last_read & mentions.
+        store.apply(
+            EventSeq(10),
+            Event::MembershipUpdated {
+                channel: general,
+                membership: Membership { last_read: EventSeq(9), mentions: 0, muted: false, starred: false },
+            },
+        );
+        let mut thread_mention = msg(general, bob.id, 11, "ping in thread");
+        thread_mention.thread = Some(root.id);
+        store.apply(
+            EventSeq(11),
+            Event::MessagePosted { message: thread_mention, mentions: Mentions { members: vec![me.id], everyone: false }, nonce: None },
+        );
+        assert_eq!(store.unread(general), Unread { has_unread: true, mentions: 1 });
+
+        let mut bc3 = msg(general, me.id, 12, "bc3");
+        bc3.thread = Some(root.id);
+        bc3.broadcast = true;
+        store.apply(EventSeq(12), Event::MessagePosted { message: bc3, mentions: Mentions::default(), nonce: None });
+        assert_eq!(store.channel(general).unwrap().membership.last_read, EventSeq(9));
+        assert_eq!(store.unread(general), Unread { has_unread: true, mentions: 1 });
+    }
+
+    #[test]
+    fn deleting_root_without_replies_keeps_it_in_its_own_thread_timeline() {
+        let (mut store, _, bob, general, _) = fixture();
+        let root = msg(general, bob.id, 6, "root");
+        store.add_page(
+            History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
+            HistoryOutput { messages: vec![root.clone()], more_before: false, more_after: false, seq: EventSeq(6) },
+        );
+        store.add_page(
+            History { channel: general, thread: Some(root.id), from: Anchor::Latest, limit: 50 },
+            HistoryOutput { messages: vec![root.clone()], more_before: false, more_after: false, seq: EventSeq(6) },
+        );
+
+        // Live delete of a root with no replies removes it from the channel but keeps it emptied in its thread.
+        let mut deleted_root = root.clone();
+        deleted_root.deleted = true;
+        deleted_root.text = String::new();
+        store.apply(EventSeq(7), Event::MessageUpdated { message: deleted_root.clone() });
+        assert!(!store.timeline(general).unwrap().has_id(root.id));
+        let thread = store.thread(root.id).unwrap();
+        assert_eq!(thread.items().len(), 1);
+        let Item::Message(kept) = &thread.items()[0] else { panic!() };
+        assert!(kept.deleted && kept.text.is_empty());
+
+        // Same rule during replay when thread history arrives after the delete event.
+        let (mut store2, _, bob2, general2, _) = fixture();
+        let root2 = msg(general2, bob2.id, 6, "root2");
+        let mut del2 = root2.clone();
+        del2.deleted = true;
+        del2.text = String::new();
+        store2.apply(EventSeq(7), Event::MessageUpdated { message: del2 });
+        assert!(store2.add_page(
+            History { channel: general2, thread: Some(root2.id), from: Anchor::Latest, limit: 50 },
+            HistoryOutput { messages: vec![root2.clone()], more_before: false, more_after: false, seq: EventSeq(6) },
+        ));
+        let thread2 = store2.thread(root2.id).unwrap();
+        assert_eq!(thread2.items().len(), 1);
+        let Item::Message(kept2) = &thread2.items()[0] else { panic!() };
+        assert!(kept2.deleted && kept2.text.is_empty());
     }
 }

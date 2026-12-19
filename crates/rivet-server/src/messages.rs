@@ -205,6 +205,26 @@ pub async fn record(change: &mut Change, actor: &Actor, channel: ChannelId, kind
 /// the workspace.
 async fn insert(change: &mut Change, actor: &Actor, channel: ChannelId, new: &New<'_>, mentions: &mut Mentions) -> Result<Message> {
     let (id, seq) = (MessageId::new(), change.reserve());
+    // A broadcast reply only advances its author's `last_read` when nothing in the channel was
+    // already unread; run this before inserting the message or moving `channels.last_seq` so only
+    // pre-existing unreads and mentions count.
+    if new.kind == MessageKind::Text && new.thread.is_some() && new.broadcast {
+        sqlx::query(
+            "update channel_members cm
+                set last_read = $3
+               from channels c
+              where cm.channel_id = $1
+                and cm.member_id = $2
+                and c.id = cm.channel_id
+                and cm.last_read >= c.last_seq
+                and unread_mentions(c.id, cm.member_id, cm.last_read) = 0",
+        )
+        .bind(channel)
+        .bind(actor.member)
+        .bind(seq)
+        .execute(change.db())
+        .await?;
+    }
     sqlx::query(
         "insert into messages (id, workspace_id, channel_id, seq, author_id, kind, text, thread_id, broadcast, mentions_everyone, nonce)
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
