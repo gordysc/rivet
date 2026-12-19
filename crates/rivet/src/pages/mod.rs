@@ -1,5 +1,6 @@
 //! What can fill the window, one module each.
 
+pub mod apps;
 pub mod browse;
 pub mod channel;
 pub mod composer;

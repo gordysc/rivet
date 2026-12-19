@@ -92,6 +92,9 @@ icons! {
     USER_MINUS = "i-user-minus", r#"<circle cx="9.5" cy="8" r="3.5"/><path d="M3 20a6.5 6.5 0 0 1 13 0"/><path d="M16 11h6"/>"#;
     FORWARD = "i-forward", r#"<path d="m15 5 5 5-5 5"/><path d="M4 19v-5a4 4 0 0 1 4-4h12"/>"#;
     CALENDAR = "i-calendar", r#"<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4"/><path d="M8 3v4"/><path d="M3 10h18"/>"#;
+    BOT = "i-bot", r#"<path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>"#;
+    KEY = "i-key", r#"<circle cx="8" cy="15" r="4.5"/><path d="m11.5 11.5 8.5-8.5"/><path d="m17 6 3 3"/><path d="m14.5 8.5 2 2"/>"#;
+    WEBHOOK = "i-webhook", r#"<path d="M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2"/><path d="m6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06"/><path d="m12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8"/>"#;
 }
 
 #[cfg(test)]

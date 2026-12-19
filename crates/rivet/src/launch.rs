@@ -153,6 +153,16 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("later-drafts", demo::later_drafts_scene),
     ("later-empty", demo::later_empty_scene),
     ("later-large-text", demo::later_large_text_scene),
+    ("apps-list", demo::apps_list_scene),
+    ("apps-loading", demo::apps_loading_scene),
+    ("apps-empty", demo::apps_empty_scene),
+    ("apps-error", demo::apps_error_scene),
+    ("apps-no-permission", demo::apps_no_permission_scene),
+    ("apps-form", demo::apps_form_scene),
+    ("apps-tokens", demo::apps_tokens_scene),
+    ("apps-webhooks", demo::apps_webhooks_scene),
+    ("apps-webhook-form", demo::apps_webhook_form_scene),
+    ("bot-profile", demo::bot_profile_scene),
 ];
 
 /// The app with the demo in it, which is what snapshots and tests draw.

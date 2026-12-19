@@ -214,14 +214,15 @@ async fn create(app: App, actor: Actor, req: Create) -> Result<BotApp> {
 
     let bot_id = MemberId::new();
     let bot_row: MemberRow = sqlx::query_as(concat!(
-        "insert into members (id, workspace_id, account_id, role, is_bot, display_name, full_name, joined_at)
-         values ($1, $2, null, 'member', true, $3, $3, $4)
+        "insert into members (id, workspace_id, account_id, role, is_bot, display_name, full_name, title, joined_at)
+         values ($1, $2, null, 'member', true, $3, $3, $4, $5)
          returning ",
         member_columns!()
     ))
     .bind(bot_id)
     .bind(actor.workspace)
     .bind(&name)
+    .bind(&description)
     .bind(now_sql)
     .fetch_one(change.db())
     .await?;
@@ -319,13 +320,16 @@ async fn update(app: App, actor: Actor, req: Update) -> Result<BotApp> {
     .fetch_one(change.db())
     .await?;
 
-    if name_changed {
-        let bot_row: MemberRow =
-            sqlx::query_as(concat!("update members set display_name = $2, full_name = $2 where id = $1 returning ", member_columns!()))
-                .bind(before.bot_member_id)
-                .bind(&next_name)
-                .fetch_one(change.db())
-                .await?;
+    if name_changed || desc_changed {
+        let bot_row: MemberRow = sqlx::query_as(concat!(
+            "update members set display_name = $2, full_name = $2, title = $3 where id = $1 returning ",
+            member_columns!()
+        ))
+        .bind(before.bot_member_id)
+        .bind(&next_name)
+        .bind(&next_description)
+        .fetch_one(change.db())
+        .await?;
         members::announce(&mut change, bot_row.into_member(now)).await?;
     }
 

@@ -683,19 +683,33 @@ fn suggestion_item(k: &Kit, home: &Home, suggestion: &Suggestion, compact: bool)
     let avatar_size = k.text_size(22.0).min(30.0);
     let row_h = |base: f32| k.text_size(if compact { base - 4.0 } else { base });
     match suggestion {
-        Suggestion::Member { id, display_name, detail, active } => {
+        Suggestion::Member { id, display_name, detail, active, bot } => {
             let face = match home.store.member(*id) {
                 Some(member) => avatar::member(k, member, avatar_size),
                 None => avatar::tile(k, id.0, display_name, avatar_size),
             };
-            let leading = row().size(avatar_size, avatar_size).center().child(face).child(
-                el().pin(None, None, Some(-2.0), Some(-2.0))
-                    .padding(1.5)
-                    .radius(6.0)
-                    .fill(theme::tokens(k).raised)
-                    .child(avatar::presence(k, *active)),
-            );
-            let mut item = PopupItem::new(suggestion.id(), display_name.clone()).leading(leading).height(row_h(34.0));
+            let mut leading = row().size(avatar_size, avatar_size).center().child(face);
+            if !*bot {
+                leading = leading.child(
+                    el().pin(None, None, Some(-2.0), Some(-2.0))
+                        .padding(1.5)
+                        .radius(6.0)
+                        .fill(theme::tokens(k).raised)
+                        .child(avatar::presence(k, *active)),
+                );
+            }
+            let a11y = if *bot { format!("{display_name}, App") } else { display_name.clone() };
+            let mut item = PopupItem::new(suggestion.id(), a11y).leading(leading).height(row_h(34.0));
+            if *bot {
+                item = item.label_with(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .min_w(0.0)
+                        .child(text(display_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+                        .child(widgets::app_badge(k)),
+                );
+            }
             if !detail.is_empty() {
                 item = item.description(detail.clone());
             }
