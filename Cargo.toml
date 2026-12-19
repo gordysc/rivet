@@ -52,6 +52,10 @@ unwrap_used = "warn"
 print_stdout = "warn"
 missing_errors_doc = "warn"
 missing_panics_doc = "warn"
+# Private items too, because this code is also for people who are learning Rust. A file that isn't
+# there yet says so with an `#![allow]` at the top. (Clippy never counts an `#![expect]` of this lint
+# as met.)
+missing_docs_in_private_items = "warn"
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 # Callback types read better where they're used than behind an alias.

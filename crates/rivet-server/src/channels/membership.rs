@@ -1,5 +1,7 @@
 //! Joining, leaving, inviting, removing, listing members, and personal settings.
 
+#![allow(clippy::missing_docs_in_private_items, reason = "not documented in full yet: #44")]
+
 use std::collections::HashSet;
 
 use rivet_core::channel::{

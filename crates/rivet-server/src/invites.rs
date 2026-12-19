@@ -14,6 +14,11 @@ pub fn routes(rpc: Rpc) -> Rpc {
     rpc.on(create).on(accept)
 }
 
+/// Makes an invite. Guests can't, and nobody can invite someone to a higher role than their own.
+///
+/// # Errors
+///
+/// When the caller isn't allowed to, or the limits asked for are out of range.
 async fn create(app: App, actor: Actor, req: CreateInvite) -> Result<Invite> {
     actor.require(Role::Member, "invite people")?;
     if req.role > actor.role {
@@ -42,6 +47,12 @@ async fn create(app: App, actor: Actor, req: CreateInvite) -> Result<Invite> {
     Ok(Invite { id, code, expires_at: expires_at.to_jiff() })
 }
 
+/// Adds the caller to the workspace that an invite is for, and counts the use.
+///
+/// # Errors
+///
+/// When the invite is unknown, used up, revoked or too old. The answer is the same for all four, so
+/// it doesn't tell a stranger which codes exist. Also when the caller is already a member.
 async fn accept(app: App, caller: SignedIn, req: AcceptInvite) -> Result<WorkspaceEntry> {
     let hash = token_hash(req.code.expose().trim());
     let used_up = || ApiError::not_found("That invite doesn't work any more. Ask for a new one.");
@@ -52,6 +63,7 @@ async fn accept(app: App, caller: SignedIn, req: AcceptInvite) -> Result<Workspa
         .ok_or_else(used_up)?;
 
     let mut change = Change::begin(&app, workspace).await?;
+    // Checks the limits and counts the use in one statement, so two people can't share the last use.
     let role: Role = sqlx::query_scalar(
         "update invites set uses = uses + 1
           where code_hash = $1 and expires_at > now() and revoked_at is null and (max_uses is null or uses < max_uses)

@@ -68,9 +68,14 @@ impl Audience {
 /// everything.
 #[derive(Debug)]
 pub struct Change {
+    /// The open transaction. It holds the workspace's lock, and sqlx undoes it if this is dropped.
+    /// `'static` means that it owns its connection instead of borrowing one.
     tx: Transaction<'static, Postgres>,
+    /// Tells every server to look at the log, after the commit.
     bus: Bus,
+    /// The workspace that changes.
     workspace: WorkspaceId,
+    /// The position of the last event in the log, counting those logged here.
     seq: EventSeq,
 }
 

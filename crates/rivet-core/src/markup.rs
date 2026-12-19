@@ -16,6 +16,8 @@
 //! Nothing here fails: text that isn't quite markup is shown as it was written. Reading takes time
 //! in proportion to the text's length, whatever the text.
 
+#![allow(clippy::missing_docs_in_private_items, reason = "not documented in full yet: #44")]
+
 use crate::event::Mentions;
 use crate::{ChannelId, MemberId};
 

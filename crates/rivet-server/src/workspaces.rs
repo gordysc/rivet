@@ -1,5 +1,7 @@
 //! Workspaces and the people in them.
 
+#![allow(clippy::missing_docs_in_private_items, reason = "not documented in full yet: #44")]
+
 use rivet_core::workspace::{Boot, BootOutput, Create, Member, Role, Workspace, WorkspaceEntry};
 use rivet_core::{AccountId, ApiError, ChannelId, Event, EventSeq, MemberId, OrgId, WorkspaceId};
 use sqlx::{PgConnection, PgPool};
