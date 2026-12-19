@@ -22,7 +22,7 @@ use rivet_core::drafts::{Clear as ClearDraft, List as ListDrafts, Set as SetDraf
 use rivet_core::emoji::{Add as AddEmoji, Alias as AliasEmoji, List as ListEmoji, Remove as RemoveEmoji, Rename as RenameEmoji};
 use rivet_core::event::{ClientFrame, ServerFrame};
 use rivet_core::file::{Delete as DeleteFile, List as ListFiles, Rename as RenameFile};
-use rivet_core::member::{List as ListMembers, SetDnd, SetStatus, UpdateProfile};
+use rivet_core::member::{List as ListMembers, MAX_TITLE, SetDnd, SetStatus, UpdateProfile};
 use rivet_core::message::{Anchor, Delete as DeleteMessage, Edit as EditMessage, Forward, History, Post, React};
 use rivet_core::notify::{Get as GetNotifications, Set as SetNotifications, SetChannel as SetChannelNotifications};
 use rivet_core::pins::{Add as AddPin, List as ListPins};
@@ -998,4 +998,52 @@ async fn members_list_cursor_handles_unicode_case_folding_at_page_boundary(db: P
 
     let unique: HashSet<MemberId> = page1.members.into_iter().chain(page2.members).map(|m| m.id).collect();
     assert_eq!(unique.len(), 51, "all 51 members must appear exactly once across both pages");
+}
+
+/// Verifies app descriptions copy into `members.title` capped at [`MAX_TITLE`] characters on
+/// create/update and that migration `20261219205120_bot_titles.sql` backfills only empty bot
+/// titles without overwriting titles that are already set.
+#[sqlx::test]
+async fn bot_titles_respect_length_limit_and_migration_backfills_only_empty_bot_titles(db: PgPool) {
+    let address = serve(db.clone(), Bus::local()).await;
+    let owner = Person::founder(&address, "Ada").await;
+
+    let long_desc = format!("{}tail-beyond-limit", "é".repeat(MAX_TITLE));
+    let expected_clamped = "é".repeat(MAX_TITLE);
+
+    // 1. Creating an app with a description longer than `MAX_TITLE` clamps `members.title`.
+    let long_app = owner.call(CreateApp { name: "Long Desc Bot".into(), description: long_desc.clone(), scopes: vec![] }).await.unwrap();
+    let bot = owner.boot().await.members.into_iter().find(|m| m.id == long_app.bot_member).unwrap();
+    assert_eq!(bot.title, expected_clamped);
+    assert_eq!(bot.title.chars().count(), MAX_TITLE);
+
+    // 2. Updating only the name leaves `title` untouched; clearing description clears `title`.
+    owner.call(UpdateApp { app: long_app.id, name: Some("Renamed Bot".into()), description: None, scopes: None }).await.unwrap();
+    let bot = owner.boot().await.members.into_iter().find(|m| m.id == long_app.bot_member).unwrap();
+    assert_eq!(bot.display_name, "Renamed Bot");
+    assert_eq!(bot.title, expected_clamped);
+
+    owner.call(UpdateApp { app: long_app.id, name: None, description: Some(String::new()), scopes: None }).await.unwrap();
+    let bot = owner.boot().await.members.into_iter().find(|m| m.id == long_app.bot_member).unwrap();
+    assert_eq!(bot.title, "");
+
+    // 3. Simulate pre-migration rows: one bot with an empty title and a long app description, and
+    // another bot whose title is already set. Re-running the backfill SQL fills only the empty bot
+    // title (clamped to 120 chars) and leaves both the already-set bot title and human members alone.
+    owner.call(UpdateApp { app: long_app.id, name: None, description: Some(long_desc), scopes: None }).await.unwrap();
+    let preset_app =
+        owner.call(CreateApp { name: "Preset Bot".into(), description: "App description".into(), scopes: vec![] }).await.unwrap();
+
+    sqlx::query("update members set title = '' where id = $1").bind(long_app.bot_member).execute(&db).await.unwrap();
+    sqlx::query("update members set title = 'Keep this title' where id = $1").bind(preset_app.bot_member).execute(&db).await.unwrap();
+
+    sqlx::raw_sql(include_str!("../../migrations/20261219205120_bot_titles.sql")).execute(&db).await.unwrap();
+
+    let members = owner.boot().await.members;
+    let backfilled = members.iter().find(|m| m.id == long_app.bot_member).unwrap();
+    let kept = members.iter().find(|m| m.id == preset_app.bot_member).unwrap();
+    let human = members.iter().find(|m| m.id == owner.member()).unwrap();
+    assert_eq!(backfilled.title, expected_clamped);
+    assert_eq!(kept.title, "Keep this title");
+    assert_eq!(human.title, "");
 }
