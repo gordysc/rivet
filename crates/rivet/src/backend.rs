@@ -390,10 +390,11 @@ impl Backend {
                 live.runtime.spawn(async move {
                     let answer = api.call(request).await;
                     if let Some(window) = window.get() {
-                        window.update(move |app, _| {
+                        window.update(move |app, tx| {
                             if app.backend.is_session(session) {
                                 done(app, answer);
                                 app.changed();
+                                app.sync_title(tx);
                             }
                         });
                     }
@@ -427,10 +428,11 @@ impl Backend {
                             batch.push(update);
                         }
                         let Some(window) = window.get() else { return };
-                        window.update(move |app, _| {
+                        window.update(move |app, tx| {
                             if app.backend.is_gateway_current(generation) {
                                 batch.into_iter().for_each(|update| app.apply(update));
                                 app.changed();
+                                app.sync_title(tx);
                             }
                         });
                     }

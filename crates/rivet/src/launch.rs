@@ -1,15 +1,16 @@
 //! Starts the app: logging, the window, and the runtime that talks to the server.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rivet_client::session::SavedState;
-use rune::{AppSpec, Chrome};
+use rune::{AppSpec, Chrome, WindowHandle};
 
 use crate::app::App;
 use crate::backend::Backend;
+use crate::notifier::SystemNotifier;
 use crate::{demo, providers, saved, ui};
 
 /// Names the app to the system, for its windows, keychain entries and links.
@@ -30,6 +31,7 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("older-failed", demo::older_failed_scene),
     ("empty-channel", demo::empty_channel_scene),
     ("offline", demo::offline_scene),
+    ("offline-cached", demo::offline_cached_scene),
     ("writing", demo::writing_scene),
     ("message-buttons", demo::hover_scene),
     ("group-mention", demo::group_mention_scene),
@@ -54,11 +56,17 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("failed-edit", demo::failed_edit_scene),
     ("channel-draft", demo::channel_draft_scene),
     ("preferences-appearance", demo::preferences_appearance_scene),
+    ("preferences-notifications", demo::preferences_notifications_scene),
+    ("preferences-notifications-paused", demo::preferences_notifications_paused_scene),
+    ("preferences-notifications-unavailable", demo::preferences_notifications_unavailable_scene),
+    ("preferences-notifications-large-text", demo::preferences_notifications_large_text_scene),
     ("preferences-accessibility", demo::preferences_accessibility_scene),
     ("preferences-shortcuts", demo::preferences_shortcuts_scene),
     ("preferences-writing", demo::preferences_writing_scene),
     ("preferences-writing-key", demo::preferences_writing_key_scene),
     ("preferences-writing-signed-out", demo::preferences_writing_signed_out_scene),
+    ("sidebar-paused", demo::sidebar_paused_scene),
+    ("sidebar-channel-notifications", demo::sidebar_channel_notifications_scene),
     ("refining", demo::refining_scene),
     ("refined", demo::refined_scene),
     ("compact", demo::compact_scene),
@@ -133,6 +141,29 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("link-preview-loading", demo::link_preview_loading_scene),
     ("link-preview-failed", demo::link_preview_failed_scene),
     ("link-expansion", demo::link_expansion_scene),
+    ("forwarded-message", demo::forwarded_message_scene),
+    ("forward-dialog", demo::forward_dialog_scene),
+    ("remind-submenu", demo::remind_submenu_scene),
+    ("remind-dialog", demo::remind_dialog_scene),
+    ("reminder-due", demo::reminder_due_scene),
+    ("schedule-menu", demo::schedule_menu_scene),
+    ("schedule-dialog", demo::schedule_dialog_scene),
+    ("later-saved", demo::later_saved_scene),
+    ("later-reminders", demo::later_reminders_scene),
+    ("later-scheduled", demo::later_scheduled_scene),
+    ("later-drafts", demo::later_drafts_scene),
+    ("later-empty", demo::later_empty_scene),
+    ("later-large-text", demo::later_large_text_scene),
+    ("apps-list", demo::apps_list_scene),
+    ("apps-loading", demo::apps_loading_scene),
+    ("apps-empty", demo::apps_empty_scene),
+    ("apps-error", demo::apps_error_scene),
+    ("apps-no-permission", demo::apps_no_permission_scene),
+    ("apps-form", demo::apps_form_scene),
+    ("apps-tokens", demo::apps_tokens_scene),
+    ("apps-webhooks", demo::apps_webhooks_scene),
+    ("apps-webhook-form", demo::apps_webhook_form_scene),
+    ("bot-profile", demo::bot_profile_scene),
 ];
 
 /// The app with the demo in it, which is what snapshots and tests draw.
@@ -209,6 +240,7 @@ pub fn run() {
     // A diagnostic session starts signed out and never replaces the developer's saved workspace.
     let folder = if diagnostics.is_some() { None } else { saved::folder() };
     let path = folder.as_ref().map(|dir| dir.join("state.json"));
+    let cache_dir = saved::cache_folder();
     let prefs_path = folder.map(|dir| dir.join("preferences.json"));
     // Read the small preferences file once before the window opens so the native window chrome and
     // first frame start in the user's chosen light/dark mode without flashing. All saves after
@@ -218,10 +250,15 @@ pub fn run() {
     // `OnceLock` lets us create `Backend` before the window exists, then fill the handle once.
     // `Arc` shares that slot safely between the UI thread and background tokio tasks.
     let window = Arc::new(OnceLock::new());
+    // Holds the live native `WindowHandle` once Rune creates the window, for taskbar/Dock badges.
+    let window_handle: Arc<Mutex<Option<WindowHandle>>> = Arc::new(Mutex::new(None));
+    let notifier = SystemNotifier::start(runtime.handle().clone(), Arc::clone(&window), Arc::clone(&window_handle));
     let backend = Backend::live(runtime.handle().clone(), Arc::clone(&window));
     // `move` transfers paths, preferences, and `backend` into the init closure because it runs inside Rune later.
     // Disk IO stays off the UI thread once the window opens: `resume` loads `state.json` in the background,
     // and both `SavedState` and `Preferences` save through background `Saver` threads.
+    let window_slot = Arc::clone(&window_handle);
+    let badge_window = Arc::clone(&window);
     let app = spec()
         .with_init(move || {
             let mut app = App::new(backend, SavedState::new(), Timestamp::now(), TimeZone::system());
@@ -232,15 +269,29 @@ pub fn run() {
             if let Some(path) = path {
                 app.configure_saved(path);
             }
+            if let Some(cache_dir) = cache_dir {
+                app.configure_cache(cache_dir);
+            }
             if let Some(prefs_path) = prefs_path {
                 app.configure_preferences(prefs_path);
             }
+            app.set_notifier(Box::new(notifier));
             app
         })
         .tab_visits_controls(true)
-        .on_focus(|s, focused, _| {
+        .on_window(move |win| {
+            *window_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(win.clone());
+            if let Some(handle) = badge_window.get() {
+                handle.update(|s, tx| {
+                    s.sync_notifications_shell();
+                    s.sync_title(tx);
+                });
+            }
+        })
+        .on_focus(|s, focused, tx| {
             s.focused = focused;
             s.changed();
+            s.sync_title(tx);
         })
         .on_quit(|s, _| s.flush_save());
     let handle = app.handle();
@@ -250,12 +301,18 @@ pub fn run() {
     // Nothing else sets it, so it's always empty here.
     let _ = window.set(handle.clone());
     // The window must exist before an answer can reach it, so this runs as its first update.
-    handle.update(|s, _| s.resume());
+    handle.update(|s, tx| {
+        s.resume();
+        s.sync_title(tx);
+    });
     runtime.spawn(async move {
         let mut seconds = tokio::time::interval(Duration::from_secs(1));
         loop {
             seconds.tick().await;
-            clock.update(|s, _| s.tick(Timestamp::now()));
+            clock.update(|s, tx| {
+                s.tick(Timestamp::now());
+                s.sync_title(tx);
+            });
         }
     });
 

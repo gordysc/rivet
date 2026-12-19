@@ -1,0 +1,53 @@
+# Encrypted on-disk SQLite cache for one Rivet account and workspace.
+#
+# Lives in its own crate so `rivet-client` stays free of C SQLite compilation and AEAD crypto for
+# non-UI callers such as bots, scripts, and protocol tests.
+[package]
+name = "rivet-cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Encrypted on-disk workspace cache for Rivet: recent messages, boot state, and offline outbox."
+publish = false
+
+[lints]
+workspace = true
+
+# Crates required to build the cache library. Each `.workspace = true` entry inherits its version
+# and feature flags from the root `Cargo.toml`.
+[dependencies]
+# Shared workspace, channel, message, and ID types agreed between client and server.
+rivet-core.workspace = true
+# Standard base64 encoding for storing the 32-byte cache key cleanly in OS keychains.
+base64.workspace = true
+# Authenticated encryption (XChaCha20-Poly1305) for every encrypted row on disk.
+chacha20poly1305.workspace = true
+# Timestamps for saved-copy freshness, LRU eviction, and queued offline messages (`serde` for JSON).
+jiff.workspace = true
+# Cryptographically secure random keys and fresh 24-byte nonces for every encrypted row write.
+rand.workspace = true
+# Embedded SQLite with the bundled C amalgamation (`bundled` builds with no system packages).
+rusqlite.workspace = true
+# Serialization traits for cached row payloads (`derive` for `Serialize`/`Deserialize`).
+serde.workspace = true
+# JSON encoding and decoding for the encrypted row payloads.
+serde_json.workspace = true
+# SHA-256 hashing of server URLs into short, filesystem-safe directory names.
+sha2.workspace = true
+# Derive macro that generates `Display` and `Error` for `CacheError`.
+thiserror.workspace = true
+# Structured warning and debug logs for cache recovery and IO errors.
+tracing.workspace = true
+# Parsed server URLs used to isolate cache files per server.
+url.workspace = true
+# UUIDs for message nonces and binary row keys (`v4`, `v7`, and `serde`).
+uuid.workspace = true
+
+# Crates compiled only for unit tests, never linked into the library.
+[dev-dependencies]
+# Shared sample workspace, channel, and message values for deterministic cache tests.
+rivet-core = { workspace = true, features = ["samples"] }
+# Temporary directories so every test writes to an isolated folder that cleans up on drop.
+tempfile.workspace = true
