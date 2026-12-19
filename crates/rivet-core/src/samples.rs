@@ -6,10 +6,11 @@ use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::channel::{Channel, ChannelEntry, ChannelKind, Membership};
+use crate::compliance::{ExportProgress, ExportStatus, WorkspaceExport};
 use crate::member::Member;
 use crate::message::{Message, MessageKind};
 use crate::workspace::{BootOutput, Role, Workspace, WorkspaceSettings};
-use crate::{ChannelId, EventSeq, MemberId, MessageId, OrgId, WorkspaceId};
+use crate::{ChannelId, EventSeq, ExportId, MemberId, MessageId, OrgId, WorkspaceId};
 
 /// The caller in the sample workspace and the author of the sample message.
 const MEMBER: MemberId = MemberId(Uuid::from_u128(1));
@@ -107,6 +108,33 @@ pub fn message(text: &str) -> Message {
         created_at: Timestamp::UNIX_EPOCH,
         edited_at: None,
         deleted: false,
+    }
+}
+
+/// A pending public-channel workspace export requested by the sample member.
+#[must_use]
+pub fn workspace_export() -> WorkspaceExport {
+    WorkspaceExport {
+        id: ExportId(Uuid::from_u128(6)),
+        requested_by: MEMBER,
+        status: ExportStatus::Pending,
+        from: None,
+        to: None,
+        channels: Vec::new(),
+        include_private: false,
+        include_files: false,
+        include_held: false,
+        snapshot_at: Timestamp::UNIX_EPOCH,
+        progress: ExportProgress::default(),
+        size_bytes: None,
+        failure_reason: None,
+        created_at: Timestamp::UNIX_EPOCH,
+        updated_at: Timestamp::UNIX_EPOCH,
+        started_at: None,
+        finished_at: None,
+        cancelled_by: None,
+        cancelled_at: None,
+        expires_at: None,
     }
 }
 

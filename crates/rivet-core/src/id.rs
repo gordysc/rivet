@@ -94,6 +94,8 @@ ids! {
     PreservedMessageId,
     /// One preserved file record held under a legal hold.
     PreservedFileId,
+    /// A workspace data export job.
+    ExportId,
 }
 
 /// A position in a workspace's event log.

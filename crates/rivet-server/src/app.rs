@@ -18,6 +18,7 @@ use tower_http::compression::CompressionLayer;
 use crate::bus::Bus;
 use crate::compliance::ComplianceOptions;
 use crate::config::Config;
+use crate::exports::{ExportOptions, ExportRuntime};
 use crate::gateway::{self, Hub};
 use crate::limits::{LimitRules, Limiter};
 use crate::links::{LinkPreviewOptions, LinkRuntime};
@@ -30,8 +31,8 @@ use crate::sso::{SsoOptions, SsoRuntime};
 use crate::storage::Storage;
 use crate::totp::SecretKey;
 use crate::{
-    accounts, admin, apps, bookmarks, channels, compliance, drafts, emoji, files, groups, invites, links, members, messages, metrics,
-    notify, ops, pins, presence, reminders, saved, scheduled, search, sections, sso, threads, workspaces,
+    accounts, admin, apps, bookmarks, channels, compliance, drafts, emoji, exports, files, groups, invites, links, members, messages,
+    metrics, notify, ops, pins, presence, reminders, saved, scheduled, search, sections, sso, threads, workspaces,
 };
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
@@ -168,6 +169,8 @@ pub struct AppOptions {
     pub sso: SsoOptions,
     /// Timing and TTL settings for message retention, released-hold cleanup, and event log trimming.
     pub compliance: ComplianceOptions,
+    /// Size, duration, retention, concurrency, and lease settings for workspace data exports.
+    pub exports: ExportOptions,
 }
 
 impl Default for AppOptions {
@@ -188,6 +191,7 @@ impl Default for AppOptions {
             drain: DrainConfig::default(),
             sso: SsoOptions::default(),
             compliance: ComplianceOptions::default(),
+            exports: ExportOptions::default(),
         }
     }
 }
@@ -235,6 +239,8 @@ pub struct App {
     pub sso: Arc<SsoRuntime>,
     /// Timing and TTL settings for message retention, legal hold cleanup, and event log trimming.
     pub compliance: ComplianceOptions,
+    /// Background export runtime, concurrency permits, limits, and worker wake handle.
+    pub exports: Arc<ExportRuntime>,
 }
 
 impl App {
@@ -245,6 +251,11 @@ impl App {
     /// When Postgres, Redis or file storage can't be reached, a migration fails, or configuration is invalid.
     pub async fn start(config: &Config) -> anyhow::Result<Self> {
         anyhow::ensure!(config.event_log_days >= 1, "RIVET_EVENT_LOG_DAYS must be at least 1.");
+        anyhow::ensure!(config.export_retention_days >= 1, "RIVET_EXPORT_RETENTION_DAYS must be at least 1.");
+        anyhow::ensure!(config.export_max_mb >= 1, "RIVET_EXPORT_MAX_MB must be at least 1.");
+        anyhow::ensure!(config.export_max_duration_secs >= 10, "RIVET_EXPORT_MAX_DURATION_SECS must be at least 10.");
+        anyhow::ensure!(config.export_max_concurrent_server >= 1, "RIVET_EXPORT_MAX_CONCURRENT_SERVER must be at least 1.");
+        anyhow::ensure!(config.export_max_concurrent_workspace >= 1, "RIVET_EXPORT_MAX_CONCURRENT_WORKSPACE must be at least 1.");
         let secret_key = config.secret_key.as_ref().map(SecretKey::from_secret).transpose()?;
         let sso = SsoOptions::from_config(config)?;
         let mailer = Mailer::from_config(config)?;
@@ -272,6 +283,7 @@ impl App {
                 event_log_ttl: Duration::from_secs(u64::from(config.event_log_days).saturating_mul(24 * 60 * 60)),
                 ..ComplianceOptions::default()
             },
+            exports: ExportOptions::from_config(config),
             ..AppOptions::default()
         };
         Ok(Self::with_options(db, bus, options))
@@ -318,6 +330,7 @@ impl App {
             drain,
             sso: Arc::new(SsoRuntime::new(options.sso)),
             compliance: options.compliance,
+            exports: Arc::new(ExportRuntime::new(options.exports)),
         };
         // Clone the cheap shared handles into the spawned tasks so each future is `Send + 'static`.
         tokio::spawn(members::expire_statuses(app.clone()));
@@ -326,6 +339,10 @@ impl App {
         tokio::spawn(sso::run_sweep(app.clone()));
         tokio::spawn(compliance::run_retention_worker(app.clone()));
         tokio::spawn(compliance::run_event_trim_worker(app.clone()));
+        if options.exports.run_background_worker {
+            tokio::spawn(exports::run_worker(app.clone()));
+            tokio::spawn(exports::run_sweep(app.clone()));
+        }
         app
     }
 
@@ -390,7 +407,8 @@ impl App {
         let rpc = sso::routes(rpc);
         let rpc = threads::routes(rpc);
         let rpc = search::routes(rpc);
-        compliance::routes(rpc)
+        let rpc = compliance::routes(rpc);
+        exports::routes(rpc)
     }
 
     /// The dedicated Prometheus metrics router, to bind on `RIVET_METRICS_LISTEN` separately from
@@ -405,7 +423,7 @@ impl App {
         Router::new()
             .merge(ops::health_routes())
             .route("/gateway", get(gateway::connect))
-            // Keep gzip off `/files`, `/links/images`, `/emoji`, and `/holds/.../files/...` so streamed downloads keep exact lengths.
+            // Keep gzip off `/files`, `/links/images`, `/emoji`, `/holds/.../files/...`, and `/exports/.../download/...` so streamed downloads keep exact lengths.
             .merge(rpc.into_router().layer(CompressionLayer::new()))
             .merge(apps::http_routes())
             .merge(files::http_routes())
@@ -413,6 +431,7 @@ impl App {
             .merge(emoji::http_routes())
             .merge(sso::http_routes())
             .merge(compliance::http_routes())
+            .merge(exports::http_routes())
             .layer(CatchPanicLayer::new())
             .layer(middleware::from_fn(ops::trace_request))
             .with_state(self)
