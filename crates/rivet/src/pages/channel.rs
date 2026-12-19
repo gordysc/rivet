@@ -1,14 +1,14 @@
 //! The open channel: its conversation, and the thread beside it.
 
 use rivet_core::channel::ChannelKind;
-use rune::{El, TextStyle, col, icon, row, text};
+use rune::{El, TextStyle, col, el, icon, row, text};
 use rune_kit::shell::toolbar_height;
 
 use crate::app::{App, Home};
-use crate::icons;
 use crate::pages::{composer, details, profile, search, transcript};
 use crate::shortcuts::{self, ShortcutId};
 use crate::ui::{Ui, attach, avatar, composer as ui_composer, widgets};
+use crate::{cache, icons};
 
 /// The channel's name and topic, for the toolbar. Clicking the name opens channel details.
 pub fn title(home: &Home, ui: &Ui<'_>) -> El {
@@ -118,6 +118,9 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], ui.k.c.border_weak)
         // Re-check read state when the channel mounts or changes size (for example after closing a sidebar).
         .on_layout(|s: &mut App, _| s.changed());
+    if let Some(notice) = cache::offline_status_line(home, app.now, &app.zone) {
+        page = page.child(offline_banner(ui, notice));
+    }
     if app.search.is_docked() && !app.docked_search_fits_beside(ui.width) {
         page = page.child(search::narrow_strip(app, home, ui));
     }
@@ -222,4 +225,23 @@ pub fn thread(app: &App, home: &Home, ui: &mut Ui<'_>) -> Option<El> {
         pane = pane.child(attach::drop_overlay(k, "Into this thread", "thread-drop-overlay"));
     }
     Some(pane)
+}
+
+/// Calm single-line strip above the transcript when showing a saved copy offline.
+fn offline_banner(ui: &Ui<'_>, notice: String) -> El {
+    let k = ui.k;
+    let dot = k.text_size(6.0).min(8.0);
+    row()
+        .key("offline-notice")
+        .w_full()
+        .px(20.0)
+        .py(7.0)
+        .gap(8.0)
+        .center_y()
+        .fill(k.c.layer_01)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .role("status")
+        .label(notice.clone())
+        .child(el().size(dot, dot).radius(dot * 0.5).fill(k.c.icon_muted).a11y_hidden())
+        .child(text(notice).font(k.ty.text_small).color(k.c.text_muted).wrap().shrink().min_w(0.0).a11y_hidden())
 }

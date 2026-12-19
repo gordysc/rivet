@@ -11,6 +11,7 @@ use rune::{El, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use url::{Host, Url};
 
 use crate::app::App;
+use crate::cache::{self, LoadedCache};
 use crate::ui::{Ui, avatar, widgets};
 use crate::{icons, saved, theme};
 
@@ -113,29 +114,56 @@ impl App {
         self.resume_with_loaded();
     }
 
-    /// Signs back in as whoever was last in [`App::saved`], reading their token off the UI thread.
+    /// Signs back in as whoever was last in [`App::saved`], reading their token and last cached
+    /// workspace off the UI thread so the app can draw at once even offline.
     fn resume_with_loaded(&mut self) {
         let Some(server) = self.saved.last_server.clone() else { return };
         let Some(known) = self.saved.servers.iter().find(|known| known.url == server) else { return };
         self.sign_in.server = TextEdit::new(shown_address(&server));
-        let Some(account) = known.last_account else { return };
-        if let Some(account) = known.accounts.iter().find(|known| known.id == account) {
+        let Some(account_id) = known.last_account else { return };
+        let saved_account = known.accounts.iter().find(|known| known.id == account_id).cloned();
+        if let Some(account) = &saved_account {
             self.sign_in.email = TextEdit::new(account.email.clone());
         }
+        let last_workspace = saved_account.as_ref().and_then(|account| account.last_workspace);
+        let cache_store = self.cache_store.clone();
         self.sign_in.busy = true;
         self.backend.background(
             {
                 // Clone `server` inside a block so `move` takes the clone and leaves `server` for the second closure.
                 let server = server.clone();
-                move || saved::token(&server, account)
+                move || {
+                    let token = saved::token(&server, account_id);
+                    let cached: Option<LoadedCache> = match (&token, cache_store, last_workspace) {
+                        (Ok(Some(_)), Some(store), Some(workspace)) => {
+                            cache::load_existing_workspace(&store, &server, account_id, workspace)
+                        }
+                        _ => None,
+                    };
+                    (token, cached)
+                }
             },
-            move |app, found| {
+            move |app, (found, cached)| {
                 // Ignore a late keychain read if the user already started signing in manually.
                 if app.account.is_some() || app.backend.api().is_some() {
                     return;
                 }
                 match found {
-                    Ok(Some(token)) => app.arrive(server, token),
+                    Ok(Some(token)) => {
+                        if let (Some(loaded), Some(workspace), Some(saved_account)) = (cached, last_workspace, saved_account) {
+                            let account = Account {
+                                id: saved_account.id,
+                                email: saved_account.email,
+                                name: saved_account.name,
+                                email_verified: true,
+                                totp_enabled: false,
+                                created_at: jiff::Timestamp::UNIX_EPOCH,
+                            };
+                            app.open_from_startup_cache(server, account, token, workspace, loaded);
+                        } else {
+                            app.arrive(server, token);
+                        }
+                    }
                     Ok(None) => app.sign_in.busy = false,
                     Err(error) => {
                         tracing::warn!(%error, "couldn't read the keychain");
@@ -165,10 +193,10 @@ impl App {
         });
     }
 
-    /// Stores the account and workspaces returned by `Me`, then opens the last or first workspace.
+    /// Stores the account and workspaces returned by `Me`, prunes any removed workspace caches,
+    /// then opens the last or first workspace.
     fn signed_in(&mut self, me: MeOutput) {
-        self.account = Some(me.account);
-        self.workspaces = me.workspaces;
+        self.reconcile_account(me);
         let last = self.saved_account().and_then(|account| account.last_workspace);
         let open = self.workspaces.iter().find(|entry| Some(entry.workspace.id) == last).or_else(|| self.workspaces.first());
         if let Some(id) = open.map(|entry| entry.workspace.id) {
