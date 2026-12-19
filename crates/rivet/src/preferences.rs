@@ -275,8 +275,9 @@ impl Preferences {
         }
     }
 
-    /// Decodes saved JSON bytes, returning [`Self::default`] for older, newer, or damaged input.
+    /// Decodes saved JSON bytes, returning `None` for older, newer, or damaged input.
     ///
+    /// The caller chooses what to use then; `saved::load_preferences` uses [`Self::default`].
     /// Missing optional fields inside a current-version JSON object keep their defaults.
     #[must_use]
     pub fn from_json(bytes: &[u8]) -> Option<Self> {
