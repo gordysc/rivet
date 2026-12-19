@@ -184,7 +184,8 @@ async fn insert(change: &mut Change, actor: &Actor, channel: ChannelId, new: &Ne
     if !mentions.members.is_empty() {
         mentions.members = insert_mentions(change.db(), actor, channel, seq, id, &mentions.members).await?;
     }
-    if new.thread.is_none() || new.broadcast {
+    // Notices stay in history without marking the channel unread.
+    if new.kind == MessageKind::Text && (new.thread.is_none() || new.broadcast) {
         sqlx::query("update channels set last_seq = $2 where id = $1").bind(channel).bind(seq).execute(change.db()).await?;
     }
     // Writing in a channel means having read it. Their devices work this out for themselves.
@@ -279,6 +280,9 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
 async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     let mut change = Change::begin(&app, actor.workspace).await?;
     let before = find(change.db(), &actor, req.message).await?;
+    if access(change.db(), &actor, before.channel).await?.channel.archived {
+        return Err(ApiError::forbidden("That channel is archived, so its messages can't be deleted.").into());
+    }
     if before.author != actor.member && actor.role < Role::Admin {
         return Err(ApiError::forbidden("You can only delete your own messages.").into());
     }

@@ -41,6 +41,11 @@ pub enum Event {
         /// The channel to forget.
         channel: ChannelId,
     },
+    /// A channel was deleted, or became private without the member in it.
+    ChannelDeleted {
+        /// The channel to forget.
+        channel: ChannelId,
+    },
     /// The member receiving this read or muted something, perhaps on another device.
     MembershipUpdated {
         /// The channel it's about.

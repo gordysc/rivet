@@ -1,0 +1,296 @@
+//! Joining, leaving, inviting, removing, listing members, and personal settings.
+
+use std::collections::HashSet;
+
+use rivet_core::channel::{
+    ChannelEntry, Invite, Join, Leave, MarkRead, Members, MembersOutput, Membership, Permissions, Remove, SetPreferences,
+};
+use rivet_core::message::MessageKind;
+use rivet_core::workspace::Role;
+use rivet_core::{ApiError, Empty, Event, EventSeq, MemberId};
+use uuid::Uuid;
+
+use crate::auth::Actor;
+use crate::change::{Audience, Change};
+use crate::channels::{Access, PAGE, access, add, announce, entry, escape_like, fetch, remove};
+use crate::{App, Error, Result, messages};
+
+pub(super) async fn join(app: App, actor: Actor, req: Join) -> Result<ChannelEntry> {
+    let mut change = Change::begin(&app, actor.workspace).await?;
+    let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
+    if joined {
+        return entry(change.db(), channel.id, actor.member).await;
+    }
+    if channel.archived {
+        return Err(ApiError::forbidden("That channel is archived, so nobody can join it.").into());
+    }
+    let entry = add(&mut change, channel.id, actor.member).await?;
+    messages::record(&mut change, &actor, channel.id, MessageKind::Joined, "").await?;
+    change.commit().await?;
+    Ok(entry)
+}
+
+pub(super) async fn leave(app: App, actor: Actor, req: Leave) -> Result<Empty> {
+    let mut change = Change::begin(&app, actor.workspace).await?;
+    let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
+    if channel.kind.is_direct() {
+        return Err(ApiError::invalid("Direct messages can't be left.").into());
+    }
+    if !joined {
+        return Ok(Empty {});
+    }
+    let perms = Permissions::for_channel(actor.role, actor.member, &channel, joined);
+    if !perms.leave {
+        if channel.is_default {
+            return Err(ApiError::forbidden("The default channel can't be left.").into());
+        }
+        return Err(ApiError::forbidden("That channel is archived, so it can't be left.").into());
+    }
+    messages::record(&mut change, &actor, channel.id, MessageKind::Left, "").await?;
+    remove(&mut change, channel.id, actor.member).await?;
+    change.commit().await?;
+    Ok(Empty {})
+}
+
+pub(super) async fn invite(app: App, actor: Actor, req: Invite) -> Result<Empty> {
+    let mut seen = HashSet::with_capacity(req.members.len());
+    let members: Vec<MemberId> = req.members.into_iter().filter(|m| seen.insert(*m)).collect();
+
+    let mut change = Change::begin(&app, actor.workspace).await?;
+    let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
+    let perms = Permissions::for_channel(actor.role, actor.member, &channel, joined);
+    if !perms.invite {
+        if channel.kind.is_direct() {
+            return Err(ApiError::invalid("People can't be added to a direct message.").into());
+        }
+        if actor.role == Role::Guest {
+            return Err(ApiError::forbidden("Guests can't add people to channels.").into());
+        }
+        if channel.archived {
+            return Err(ApiError::forbidden("That channel is archived, so nobody can be added to it.").into());
+        }
+        return Err(ApiError::forbidden("Join the channel first.").into());
+    }
+    if members.is_empty() {
+        return Ok(Empty {});
+    }
+
+    let active: i64 =
+        sqlx::query_scalar("select count(*) from members where workspace_id = $1 and id = any($2) and deactivated_at is null")
+            .bind(actor.workspace)
+            .bind(&members)
+            .fetch_one(change.db())
+            .await?;
+    if usize::try_from(active) != Ok(members.len()) {
+        return Err(ApiError::not_found("Someone you chose isn't an active member of this workspace.").into());
+    }
+
+    let already: HashSet<MemberId> =
+        sqlx::query_scalar("select member_id from channel_members where channel_id = $1 and member_id = any($2)")
+            .bind(channel.id)
+            .bind(&members)
+            .fetch_all(change.db())
+            .await?
+            .into_iter()
+            .collect();
+    let to_add: Vec<MemberId> = members.into_iter().filter(|m| !already.contains(m)).collect();
+    if to_add.is_empty() {
+        return Ok(Empty {});
+    }
+
+    sqlx::query(
+        "insert into channel_members (channel_id, member_id, last_read)
+         select c.id, m, c.last_seq from channels c, unnest($2::uuid[]) as m where c.id = $1",
+    )
+    .bind(channel.id)
+    .bind(&to_add)
+    .execute(change.db())
+    .await?;
+    let added_count = i64::try_from(to_add.len()).map_err(|_| ApiError::invalid("Too many people at once."))?;
+    sqlx::query("update channels set member_count = member_count + $2 where id = $1")
+        .bind(channel.id)
+        .bind(added_count)
+        .execute(change.db())
+        .await?;
+
+    let updated = fetch(change.db(), channel.id).await?;
+    let membership = Membership { last_read: updated.last_seq, mentions: 0, muted: false, starred: false };
+    for &member in &to_add {
+        let entry = ChannelEntry { channel: updated.clone(), membership: membership.clone() };
+        change.log(Audience::Member(member), &Event::ChannelJoined { entry }).await?;
+    }
+    announce(&mut change, updated).await?;
+    messages::record(&mut change, &actor, channel.id, MessageKind::Notice, &invite_notice(&to_add)).await?;
+    change.commit().await?;
+    Ok(Empty {})
+}
+
+fn invite_notice(added: &[MemberId]) -> String {
+    let tag = |id: &MemberId| format!("<@{id}>");
+    match added {
+        [] => String::new(),
+        [a] => format!("added {}.", tag(a)),
+        [a, b] => format!("added {} and {}.", tag(a), tag(b)),
+        [rest @ .., last] if added.len() <= 5 => {
+            let names = rest.iter().map(tag).collect::<Vec<_>>().join(", ");
+            format!("added {names} and {}.", tag(last))
+        }
+        many => {
+            let names = many[..4].iter().map(tag).collect::<Vec<_>>().join(", ");
+            format!("added {names} and {} others.", many.len() - 4)
+        }
+    }
+}
+
+pub(super) async fn remove_member(app: App, actor: Actor, req: Remove) -> Result<Empty> {
+    let mut change = Change::begin(&app, actor.workspace).await?;
+    let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
+    let perms = Permissions::for_channel(actor.role, actor.member, &channel, joined);
+    if !perms.remove {
+        if channel.kind.is_direct() {
+            return Err(ApiError::invalid("Nobody can be removed from a direct message.").into());
+        }
+        if channel.archived {
+            return Err(ApiError::forbidden("That channel is archived, so nobody can be removed from it.").into());
+        }
+        return Err(ApiError::forbidden("Only the channel's creator or an admin can remove people.").into());
+    }
+    if req.member == actor.member {
+        return Err(ApiError::invalid("Leave the channel instead of removing yourself.").into());
+    }
+
+    remove(&mut change, channel.id, req.member).await?;
+    let text = format!("removed <@{}>.", req.member);
+    messages::record(&mut change, &actor, channel.id, MessageKind::Notice, &text).await?;
+    change.commit().await?;
+    Ok(Empty {})
+}
+
+fn parse_cursor(after: Option<&str>) -> Result<(String, MemberId)> {
+    let Some(cursor) = after else {
+        // Every real row's `(lower(display_name), id)` is strictly greater than `("", nil)`.
+        return Ok((String::new(), MemberId(Uuid::nil())));
+    };
+    let (id, name) = cursor.split_once(':').ok_or_else(|| ApiError::invalid("That cursor isn't valid."))?;
+    let id = id.parse().map_err(|_| ApiError::invalid("That cursor isn't valid."))?;
+    Ok((name.to_owned(), id))
+}
+
+pub(super) async fn members(app: App, actor: Actor, req: Members) -> Result<MembersOutput> {
+    let (after_name, after_id) = parse_cursor(req.after.as_deref())?;
+    access(&mut *app.db.acquire().await?, &actor, req.channel).await?;
+
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: MemberId,
+        sort_name: String,
+    }
+    let query = req.query.trim();
+    let limit = PAGE as i64 + 1;
+    let mut rows: Vec<Row> = if query.is_empty() {
+        sqlx::query_as(
+            "select m.id, lower(m.display_name) as sort_name
+               from channel_members cm join members m on m.id = cm.member_id
+              where cm.channel_id = $1 and m.workspace_id = $2 and (lower(m.display_name), m.id) > ($3, $4)
+              order by lower(m.display_name), m.id limit $5",
+        )
+        .bind(req.channel)
+        .bind(actor.workspace)
+        .bind(&after_name)
+        .bind(after_id)
+        .bind(limit)
+        .fetch_all(&app.db)
+        .await?
+    } else {
+        let escaped = escape_like(query);
+        sqlx::query_as(
+            "select m.id, lower(m.display_name) as sort_name
+               from channel_members cm join members m on m.id = cm.member_id
+              where cm.channel_id = $1 and m.workspace_id = $2 and (lower(m.display_name), m.id) > ($3, $4)
+                and (m.display_name ilike '%' || $5 || '%' or m.full_name ilike '%' || $5 || '%')
+              order by lower(m.display_name), m.id limit $6",
+        )
+        .bind(req.channel)
+        .bind(actor.workspace)
+        .bind(&after_name)
+        .bind(after_id)
+        .bind(escaped)
+        .bind(limit)
+        .fetch_all(&app.db)
+        .await?
+    };
+    let more = rows.len() > PAGE;
+    rows.truncate(PAGE);
+    let next = rows.last().filter(|_| more).map(|r| format!("{}:{}", r.id, r.sort_name));
+    let members = rows.into_iter().map(|r| r.id).collect();
+    Ok(MembersOutput { members, next })
+}
+
+pub(super) async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<Membership> {
+    let mut change = Change::begin(&app, actor.workspace).await?;
+    // Reading ahead of the log would hide messages nobody has written yet.
+    let read = req.seq.clamp(EventSeq::ZERO, change.position());
+    let updated = sqlx::query("update channel_members set last_read = $3 where channel_id = $1 and member_id = $2")
+        .bind(req.channel)
+        .bind(actor.member)
+        .bind(read)
+        .execute(change.db())
+        .await?;
+    if updated.rows_affected() == 0 {
+        return Err(Error::from(ApiError::not_found("You aren't in that channel.")));
+    }
+    let membership = entry(change.db(), req.channel, actor.member).await?.membership;
+    let event = Event::MembershipUpdated { channel: req.channel, membership: membership.clone() };
+    change.log(Audience::Member(actor.member), &event).await?;
+    change.commit().await?;
+    Ok(membership)
+}
+
+pub(super) async fn set_preferences(app: App, actor: Actor, req: SetPreferences) -> Result<Membership> {
+    let mut change = Change::begin(&app, actor.workspace).await?;
+    let current: Option<(bool, bool)> =
+        sqlx::query_as("select muted, starred from channel_members where channel_id = $1 and member_id = $2")
+            .bind(req.channel)
+            .bind(actor.member)
+            .fetch_optional(change.db())
+            .await?;
+    let Some((muted, starred)) = current else {
+        return Err(ApiError::not_found("You aren't in that channel.").into());
+    };
+    let next_muted = req.muted.unwrap_or(muted);
+    let next_starred = req.starred.unwrap_or(starred);
+    if (next_muted, next_starred) == (muted, starred) {
+        return Ok(entry(change.db(), req.channel, actor.member).await?.membership);
+    }
+    sqlx::query("update channel_members set muted = $3, starred = $4 where channel_id = $1 and member_id = $2")
+        .bind(req.channel)
+        .bind(actor.member)
+        .bind(next_muted)
+        .bind(next_starred)
+        .execute(change.db())
+        .await?;
+    let membership = entry(change.db(), req.channel, actor.member).await?.membership;
+    let event = Event::MembershipUpdated { channel: req.channel, membership: membership.clone() };
+    change.log(Audience::Member(actor.member), &event).await?;
+    change.commit().await?;
+    Ok(membership)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invite_notice_lists_up_to_five_and_never_says_one_others() {
+        let ids: Vec<MemberId> = (0..7).map(|_| MemberId::new()).collect();
+        let tag = |i: usize| format!("<@{}>", ids[i]);
+        assert_eq!(invite_notice(&ids[..1]), format!("added {}.", tag(0)));
+        assert_eq!(invite_notice(&ids[..2]), format!("added {} and {}.", tag(0), tag(1)));
+        assert_eq!(invite_notice(&ids[..5]), format!("added {}, {}, {}, {} and {}.", tag(0), tag(1), tag(2), tag(3), tag(4)));
+        assert_eq!(invite_notice(&ids[..6]), format!("added {}, {}, {}, {} and 2 others.", tag(0), tag(1), tag(2), tag(3)));
+        assert_eq!(invite_notice(&ids[..7]), format!("added {}, {}, {}, {} and 3 others.", tag(0), tag(1), tag(2), tag(3)));
+        for n in 0..=7 {
+            assert!(!invite_notice(&ids[..n]).contains("1 others"));
+        }
+    }
+}

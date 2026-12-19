@@ -167,4 +167,10 @@ impl Gateway {
             }
         }
     }
+
+    /// Checks that nothing else is waiting on the connection.
+    pub async fn assert_quiet(&mut self) {
+        self.send(&ClientFrame::Ping).await;
+        assert_eq!(self.next().await, ServerFrame::Pong);
+    }
 }

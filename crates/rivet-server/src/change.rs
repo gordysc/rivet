@@ -33,6 +33,8 @@ pub enum Audience {
     Regulars,
     /// Those in the channel when it's sent.
     Channel(ChannelId),
+    /// Everyone but guests who isn't in the channel. Used when a public channel goes private.
+    Outsiders(ChannelId),
     /// One member, on all their devices.
     Member(MemberId),
 }
@@ -44,6 +46,7 @@ impl Audience {
             Self::Workspace => ("workspace", None),
             Self::Regulars => ("regulars", None),
             Self::Channel(id) => ("channel", Some(id.0)),
+            Self::Outsiders(id) => ("outsiders", Some(id.0)),
             Self::Member(id) => ("member", Some(id.0)),
         }
     }
@@ -54,6 +57,7 @@ impl Audience {
             ("workspace", None) => Some(Self::Workspace),
             ("regulars", None) => Some(Self::Regulars),
             ("channel", Some(id)) => Some(Self::Channel(ChannelId(id))),
+            ("outsiders", Some(id)) => Some(Self::Outsiders(ChannelId(id))),
             ("member", Some(id)) => Some(Self::Member(MemberId(id))),
             _ => None,
         }

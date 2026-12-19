@@ -84,6 +84,7 @@ enum Effect {
     Nothing,
     Joined(ChannelId),
     Left(ChannelId),
+    Deleted(ChannelId),
     /// A member's role, or whether they're still here, may have changed.
     Member {
         id: MemberId,
@@ -205,6 +206,7 @@ fn effect(payload: &str) -> Effect {
     match serde_json::from_str(payload) {
         Ok(Event::ChannelJoined { entry }) => Effect::Joined(entry.channel.id),
         Ok(Event::ChannelLeft { channel }) => Effect::Left(channel),
+        Ok(Event::ChannelDeleted { channel }) => Effect::Deleted(channel),
         Ok(Event::MemberUpdated { member }) => Effect::Member { id: member.id, role: member.role, deactivated: member.deactivated },
         _ => Effect::Nothing,
     }
@@ -335,8 +337,12 @@ impl Connection {
         let missed: Vec<Logged> = sqlx::query_as(
             "select seq, audience, audience_id, payload::text as payload from events
               where workspace_id = $1 and seq > $2 and seq <= $3
-                and (audience = 'workspace' or (audience = 'regulars' and $4) or (audience = 'member' and audience_id = $5)
-                     or (audience = 'channel' and audience_id in (select channel_id from channel_members where member_id = $5)))
+                and (audience = 'workspace'
+                     or (audience = 'regulars' and $4)
+                     or (audience = 'member' and audience_id = $5)
+                     or (audience = 'channel' and exists(select from channel_members where channel_id = audience_id and member_id = $5))
+                     or (audience = 'outsiders' and $4
+                         and not exists(select from channel_members where channel_id = audience_id and member_id = $5)))
               order by seq limit $6",
         )
         .bind(self.actor.workspace)
@@ -365,7 +371,8 @@ impl Connection {
             ItemKind::Event(..) => true,
             ItemKind::Signal(from) => from != self.actor.member,
         };
-        if wanted && self.may_see(item.audience) {
+        let visible = self.may_see(item.audience);
+        if wanted && visible {
             self.send_text(item.frame).await?;
         }
         let ItemKind::Event(seq, effect) = item.kind else { return Ok(()) };
@@ -373,6 +380,7 @@ impl Connection {
         match effect {
             Effect::Joined(channel) if item.audience == Audience::Member(self.actor.member) => drop(self.channels.insert(channel)),
             Effect::Left(channel) if item.audience == Audience::Member(self.actor.member) => drop(self.channels.remove(&channel)),
+            Effect::Deleted(channel) if visible => drop(self.channels.remove(&channel)),
             Effect::Member { id, role, deactivated } if id == self.actor.member => {
                 if deactivated {
                     return Err(ApiError::forbidden("You're no longer a member of this workspace.").into());
@@ -393,6 +401,7 @@ impl Connection {
             Audience::Workspace => true,
             Audience::Regulars => self.actor.role > Role::Guest,
             Audience::Channel(id) => self.channels.contains(&id),
+            Audience::Outsiders(id) => self.actor.role > Role::Guest && !self.channels.contains(&id),
             Audience::Member(id) => id == self.actor.member,
         }
     }
