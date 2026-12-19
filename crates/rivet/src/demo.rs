@@ -1602,13 +1602,14 @@ pub fn self_menu_scene(app: &mut App) {
 
 /// The "Set a status" dialog with presets and clear-after options.
 pub fn set_status_scene(app: &mut App) {
+    let zone = app.status_zone();
+    app.profile.scheduled.load = crate::status::ScheduledLoadState::Loaded;
     app.profile.status_dialog = Some(profile::StatusDialog {
         emoji: "calendar".into(),
         text: TextEdit::new("In a meeting"),
+        start_dt: rune_kit::DateTimeFieldState::new(crate::status::default_start_datetime(app.now, &zone)),
         clear_after: profile::ClearAfter::OneHour,
-        pause_notifications: false,
-        emoji_picker: false,
-        error: None,
+        ..profile::StatusDialog::default()
     });
 }
 
@@ -2480,6 +2481,44 @@ pub fn sidebar_channel_notifications_scene(app: &mut App) {
     }
 }
 
+/// Builds sample upcoming scheduled statuses for Maya (in `Europe/London`).
+fn demo_scheduled_statuses() -> Vec<rivet_core::member::ScheduledStatus> {
+    let london = TimeZone::get("Europe/London").unwrap_or(TimeZone::UTC);
+    let at = |y: i16, m: i8, d: i8, h: i8, min: i8| london.to_timestamp(jiff::civil::date(y, m, d).at(h, min, 0, 0)).unwrap_or(now());
+    vec![
+        rivet_core::member::ScheduledStatus {
+            id: rivet_core::ScheduledStatusId(id(6, 1)),
+            emoji: "headphones".into(),
+            text: "Deep focus on Mk II review".into(),
+            starts_at: at(2026, 6, 10, 14, 0),
+            ends_at: Some(at(2026, 6, 10, 16, 30)),
+            pause_notifications: true,
+            created_at: ago(30),
+            updated_at: ago(30),
+        },
+        rivet_core::member::ScheduledStatus {
+            id: rivet_core::ScheduledStatusId(id(6, 2)),
+            emoji: "airplane".into(),
+            text: "Travelling to Oslo".into(),
+            starts_at: at(2026, 6, 11, 8, 30),
+            ends_at: Some(at(2026, 6, 11, 13, 0)),
+            pause_notifications: true,
+            created_at: ago(25),
+            updated_at: ago(25),
+        },
+        rivet_core::member::ScheduledStatus {
+            id: rivet_core::ScheduledStatusId(id(6, 3)),
+            emoji: "palm_tree".into(),
+            text: "Summer holiday".into(),
+            starts_at: at(2026, 6, 15, 9, 0),
+            ends_at: None,
+            pause_notifications: false,
+            created_at: ago(20),
+            updated_at: ago(20),
+        },
+    ]
+}
+
 /// Forward message dialog open with a selected destination, optional note, and message preview.
 pub fn forward_dialog_scene(app: &mut App) {
     let source_msg = launch_messages().into_iter().find(|m| m.id == MessageId(id(3, THREAD)));
@@ -2650,6 +2689,123 @@ fn demo_apps() -> Vec<BotApp> {
             updated_at: ago(60 * 24 * 5),
         },
     ]
+}
+
+/// Populates Maya's demo scheduled statuses in the store and marks them loaded.
+fn load_demo_scheduled_statuses(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let seq = home.store.seq();
+        home.store.set_scheduled_statuses(rivet_core::member::ScheduledStatusesOutput { statuses: demo_scheduled_statuses(), seq });
+    }
+    app.profile.scheduled.load = crate::status::ScheduledLoadState::Loaded;
+}
+
+/// "Set a status" dialog configured to schedule a future status with custom end and paused notifications.
+pub fn set_status_schedule_scene(app: &mut App) {
+    load_demo_scheduled_statuses(app);
+    let zone = app.status_zone();
+    let london = TimeZone::get("Europe/London").unwrap_or(zone.clone());
+    let start_ts = london.to_timestamp(date(2026, 6, 11).at(9, 0, 0, 0)).unwrap_or(app.now);
+    let end_ts = london.to_timestamp(date(2026, 6, 11).at(17, 0, 0, 0)).unwrap_or(app.now);
+    app.profile.status_dialog = Some(profile::StatusDialog {
+        emoji: "palm_tree".into(),
+        text: TextEdit::new("Out of office"),
+        start: profile::StartAt::Later,
+        start_dt: rune_kit::DateTimeFieldState::new(crate::status::datetime_value_from_timestamp(start_ts, &zone)),
+        clear_after: profile::ClearAfter::Custom,
+        end_dt: rune_kit::DateTimeFieldState::new(crate::status::datetime_value_from_timestamp(end_ts, &zone)),
+        pause_notifications: true,
+        ..profile::StatusDialog::default()
+    });
+}
+
+/// "Set a status" dialog showing field-level errors for a skipped DST time and an invalid end time.
+pub fn set_status_error_scene(app: &mut App) {
+    set_status_schedule_scene(app);
+    if let Some(dialog) = &mut app.profile.status_dialog {
+        // 2026-03-29 01:30 is skipped when Europe/London springs forward from 01:00 GMT to 02:00 BST.
+        let skipped =
+            rune_kit::DateValue::new(2026, 3, 29).zip(rune_kit::TimeValue::hm(1, 30)).map(|(d, t)| rune_kit::DateTimeValue::new(d, t));
+        let earlier =
+            rune_kit::DateValue::new(2026, 3, 29).zip(rune_kit::TimeValue::hm(0, 30)).map(|(d, t)| rune_kit::DateTimeValue::new(d, t));
+        dialog.start_dt.set_value(skipped);
+        dialog.end_dt.set_value(earlier);
+        dialog.start_error = Some("Clocks skip that time in Europe/London. Choose a time before or after the change.".into());
+        dialog.end_error = Some("Choose an end time after the start time.".into());
+    }
+}
+
+/// Scheduled statuses tab inside the status dialog with upcoming entries.
+pub fn set_status_scheduled_scene(app: &mut App) {
+    load_demo_scheduled_statuses(app);
+    app.profile.status_dialog = Some(profile::StatusDialog { tab: profile::StatusTab::Scheduled, ..profile::StatusDialog::default() });
+}
+
+/// Scheduled statuses tab with the inline edit form open for one scheduled status.
+pub fn set_status_scheduled_edit_scene(app: &mut App) {
+    load_demo_scheduled_statuses(app);
+    let items = demo_scheduled_statuses();
+    let first = &items[0];
+    let zone = app.status_zone();
+    app.profile.status_dialog = Some(profile::StatusDialog {
+        tab: profile::StatusTab::Compose,
+        editing: Some(first.id),
+        emoji: first.emoji.clone(),
+        text: TextEdit::new(first.text.clone()),
+        start: profile::StartAt::Later,
+        start_dt: rune_kit::DateTimeFieldState::new(crate::status::datetime_value_from_timestamp(first.starts_at, &zone)),
+        clear_after: profile::ClearAfter::Custom,
+        end_dt: rune_kit::DateTimeFieldState::new(first.ends_at.and_then(|ts| crate::status::datetime_value_from_timestamp(ts, &zone))),
+        pause_notifications: first.pause_notifications,
+        ..profile::StatusDialog::default()
+    });
+}
+
+/// Scheduled statuses tab with inline cancellation confirmation open on the first entry.
+pub fn set_status_scheduled_cancel_scene(app: &mut App) {
+    load_demo_scheduled_statuses(app);
+    let first_id = demo_scheduled_statuses()[0].id;
+    app.profile.status_dialog = Some(profile::StatusDialog {
+        tab: profile::StatusTab::Scheduled,
+        confirm_cancel: Some(first_id),
+        ..profile::StatusDialog::default()
+    });
+}
+
+/// Scheduled statuses tab in its empty state.
+pub fn set_status_scheduled_empty_scene(app: &mut App) {
+    app.profile.scheduled.load = crate::status::ScheduledLoadState::Loaded;
+    app.profile.status_dialog = Some(profile::StatusDialog { tab: profile::StatusTab::Scheduled, ..profile::StatusDialog::default() });
+}
+
+/// Scheduled statuses tab while loading from the server.
+pub fn set_status_scheduled_loading_scene(app: &mut App) {
+    app.profile.scheduled.load = crate::status::ScheduledLoadState::Loading;
+    app.profile.status_dialog = Some(profile::StatusDialog { tab: profile::StatusTab::Scheduled, ..profile::StatusDialog::default() });
+}
+
+/// Scheduled statuses tab after a failed load, showing the error and retry button.
+pub fn set_status_scheduled_failed_scene(app: &mut App) {
+    app.profile.scheduled.load = crate::status::ScheduledLoadState::Failed("The server can't be reached.".into());
+    app.profile.status_dialog = Some(profile::StatusDialog { tab: profile::StatusTab::Scheduled, ..profile::StatusDialog::default() });
+}
+
+/// "Set a status" dialog with schedule controls at 150% text size.
+pub fn set_status_large_text_scene(app: &mut App) {
+    set_status_schedule_scene(app);
+    app.preferences.text_size = 150;
+}
+
+/// Maya's own profile pane showing her active status and her next scheduled status.
+pub fn self_profile_scheduled_scene(app: &mut App) {
+    load_demo_scheduled_statuses(app);
+    app.open_profile(member_id(MAYA));
+}
+
+/// Maya's own avatar menu open, showing her next scheduled status.
+pub fn self_menu_scheduled_scene(app: &mut App) {
+    load_demo_scheduled_statuses(app);
+    app.profile.self_menu = true;
 }
 
 /// Workspace apps list showing enabled and turned-off apps with plain-word scopes.

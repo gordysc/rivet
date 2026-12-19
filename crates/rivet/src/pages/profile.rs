@@ -9,8 +9,8 @@ use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use rivet_client::store::{MemberPatch, PendingId};
 use rivet_core::member::{
-    DndSchedule, MAX_DISPLAY_NAME, MAX_FULL_NAME, MAX_PHONE, MAX_PRONOUNS, MAX_STATUS_TEXT, MAX_TITLE, Member, SetDnd, SetStatus, Status,
-    Update, UpdateProfile, Weekday,
+    DndSchedule, MAX_DISPLAY_NAME, MAX_FULL_NAME, MAX_PHONE, MAX_PRONOUNS, MAX_TITLE, Member, SetDnd, Status, Update, UpdateProfile,
+    Weekday,
 };
 use rivet_core::presence;
 use rivet_core::workspace::Role;
@@ -18,140 +18,22 @@ use rivet_core::{MemberId, WorkspaceId};
 use rune::{El, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::shell::toolbar_height;
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Dialog, HoverCard, Kit, Menu, MenuEntry, MenuItem, Placement,
-    TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, DateTimeFieldState, Dialog, HoverCard, Kit, Menu, MenuEntry,
+    MenuItem, Placement, TextInput,
 };
 
 use crate::app::{App, Home};
 use crate::icons;
-use crate::pages::transcript;
+use crate::pages::{status as status_page, transcript};
 use crate::preferences::Density;
 use crate::shortcuts::{self, ShortcutId};
+pub use crate::status::{ClearAfter, ScheduledStatusesState, StartAt, StatusDialog, StatusTab};
 use crate::ui::{Ui, avatar, dialogs, emoji, time, widgets};
 
-/// Element key focused when the status dialog opens.
-const STATUS_FIELD: &str = "status-text";
 /// Element key focused when the profile editor dialog opens.
 const PROFILE_FIRST_FIELD: &str = "profile-field-display-name";
 /// Delay before closing a hover card after the pointer leaves its trigger, in seconds.
 const HOVER_CLOSE_DELAY_SECS: i64 = 1;
-
-/// Common status presets offered inside the "Set a status" dialog.
-const STATUS_PRESETS: [StatusPreset; 5] = [
-    StatusPreset { emoji: "calendar", text: "In a meeting", clear: ClearAfter::OneHour },
-    StatusPreset { emoji: "bus", text: "Commuting", clear: ClearAfter::ThirtyMinutes },
-    StatusPreset { emoji: "face_with_thermometer", text: "Out sick", clear: ClearAfter::Today },
-    StatusPreset { emoji: "palm_tree", text: "Vacationing", clear: ClearAfter::Never },
-    StatusPreset { emoji: "house_with_garden", text: "Working remotely", clear: ClearAfter::Today },
-];
-
-/// Emoji shortcodes offered in the status dialog's quick emoji picker.
-const STATUS_EMOJIS: [&str; 12] = [
-    "calendar",
-    "bus",
-    "face_with_thermometer",
-    "palm_tree",
-    "house_with_garden",
-    "headphones",
-    "coffee",
-    "speech_balloon",
-    "airplane",
-    "books",
-    "sparkles",
-    "tada",
-];
-
-/// One quick-pick status suggestion.
-#[derive(Clone, Copy, Debug)]
-struct StatusPreset {
-    /// Shortcode without colons.
-    emoji: &'static str,
-    /// Suggested status note.
-    text: &'static str,
-    /// Suggested automatic clear duration.
-    clear: ClearAfter,
-}
-
-/// How long a newly saved status should remain active before clearing itself.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ClearAfter {
-    /// Keep the status until changed or cleared manually.
-    #[default]
-    Never,
-    /// Clear 30 minutes from now.
-    ThirtyMinutes,
-    /// Clear 1 hour from now.
-    OneHour,
-    /// Clear 4 hours from now.
-    FourHours,
-    /// Clear at the end of today (23:59 local time).
-    Today,
-    /// Clear at the end of Sunday (23:59 local time).
-    ThisWeek,
-    /// Keep an existing custom expiry timestamp unchanged when editing a status.
-    Keep(Timestamp),
-}
-
-impl ClearAfter {
-    /// Short human-readable label for a clear-after option.
-    #[must_use]
-    fn label(self, now: Timestamp, zone: &TimeZone) -> String {
-        match self {
-            Self::Never => "Don't clear".into(),
-            Self::ThirtyMinutes => "30 minutes".into(),
-            Self::OneHour => "1 hour".into(),
-            Self::FourHours => "4 hours".into(),
-            Self::Today => "Today".into(),
-            Self::ThisWeek => "This week".into(),
-            Self::Keep(ts) => format!("Keep ({})", time::until(ts, now, zone)),
-        }
-    }
-
-    /// Stable key suffix identifying this option in the UI and tests.
-    #[must_use]
-    fn key(self) -> &'static str {
-        match self {
-            Self::Never => "never",
-            Self::ThirtyMinutes => "30m",
-            Self::OneHour => "1h",
-            Self::FourHours => "4h",
-            Self::Today => "today",
-            Self::ThisWeek => "week",
-            Self::Keep(_) => "keep",
-        }
-    }
-
-    /// Resolves this option into a concrete expiry [`Timestamp`] relative to `now` in `zone`.
-    #[must_use]
-    fn resolve(self, now: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
-        match self {
-            Self::Never => None,
-            Self::ThirtyMinutes => now.checked_add(SignedDuration::from_mins(30)).ok(),
-            Self::OneHour => now.checked_add(SignedDuration::from_hours(1)).ok(),
-            Self::FourHours => now.checked_add(SignedDuration::from_hours(4)).ok(),
-            Self::Today => end_of_day(now, zone, 0),
-            Self::ThisWeek => {
-                let today = zone.to_datetime(now).date();
-                // `to_monday_zero_offset()` returns 0 for Monday through 6 for Sunday.
-                let days_until_sunday = i64::from(6 - today.weekday().to_monday_zero_offset());
-                end_of_day(now, zone, days_until_sunday)
-            }
-            Self::Keep(ts) => Some(ts),
-        }
-    }
-}
-
-/// Computes 23:59:00 local time `extra_days` after today in `zone`, ensuring it is after `now`.
-fn end_of_day(now: Timestamp, zone: &TimeZone, extra_days: i64) -> Option<Timestamp> {
-    let today = zone.to_datetime(now).date();
-    let mut target = today;
-    for _ in 0..extra_days {
-        target = target.tomorrow().ok()?;
-    }
-    let dt = target.to_datetime(Time::constant(23, 59, 0, 0));
-    let ts = zone.to_ambiguous_timestamp(dt).compatible().ok()?;
-    if ts > now { Some(ts) } else { now.checked_add(SignedDuration::from_hours(1)).ok() }
-}
 
 /// Computes 9:00 AM tomorrow in `zone` for "Pause notifications until tomorrow".
 #[must_use]
@@ -184,24 +66,6 @@ pub struct HoverCardState {
     pub over_card: bool,
     /// Clock instant at which an unhovered card should close, if scheduled.
     pub close_at: Option<Timestamp>,
-}
-
-/// Form state for the "Set a status" dialog.
-#[derive(Clone, Debug, Default)]
-pub struct StatusDialog {
-    /// Chosen emoji shortcode without colons, or empty for none.
-    pub emoji: String,
-    /// Editable status message text.
-    pub text: TextEdit,
-    /// Selected automatic clear option.
-    pub clear_after: ClearAfter,
-    /// Whether the status pauses notifications. The dialog doesn't show this yet. It keeps the
-    /// choice of the status that is being edited, so that a new text never ends a pause unseen.
-    pub pause_notifications: bool,
-    /// Whether the inline quick-emoji picker grid is currently expanded.
-    pub emoji_picker: bool,
-    /// Validation error shown inside the dialog.
-    pub error: Option<String>,
 }
 
 /// Form state for the "Edit profile" dialog.
@@ -240,6 +104,10 @@ pub struct ProfileUi {
     pub edit_dialog: Option<EditProfileDialog>,
     /// Element key to refocus when a profile or status dialog closes.
     pub dialog_return_focus: Option<&'static str>,
+    /// Loading state, optimistic overlays, and stale-answer guards for scheduled statuses.
+    pub scheduled: ScheduledStatusesState,
+    /// Fallback date-time state if a segmented field handler fires after the status dialog closes.
+    pub(crate) stray_dt: DateTimeFieldState,
 }
 
 impl ProfileUi {
@@ -266,18 +134,12 @@ impl ProfileUi {
         self.dnd_submenu = false;
     }
 
-    /// Closes the status dialog's expanded emoji picker if open, returning focus to its trigger.
+    /// Closes the topmost inner layer inside the status dialog (date picker popover, emoji picker,
+    /// inline cancel confirmation, or scheduled-status edit view) and returns focus to its trigger.
     ///
-    /// Returns `true` when the emoji picker consumed Escape.
+    /// Returns `true` when an inner layer consumed Escape.
     pub fn close_inner_escape(&mut self, tx: &mut Tx) -> bool {
-        if let Some(dialog) = &mut self.status_dialog
-            && dialog.emoji_picker
-        {
-            dialog.emoji_picker = false;
-            tx.focus("status-emoji-btn", false);
-            return true;
-        }
-        false
+        self.status_dialog.as_mut().is_some_and(|dialog| dialog.close_inner_escape(tx))
     }
 
     /// Closes whichever profile or status dialog is open and returns keyboard focus to its trigger.
@@ -332,6 +194,7 @@ impl App {
         if home.store.member(member).is_none() {
             return;
         }
+        let is_me = member == home.store.me().id;
         home.thread = None;
         home.message_menu = None;
         home.emoji_picker = None;
@@ -341,6 +204,9 @@ impl App {
         self.profile.open = Some(member);
         self.inspector_over_utility = over_utility;
         self.pane.set_open(true);
+        if is_me {
+            self.ensure_scheduled_statuses_loaded();
+        }
         self.changed();
     }
 
@@ -418,72 +284,6 @@ impl App {
             return;
         };
         self.backend.call(SetDnd { pause_until, schedule: Update::Keep }, move |app, answer| {
-            apply_member_answer(app, workspace, pending_id, answer);
-        });
-        self.changed();
-    }
-
-    /// Opens the "Set a status" dialog pre-filled with the reader's active status, if any.
-    pub fn open_status_dialog(&mut self, tx: &mut Tx) {
-        self.profile.close_self_menu();
-        let now = self.now;
-        let Some(home) = &mut self.home else { return };
-        home.attach.drop_hover = None;
-        let current = home.store.me().active_status(now);
-        let dialog = match current {
-            Some(status) => StatusDialog {
-                emoji: status.emoji.clone(),
-                text: TextEdit::new(status.text.clone()),
-                clear_after: status.until.map_or(ClearAfter::Never, ClearAfter::Keep),
-                pause_notifications: status.pause_notifications,
-                emoji_picker: false,
-                error: None,
-            },
-            None => StatusDialog::default(),
-        };
-        self.profile.status_dialog = Some(dialog);
-        tx.focus_when_shown(STATUS_FIELD, false);
-    }
-
-    /// Validates and saves the status from [`ProfileUi::status_dialog`] optimistically.
-    pub fn save_status(&mut self) {
-        let Some(dialog) = &mut self.profile.status_dialog else { return };
-        let trimmed = dialog.text.text.trim().to_owned();
-        if trimmed.chars().count() > MAX_STATUS_TEXT {
-            dialog.error = Some(format!("Status text can be up to {MAX_STATUS_TEXT} characters."));
-            return;
-        }
-        if trimmed.chars().any(char::is_control) {
-            dialog.error = Some("Status text must be one line.".into());
-            return;
-        }
-        if dialog.emoji.is_empty() && trimmed.is_empty() {
-            dialog.error = Some("Pick an emoji or write a status.".into());
-            return;
-        }
-        let until = dialog.clear_after.resolve(self.now, &self.zone);
-        let next_status = Status { emoji: dialog.emoji.clone(), text: trimmed, until, pause_notifications: dialog.pause_notifications };
-        self.profile.status_dialog = None;
-        self.send_status(Some(next_status));
-    }
-
-    /// Clears the reader's current status optimistically, undoing on refusal.
-    pub fn clear_status(&mut self) {
-        self.profile.close_self_menu();
-        self.profile.status_dialog = None;
-        self.send_status(None);
-    }
-
-    /// Optimistically applies `status` to the reader and sends `members.setStatus`.
-    fn send_status(&mut self, status: Option<Status>) {
-        let Some(home) = &mut self.home else { return };
-        let workspace = home.store.workspace().id;
-        let me = home.store.me().id;
-        let Some(pending_id) = home.store.begin_member_update(me, MemberPatch { status: Some(status.clone()), ..MemberPatch::default() })
-        else {
-            return;
-        };
-        self.backend.call(SetStatus { status }, move |app, answer| {
             apply_member_answer(app, workspace, pending_id, answer);
         });
         self.changed();
@@ -1012,6 +812,11 @@ pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
         body = body.child(status_pill(app, home, k, status).key("profile-status-card"));
     }
 
+    // Owner-only next scheduled status card. Never shown on another person's profile.
+    if is_me && let Some(next_scheduled) = status_page::profile_next_scheduled(app, k) {
+        body = body.child(next_scheduled);
+    }
+
     // Primary actions.
     let target = member.id;
     let copy_value = member.display_name.clone();
@@ -1186,7 +991,9 @@ pub fn self_menu(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         .focusable(true)
         .on_press(|s: &mut App| {
             s.profile.self_menu = !s.profile.self_menu;
-            if !s.profile.self_menu {
+            if s.profile.self_menu {
+                s.ensure_scheduled_statuses_loaded();
+            } else {
                 s.profile.dnd_submenu = false;
             }
         });
@@ -1246,6 +1053,9 @@ pub fn self_menu(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
                 s.profile.dialog_return_focus = Some("self-menu-trigger");
             },
         ));
+    }
+    if let Some(next_scheduled) = status_page::self_menu_next_scheduled(app) {
+        menu = menu.item(next_scheduled);
     }
 
     // Presence toggle (away / active).
@@ -1307,254 +1117,8 @@ pub fn self_menu(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
 
 /// Mounts the open status or profile editor dialog into `ui.layer`, if either is active.
 pub fn dialogs(app: &App, ui: &mut Ui<'_>) {
-    status_dialog_view(app, ui);
+    status_page::dialog(app, ui);
     edit_profile_dialog_view(app, ui);
-}
-
-/// Draws the "Set a status" dialog with emoji picker, text input, presets, and clear-after choices.
-fn status_dialog_view(app: &App, ui: &mut Ui<'_>) {
-    let (Some(dialog), Some(home)) = (&app.profile.status_dialog, &app.home) else { return };
-    let k = ui.k;
-    let compact = ui.prefs.density == Density::Compact;
-    let has_current = home.store.me().active_status(app.now).is_some();
-
-    let emoji_btn_size = k.text_size(34.0).min(46.0);
-    let emoji_btn = {
-        let mut btn = row()
-            .key("status-emoji-btn")
-            .size(emoji_btn_size, emoji_btn_size)
-            .center()
-            .radius(k.radius.md)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_base)
-            .hover_fill(k.c.hover)
-            .role("button")
-            .label(if dialog.emoji.is_empty() { "Choose status emoji".into() } else { format!("Status emoji: {}", dialog.emoji) })
-            .help("Choose an emoji")
-            .focusable(true)
-            .on_press(|s: &mut App| {
-                if let Some(d) = &mut s.profile.status_dialog {
-                    d.emoji_picker = !d.emoji_picker;
-                }
-            });
-        if !dialog.emoji.trim().is_empty() {
-            btn = btn.child(emoji::view(k, home, &dialog.emoji, 17.0));
-        } else {
-            btn = btn.child(icon(&icons::SMILE, k.text_size(16.0).min(22.0)).color(k.c.icon_muted).a11y_hidden());
-        }
-        btn
-    };
-
-    let text_input = TextInput::new(&dialog.text)
-        .label("Status text")
-        .placeholder("What's your status?")
-        .width(None)
-        .on_edit(|s: &mut App| s.profile.status_dialog.as_mut().map_or(&mut s.stray, |d| &mut d.text))
-        .on_change(|s: &mut App, _| {
-            if let Some(d) = &mut s.profile.status_dialog {
-                d.error = None;
-            }
-        })
-        .on_submit(|s: &mut App, _| s.save_status())
-        .build(k)
-        .key(STATUS_FIELD);
-
-    let pad = if compact { 14.0 } else { 20.0 };
-    let mut form = col()
-        .w_full()
-        .px(pad)
-        .pb(8.0)
-        .gap(if compact { 10.0 } else { 14.0 })
-        .child(row().w_full().gap(8.0).center_y().child(emoji_btn).child(text_input.grow(1.0)));
-
-    let count = dialog.text.text.trim().chars().count();
-    if count > MAX_STATUS_TEXT - 20 {
-        let over = count > MAX_STATUS_TEXT;
-        form = form.child(text(format!("{count}/{MAX_STATUS_TEXT} characters")).font(k.ty.small).color(if over {
-            k.c.danger.fg
-        } else {
-            k.c.text_muted
-        }));
-    }
-
-    // Inline quick emoji palette when expanded.
-    if dialog.emoji_picker {
-        let cell = k.text_size(32.0).min(42.0);
-        let mut grid = row()
-            .key("status-emoji-grid")
-            .w_full()
-            .padding(8.0)
-            .gap(4.0)
-            .flex_wrap()
-            .radius(k.radius.md)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_weak);
-        for name in STATUS_EMOJIS {
-            let selected = dialog.emoji == name;
-            let glyph = emoji::glyph(name).unwrap_or(name);
-            grid = grid.child(
-                row()
-                    .key(format!("status-emoji-{name}"))
-                    .size(cell, cell)
-                    .center()
-                    .radius(k.radius.sm)
-                    .fill(if selected { k.c.text_accent.alpha(0.16) } else { rune::Color::TRANSPARENT })
-                    .hover_fill(k.c.hover)
-                    .role("button")
-                    .label(name.replace('_', " "))
-                    .focusable(true)
-                    .on_press(move |s: &mut App| {
-                        if let Some(d) = &mut s.profile.status_dialog {
-                            d.emoji = name.to_owned();
-                            d.emoji_picker = false;
-                            d.error = None;
-                        }
-                    })
-                    .child(text(glyph).font(k.text(TextStyle::new(16.0, 400.0)))),
-            );
-        }
-        if !dialog.emoji.is_empty() {
-            grid = grid.child(
-                Button::new("Remove")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut App| {
-                        if let Some(d) = &mut s.profile.status_dialog {
-                            d.emoji.clear();
-                            d.emoji_picker = false;
-                        }
-                    })
-                    .build(k)
-                    .key("status-emoji-clear"),
-            );
-        }
-        form = form.child(grid.key("status-emoji-grid"));
-    }
-
-    // Quick presets section.
-    let mut presets =
-        col().key("status-presets").w_full().gap(2.0).child(text("Suggestions").font(k.ty.small_medium).color(k.c.text_muted));
-    for (idx, preset) in STATUS_PRESETS.iter().enumerate() {
-        let glyph = emoji::glyph(preset.emoji).unwrap_or("");
-        let duration = preset.clear.label(app.now, &app.zone);
-        let p = *preset;
-        presets = presets.child(
-            row()
-                .key(format!("status-preset-{idx}"))
-                .w_full()
-                .px(8.0)
-                .py(if compact { 4.0 } else { 6.0 })
-                .gap(10.0)
-                .center_y()
-                .radius(k.radius.md)
-                .hover_fill(k.c.hover)
-                .role("button")
-                .label(format!("{}, clears {}", preset.text, duration))
-                .focusable(true)
-                .on_press(move |s: &mut App| {
-                    if let Some(d) = &mut s.profile.status_dialog {
-                        d.emoji = p.emoji.to_owned();
-                        d.text = TextEdit::new(p.text);
-                        d.clear_after = p.clear;
-                        // A suggestion replaces the old status, so its pause goes too.
-                        d.pause_notifications = false;
-                        d.emoji_picker = false;
-                        d.error = None;
-                    }
-                })
-                .child(text(glyph).font(k.text(TextStyle::new(15.0, 400.0))))
-                .child(text(preset.text).font(k.ty.ui_medium).color(k.c.text_base).grow(1.0).min_w(0.0).truncate())
-                .child(text(duration).font(k.ty.small).color(k.c.text_muted)),
-        );
-    }
-    form = form.child(presets);
-
-    // Clear-after options.
-    let mut options = vec![
-        ClearAfter::Never,
-        ClearAfter::ThirtyMinutes,
-        ClearAfter::OneHour,
-        ClearAfter::FourHours,
-        ClearAfter::Today,
-        ClearAfter::ThisWeek,
-    ];
-    if let ClearAfter::Keep(ts) = dialog.clear_after {
-        options.insert(0, ClearAfter::Keep(ts));
-    }
-    let mut clear_row = row().w_full().gap(6.0).flex_wrap().role("radiogroup").label("Clear status after");
-    for opt in options {
-        let selected = dialog.clear_after == opt;
-        let label = opt.label(app.now, &app.zone);
-        clear_row = clear_row.child(
-            row()
-                .key(format!("status-clear-{}", opt.key()))
-                .min_h(k.text_size(28.0))
-                .px(9.0)
-                .py(3.0)
-                .center()
-                .radius(k.radius.md)
-                .fill(if selected { k.c.text_accent.alpha(0.14) } else { k.c.layer_01 })
-                .border(1.0, if selected { k.c.text_accent.alpha(0.6) } else { k.c.border_weak })
-                .hover_fill(k.c.hover)
-                .role("radio")
-                .label(label.clone())
-                .focusable(true)
-                .checked(selected)
-                .on_press(move |s: &mut App| {
-                    if let Some(d) = &mut s.profile.status_dialog {
-                        d.clear_after = opt;
-                    }
-                })
-                .child(text(label).font(k.ty.text_small_medium).color(if selected { k.c.text_accent } else { k.c.text_base })),
-        );
-    }
-    form = form.child(
-        col()
-            .key("status-clear-section")
-            .w_full()
-            .gap(6.0)
-            .child(text("Clear after").font(k.ty.small_medium).color(k.c.text_muted))
-            .child(clear_row),
-    );
-
-    if let Some(error) = &dialog.error {
-        form = form.child(widgets::problem(k, error).key("status-error"));
-    }
-
-    let mut bar = row().w_full().padding(16.0).gap(8.0).center_y().flex_wrap();
-    if has_current {
-        bar = bar.child(widgets::quiet(k, "Clear status", |s: &mut App| s.clear_status()).key("status-clear"));
-    }
-    bar = bar
-        .child(el().grow(1.0))
-        .child(
-            widgets::quiet(k, "Cancel", |s: &mut App, tx: &mut Tx| {
-                let _ = s.profile.close_dialogs(tx);
-            })
-            .key("status-cancel"),
-        )
-        .child(widgets::primary(k, "Save", |s: &mut App| s.save_status()).key("status-save"));
-
-    let width = (ui.width - 32.0).min(k.text_size(496.0).min(680.0));
-    let height = (ui.height - 48.0).clamp(320.0, 560.0);
-    let return_key = app.profile.dialog_return_focus.unwrap_or("self-menu-trigger");
-    let mut scroll = widgets::scroll(k, "status-dialog-scroll", form).grow(1.0).min_h(0.0);
-    // Intercept Escape via `El::on_escape` while the inline emoji picker is expanded so it runs
-    // before modal dismissal even when the status text field has focus, using `App::close_top`.
-    if dialog.emoji_picker {
-        scroll = scroll.on_escape(|s: &mut App, tx: &mut Tx| {
-            let _ = s.close_top(tx);
-        });
-    }
-    Dialog::new("status-dialog", "Set a status")
-        .width(width)
-        .height(height)
-        .open(true)
-        .focus_return(return_key)
-        .on_close(|s: &mut App| s.profile.status_dialog = None)
-        .child(scroll)
-        .child(bar)
-        .build(k, &mut ui.layer);
 }
 
 /// Draws the "Edit profile" dialog for updating the reader's own profile fields.

@@ -965,6 +965,9 @@ impl App {
         }
         let had_cache = home.cache.is_some();
         self.home = Some(home);
+        if !switching_workspace {
+            self.on_workspace_reloaded_status();
+        }
         if had_cache {
             // A fresh `workspaces.boot` may have jumped over missed events; clear stale cached
             // timelines and prune any lost channels while keeping surviving pending sends.
@@ -1064,6 +1067,7 @@ impl App {
                     self.request_expansions_for(&message);
                 }
                 self.on_gateway_event_notify(&notify_event, &applied, during_catch_up);
+                self.on_gateway_event_status(seq, &notify_event);
                 if apps_may_have_changed {
                     self.on_apps_workspace_event();
                 }
@@ -2441,7 +2445,7 @@ impl App {
     /// Closes the topmost open overlay in one consistent Escape order:
     /// 1. Confirmation dialog (`confirm`)
     /// 2. Workspace invite dialog (`invite`)
-    /// 3. Status dialog emoji picker (`profile` inner)
+    /// 3. Status dialog inner layer (`profile` inner: date picker popover, emoji picker, cancel confirmation, or scheduled-status edit view)
     /// 4. Status or edit-profile dialog (`profile` dialogs)
     /// 5. Custom notification pause input inside Preferences (`notifications.custom_pause_open`)
     /// 6. Preferences dialog (`preferences_open`)

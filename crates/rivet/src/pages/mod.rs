@@ -20,5 +20,6 @@ pub mod schedule;
 pub mod search;
 pub mod sidebar;
 pub mod sign_in;
+pub mod status;
 pub mod transcript;
 pub mod writing_help;

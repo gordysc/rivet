@@ -31,6 +31,7 @@ pub mod saved;
 pub mod shortcuts;
 pub mod sidebar;
 pub mod sound;
+pub mod status;
 pub mod theme;
 pub mod ui;
 
