@@ -1,0 +1,98 @@
+//! The open channel: its conversation, and the thread beside it.
+
+use rune::{El, TextStyle, col, icon, row, text};
+
+use crate::app::{App, Home};
+use crate::icons;
+use crate::pages::{composer, transcript};
+use crate::ui::{Ui, avatar, dialogs::Confirm, widgets};
+
+/// The channel's name and topic, for the toolbar.
+pub fn title(home: &Home, ui: &Ui<'_>) -> El {
+    let k = ui.k;
+    let Some(channel) = home.channel() else { return row() };
+    let mut line = row().gap(8.0).center_y().min_w(0.0);
+    line = line.child(match home.other_person(channel) {
+        Some(member) => avatar::member(k, member, 22.0),
+        None => icon(widgets::channel_icon(channel.kind), 17.0).color(k.c.icon_base),
+    });
+    line =
+        line.child(text(home.channel_title(channel)).key("page-title").font(TextStyle::new(16.0, 650.0)).color(k.c.text_base).truncate());
+    if !channel.topic.is_empty() {
+        line = line.child(text(channel.topic.clone()).key("page-topic").font(k.ty.ui).color(k.c.text_muted).truncate().shrink().min_w(0.0));
+    }
+    line
+}
+
+/// The buttons at the toolbar's end.
+pub fn actions(home: &Home, ui: &Ui<'_>) -> Vec<El> {
+    let k = ui.k;
+    let Some(channel) = home.channel().filter(|channel| !channel.kind.is_direct()) else { return Vec::new() };
+    let (id, name) = (channel.id, channel.name.clone());
+    let people = row()
+        .key("people")
+        .h(28.0)
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .label(format!("{} members", channel.member_count))
+        .child(icon(&icons::USERS, 15.0).color(k.c.icon_muted))
+        .child(text(channel.member_count.to_string()).font(k.ty.text_small_medium).color(k.c.text_muted));
+    // `move` transfers owned `name` and `Copy` `id` into the button handler; the inner `move` moves `id` again.
+    let leave = widgets::icon_button(k, &icons::LOGOUT, "Leave channel", move |s: &mut App| {
+        s.confirm = Some(Confirm::new(
+            format!("Leave #{name}?"),
+            "You can come back to a public channel whenever you like. Someone has to add you to a private one.",
+            "Leave",
+            move |s| s.leave_channel(id),
+        ));
+    });
+    vec![people, leave.key("leave")]
+}
+
+/// The conversation and its composer.
+pub fn view(app: &App, home: &Home, ui: &Ui<'_>) -> El {
+    let mut page = col()
+        .key("channel")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], ui.k.c.border_weak)
+        // Re-check read state when the channel mounts or changes size (for example after closing a sidebar).
+        .on_layout(|s: &mut App, _| s.changed());
+    page = page.child(transcript::view(home, &home.transcript, ui, "transcript").grow(1.0).min_h(0.0));
+    if let Some(place) = home.transcript.place() {
+        page = page.child(composer::view(app, home, place, ui));
+    }
+    page
+}
+
+/// The open thread, for the pane on the right.
+pub fn thread(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
+    let k = ui.k;
+    let thread = home.thread.as_ref()?;
+    let place = thread.place()?;
+    let channel = home.channel().map(|channel| home.channel_title(channel)).unwrap_or_default();
+    let head = row()
+        .w_full()
+        .h(48.0)
+        .pl(20.0)
+        .pr(10.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(text("Thread").font(TextStyle::new(16.0, 650.0)).color(k.c.text_base))
+        .child(text(channel).font(k.ty.ui).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0))
+        .child(widgets::icon_button(k, &icons::CLOSE, "Close thread", |s: &mut App| s.close_thread()).key("close-thread"));
+    Some(
+        col()
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            // Keeps its composer level with the channel's, whose panel ends above the window's edge.
+            .pb(8.0)
+            .child(head)
+            .child(transcript::view(home, thread, ui, "thread").grow(1.0).min_h(0.0))
+            .child(composer::view(app, home, place, ui)),
+    )
+}

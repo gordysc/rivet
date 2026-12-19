@@ -56,6 +56,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev
       - run: rustup toolchain install
       # Only main saves, and every branch reads what it saved. Copies for each PR would push it out.
       - uses: Swatinem/rust-cache@v2
@@ -88,6 +89,7 @@ jobs:
         ports: ["63799:6379"]
     steps:
       - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev
       - run: rustup toolchain install
       # Only main saves, and every branch reads what it saved. Copies for each PR would push it out.
       - uses: Swatinem/rust-cache@v2

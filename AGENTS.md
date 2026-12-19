@@ -11,6 +11,7 @@ or not.
 | `rivet-core` | What the server and client agree on: types, API methods, gateway events. No IO. | nothing of ours |
 | `rivet-server` | The API, the gateway and the database | core |
 | `rivet-client` | Typed API calls, the live gateway, and an in-memory workspace store. No UI. | core |
+| `rivet` | The desktop app | client, core |
 
 A feature has the same name everywhere. Channels are `channel.rs` in core and `channels.rs` in the
 server, so to add a feature, add a module to each and one line where the others are listed.
@@ -29,6 +30,20 @@ changing how the parts fit.
 - **`store.rs`** is pure: no IO and no clock reads. Callers pass timestamps in, apply `BootOutput` and
   gateway events, and read timelines, unread counts, typing and presence from hash-backed maps.
 - **`session.rs`** defines the versioned data saved between runs, never tokens.
+
+## The app
+
+- **State** is one `App` in `app.rs`, with a `Home` for the open workspace. The code that draws only
+  reads it. Call `App::changed` after a change: it saves the state, loads messages and marks them read.
+- **Never block the window.** `Backend::call` sends a request and gives its answer to a closure.
+- **`pages/`** has one file for each page or pane. **`ui/`** has the parts that pages share. Look in
+  `ui/widgets.rs` and in Rune's kit before you draw something new.
+- **Colours** come from the kit and `theme::Tokens`, never from a literal in a page. The kit's
+  `surface_float` is the colour of text, so use `Tokens::raised` behind a part that floats.
+- **Add a scene** in `demo.rs` for each new state, and list it in `launch.rs`. The tests draw each scene
+  at two sizes in both themes. Look at it in light and dark: `make app/snap SCENE=thread THEME=light`.
+  `make app/sheet` puts many scenes in one picture.
+- **Add a `.key()`** to each element that comes and goes, and to each element that a test presses.
 
 ## The server
 
@@ -58,13 +73,20 @@ Good documentation is part of the change, and CI fails without it. A file that i
 in full yet has an `#![allow]` at the top. When you change such a file, document all of it and remove
 that line.
 
+- Write for a reader who is new to Rust.
 - `///` on every item, field and variant, public or private, and `//!` at the top of every module. The
   first sentence stands alone and says what the thing is or does.
 - Say what the name and type can't: units, limits, who may call it, what happens at the edges, why.
   "Its ID." is fine for an ID; `/// Sets the name.` on `set_name` is noise.
 - `# Errors` on every public function returning a `Result`, and `# Panics` where one can panic.
-- Comments inside functions say why, when the code can't. Delete code instead of commenting it out.
+- Comments inside functions say why, when the code can't. They also explain the Rust that a newcomer
+  can miss: why a value is cloned or moved, what a closure captures, what a lifetime ties together,
+  when a guard drops, what `?` converts, why a bound is `Send`. Don't narrate plain code line by line.
+- `// SAFETY:` above every `unsafe` block, with the invariant that makes it sound.
+- In `Cargo.toml`, say why each dependency is there and what each feature turns on.
 - Plain words and short sentences, in present tense. Document how it is, not how it came to be.
+- Docs, READMEs and error messages use Simplified Technical English: active voice, one instruction in
+  a sentence, 20 words at most for an instruction and 25 for a description.
 
 ## Tests
 

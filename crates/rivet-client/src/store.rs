@@ -335,6 +335,12 @@ struct PendingPost {
     failed: Option<ApiError>,
     /// Monotonic insertion order so pending items keep a stable order even with equal timestamps.
     order: u64,
+    /// Store cursor when this send (or its latest retry) started, so a reload never matches older
+    /// messages that already existed before this send.
+    started_seq: EventSeq,
+    /// Reload cursor when carried from a previous [`Store`]; confirmed messages in
+    /// `(started_seq, carried_until]` can settle this entry when history loads without a nonce.
+    carried_until: Option<EventSeq>,
 }
 
 /// One reaction toggle on a message, shared between live handling and the replay buffer.
@@ -1015,7 +1021,14 @@ impl Store {
             return false;
         }
 
-        let mut final_tl = match existing {
+        // Remove the previous timeline now so `reconcile_carried_pending` can mutate `self` without
+        // aliasing and `old` stays intact for the version comparison below.
+        let old = match request.thread {
+            None => self.timelines.remove(&request.channel),
+            Some(root) => self.threads.remove(&root),
+        };
+
+        let mut final_tl = match &old {
             None => {
                 let known_at: HashMap<MessageId, EventSeq> = incoming.iter().map(|m| (m.id, output.seq)).collect();
                 let tail_seq = if output.more_after { EventSeq::ZERO } else { output.seq };
@@ -1037,10 +1050,11 @@ impl Store {
         }
 
         if !final_tl.more_after {
+            self.reconcile_carried_pending(&final_tl, request.channel, request.thread);
             self.attach_pending(&mut final_tl, request.channel, request.thread);
         }
 
-        if let Some(existing) = existing {
+        if let Some(existing) = &old {
             let changed = final_tl.items != existing.items
                 || final_tl.more_before != existing.more_before
                 || final_tl.more_after != existing.more_after;
@@ -1054,9 +1068,10 @@ impl Store {
                 self.timelines.insert(request.channel, final_tl);
             }
             Some(root) => {
-                if let Some(old) = self.threads.insert(root, final_tl) {
+                if let Some(old) = old {
                     self.unindex_thread(&old);
                 }
+                self.threads.insert(root, final_tl);
                 if let Some(tl) = self.threads.get(&root) {
                     for msg in tl.confirmed_messages() {
                         if msg.thread == Some(root) {
@@ -1085,6 +1100,8 @@ impl Store {
                 created_at: now,
                 failed: None,
                 order,
+                started_seq: self.seq,
+                carried_until: None,
             },
         );
         if (post.thread.is_none() || broadcast)
@@ -1170,6 +1187,8 @@ impl Store {
             return;
         };
         pending.failed = None;
+        pending.started_seq = self.seq;
+        pending.carried_until = None;
         let (channel, thread) = (pending.channel, pending.thread);
         if let Some(tl) = self.timelines.get_mut(&channel) {
             tl.set_pending_failed(nonce, None);
@@ -1178,6 +1197,69 @@ impl Store {
             && let Some(tl) = self.threads.get_mut(&root)
         {
             tl.set_pending_failed(nonce, None);
+        }
+    }
+
+    /// Carries pending and failed sends from `previous` into this replacement store after a reload.
+    ///
+    /// Only runs when both stores represent the same workspace and member, and drops entries for
+    /// channels the member no longer belongs to. Entries that landed on the server before this
+    /// reload are reconciled against loaded history so they do not duplicate.
+    pub fn carry_pending_from(&mut self, previous: &Self) {
+        if self.workspace.id != previous.workspace.id || self.me.id != previous.me.id {
+            return;
+        }
+        for (&nonce, post) in &previous.pending {
+            if !self.channels.contains_key(&post.channel) || self.pending.contains_key(&nonce) {
+                continue;
+            }
+            let mut carried = post.clone();
+            carried.carried_until = Some(carried.carried_until.map_or(self.seq, |until| until.max(self.seq)));
+            self.next_pending_order = self.next_pending_order.max(carried.order.wrapping_add(1));
+            self.pending.insert(nonce, carried);
+        }
+        // Reconcile and attach into any timelines already loaded on this store.
+        let channel_ids: Vec<ChannelId> = self.timelines.keys().copied().collect();
+        for channel in channel_ids {
+            if let Some(tl) = self.timelines.get(&channel)
+                && !tl.more_after
+            {
+                let snapshot = tl.clone();
+                self.reconcile_carried_pending(&snapshot, channel, None);
+            }
+            if let Some(mut tl) = self.timelines.remove(&channel) {
+                if !tl.more_after {
+                    let before = tl.items.len();
+                    self.attach_pending(&mut tl, channel, None);
+                    if tl.items.len() != before {
+                        tl.bump();
+                    }
+                }
+                self.timelines.insert(channel, tl);
+            }
+        }
+        let thread_ids: Vec<MessageId> = self.threads.keys().copied().collect();
+        for root in thread_ids {
+            let channel = self.threads.get(&root).and_then(Timeline::channel_id);
+            if let Some(channel) = channel
+                && let Some(tl) = self.threads.get(&root)
+                && !tl.more_after
+            {
+                let snapshot = tl.clone();
+                self.reconcile_carried_pending(&snapshot, channel, Some(root));
+            }
+            if let Some(channel) = channel
+                && let Some(mut tl) = self.threads.remove(&root)
+            {
+                if !tl.more_after {
+                    let before = tl.items.len();
+                    self.attach_pending(&mut tl, channel, Some(root));
+                    if tl.items.len() != before {
+                        tl.bump();
+                    }
+                }
+                self.threads.insert(root, tl);
+            }
         }
     }
 
@@ -1514,6 +1596,62 @@ impl Store {
             }
             if !tl.more_after {
                 tl.tail_seq = tl.tail_seq.max(seq);
+            }
+        }
+    }
+
+    /// Removes carried pending entries that already landed as confirmed messages in `timeline`.
+    ///
+    /// History responses do not include client nonces, so carried entries match one-to-one against
+    /// confirmed messages from the current member within `(started_seq, carried_until]` whose
+    /// channel, thread, and text match. Live events and HTTP replies still settle by nonce.
+    fn reconcile_carried_pending(&mut self, timeline: &Timeline, channel: ChannelId, thread: Option<MessageId>) {
+        let mut candidates: Vec<(u64, Uuid, Option<MessageId>, EventSeq, EventSeq, String)> = self
+            .pending
+            .iter()
+            .filter_map(|(&nonce, p)| {
+                let until = p.carried_until?;
+                let belongs = p.channel == channel
+                    && match thread {
+                        None => p.thread.is_none() || p.broadcast,
+                        Some(root) => p.thread == Some(root),
+                    };
+                belongs.then(|| (p.order, nonce, p.thread, p.started_seq, until, p.text.clone()))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        candidates.sort_by_key(|(order, ..)| *order);
+        // Track matched message IDs so two identical pending sends cannot both consume one server message.
+        let mut matched_ids = HashSet::new();
+        let mut resolved = Vec::new();
+        for (_, nonce, post_thread, started_seq, until, text) in candidates {
+            let found = timeline.confirmed_messages().find(|msg| {
+                !matched_ids.contains(&msg.id)
+                    && msg.author == self.me.id
+                    && msg.kind == MessageKind::Text
+                    && msg.channel == channel
+                    && msg.thread == post_thread
+                    && msg.seq > started_seq
+                    && msg.seq <= until
+                    && msg.text == text
+            });
+            if let Some(msg) = found {
+                matched_ids.insert(msg.id);
+                resolved.push(nonce);
+            }
+        }
+        for nonce in resolved {
+            if let Some(pending) = self.pending.remove(&nonce) {
+                if let Some(tl) = self.timelines.get_mut(&pending.channel) {
+                    tl.remove_pending(nonce);
+                }
+                if let Some(root) = pending.thread
+                    && let Some(tl) = self.threads.get_mut(&root)
+                {
+                    tl.remove_pending(nonce);
+                }
             }
         }
     }
@@ -3293,5 +3431,89 @@ mod tests {
         let joined = store.apply(EventSeq(15), Event::ChannelJoined { entry: rejoined });
         assert!(joined.saved);
         assert!(store.saved_item(m1.id).unwrap().message.is_none());
+    }
+
+    /// Checks that carrying pending and failed sends across a reload keeps unsent items and
+    /// drops items that landed on the server (either via history or via a matching nonce event).
+    #[test]
+    fn carry_pending_across_reload_keeps_failed_and_avoids_duplicates() {
+        let (mut old, me, bob, general, dm) = fixture();
+        let ws = old.workspace().clone();
+        let channels: Vec<ChannelEntry> = old.channels().cloned().collect();
+        let members: Vec<Member> = old.members().cloned().collect();
+
+        // An earlier confirmed message with the same text must not swallow a later failed send.
+        let older_same = msg(general, me.id, 4, "still failed");
+
+        let failed_nonce = Uuid::new_v4();
+        let landed_nonce = Uuid::new_v4();
+        let inflight_nonce = Uuid::new_v4();
+        let dm_nonce = Uuid::new_v4();
+
+        old.post_started(
+            &Post { channel: general, text: "still failed".into(), thread: None, broadcast: false, nonce: failed_nonce, files: Vec::new() },
+            ts(10),
+        );
+        old.post_failed(failed_nonce, ApiError::new(ErrorCode::Unreachable, "offline"));
+        old.post_started(
+            &Post {
+                channel: general,
+                text: "already landed".into(),
+                thread: None,
+                broadcast: false,
+                nonce: landed_nonce,
+                files: Vec::new(),
+            },
+            ts(11),
+        );
+        old.post_failed(landed_nonce, ApiError::new(ErrorCode::Unreachable, "timed out"));
+        old.post_started(
+            &Post {
+                channel: general,
+                text: "arrives by event".into(),
+                thread: None,
+                broadcast: false,
+                nonce: inflight_nonce,
+                files: Vec::new(),
+            },
+            ts(12),
+        );
+        old.post_started(
+            &Post { channel: dm, text: "lost channel".into(), thread: None, broadcast: false, nonce: dm_nonce, files: Vec::new() },
+            ts(13),
+        );
+
+        // Reload advances the workspace cursor to 10 and omits `dm` so its pending send is dropped.
+        let kept_channels: Vec<ChannelEntry> = channels.into_iter().filter(|c| c.channel.id == general).collect();
+        let boot = BootOutput { workspace: ws, me: me.id, away: false, members, channels: kept_channels, seq: EventSeq(10) };
+        let mut reloaded = Store::new(boot).unwrap();
+        reloaded.carry_pending_from(&old);
+
+        // History returns the old message (seq 4) and the message that landed during the outage (seq 8).
+        let landed_msg = msg(general, me.id, 8, "already landed");
+        let bob_msg = msg(general, bob.id, 9, "hi");
+        reloaded.add_page(
+            History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
+            HistoryOutput { messages: vec![older_same, landed_msg, bob_msg], more_before: false, more_after: false, seq: EventSeq(10) },
+        );
+
+        // `already landed` was deduplicated; `still failed` and `arrives by event` remain pending.
+        let items = reloaded.timeline(general).unwrap().items();
+        assert_eq!(items.len(), 5);
+        assert!(
+            matches!(&items[3], Item::Pending { nonce, text, failed: Some(_), .. } if *nonce == failed_nonce && text == "still failed")
+        );
+        assert!(
+            matches!(&items[4], Item::Pending { nonce, text, failed: None, .. } if *nonce == inflight_nonce && text == "arrives by event")
+        );
+
+        // When the in-flight send arrives over the gateway with its nonce, it settles without duplicating.
+        let confirmed = msg(general, me.id, 11, "arrives by event");
+        reloaded
+            .apply(EventSeq(11), Event::MessagePosted { message: confirmed, mentions: Mentions::default(), nonce: Some(inflight_nonce) });
+        let items = reloaded.timeline(general).unwrap().items();
+        assert_eq!(items.len(), 5);
+        assert!(matches!(&items[3], Item::Message(m) if m.text == "arrives by event"));
+        assert!(matches!(&items[4], Item::Pending { nonce, failed: Some(_), .. } if *nonce == failed_nonce));
     }
 }

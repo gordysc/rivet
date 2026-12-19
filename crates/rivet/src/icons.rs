@@ -1,0 +1,84 @@
+//! Rivet's icons: 24-unit, stroked, after Lucide (ISC license, see THIRD_PARTY_NOTICES.md).
+
+use rune::Icon;
+
+/// Defines one `pub static` [`Icon`] per entry wrapped in Lucide stroke attributes, plus [`ALL`].
+macro_rules! icons {
+    ($($name:ident = $id:literal, $body:literal;)*) => {
+        $(
+            #[doc = concat!("The `", $id, "` icon.")]
+            pub static $name: Icon = Icon {
+                name: $id,
+                view: 24.0,
+                body: concat!(
+                    r#"<g stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none">"#,
+                    $body,
+                    "</g>"
+                ),
+            };
+        )*
+        /// Every icon, for a test that their names differ.
+        pub static ALL: &[&Icon] = &[$(&$name),*];
+    };
+}
+
+icons! {
+    SEARCH = "i-search", r#"<circle cx="11" cy="11" r="7"/><path d="m20.5 20.5-4.5-4.5"/>"#;
+    PLUS = "i-plus", r#"<path d="M12 5v14"/><path d="M5 12h14"/>"#;
+    MORE = "i-more", r#"<circle cx="5.5" cy="12" r="0.9" fill="currentColor"/><circle cx="12" cy="12" r="0.9" fill="currentColor"/><circle cx="18.5" cy="12" r="0.9" fill="currentColor"/>"#;
+    COPY = "i-copy", r#"<rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M5 15.5a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 5 3.5h9A1.5 1.5 0 0 1 15.5 5"/>"#;
+    CHECK = "i-check", r#"<path d="m5 12.5 4.5 4.5L19 7.5"/>"#;
+    CLOSE = "i-close", r#"<path d="m6 6 12 12"/><path d="M18 6 6 18"/>"#;
+    CHEVRON_RIGHT = "i-chevron-right", r#"<path d="m9 6 6 6-6 6"/>"#;
+    CHEVRON_DOWN = "i-chevron-down", r#"<path d="m6 9 6 6 6-6"/>"#;
+    CHEVRONS = "i-chevrons", r#"<path d="m8 9.5 4-4 4 4"/><path d="m8 14.5 4 4 4-4"/>"#;
+    ALERT = "i-alert", r#"<path d="M10.3 4 2.6 17.5A2 2 0 0 0 4.3 20.5h15.4a2 2 0 0 0 1.7-3L13.7 4a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4.5"/><path d="M12 17h.01"/>"#;
+    INFO = "i-info", r#"<circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><path d="M12 7.5h.01"/>"#;
+    CLOCK = "i-clock", r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/>"#;
+    LINK = "i-link", r#"<path d="M10 13.5a4.5 4.5 0 0 0 6.8.5l2.7-2.7a4.5 4.5 0 0 0-6.4-6.4l-1.5 1.5"/><path d="M14 10.5a4.5 4.5 0 0 0-6.8-.5l-2.7 2.7a4.5 4.5 0 0 0 6.4 6.4l1.5-1.5"/>"#;
+    PIN = "i-pin", r#"<path d="M12 16.5V22"/><path d="M8 3h8l-1 7 3 3.5v2H6v-2L9 10Z"/>"#;
+    PENCIL = "i-pencil", r#"<path d="m4 20 1-4.5L16.5 4a2.1 2.1 0 0 1 3 0l.5.5a2.1 2.1 0 0 1 0 3L8.5 19Z"/><path d="m14.5 6 3.5 3.5"/>"#;
+    TRASH = "i-trash", r#"<path d="M4 6.5h16"/><path d="M18.5 6.5 17.7 19a2 2 0 0 1-2 1.9H8.3a2 2 0 0 1-2-1.9L5.5 6.5"/><path d="M9 6V4.5A1.5 1.5 0 0 1 10.5 3h3A1.5 1.5 0 0 1 15 4.5V6"/>"#;
+    DOWNLOAD = "i-download", r#"<path d="M12 3.5v12"/><path d="m7 11 5 5 5-5"/><path d="M4 20.5h16"/>"#;
+    EXTERNAL = "i-external", r#"<path d="M14 4h6v6"/><path d="M20 4 11 13"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>"#;
+    ARROW_LEFT = "i-arrow-left", r#"<path d="M19.5 12h-15"/><path d="m11 5.5-6.5 6.5 6.5 6.5"/>"#;
+    ARROW_RIGHT = "i-arrow-right", r#"<path d="M4.5 12h15"/><path d="m13 5.5 6.5 6.5-6.5 6.5"/>"#;
+    ARROW_DOWN = "i-arrow-down", r#"<path d="M12 4.5v15"/><path d="m5.5 13 6.5 6.5 6.5-6.5"/>"#;
+    LOCK = "i-lock", r#"<rect x="4.5" y="11" width="15" height="10" rx="2"/><path d="M8 11V7.5a4 4 0 0 1 8 0V11"/>"#;
+    SETTINGS = "i-settings", r#"<path d="M4 7h10"/><path d="M18 7h2"/><circle cx="16" cy="7" r="2"/><path d="M4 17h2"/><path d="M10 17h10"/><circle cx="8" cy="17" r="2"/>"#;
+    UNPLUG = "i-unplug", r#"<path d="m3 21 3.5-3.5"/><path d="m21 3-3.5 3.5"/><path d="m6.2 11.2 6.6 6.6-1.5 1.5a4.2 4.2 0 0 1-6-.3l-.3-.3a4.2 4.2 0 0 1-.3-6Z"/><path d="m17.8 12.8-6.6-6.6 1.5-1.5a4.2 4.2 0 0 1 6 .3l.3.3a4.2 4.2 0 0 1 .3 6Z"/>"#;
+    EYE = "i-eye", r#"<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>"#;
+    EYE_OFF = "i-eye-off", r#"<path d="M10.7 5.1A10.9 10.9 0 0 1 12 5c6.5 0 10 7 10 7a13.2 13.2 0 0 1-1.7 2.7"/><path d="M6.6 6.6A13.5 13.5 0 0 0 2 12s3.5 7 10 7a9.7 9.7 0 0 0 5.4-1.6"/><path d="M14.1 14.1a3 3 0 0 1-4.2-4.2"/><path d="m2 2 20 20"/>"#;
+    RESTART = "i-restart", r#"<path d="M20.5 12a8.5 8.5 0 1 1-2.5-6l2.5 2.5"/><path d="M20.5 3.5v5h-5"/>"#;
+    FILTER = "i-filter", r#"<path d="M4 6h16"/><path d="M7 12h10"/><path d="M10 18h4"/>"#;
+    HASH = "i-hash", r#"<path d="M4.5 9h15.5"/><path d="M4 15h15.5"/><path d="M10 3.5 8 20.5"/><path d="M16 3.5l-2 17"/>"#;
+    HOME = "i-home", r#"<path d="M3.5 10.5 12 3.5l8.5 7"/><path d="M5.5 9v10a1.5 1.5 0 0 0 1.5 1.5h10a1.5 1.5 0 0 0 1.5-1.5V9"/><path d="M9.8 20.5v-5.8h4.4v5.8"/>"#;
+    MESSAGES = "i-messages", r#"<path d="M14.5 14.5 11 18v3l-3.5-3H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h11a2 2 0 0 1 2 2v2"/><path d="M14 11.5h5.5A1.5 1.5 0 0 1 21 13v5.5a1.5 1.5 0 0 1-1.5 1.5H19v2l-2.5-2H14"/>"#;
+    BELL = "i-bell", r#"<path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 7.5 2.5 7.5h-17S6 15 6 9Z"/><path d="M10 20a2.2 2.2 0 0 0 4 0"/>"#;
+    BOOKMARK = "i-bookmark", r#"<path d="M6.5 3.5h11A1.5 1.5 0 0 1 19 5v15.5l-7-4.5-7 4.5V5a1.5 1.5 0 0 1 1.5-1.5Z"/>"#;
+    SMILE = "i-smile", r#"<circle cx="12" cy="12" r="9"/><path d="M8 14.2c1 1.5 2.4 2.3 4 2.3s3-.8 4-2.3"/><path d="M9 9.5h.01"/><path d="M15 9.5h.01"/>"#;
+    REPLY = "i-reply", r#"<path d="M20.5 11.5a7.5 7.5 0 0 1-7.5 7.5H5l-1.5 1.5V11.5A7.5 7.5 0 0 1 11 4h2a7.5 7.5 0 0 1 7.5 7.5Z"/><path d="M8.5 10h7"/><path d="M8.5 13.5h4.5"/>"#;
+    SEND = "i-send", r#"<path d="M4 12 3.5 4.5 21 12 3.5 19.5Z"/><path d="M4 12h8"/>"#;
+    AT = "i-at", r#"<circle cx="12" cy="12" r="3.8"/><path d="M15.8 8.2v5a2.6 2.6 0 0 0 5.2 0V12a9 9 0 1 0-3.6 7.2"/>"#;
+    USERS = "i-users", r#"<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M15.5 4.8a3.5 3.5 0 0 1 0 6.4"/><path d="M18 14.5a6.5 6.5 0 0 1 3.5 5.5"/>"#;
+    USER = "i-user", r#"<circle cx="12" cy="8" r="4"/><path d="M4.5 20.5a7.5 7.5 0 0 1 15 0"/>"#;
+    STAR = "i-star", r#"<path d="m12 3.5 2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9-4.3-4.1 5.9-.8Z"/>"#;
+    COMPOSE = "i-compose", r#"<path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/><path d="M18.4 3.6a1.8 1.8 0 0 1 2.5 2.5L13 14l-3.4.9.9-3.4Z"/>"#;
+    LOGOUT = "i-logout", r#"<path d="M10 20.5H6a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2h4"/><path d="m15.5 16.5 4.5-4.5-4.5-4.5"/><path d="M20 12H9.5"/>"#;
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit tests for the bundled icon registry.
+
+    use super::*;
+
+    /// Checks that no two icons in [`ALL`] share a cache key name.
+    #[test]
+    fn names_are_unique_since_rune_caches_by_name() {
+        let mut names: Vec<_> = ALL.iter().map(|icon| icon.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), ALL.len());
+    }
+}

@@ -26,7 +26,19 @@ cd rivet
 make server/run    # starts Postgres and Redis in Docker, then the server on port 7400
 ```
 
-`make` on its own lists everything else. You need [Rust](https://rustup.rs) and Docker.
+You need [Rust](https://rustup.rs) and Docker.
+
+## Run the app
+
+```sh
+make app/run     # sign in to the server above, at localhost:7400
+make app/demo    # or look at a made-up workspace, without a server
+```
+
+On Linux, install the headers for libxkbcommon and Wayland first. On Debian and Ubuntu, the packages are
+`libxkbcommon-dev` and `libwayland-dev`.
+
+`make` without a target lists all the commands.
 
 ## How it works
 
@@ -44,4 +56,4 @@ follows the log, so it's instant to use, and after a lost connection it picks up
 
 ## License
 
-[MIT](LICENSE). Rivet isn't affiliated with Slack Technologies.
+[MIT](LICENSE). [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists the bundled works. Rivet isn't affiliated with Slack Technologies.

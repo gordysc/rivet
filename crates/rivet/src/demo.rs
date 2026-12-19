@@ -1,0 +1,557 @@
+//! An invented team, for snapshots, tests and trying the app without a server.
+
+use jiff::civil::date;
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
+use rivet_client::session::SavedState;
+use rivet_client::store::Store;
+use rivet_core::account::{Account, Secret};
+use rivet_core::channel::{BrowseEntry, Channel, ChannelEntry, ChannelKind, Membership};
+use rivet_core::event::{Presence, Signal};
+use rivet_core::member::Member;
+use rivet_core::message::{Anchor, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post, Reaction, ThreadSummary};
+use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceEntry};
+use rivet_core::{AccountId, ApiError, ChannelId, ErrorCode, EventSeq, MemberId, MessageId, OrgId, WorkspaceId};
+use rune::TextEdit;
+use uuid::Uuid;
+
+use crate::app::{App, Connection, Place};
+use crate::backend::Backend;
+use crate::ui::dialogs::InviteCode;
+
+/// IDs that never change, so faces keep their colours from one snapshot to the next.
+fn id(kind: u128, n: u128) -> Uuid {
+    Uuid::from_u128(0x0197_a5f0_0000_7000_8000_0000_0000_0000 | (kind << 32) | n)
+}
+
+/// Builds a stable demo [`MemberId`] from index `n`.
+fn member_id(n: u128) -> MemberId {
+    MemberId(id(1, n))
+}
+
+/// Builds a stable demo [`ChannelId`] from index `n`.
+fn channel_id(n: u128) -> ChannelId {
+    ChannelId(id(2, n))
+}
+
+/// The people: display name, full name and title. The first is the reader.
+const PEOPLE: [(&str, &str, &str); 9] = [
+    ("Maya", "Maya Okafor", "Product lead"),
+    ("Tomás", "Tomás Rivera", "Hardware engineer"),
+    ("Ingrid", "Ingrid Solberg", "Operations"),
+    ("Dev", "Dev Patel", "Firmware engineer"),
+    ("Yuki", "Yuki Tanaka", "Industrial designer"),
+    ("Sam", "Sam Whitfield", "Support lead"),
+    ("Amara", "Amara Nwosu", "Supply chain"),
+    ("Luca", "Luca Bianchi", "Quality"),
+    ("Noor", "Noor Haddad", "Marketing"),
+];
+/// Index of Maya (the signed-in demo reader) in [`PEOPLE`].
+const MAYA: u128 = 0;
+/// Index of Tomás in [`PEOPLE`].
+const TOMAS: u128 = 1;
+/// Index of Ingrid in [`PEOPLE`].
+const INGRID: u128 = 2;
+/// Index of Dev in [`PEOPLE`].
+const DEV: u128 = 3;
+/// Index of Yuki in [`PEOPLE`].
+const YUKI: u128 = 4;
+/// Index of Sam in [`PEOPLE`].
+const SAM: u128 = 5;
+/// Index of Amara in [`PEOPLE`].
+const AMARA: u128 = 6;
+/// Index of Luca in [`PEOPLE`].
+const LUCA: u128 = 7;
+/// Index of Noor in [`PEOPLE`].
+const NOOR: u128 = 8;
+
+/// Index of the `#general` demo channel.
+const GENERAL: u128 = 0;
+/// Index of the `#launch-mk2` demo channel.
+const LAUNCH: u128 = 1;
+/// Index of the `#firmware` demo channel.
+const FIRMWARE: u128 = 2;
+
+/// The moment every snapshot shows: a Wednesday morning.
+fn now() -> Timestamp {
+    TimeZone::UTC.to_timestamp(date(2026, 6, 10).at(10, 42, 0, 0)).unwrap_or(Timestamp::UNIX_EPOCH)
+}
+
+/// Returns the fixed demo timestamp `minutes` before [`now`].
+fn ago(minutes: i64) -> Timestamp {
+    now().saturating_sub(SignedDuration::from_mins(minutes)).unwrap_or(Timestamp::UNIX_EPOCH)
+}
+
+/// Builds the full list of demo workspace members from [`PEOPLE`].
+fn members() -> Vec<Member> {
+    let people = PEOPLE.iter().zip(0..);
+    people
+        .map(|((display_name, full_name, title), n)| Member {
+            id: member_id(n),
+            display_name: (*display_name).into(),
+            full_name: (*full_name).into(),
+            title: (*title).into(),
+            pronouns: String::new(),
+            phone: String::new(),
+            time_zone: None,
+            status: None,
+            paused_until: None,
+            dnd_schedule: None,
+            role: if n == MAYA { Role::Owner } else { Role::Member },
+            deactivated: false,
+            joined_at: ago(60 * 24 * 90),
+        })
+        .collect()
+}
+
+/// How a channel stands with the reader.
+#[derive(Clone, Copy)]
+enum Standing {
+    /// Caught up to the newest message.
+    Read,
+    /// Has unread messages and zero mentions.
+    Unread,
+    /// Has unread messages with this many mentions.
+    Mentions(i64),
+    /// Has unread messages but notifications are muted.
+    Muted,
+}
+
+/// Builds a demo public or private [`ChannelEntry`] with the given `(topic, purpose)` and unread `standing`.
+fn channel(n: u128, kind: ChannelKind, name: &str, about: (&str, &str), standing: Standing) -> ChannelEntry {
+    let last_seq = EventSeq(1_000);
+    let last_read = if matches!(standing, Standing::Read) { last_seq } else { EventSeq(900) };
+    ChannelEntry {
+        channel: Channel {
+            id: channel_id(n),
+            kind,
+            name: name.into(),
+            topic: about.0.into(),
+            purpose: about.1.into(),
+            created_by: Some(member_id(MAYA)),
+            created_at: ago(60 * 24 * 90),
+            archived: false,
+            is_default: n == GENERAL,
+            member_count: i64::try_from(PEOPLE.len()).unwrap_or_default(),
+            dm_members: Vec::new(),
+            last_seq,
+        },
+        membership: Membership {
+            last_read,
+            mentions: if let Standing::Mentions(count) = standing { count } else { 0 },
+            muted: matches!(standing, Standing::Muted),
+            starred: n == LAUNCH,
+        },
+    }
+}
+
+/// Builds a demo direct message or group DM with `people` (plus Maya), last active `minutes` ago.
+fn direct(n: u128, people: &[u128], minutes: i64, standing: Standing) -> ChannelEntry {
+    let kind = if people.len() > 1 { ChannelKind::Group } else { ChannelKind::Dm };
+    let mut entry = channel(n, kind, "", ("", ""), standing);
+    entry.channel.dm_members = std::iter::once(&MAYA).chain(people).map(|n| member_id(*n)).collect();
+    entry.channel.member_count = i64::try_from(entry.channel.dm_members.len()).unwrap_or_default();
+    // The newest conversation comes first.
+    entry.channel.last_seq = EventSeq(1_000 - minutes);
+    if matches!(standing, Standing::Read) {
+        entry.membership.last_read = entry.channel.last_seq;
+    }
+    entry
+}
+
+/// Builds the full list of demo channels and direct messages for the sidebar.
+fn channels() -> Vec<ChannelEntry> {
+    use ChannelKind::{Private, Public};
+    vec![
+        channel(GENERAL, Public, "general", ("Company news. Keep it short.", "Announcements for everyone at Northwind."), Standing::Read),
+        channel(LAUNCH, Public, "launch-mk2", ("Ships June 24 · plan is pinned", "Getting the Mk II out of the door."), Standing::Unread),
+        channel(FIRMWARE, Public, "firmware", ("2.4 freezes on Friday", "Firmware, bootloader and the update service."), Standing::Read),
+        channel(3, Public, "design", ("", "Work in progress. Critique welcome."), Standing::Unread),
+        channel(4, Public, "support", ("On call: Sam", "What customers are telling us."), Standing::Mentions(2)),
+        channel(5, Public, "supply-chain", ("", "Parts, lead times and prices."), Standing::Read),
+        channel(6, Public, "random", ("", "Everything else."), Standing::Muted),
+        channel(7, Private, "leadership", ("", "Planning and people."), Standing::Read),
+        direct(20, &[TOMAS], 3, Standing::Mentions(1)),
+        direct(21, &[YUKI], 60, Standing::Read),
+        direct(22, &[INGRID, AMARA, LUCA], 120, Standing::Read),
+        direct(23, &[SAM], 300, Standing::Read),
+        direct(24, &[], 900, Standing::Read),
+    ]
+}
+
+/// A message by `author`, `minutes` ago. Later ones have higher positions, as on a server.
+fn message(n: u128, channel: u128, author: u128, minutes: i64, text: &str) -> Message {
+    Message {
+        id: MessageId(id(3, n)),
+        channel: channel_id(channel),
+        seq: EventSeq(1_000 - minutes.min(999)),
+        author: member_id(author),
+        text: text.into(),
+        kind: MessageKind::Text,
+        thread: None,
+        broadcast: false,
+        replies: None,
+        reactions: Vec::new(),
+        files: Vec::new(),
+        created_at: ago(minutes),
+        edited_at: None,
+        deleted: false,
+    }
+}
+
+/// Builds a [`Reaction`] for `emoji` from the given indices in [`PEOPLE`].
+fn reaction(emoji: &str, people: &[u128]) -> Reaction {
+    Reaction { emoji: emoji.into(), members: people.iter().map(|n| member_id(*n)).collect() }
+}
+
+/// The message whose thread the demo opens.
+const THREAD: u128 = 5;
+
+/// Builds the sample messages shown in `#launch-mk2`.
+fn launch_messages() -> Vec<Message> {
+    let mention = |n| format!("<@{}>", member_id(n));
+    let firmware = format!("<#{}>", channel_id(FIRMWARE));
+    let mut all = vec![
+        Message { kind: MessageKind::Joined, ..message(1, LAUNCH, NOOR, 990, "") },
+        message(2, LAUNCH, NOOR, 985, "Hi all! I'll be running the launch page and the press list from here."),
+        message(3, LAUNCH, INGRID, 980, "Welcome, Noor :wave: The plan is pinned, and the dates in it are current."),
+        message(4, LAUNCH, AMARA, 105, "Enclosures cleared customs this morning. *All 4,000 units*, two days early."),
+        message(
+            THREAD,
+            LAUNCH,
+            TOMAS,
+            64,
+            &format!(
+                "Thermal results are in. With the new pad the regulator stays at *61 °C* under full load, down from 78.\n> Target was 70 °C or lower\nI'd like to lock the board today. {} are you happy with it?",
+                mention(MAYA)
+            ),
+        ),
+        message(
+            6,
+            LAUNCH,
+            DEV,
+            52,
+            &format!(
+                "Firmware side is ready too. `2.4.0-rc2` is on the bench units, notes are in {firmware}. Two things left:\n1. Battery gauge drifts by ~2% when it's cold\n2. The status light should dim at night"
+            ),
+        ),
+        message(
+            7,
+            LAUNCH,
+            DEV,
+            51,
+            "```\ngauge: raw=3712mV temp=-4C soc=41% (expected 43%)\ngauge: raw=3698mV temp=-6C soc=38% (expected 41%)\n```",
+        ),
+        message(
+            8,
+            LAUNCH,
+            YUKI,
+            33,
+            "Packaging proofs arrived and the orange is right this time. Photos here: <https://files.northwind.example/mk2/proofs|proof photos>",
+        ),
+        message(9, LAUNCH, NOOR, 12, "The page is ready to read. I need a final yes on the headline by Thursday."),
+        message(10, LAUNCH, NOOR, 11, "Current favourite: _“Quiet power, anywhere.”_"),
+        message(11, LAUNCH, SAM, 4, ":tada:"),
+    ];
+    // `&dyn Fn` uses dynamic dispatch so one local closure can accept several distinct closures below.
+    let mut set = |n: u128, change: &dyn Fn(&mut Message)| {
+        all.iter_mut().filter(|message| message.id == MessageId(id(3, n))).for_each(change);
+    };
+    set(4, &|m| m.reactions = vec![reaction("tada", &[MAYA, TOMAS, YUKI, SAM]), reaction("ship", &[DEV, LUCA])]);
+    set(THREAD, &|m| {
+        m.replies = Some(ThreadSummary {
+            count: 4,
+            last_seq: EventSeq(962),
+            last_at: ago(38),
+            members: [LUCA, DEV, TOMAS].map(member_id).to_vec(),
+        });
+        m.reactions = vec![reaction("fire", &[INGRID, DEV])];
+    });
+    set(8, &|m| m.edited_at = Some(ago(30)));
+    set(10, &|m| m.reactions = vec![reaction("heart", &[YUKI, MAYA]), reaction("+1", &[TOMAS])]);
+    all
+}
+
+/// Builds the demo thread rooted at [`THREAD`], including its root message and replies.
+fn thread_messages() -> Vec<Message> {
+    let root = MessageId(id(3, THREAD));
+    let reply = |n, author, minutes, text: &str| Message { thread: Some(root), ..message(n, LAUNCH, author, minutes, text) };
+    let mut all: Vec<Message> = launch_messages().into_iter().filter(|message| message.id == root).collect();
+    all.extend([
+        reply(50, LUCA, 58, "Was that with the enclosure closed? The last run had it open."),
+        reply(51, TOMAS, 55, "Closed, at 35 °C ambient, for four hours. The log is on the bench machine."),
+        reply(52, DEV, 47, "That gives us room to raise the charge current later. :eyes:"),
+        reply(53, LUCA, 38, "Then I have nothing against it. I'll sign the test report after lunch."),
+    ]);
+    all
+}
+
+/// Builds the sample messages shown in `#general`.
+fn general_messages() -> Vec<Message> {
+    vec![
+        message(30, GENERAL, INGRID, 700, "Reminder: the office is closed on Friday. The lab stays open for whoever needs it."),
+        message(31, GENERAL, MAYA, 200, "We signed the lease for the second floor :tada: Desk plans by the end of the month."),
+    ]
+}
+
+/// Builds the sample messages shown in the direct message with Tomás.
+fn direct_messages() -> Vec<Message> {
+    vec![
+        message(40, 20, MAYA, 1_500, "Could you bring one of the bench units to the review tomorrow?"),
+        message(41, 20, TOMAS, 1_490, "Sure. I'll bring two, in case one sulks."),
+        message(42, 20, TOMAS, 3, "Do you have ten minutes before lunch? I'd like to show you something on the board."),
+    ]
+}
+
+/// The workspace's history as a server would send it, everything loaded.
+fn store() -> Option<Store> {
+    let workspace = Workspace {
+        id: WorkspaceId(id(0, 1)),
+        org_id: OrgId(id(0, 2)),
+        name: "Northwind".into(),
+        slug: "northwind".into(),
+        created_at: ago(60 * 24 * 90),
+    };
+    let boot = BootOutput { workspace, me: member_id(MAYA), away: false, members: members(), channels: channels(), seq: EventSeq(1_000) };
+    let mut store = Store::new(boot).ok()?;
+    let pages = [
+        (LAUNCH, None, launch_messages()),
+        (LAUNCH, Some(MessageId(id(3, THREAD))), thread_messages()),
+        (GENERAL, None, general_messages()),
+        (20, None, direct_messages()),
+    ];
+    for (channel, thread, messages) in pages {
+        let request = History { channel: channel_id(channel), thread, from: Anchor::Latest, limit: MAX_PAGE };
+        store.add_page(request, HistoryOutput { messages, more_before: false, more_after: false, seq: EventSeq(1_000) });
+    }
+    store.set_active([MAYA, TOMAS, DEV, YUKI, NOOR].map(member_id).to_vec());
+    Some(store)
+}
+
+/// The app, signed in to the invented workspace, with its launch channel open.
+#[must_use]
+pub fn app(backend: Backend) -> App {
+    let mut app = signed_out(backend);
+    let Some(store) = store() else { return app };
+    let workspace = store.workspace().id;
+    let seq = store.seq();
+    app.account = Some(account());
+    app.workspaces = workspaces();
+    app.backend.set_workspace(Some(workspace));
+    app.show(store);
+    app.open_channel(channel_id(LAUNCH));
+    app.backend.follow(seq);
+    if let Some(home) = &mut app.home {
+        home.connection = Connection::Online;
+    }
+    app
+}
+
+/// Builds the signed-in demo [`Account`] for Maya.
+fn account() -> Account {
+    Account {
+        id: AccountId(id(0, 3)),
+        email: "maya@northwind.example".into(),
+        name: "Maya Okafor".into(),
+        email_verified: true,
+        totp_enabled: false,
+        created_at: ago(60 * 24 * 90),
+    }
+}
+
+/// Builds the list of demo workspaces shown in the workspace switcher and picker.
+fn workspaces() -> Vec<WorkspaceEntry> {
+    let entry = |n, name: &str, org: &str| WorkspaceEntry {
+        workspace: Workspace {
+            id: WorkspaceId(id(0, n)),
+            org_id: OrgId(id(0, 2)),
+            name: name.into(),
+            slug: name.to_lowercase(),
+            created_at: ago(60 * 24 * 90),
+        },
+        org_name: org.into(),
+        member_id: member_id(MAYA),
+        role: Role::Owner,
+    };
+    vec![entry(1, "Northwind", "Northwind Power"), entry(4, "Field Trials", "Northwind Power")]
+}
+
+/// Builds a signed-out demo [`App`] pinned to the fixed snapshot clock and UTC.
+pub(crate) fn signed_out(backend: Backend) -> App {
+    App::new(backend, SavedState::new(), now(), TimeZone::UTC)
+}
+
+// Scenes
+
+/// The launch channel, with someone writing.
+pub fn channel_scene(app: &mut App) {
+    let now = app.now;
+    if let Some(home) = &mut app.home {
+        home.store.signal(Signal::Typing { channel: channel_id(LAUNCH), thread: None, member: member_id(TOMAS) }, now);
+    }
+}
+
+/// A thread beside its channel.
+pub fn thread_scene(app: &mut App) {
+    app.open_thread(MessageId(id(3, THREAD)));
+}
+
+/// A direct message.
+pub fn direct_scene(app: &mut App) {
+    app.open_channel(channel_id(20));
+}
+
+/// A channel nobody has written in, or whose messages are still on their way.
+pub fn loading_scene(app: &mut App) {
+    app.open_channel(channel_id(3));
+}
+
+/// A channel whose older history failed to load, showing the error and a retry button at the top.
+pub fn older_failed_scene(app: &mut App) {
+    let channel = channel_id(5);
+    let messages = vec![
+        message(60, 5, AMARA, 320, "Lead time on the revised connectors moved to three weeks."),
+        message(61, 5, INGRID, 140, "Locked in the backup supplier so June production stays on schedule."),
+    ];
+    let request = History { channel, thread: None, from: Anchor::Latest, limit: MAX_PAGE };
+    if let Some(home) = &mut app.home {
+        home.store.add_page(request, HistoryOutput { messages, more_before: true, more_after: false, seq: EventSeq(1_000) });
+    }
+    app.open_channel(channel);
+    if let Some(home) = &mut app.home {
+        home.transcript.finish_loading(Some("The server can't be reached.".into()));
+    }
+}
+
+/// A channel without a single message.
+pub fn empty_channel_scene(app: &mut App) {
+    let request = History { channel: channel_id(5), thread: None, from: Anchor::Latest, limit: MAX_PAGE };
+    if let Some(home) = &mut app.home {
+        home.store.add_page(request, HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(1_000) });
+    }
+    app.open_channel(channel_id(5));
+}
+
+/// A message being sent, one that failed, and no connection.
+pub fn offline_scene(app: &mut App) {
+    let now = app.now;
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    let post = |n, text: &str| Post {
+        channel: place.channel,
+        text: text.into(),
+        thread: None,
+        broadcast: false,
+        nonce: id(4, n),
+        files: Vec::new(),
+    };
+    if let Some(home) = &mut app.home {
+        home.connection = Connection::Offline;
+        home.store.signal(Signal::Presence { member: member_id(TOMAS), presence: Presence::Away }, now);
+        home.store.post_started(&post(1, "Yes from me on the headline."), now);
+        home.store.post_failed(id(4, 1), ApiError::new(ErrorCode::Unreachable, "The server can't be reached."));
+        home.store.post_started(&post(2, "Tomás, please go ahead and lock the board."), now);
+    }
+    app.changed();
+}
+
+/// A message being edited, and one half written.
+pub fn writing_scene(app: &mut App) {
+    let mine = general_messages().into_iter().find(|message| message.author == member_id(MAYA));
+    app.open_channel(channel_id(GENERAL));
+    if let Some(message) = mine {
+        app.start_editing(&message);
+    }
+    if let Some(home) = &mut app.home {
+        *home.draft(Place { channel: channel_id(GENERAL), thread: None }) =
+            TextEdit::new("The plans are on the wall by the kitchen.\nBring a pen if you have opinions.");
+    }
+}
+
+/// The pointer over one of the reader's own messages.
+pub fn hover_scene(app: &mut App) {
+    app.open_channel(channel_id(GENERAL));
+    let mine = general_messages().into_iter().find(|message| message.author == member_id(MAYA));
+    if let (Some(home), Some(message)) = (&mut app.home, mine) {
+        home.transcript.hover(message.id);
+    }
+}
+
+/// The menu under the workspace's name.
+pub fn menu_scene(app: &mut App) {
+    app.workspace_menu = true;
+}
+
+/// The list of channels to join.
+pub fn find_scene(app: &mut App) {
+    let joined = channels().into_iter().filter(|entry| entry.channel.kind == ChannelKind::Public);
+    let mut found: Vec<BrowseEntry> = joined.map(|entry| BrowseEntry { channel: entry.channel, joined: true }).collect();
+    let others = [(10, "book-club", "One book a month, no homework."), (11, "cycling", "Routes, repairs and Thursday rides.")];
+    found.extend(others.map(|(n, name, purpose)| BrowseEntry {
+        channel: channel(n, ChannelKind::Public, name, ("", purpose), Standing::Read).channel,
+        joined: false,
+    }));
+    found.sort_by(|a, b| a.channel.name.cmp(&b.channel.name));
+    app.browser.show_find();
+    app.browser.show_found(found);
+}
+
+/// The form for a new channel.
+pub fn create_scene(app: &mut App) {
+    app.browser.show_create();
+}
+
+/// Choosing who to write to.
+pub fn people_scene(app: &mut App) {
+    app.browser.show_people(vec![member_id(DEV), member_id(LUCA)]);
+}
+
+/// An invite to send.
+pub fn invite_scene(app: &mut App) {
+    let expires = now().saturating_add(SignedDuration::from_hours(24 * 14)).unwrap_or(Timestamp::MAX);
+    app.invite = Some(InviteCode { code: Secret::new("northwind-7f3k-q2mx-84tz"), expires });
+}
+
+/// A question before deleting.
+pub fn confirm_scene(app: &mut App) {
+    app.ask_to_delete(MessageId(id(3, 31)));
+}
+
+/// Notices of both kinds.
+pub fn notices_scene(app: &mut App) {
+    app.toast("Invite code copied.");
+    app.toast_error("You can only edit your own messages.");
+}
+
+/// A new window.
+pub fn sign_in_scene(app: &mut App) {
+    *app = signed_out(Backend::null());
+}
+
+/// Making an account, after a mistake.
+pub fn sign_up_scene(app: &mut App) {
+    sign_in_scene(app);
+    app.sign_in.new_account = true;
+    app.sign_in.name = TextEdit::new("Maya Okafor");
+    app.sign_in.email = TextEdit::new("maya@northwind.example");
+    app.sign_in.error = Some("Choose a password of at least 10 characters.".into());
+}
+
+/// Asked for a code after the password, and the first one was wrong.
+pub fn second_step_scene(app: &mut App) {
+    sign_in_scene(app);
+    app.sign_in.challenge = Some(Secret::new("demo"));
+    app.sign_in.error = Some("That code didn't match. Try again.".into());
+}
+
+/// Signed in, with workspaces to choose from.
+pub fn workspaces_scene(app: &mut App) {
+    sign_in_scene(app);
+    app.account = Some(account());
+    app.workspaces = workspaces();
+}
+
+/// Signed in, and in no workspace yet.
+pub fn first_workspace_scene(app: &mut App) {
+    sign_in_scene(app);
+    app.account = Some(account());
+}
