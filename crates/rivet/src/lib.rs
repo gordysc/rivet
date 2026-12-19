@@ -1,0 +1,17 @@
+//! Rivet's desktop app: one native window for a team's conversations.
+//!
+//! [`app::App`] is everything the window shows, [`ui::view`] draws it, and [`backend::Backend`]
+//! carries calls to the server and their answers back. [`demo`] fills it with an invented team, for
+//! snapshots, tests and trying the app without a server.
+
+pub mod app;
+pub mod backend;
+pub mod demo;
+pub mod icons;
+pub mod launch;
+pub mod pages;
+pub mod saved;
+pub mod theme;
+pub mod ui;
+
+pub use app::App;

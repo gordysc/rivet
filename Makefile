@@ -9,6 +9,16 @@ endif
 # What check/migrations compares with.
 BASE ?= origin/main
 
+TARGET := $(or $(CARGO_TARGET_DIR),target)
+
+# What app/snap draws: make app/snap SCENE=thread THEME=light SIZE=860x520
+SCENE ?= channel
+THEME ?= dark
+SIZE ?= 1280x800
+SNAP ?= $(TARGET)/snaps/$(SCENE)-$(THEME)-$(SIZE).png
+# What app/sheet draws side by side: make app/sheet SCENES="thread direct" THEME=light. All by default.
+SCENES ?=
+
 # $(call section,<ansi color code>,<title>): print a colored section header with dividers
 define section
 	@printf '\n\033[1;$(1)m%s\033[0m\n' '────────────────────────────────────────────────────'
@@ -36,11 +46,13 @@ help:
 	$(call print_targets,server/)
 	$(call section,35,🌳 WORKTREE)
 	$(call print_targets,worktree/)
+	$(call section,34,💬 APP)
+	$(call print_targets,app/)
 	$(call section,32,✅ CHECK)
 	$(call print_targets,check/)
 
-.PHONY: dev/help server/help worktree/help check/help
-dev/help server/help worktree/help check/help: %/help:
+.PHONY: dev/help server/help worktree/help app/help check/help
+dev/help server/help worktree/help app/help check/help: %/help:
 	@echo 'Usage:'
 	$(call print_targets,$*/)
 
@@ -106,6 +118,44 @@ worktree/env:
 worktree/clean:
 	@grep -qs '^COMPOSE_PROJECT_NAME=rivet-[0-9]' .env || { echo 'This checkout has no database of its own.' >&2; exit 1; }
 	docker compose down --volumes
+
+# ==================================================================================== #
+# APP
+# ==================================================================================== #
+
+## app/help: show the help for the app section
+
+## app/run: build the app and run it
+.PHONY: app/run
+app/run: app/build
+	$(TARGET)/release/rivet
+
+## app/demo: build the app and run it with made-up data (no server needed)
+.PHONY: app/demo
+app/demo: app/build
+	$(TARGET)/release/rivet --demo
+
+## app/dev: run a debug build with its logs on (quicker to rebuild, slower to run)
+.PHONY: app/dev
+app/dev:
+	RIVET_LOG="$${RIVET_LOG:-info,rivet=debug,rivet_client=debug}" cargo run --locked -p rivet
+
+## app/build: build the app into target/release/rivet
+.PHONY: app/build
+app/build:
+	cargo build --release --locked -p rivet
+
+## app/snap: draw a page to a PNG without a window (SCENE=thread THEME=light SIZE=860x520)
+.PHONY: app/snap
+app/snap:
+	@mkdir -p "$(dir $(SNAP))"
+	cargo run --locked -p rivet -- --snap "$(SNAP)" --scene $(SCENE) --theme $(THEME) --size $(SIZE)
+
+## app/sheet: draw many pages side by side in one PNG, with ImageMagick (SCENES="thread direct" THEME=light)
+.PHONY: app/sheet
+app/sheet:
+	cargo build --locked -p rivet
+	@CARGO_TARGET_DIR="$(TARGET)" scripts/app-sheet.sh $(THEME) $(SIZE) $(SCENES)
 
 # ==================================================================================== #
 # CHECK

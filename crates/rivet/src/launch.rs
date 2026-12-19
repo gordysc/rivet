@@ -1,0 +1,118 @@
+//! Starts the app: logging, the window, and the runtime that talks to the server.
+
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use rune::{AppSpec, Chrome};
+
+use crate::app::App;
+use crate::backend::Backend;
+use crate::{demo, saved, ui};
+
+/// Names the app to the system, for its windows, keychain entries and links.
+pub const APP_ID: &str = "dev.rivet.Rivet";
+/// The window's size the first time.
+pub const DEFAULT_SIZE: (f32, f32) = (1280.0, 800.0);
+/// The smallest window that still shows a conversation beside the sidebar.
+pub const MIN_SIZE: (f32, f32) = (860.0, 520.0);
+/// Bundled Geist sans and mono font files embedded into the binary at compile time.
+const FONTS: &[&[u8]] = &[include_bytes!("../assets/fonts/Geist.ttf"), include_bytes!("../assets/fonts/GeistMono.ttf")];
+
+/// States worth a snapshot, for `--scene` and the tests.
+pub const SCENES: &[(&str, fn(&mut App))] = &[
+    ("channel", demo::channel_scene),
+    ("thread", demo::thread_scene),
+    ("direct", demo::direct_scene),
+    ("loading", demo::loading_scene),
+    ("empty-channel", demo::empty_channel_scene),
+    ("offline", demo::offline_scene),
+    ("writing", demo::writing_scene),
+    ("message-buttons", demo::hover_scene),
+    ("workspace-menu", demo::menu_scene),
+    ("find-channel", demo::find_scene),
+    ("make-channel", demo::create_scene),
+    ("new-message", demo::people_scene),
+    ("invite", demo::invite_scene),
+    ("confirm", demo::confirm_scene),
+    ("notices", demo::notices_scene),
+    ("sign-in", demo::sign_in_scene),
+    ("sign-up", demo::sign_up_scene),
+    ("second-step", demo::second_step_scene),
+    ("workspaces", demo::workspaces_scene),
+    ("first-workspace", demo::first_workspace_scene),
+];
+
+/// The app with the demo in it, which is what snapshots and tests draw.
+#[must_use]
+pub fn spec() -> AppSpec<App> {
+    AppSpec {
+        min_size: Some(MIN_SIZE),
+        scenes: SCENES,
+        fonts: FONTS,
+        families: ("Geist", "Geist Mono"),
+        on_key: Some(ui::on_key),
+        ..AppSpec::new("Rivet", DEFAULT_SIZE, || demo::app(Backend::null()), ui::view)
+    }
+}
+
+/// Opens the window, and returns when it's closed.
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("RIVET_LOG").unwrap_or_else(|_| "warn,rivet=info".into()))
+        .with_writer(std::io::stderr)
+        .init();
+
+    let chrome = Chrome { full_size_content: true, traffic_lights: Some((16.0, 25.0)), drag_regions: true };
+    // Snapshots show the demo, so they look the same on every computer.
+    if rune::is_headless() || std::env::args().any(|arg| arg == "--demo") {
+        return rune::App::new(spec()).chrome(chrome).run();
+    }
+
+    rune::set_app_id(APP_ID);
+    let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            tracing::error!(%error, "couldn't start the background runtime");
+            std::process::exit(1);
+        }
+    };
+
+    let path = saved::folder().map(|folder| folder.join("state.json"));
+    // `OnceLock` lets us create `Backend` before the window exists, then fill the handle once.
+    // `Arc` shares that slot safely between the UI thread and background tokio tasks.
+    let window = Arc::new(OnceLock::new());
+    let backend = Backend::live(runtime.handle().clone(), Arc::clone(&window));
+    // `move` transfers `path` and `backend` into the init closure because it runs inside Rune later.
+    let app = spec()
+        .with_init(move || {
+            let state = path.as_deref().map(saved::load).unwrap_or_default();
+            let mut app = App::new(backend, state, Timestamp::now(), TimeZone::system());
+            app.saved_path = path;
+            app
+        })
+        .on_focus(|s, focused, _| {
+            s.focused = focused;
+            s.changed();
+        })
+        .on_quit(|s, _| s.save());
+    let handle = app.handle();
+    // Clone `handle` so the spawned clock task can own a `'static` copy while `handle` stays here.
+    let clock = handle.clone();
+    // Nothing else sets it, so it's always empty here.
+    let _ = window.set(handle.clone());
+    // The window must exist before an answer can reach it, so this runs as its first update.
+    handle.update(|s, _| s.resume());
+    runtime.spawn(async move {
+        let mut seconds = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            seconds.tick().await;
+            clock.update(|s, _| s.tick(Timestamp::now()));
+        }
+    });
+
+    app.chrome(chrome).run();
+    // Calls may be on their way; nothing they're doing is worth waiting for.
+    runtime.shutdown_background();
+}

@@ -1,0 +1,55 @@
+# The desktop app: state, pages and widgets, drawn with Rune. The only crate that has a window.
+[package]
+name = "rivet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Team chat your company runs itself."
+publish = false
+
+[lints]
+workspace = true
+
+# Crates required to build the desktop app. Each `.workspace = true` entry
+# inherits its version and feature flags from the root `Cargo.toml`.
+[dependencies]
+# Typed HTTP API calls, live WebSocket gateway, and in-memory workspace store.
+rivet-client.workspace = true
+# Shared API types, IDs, events, and message `mrkdwn` parser.
+rivet-core.workspace = true
+# Maps emoji shortcodes and skin-tone modifiers to Unicode characters.
+emojis = "0.9"
+# Timestamps, calendar dates, and local time zones (`serde` for JSON).
+jiff.workspace = true
+# Native windowing, layout, and rendering toolkit (`native-file-dialog` for OS pickers).
+rune.workspace = true
+# Shared UI widgets and shell layout (disables default features; enables `syntax`,
+# `markdown`, `chart`, `extra-widgets`, `menu`, `shell-layout`, `table`,
+# `media-viewer`, and `sortable`).
+rune-kit.workspace = true
+# Serialization traits for saved state (`derive` for `Serialize`/`Deserialize`).
+serde.workspace = true
+# Reads and writes the local `state.json` file.
+serde_json.workspace = true
+# Background async runtime for network calls and timers (`rt-multi-thread`, `macros`,
+# `sync`, `time`, `net`, `signal`, `fs`, and `io-util`).
+tokio.workspace = true
+# Structured warning and error logging.
+tracing.workspace = true
+# Formats logs to stderr and reads `RIVET_LOG` (`env-filter` and `json`).
+tracing-subscriber.workspace = true
+# Parsed server URLs (`serde` for saved state).
+url.workspace = true
+# Client nonces for optimistic sends and fixed demo IDs (`v4`, `v7`, and `serde`).
+uuid.workspace = true
+
+# Crates compiled only for tests and examples, never linked into the app binary.
+[dev-dependencies]
+# Temporary directories for testing `saved::load` and `saved::save` on disk.
+tempfile = "3"
+
+[features]
+# Keeps Rune's headless tools (--snap, --tree, --script) in release builds.
+tooling = ["rune/tooling"]
