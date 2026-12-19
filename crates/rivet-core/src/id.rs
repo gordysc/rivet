@@ -60,6 +60,8 @@ ids! {
     MessageId,
     /// A link pinned to the top of a channel.
     BookmarkId,
+    /// A custom sidebar section that belongs to one member.
+    SectionId,
     /// A link that lets people join a workspace.
     InviteId,
     /// An uploaded file.

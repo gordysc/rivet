@@ -57,6 +57,10 @@ pub enum ShortcutId {
     FocusPrevious,
     /// Moves between items inside a focused list, menu, or message list.
     ListNavigate,
+    /// Moves the focused conversation or custom section up in the sidebar.
+    MoveSidebarItemUp,
+    /// Moves the focused conversation or custom section down in the sidebar.
+    MoveSidebarItemDown,
     /// Closes the topmost open menu, dialog, editor, or thread.
     CloseTop,
     /// Sends the current draft in a focused composer.
@@ -88,6 +92,8 @@ pub enum Handler {
     Workspace,
     /// Handled by the focused message composer (`ui/composer.rs` and `compose.rs`).
     Composer,
+    /// Handled by a focused conversation row or custom section header in the sidebar.
+    Sidebar,
     /// Handled natively by Rune's focus engine or the focused text field.
     BuiltIn,
 }
@@ -144,9 +150,12 @@ impl ChordSpec {
             if cfg!(target_os = "macos") && m.ctrl {
                 return false;
             }
+            let primary = if cfg!(target_os = "macos") { m.cmd && !m.ctrl } else { (m.cmd || m.ctrl) && !m.logo };
             return match self.key {
                 KeySpec::Plus => event.is_command('+') || event.is_command('='),
                 KeySpec::Char(c) => m.shift == self.shift && event.is_command(c),
+                KeySpec::Up => primary && m.shift == self.shift && event.key == Key::Up,
+                KeySpec::Down => primary && m.shift == self.shift && event.key == Key::Down,
                 _ => false,
             };
         }
@@ -336,6 +345,20 @@ pub const SHORTCUTS: &[Shortcut] = &[
         label: "Move through lists",
         chord: ChordSpec { command: false, shift: false, alt: false, key: KeySpec::UpDown },
         handler: Handler::BuiltIn,
+    },
+    Shortcut {
+        id: ShortcutId::MoveSidebarItemUp,
+        group: Group::Navigation,
+        label: "Move conversation or section up",
+        chord: ChordSpec { command: true, shift: true, alt: false, key: KeySpec::Up },
+        handler: Handler::Sidebar,
+    },
+    Shortcut {
+        id: ShortcutId::MoveSidebarItemDown,
+        group: Group::Navigation,
+        label: "Move conversation or section down",
+        chord: ChordSpec { command: true, shift: true, alt: false, key: KeySpec::Down },
+        handler: Handler::Sidebar,
     },
     Shortcut {
         id: ShortcutId::CloseTop,
@@ -621,5 +644,12 @@ mod tests {
         let next_unread = get(ShortcutId::NextUnread).unwrap();
         assert_eq!(next_unread.chord.hint(true), "⌥⇧↓");
         assert_eq!(next_unread.chord.hint(false), "Alt+Shift+↓");
+
+        let move_up = get(ShortcutId::MoveSidebarItemUp).unwrap();
+        assert_eq!(move_up.chord.hint(true), "⌘⇧↑");
+        assert_eq!(move_up.chord.hint(false), "Ctrl+Shift+↑");
+        assert_eq!(match_workspace_preview_shortcut(&sample_event(move_up.chord)), None);
+        assert!(move_up.chord.matches(&sample_event(move_up.chord)));
+        assert!(!move_up.chord.matches(&sample_event(get(ShortcutId::PreviousChannel).unwrap().chord)));
     }
 }

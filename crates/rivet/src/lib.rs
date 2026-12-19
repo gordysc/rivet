@@ -14,6 +14,7 @@ pub mod pages;
 pub mod preferences;
 pub mod saved;
 pub mod shortcuts;
+pub mod sidebar;
 pub mod theme;
 pub mod ui;
 

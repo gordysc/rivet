@@ -13,9 +13,10 @@ use crate::channel::{Channel, ChannelEntry, Membership};
 use crate::message::Message;
 use crate::pins::Pin;
 use crate::saved::SavedEntry;
+use crate::sections::{BuiltInSection, SectionMeta};
 use crate::thread::ThreadState;
 use crate::workspace::{Member, Workspace};
-use crate::{ApiError, BookmarkId, ChannelId, EventSeq, MemberId, MessageId};
+use crate::{ApiError, BookmarkId, ChannelId, EventSeq, MemberId, MessageId, SectionId};
 
 /// Something that changed for good. It's in the workspace's log, at one position.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -154,6 +155,40 @@ pub enum Event {
         state: ThreadState,
         /// Total followed threads with unread replies across readable channels now.
         unread_threads: i64,
+    },
+    /// One of the member's own custom sidebar sections was created or changed, perhaps on another
+    /// device.
+    SectionUpdated {
+        /// The section's metadata as it is now.
+        section: SectionMeta,
+    },
+    /// One of the member's own custom sidebar sections was deleted, returning its conversations to
+    /// the built-in groups.
+    SectionDeleted {
+        /// The deleted section's ID.
+        section: SectionId,
+    },
+    /// The member's custom sidebar sections changed display order.
+    SectionsReordered {
+        /// Custom section IDs in their new display order.
+        order: Vec<SectionId>,
+    },
+    /// A conversation moved to a custom sidebar section, reordered within one, or returned to its
+    /// built-in group.
+    SectionChannelMoved {
+        /// The conversation that moved.
+        channel: ChannelId,
+        /// Target custom section, or `None` when returned to the built-in groups.
+        #[serde(default)]
+        section: Option<SectionId>,
+        /// Conversations in `section` in manual display order; empty when `section` is `None`.
+        #[serde(default)]
+        order: Vec<ChannelId>,
+    },
+    /// One of the member's built-in sidebar groups changed collapsed state or sort order.
+    BuiltInSectionUpdated {
+        /// The built-in group's settings as they are now.
+        section: BuiltInSection,
     },
     /// From a newer server. The position still counts.
     #[serde(other)]

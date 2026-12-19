@@ -7,11 +7,13 @@
 
 pub mod api;
 pub mod gateway;
+pub mod sections;
 pub mod session;
 pub mod store;
 mod threads;
 
 pub use api::{Api, ClientError};
 pub use gateway::{GatewayHandle, Update};
+pub use sections::SectionStore;
 pub use store::{Applied, Item, Notify, SavedRecord, Store, Timeline, Unread};
 pub use url::Url;

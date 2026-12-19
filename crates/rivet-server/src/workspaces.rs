@@ -10,7 +10,7 @@ use crate::auth::{Actor, SignedIn};
 use crate::change::Change;
 use crate::members::{MemberRow, member_columns};
 use crate::rpc::Rpc;
-use crate::{App, Result, channels, members, threads};
+use crate::{App, Result, channels, members, sections, threads};
 
 /// The channels every workspace starts with, and what they're for.
 const FIRST_CHANNELS: [(&str, &str); 2] =
@@ -371,8 +371,9 @@ async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
     let channels = channels::entries(&mut tx, actor.member).await?;
     let followed_threads = threads::boot_followed(&mut tx, actor.workspace, actor.member, actor.role > Role::Guest).await?;
     let unread_threads = i64::try_from(followed_threads.iter().filter(|t| t.unread > 0).count()).unwrap_or(i64::MAX);
+    let sections = sections::load(&mut tx, actor.workspace, actor.member).await?;
     tx.commit().await?;
-    Ok(BootOutput { workspace, me: actor.member, away, members, channels, unread_threads, followed_threads, seq })
+    Ok(BootOutput { workspace, me: actor.member, away, members, channels, unread_threads, followed_threads, sections, seq })
 }
 
 /// Loads one workspace row by ID.
