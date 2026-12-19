@@ -99,6 +99,18 @@ async fn end_other_sessions_and_sign_out_close_gateways(db: PgPool) {
     assert!(matches!(ada_gw.next().await, ServerFrame::Closing { error } if error.code == ErrorCode::Unauthenticated));
 }
 
+/// A session that ends before the client says hello gets no events, and its gateway closes.
+#[sqlx::test]
+async fn ending_a_session_stops_a_gateway_that_is_still_opening(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let phone = sign_in_device(&address, "ada@example.com", PASSWORD, "Phone", &ada).await;
+
+    let mut opening = phone.open().await;
+    ada.call(EndOtherSessions {}).await.unwrap();
+    assert!(matches!(opening.next().await, ServerFrame::Closing { error } if error.code == ErrorCode::Unauthenticated));
+}
+
 /// Confirms `changePassword` checks the current password, updates it, and ends every other session.
 #[sqlx::test]
 async fn change_password_requires_current_and_ends_other_sessions(db: PgPool) {

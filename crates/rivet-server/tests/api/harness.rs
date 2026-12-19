@@ -246,14 +246,19 @@ impl Person {
         self.call(Post { channel, text: text.into(), thread: None, broadcast: false, nonce: Uuid::new_v4() }).await.unwrap()
     }
 
-    /// Opens the gateway and says hello.
-    pub async fn connect(&self, seq: EventSeq) -> Gateway {
+    /// Opens the gateway without saying hello.
+    pub async fn open(&self) -> Gateway {
         let mut request = format!("ws://{}/gateway", self.address).into_client_request().unwrap();
         let headers = request.headers_mut();
         headers.insert("authorization", format!("Bearer {}", self.token.as_ref().unwrap().expose()).parse().unwrap());
         headers.insert(WORKSPACE_HEADER, self.workspace.as_ref().unwrap().workspace.id.to_string().parse().unwrap());
         let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-        let mut gateway = Gateway { socket, person: self.clone() };
+        Gateway { socket, person: self.clone() }
+    }
+
+    /// Opens the gateway and says hello.
+    pub async fn connect(&self, seq: EventSeq) -> Gateway {
+        let mut gateway = self.open().await;
         gateway.send(&ClientFrame::Hello { seq }).await;
         gateway
     }

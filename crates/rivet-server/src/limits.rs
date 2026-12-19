@@ -36,7 +36,7 @@ const REDIS_TIMEOUT: Duration = Duration::from_secs(2);
 const SWEEP_AT: usize = 4096;
 /// Minimum time between periodic sweeps so a flood of distinct keys cannot cause O(n^2) scans.
 const SWEEP_INTERVAL: SignedDuration = SignedDuration::from_secs(10);
-/// Hard cap on in-memory entries to bound memory under a flood of distinct keys.
+/// How many entries get a counter of their own. Past this, new keys share the counters in [`shared_slot`].
 const MAX_LOCAL_ENTRIES: usize = 65_536;
 
 /// Ensures the warning about an ignored `X-Forwarded-For` header is logged at most once per process.
@@ -262,13 +262,12 @@ impl Limiter {
             state.last_sweep = now;
         }
         let key = (bucket, hashed);
-        if !state.windows.contains_key(&key) && state.windows.len() >= MAX_LOCAL_ENTRIES {
-            state.windows.retain(|_, w| w.resets_at > now);
-            state.last_sweep = now;
-            if state.windows.len() >= MAX_LOCAL_ENTRIES {
-                state.windows.clear();
-            }
-        }
+        let slot = (bucket, shared_slot(&hashed));
+        // A live counter is never dropped to make room, or a flood of new keys would lift the limits
+        // already reached. A slot stays in use until its window ends, so its count isn't lost either.
+        let share = !state.windows.contains_key(&key)
+            && (state.windows.len() >= MAX_LOCAL_ENTRIES || state.windows.get(&slot).is_some_and(|w| w.resets_at > now));
+        let key = if share { slot } else { key };
         let entry = state.windows.entry(key).or_insert(Window { count: 0, resets_at: now + window_span });
         if entry.resets_at <= now {
             entry.count = 0;
@@ -345,6 +344,16 @@ fn hash_key(bucket: &str, key: &str) -> [u8; 32] {
     hasher.update([0]);
     hasher.update(key.as_bytes());
     hasher.finalize().into()
+}
+
+/// The counter that `hashed` shares with other keys when the in-memory table is full.
+///
+/// It keeps the first two bytes, so each bucket adds at most 65,536 shared counters. Keys that share
+/// one can be refused early, but never late.
+fn shared_slot(hashed: &[u8; 32]) -> [u8; 32] {
+    let mut slot = [0; 32];
+    slot[..2].copy_from_slice(&hashed[..2]);
+    slot
 }
 
 /// Encodes bytes as lowercase hexadecimal for Redis keys.
@@ -477,6 +486,34 @@ mod tests {
 
         clock.advance(Duration::from_secs(61));
         limiter.check(Bucket::SignUpIp, "198.51.100.1").await.unwrap();
+    }
+
+    /// Confirms a full table keeps the limits already reached, and still limits keys it has no room for.
+    #[tokio::test]
+    async fn a_full_local_table_keeps_its_limits() {
+        let clock = Clock::default();
+        let rules = LimitRules { sign_in_account: Rule { max: 1, window: Duration::from_secs(60) }, ..LimitRules::default() };
+        let limiter = Limiter::new(None, clock.clone(), rules);
+        limiter.check(Bucket::SignInAccount, "ada").await.unwrap();
+        limiter.check(Bucket::SignInAccount, "ada").await.unwrap_err();
+
+        {
+            // Fill the table as a flood of other callers would, then let go of the lock.
+            let mut state = limiter.local.lock().unwrap();
+            let resets_at = clock.now() + SignedDuration::from_secs(60);
+            for n in 0..MAX_LOCAL_ENTRIES {
+                state.windows.insert((Bucket::MailAccount, hash_key("flood", &n.to_string())), Window { count: 1, resets_at });
+            }
+        }
+        limiter.check(Bucket::SignInAccount, "bob").await.unwrap();
+        limiter.check(Bucket::SignInAccount, "bob").await.unwrap_err();
+        limiter.check(Bucket::SignInAccount, "ada").await.unwrap_err();
+
+        // Room comes back, but Bob's window is still open in the shared counter.
+        limiter.local.lock().unwrap().windows.retain(|(bucket, _), _| *bucket != Bucket::MailAccount);
+        limiter.check(Bucket::SignInAccount, "bob").await.unwrap_err();
+        clock.advance(Duration::from_secs(61));
+        limiter.check(Bucket::SignInAccount, "bob").await.unwrap();
     }
 
     /// Confirms the hashed Redis key suffix never contains raw caller identifiers.

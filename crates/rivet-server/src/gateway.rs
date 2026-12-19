@@ -334,6 +334,11 @@ impl<E: Into<Error>> From<E> for Ended {
     }
 }
 
+/// The error a client gets when its session is over.
+fn session_ended() -> ApiError {
+    ApiError::new(ErrorCode::Unauthenticated, "Your session has ended. Sign in again.")
+}
+
 /// One client's WebSocket.
 struct Connection {
     /// Underlying Axum WebSocket stream.
@@ -349,13 +354,24 @@ struct Connection {
 }
 
 impl Connection {
-    /// Runs the WebSocket handshake, catch-up, and live event loop until the socket or session ends.
+    /// Serves the client until the socket or the session ends.
     async fn run(&mut self, app: &App) -> Result<(), Ended> {
         // Watch before checking the database so an end-session notice arriving during the upgrade
         // handshake cannot be missed.
         let mut session_watch = app.hub.watch_session(self.actor.signed_in.session);
         self.check_session(&app.db, app.now()).await?;
 
+        // Ending the session drops `serve` wherever it waits: for the hello, in the replay, or on a
+        // slow client. `biased` looks at the session first each time there's something to do.
+        tokio::select! {
+            biased;
+            () = session_watch.wait_ended() => Err(session_ended().into()),
+            result = self.serve(app) => result,
+        }
+    }
+
+    /// Runs the handshake, sends missed events, then passes on live ones until the socket closes.
+    async fn serve(&mut self, app: &App) -> Result<(), Ended> {
         let hello = time::timeout(PATIENCE, self.receive()).await.map_err(|_| Ended::Gone)??;
         let ClientFrame::Hello { seq } = hello else {
             return Err(ApiError::invalid("Say hello first.").into());
@@ -373,9 +389,6 @@ impl Connection {
         let mut heard_from = Instant::now();
         loop {
             tokio::select! {
-                () = session_watch.wait_ended() => {
-                    return Err(ApiError::new(ErrorCode::Unauthenticated, "Your session has ended. Sign in again.").into());
-                }
                 item = items.recv() => match item {
                     Ok(item) => self.pass_on(item).await?,
                     Err(broadcast::error::RecvError::Lagged(_)) => self.catch_up(&app.db).await?,
@@ -516,7 +529,7 @@ impl Connection {
             .bind(jiff_sqlx::Timestamp::from(now))
             .fetch_one(db)
             .await?;
-        if alive { Ok(()) } else { Err(ApiError::new(ErrorCode::Unauthenticated, "Your session has ended. Sign in again.").into()) }
+        if alive { Ok(()) } else { Err(session_ended().into()) }
     }
 
     /// The client's next frame. Dropping this before it finishes loses nothing.

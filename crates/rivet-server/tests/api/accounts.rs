@@ -414,3 +414,41 @@ async fn password_resets_wait_for_a_password_change(db: PgPool) {
     let code = extract_code(&mailbox.next_email().await);
     stranger.call(reset(code)).await.unwrap();
 }
+
+/// Two requests for a verification code at once leave one that works: the newest.
+#[sqlx::test]
+async fn verification_codes_asked_for_at_once_replace_each_other(db: PgPool) {
+    let address = serve(db.clone(), Bus::local()).await;
+    let ada = Person::sign_up(&address, "Ada").await;
+    let account = ada.call(Me {}).await.unwrap().account.id;
+
+    // Hold the account until both requests wait on a lock, so that they overlap.
+    let mut holder = db.begin().await.unwrap();
+    sqlx::query("select id from accounts where id = $1 for update").bind(account).execute(&mut *holder).await.unwrap();
+    let release = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let waiting: i64 =
+                sqlx::query_scalar("select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            if waiting == 2 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "expected both requests to wait, but {waiting} did");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        holder.commit().await.unwrap();
+    };
+    let (first, second, ()) = tokio::join!(ada.call(RequestEmailVerification {}), ada.call(RequestEmailVerification {}), release);
+    first.unwrap();
+    second.unwrap();
+
+    let unused: i64 = sqlx::query_scalar("select count(*) from account_codes where account_id = $1 and used_at is null")
+        .bind(account)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(unused, 1);
+}

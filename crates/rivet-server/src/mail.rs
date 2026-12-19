@@ -1,10 +1,14 @@
 //! Outgoing mail over SMTP, or saved as one file per message in a local folder.
 //!
+//! Messages hold sign-in codes, so on Linux and macOS only the server's own user can read the files.
+//! On Windows they have the permissions of the folder they're in.
+//!
 //! Neither recipient addresses nor message bodies ever reach logs. Delivery always runs after the
 //! database transaction has committed, with a brief retry on transient failure.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +20,7 @@ use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
 use lettre::{AsyncTransport as _, Message, Tokio1Executor};
 use tokio::fs;
+use tokio::io::AsyncWriteExt as _;
 use tokio::time;
 use uuid::Uuid;
 
@@ -194,18 +199,43 @@ impl Mailer {
         match self.transport.as_ref() {
             Transport::Smtp { smtp, .. } => smtp.send(message.clone()).await.map(|_| ()).map_err(classify_smtp_error),
             Transport::Folder { dir, .. } => {
-                fs::create_dir_all(dir).await.map_err(|_| "couldn't create mail folder")?;
+                create_private_dir(dir).await.map_err(|_| "couldn't create mail folder")?;
                 let id = Uuid::now_v7();
                 let tmp = dir.join(format!(".{id}.tmp"));
                 let dest = dir.join(format!("{id}.eml"));
                 let raw = message.formatted();
-                fs::write(&tmp, raw).await.map_err(|_| "couldn't write mail file")?;
+                write_private(&tmp, &raw).await.map_err(|_| "couldn't write mail file")?;
                 fs::rename(&tmp, &dest).await.map_err(|_| "couldn't finalize mail file")?;
                 Ok(())
             }
             Transport::Discard => Ok(()),
         }
     }
+}
+
+/// Creates `dir` and its missing parents, open only to the server's own user on Unix.
+///
+/// A folder that already exists keeps its permissions.
+async fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir).await
+}
+
+/// Writes a new file that only the server's own user can open on Unix.
+///
+/// The mode is set as the file is created. Changing it afterwards would leave a moment to read it.
+async fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path).await?;
+    file.write_all(bytes).await?;
+    // Tokio writes in the background, and dropping the file would hide an error from that.
+    file.flush().await
 }
 
 /// Formats `mail` into a plain-text RFC 5322 [`Message`], returning a safe static reason on error.
@@ -284,5 +314,24 @@ mod tests {
         assert!(!debug.contains("ada@example.com"));
         assert!(!debug.contains("ABCD-EFGH"));
         assert!(debug.contains("password_reset"));
+    }
+
+    /// Confirms other users of the computer can't read the folder or the mail in it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mail_files_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!("rivet-test-private-mail-{}", Uuid::now_v7()));
+        let dir = root.join("mail");
+        let mailer = Mailer::folder(dir.clone()).unwrap();
+        mailer.deliver_with_retry(password_reset("ada@example.com", "Ada", "ABCD-EFGH", 15)).await;
+
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let files: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path()).collect();
+        assert_eq!(files.len(), 1, "one message makes one file: {files:?}");
+        assert_eq!(mode(&files[0]), 0o600);
+        assert_eq!(mode(&dir), 0o700);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

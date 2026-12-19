@@ -286,14 +286,15 @@ async fn me(app: App, caller: SignedIn, _: Me) -> Result<MeOutput> {
 /// Issues a fresh verification code for an unverified account and emails it after commit.
 async fn request_email_verification(app: App, caller: SignedIn, _: RequestEmailVerification) -> Result<Empty> {
     app.limits.check(Bucket::MailAccount, &caller.account.to_string()).await?;
-    let account = fetch_account(&app.db, caller.account).await?;
-    if account.email_verified {
-        return Ok(Empty {});
-    }
-
     let (code, hash) = totp::new_email_code();
     let now = app.now();
     let mut tx = app.db.begin().await?;
+    // Two requests at once take turns here, so the second ends the code that the first one made.
+    lock_account(&mut tx, caller.account).await?;
+    let account = fetch_account(&mut *tx, caller.account).await?;
+    if account.email_verified {
+        return Ok(Empty {});
+    }
     issue_code(&mut tx, account.id, "verify_email", &account.email, &hash, now, app.timing).await?;
     tx.commit().await?;
 
@@ -309,6 +310,7 @@ async fn verify_email(app: App, caller: SignedIn, req: VerifyEmail) -> Result<Ac
     let now = app.now();
 
     let mut tx = app.db.begin().await?;
+    lock_account(&mut tx, caller.account).await?;
     let matched = check_email_code(&mut tx, caller.account, "verify_email", &candidate, now).await?;
     let Some((code_id, code_email)) = matched else {
         // Commit so the incremented attempt count persists even though we return an error.
@@ -390,8 +392,7 @@ async fn reset_password(app: App, caller: Anyone, req: ResetPassword) -> Result<
     let finish = app.now();
     let finish_sql = jiff_sqlx::Timestamp::from(finish);
     let mut tx = app.db.begin().await?;
-    // Lock the account before its codes, as `change_password` does, so the two can't deadlock.
-    sqlx::query("select id from accounts where id = $1 for update").bind(account_id).execute(&mut *tx).await?;
+    lock_account(&mut tx, account_id).await?;
     let consumed: Option<Uuid> = sqlx::query_scalar(
         "update account_codes set used_at = $2
           where id = $1 and used_at is null and expires_at > $2 and attempts < max_attempts
@@ -796,6 +797,15 @@ async fn insert_session(db: impl PgExecutor<'_>, account: Account, user_agent: &
     .execute(db)
     .await?;
     Ok(Session { token, account })
+}
+
+/// Locks an account until `tx` ends, so that changes to its password and its codes take turns.
+///
+/// Call it before touching the account's codes. Everything that locks both takes the account first,
+/// so two of them can't each hold what the other waits for.
+async fn lock_account(tx: &mut PgConnection, account: AccountId) -> Result<()> {
+    sqlx::query("select id from accounts where id = $1 for update").bind(account).execute(&mut *tx).await?;
+    Ok(())
 }
 
 /// Ends any prior unused code of `purpose` for `account_id` and records the new hashed code.
