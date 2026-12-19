@@ -197,7 +197,7 @@ impl MemberRow {
 
 /// Appends a SQL `where` predicate restricting `members` table `alias` to members of `workspace`
 /// that `guest` may see: themselves and everyone who shares at least one channel with them.
-fn push_guest_visible_filter(qb: &mut QueryBuilder<Postgres>, workspace: WorkspaceId, guest: MemberId, alias: &'static str) {
+pub(crate) fn push_guest_visible_filter(qb: &mut QueryBuilder<Postgres>, workspace: WorkspaceId, guest: MemberId, alias: &'static str) {
     qb.push(alias)
         .push(".workspace_id = ")
         .push_bind(workspace)

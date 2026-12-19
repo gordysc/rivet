@@ -1,7 +1,7 @@
 //! Draws what a message says.
 
 use rivet_core::markup::{self, Block, Inline};
-use rivet_core::{ChannelId, MemberId};
+use rivet_core::{ChannelId, GroupId, MemberId};
 use rune::{El, Link, LinkPaint, PillStyle, Span, TextStyle, Tx, col, el, rich, row, text};
 use rune_kit::Kit;
 
@@ -15,6 +15,11 @@ pub trait Names {
     fn member(&self, id: MemberId) -> Option<String>;
     /// What a channel is called, without the `#`. `None` when the reader may not know it.
     fn channel(&self, id: ChannelId) -> Option<String>;
+    /// What a user group's handle is, without the `@`. `None` when unknown.
+    fn group(&self, id: GroupId) -> Option<String> {
+        let _ = id;
+        None
+    }
     /// Whether a mention of this member is a mention of the reader.
     fn is_me(&self, id: MemberId) -> bool;
 }
@@ -158,6 +163,11 @@ fn inline(k: &Kit, names: &dyn Names, content: &[Inline]) -> El {
                     line.spans.push(Span::new(range.start, range.end).color(k.c.text_muted));
                 }
             },
+            Inline::Group(id) => {
+                let handle = names.group(*id).unwrap_or_else(|| "group".to_owned());
+                let range = line.push(&format!("@{handle}"));
+                line.pills.push((range, chip(k.c.text_accent.alpha(0.12)).fg(k.c.text_accent)));
+            }
             Inline::Everyone(reach) => {
                 let range = line.push(&format!("@{}", reach.as_str()));
                 line.pills.push((range, chip(theme::tokens(k).mention.alpha(0.28)).fg(k.c.text_accent)));

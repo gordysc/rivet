@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::account::Secret;
 use crate::channel::ChannelEntry;
+use crate::group::Group;
 pub use crate::member::Member;
 use crate::sections::SidebarSections;
 use crate::thread::FollowedThread;
@@ -87,8 +88,13 @@ impl EditWindow {
     }
 }
 
+/// Default policy for [`WorkspaceSettings::manage_groups`]: admins and owners.
+const fn default_manage_groups() -> WhoCan {
+    WhoCan::Admins
+}
+
 /// Workspace-wide policies and allowed sign-up domains.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSettings {
     /// Who may create public and private channels.
     #[serde(default)]
@@ -99,12 +105,28 @@ pub struct WorkspaceSettings {
     /// Who may use `@channel`, `@here` and `@everyone`.
     #[serde(default)]
     pub mention_everyone: WhoCan,
+    /// Who may create, edit, enable, disable and change members of user groups.
+    #[serde(default = "default_manage_groups")]
+    pub manage_groups: WhoCan,
     /// How long after posting a member may edit their own message.
     #[serde(default)]
     pub message_edit_window: EditWindow,
     /// Lowercase email domains whose verified accounts may join without an invite.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_domains: Vec<String>,
+}
+
+impl Default for WorkspaceSettings {
+    fn default() -> Self {
+        Self {
+            create_channels: WhoCan::Members,
+            invite_members: WhoCan::Members,
+            mention_everyone: WhoCan::Members,
+            manage_groups: default_manage_groups(),
+            message_edit_window: EditWindow::Always,
+            allowed_domains: Vec::new(),
+        }
+    }
 }
 
 /// A place people work together. Everything but accounts belongs to exactly one.
@@ -185,6 +207,9 @@ pub struct BootOutput {
     pub members: Vec<Member>,
     /// The channels the caller is in.
     pub channels: Vec<ChannelEntry>,
+    /// User groups in the workspace, including disabled ones so old messages still show their handle.
+    #[serde(default)]
+    pub groups: Vec<Group>,
     /// Followed threads with unread replies in channels the caller may read.
     #[serde(default)]
     pub unread_threads: i64,

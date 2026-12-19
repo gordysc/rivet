@@ -51,6 +51,7 @@ stored_events!(
     SectionsReordered,
     SectionChannelMoved,
     BuiltInSectionUpdated,
+    GroupUpdated,
 );
 
 /// Each stored event still decodes and keeps every value the server wrote.

@@ -18,7 +18,7 @@ use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::error::is_duplicate;
 use crate::rpc::Rpc;
-use crate::{App, Result, members, threads, workspaces};
+use crate::{App, Result, groups, members, threads, workspaces};
 
 /// The most people in a group message, the one who starts it included.
 const MAX_GROUP: usize = 9;
@@ -226,10 +226,53 @@ pub async fn add(change: &mut Change, channel: ChannelId, member: MemberId, now:
     members::introduce_on_join(change, channel, &[member]).await?;
     let entry = entry(change.db(), channel, member).await?;
     change.log(Audience::Member(member), &Event::ChannelJoined { entry: entry.clone() }).await?;
+    groups::refresh_for_guests(change, channel, &[member]).await?;
     // Restore followed threads in this channel in the same order as `channels.invite`.
     threads::on_channel_access_restored(change, change.workspace(), channel, entry.channel.kind, &[member], now).await?;
     announce(change, entry.channel.clone()).await?;
     Ok(entry)
+}
+
+/// Adds any members in `candidates` who aren't already in `channel` in one batch, announcing the
+/// updated channel count once.
+///
+/// # Errors
+///
+/// When the database fails.
+pub(crate) async fn add_many(change: &mut Change, channel: ChannelId, candidates: &[MemberId], now: Timestamp) -> Result<Vec<MemberId>> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let added: Vec<MemberId> = sqlx::query_scalar(
+        "insert into channel_members (channel_id, member_id, last_read)
+         select c.id, m, c.last_seq from channels c, unnest($2::uuid[]) as m where c.id = $1
+         on conflict (channel_id, member_id) do nothing
+         returning member_id",
+    )
+    .bind(channel)
+    .bind(candidates)
+    .fetch_all(change.db())
+    .await?;
+    if added.is_empty() {
+        return Ok(Vec::new());
+    }
+    let added_count = i64::try_from(added.len()).map_err(|_| ApiError::invalid("Too many people at once."))?;
+    sqlx::query("update channels set member_count = member_count + $2 where id = $1")
+        .bind(channel)
+        .bind(added_count)
+        .execute(change.db())
+        .await?;
+    members::introduce_on_join(change, channel, &added).await?;
+    let updated = fetch(change.db(), channel).await?;
+    let membership = Membership { last_read: updated.last_seq, mentions: 0, muted: false, starred: false };
+    for &member in &added {
+        let entry = ChannelEntry { channel: updated.clone(), membership: membership.clone() };
+        change.log(Audience::Member(member), &Event::ChannelJoined { entry }).await?;
+    }
+    groups::refresh_for_guests(change, channel, &added).await?;
+    threads::on_channel_access_restored(change, change.workspace(), channel, updated.kind, &added, now).await?;
+    announce(change, updated).await?;
+    Ok(added)
 }
 
 /// Takes a member who's in a channel out of it, and tells everyone concerned.
@@ -248,6 +291,7 @@ pub async fn remove(change: &mut Change, channel: ChannelId, member: MemberId) -
     }
     sqlx::query("update channels set member_count = member_count - 1 where id = $1").bind(channel).execute(change.db()).await?;
     change.log(Audience::Member(member), &Event::ChannelLeft { channel }).await?;
+    groups::refresh_for_guests(change, channel, &[member]).await?;
     let updated = fetch(change.db(), channel).await?;
     announce(change, updated).await?;
     // Notify any guest who just lost their last shared channel with someone.

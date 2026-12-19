@@ -1,0 +1,27 @@
+{
+  "type": "message_posted",
+  "message": {
+    "id": "019ae000-0000-7000-8000-000000000061",
+    "channel": "019ae000-0000-7000-8000-000000000021",
+    "seq": 22,
+    "author": "019ae000-0000-7000-8000-000000000012",
+    "text": "<!subteam^019ae000-0000-7000-8000-000000000060> please review the mockups.",
+    "kind": "text",
+    "thread": null,
+    "broadcast": false,
+    "replies": null,
+    "reactions": [],
+    "created_at": "2026-12-19T12:10:00.789Z",
+    "edited_at": null,
+    "deleted": false
+  },
+  "mentions": {
+    "members": [
+      "019ae000-0000-7000-8000-000000000011"
+    ],
+    "groups": [
+      "019ae000-0000-7000-8000-000000000060"
+    ],
+    "everyone": false
+  }
+}

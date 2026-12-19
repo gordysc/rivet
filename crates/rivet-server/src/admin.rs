@@ -553,6 +553,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     let next_create_channels = req.create_channels.unwrap_or(before.settings.create_channels);
     let next_invite_members = req.invite_members.unwrap_or(before.settings.invite_members);
     let next_mention_everyone = req.mention_everyone.unwrap_or(before.settings.mention_everyone);
+    let next_manage_groups = req.manage_groups.unwrap_or(before.settings.manage_groups);
     let next_edit_window = edit_window.unwrap_or(before.settings.message_edit_window);
     let next_domains = allowed_domains.unwrap_or_else(|| before.settings.allowed_domains.clone());
 
@@ -561,6 +562,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
         (before.settings.create_channels, next_create_channels),
         (before.settings.invite_members, next_invite_members),
         (before.settings.mention_everyone, next_mention_everyone),
+        (before.settings.manage_groups, next_manage_groups),
     ]
     .into_iter()
     .any(|(old, new)| old != new && (old == WhoCan::Owners || new == WhoCan::Owners));
@@ -584,6 +586,9 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     if next_mention_everyone != before.settings.mention_everyone {
         details.insert("mention_everyone".into(), json!({ "from": before.settings.mention_everyone, "to": next_mention_everyone }));
     }
+    if next_manage_groups != before.settings.manage_groups {
+        details.insert("manage_groups".into(), json!({ "from": before.settings.manage_groups, "to": next_manage_groups }));
+    }
     if next_edit_window != before.settings.message_edit_window {
         details.insert("message_edit_window".into(), json!({ "from": before.settings.message_edit_window, "to": next_edit_window }));
     }
@@ -601,8 +606,9 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
                 who_can_create_channels = $4,
                 who_can_invite = $5,
                 who_can_mention_everyone = $6,
-                message_edit_window_secs = $7,
-                allowed_domains = $8
+                who_can_manage_groups = $7,
+                message_edit_window_secs = $8,
+                allowed_domains = $9
           where id = $1",
     )
     .bind(actor.workspace)
@@ -611,6 +617,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     .bind(next_create_channels)
     .bind(next_invite_members)
     .bind(next_mention_everyone)
+    .bind(next_manage_groups)
     .bind(next_edit_window.to_db_secs())
     .bind(&next_domains)
     .execute(change.db())
@@ -668,17 +675,37 @@ impl From<AuditRow> for AuditEntry {
     }
 }
 
-/// Removes private channel IDs that `actor` cannot access from any `"channels"` array in
-/// audit-row `details`, matching [`access`] visibility rules.
+/// Collects channel IDs from a JSON array of UUID strings into `referenced` without duplicates.
+fn collect_channel_ids(values: &[Value], seen: &mut HashSet<ChannelId>, referenced: &mut Vec<ChannelId>) {
+    for id in values.iter().filter_map(Value::as_str).filter_map(|s| s.parse::<ChannelId>().ok()) {
+        if seen.insert(id) {
+            referenced.push(id);
+        }
+    }
+}
+
+/// Retains only channel IDs in `visible` inside a JSON array of UUID strings.
+fn retain_visible_channel_ids(values: &mut Vec<Value>, visible: &HashSet<ChannelId>) {
+    values.retain(|value| value.as_str().and_then(|s| s.parse::<ChannelId>().ok()).is_some_and(|id| visible.contains(&id)));
+}
+
+/// Removes private channel IDs that `actor` cannot access from `"channels"` and `"default_channels"`
+/// fields in audit-row `details`, matching [`access`] visibility rules.
 async fn redact_hidden_channels(db: &mut PgConnection, actor: &Actor, rows: &mut [AuditRow]) -> Result<()> {
     let mut referenced = Vec::new();
     let mut seen = HashSet::new();
     for row in rows.iter() {
-        if let Some(channels) = row.details.0.get("channels").and_then(Value::as_array) {
-            for id in channels.iter().filter_map(Value::as_str).filter_map(|s| s.parse::<ChannelId>().ok()) {
-                if seen.insert(id) {
-                    referenced.push(id);
+        for key in ["channels", "default_channels"] {
+            match row.details.0.get(key) {
+                Some(Value::Array(list)) => collect_channel_ids(list, &mut seen, &mut referenced),
+                Some(Value::Object(diff)) => {
+                    for side in ["from", "to"] {
+                        if let Some(Value::Array(list)) = diff.get(side) {
+                            collect_channel_ids(list, &mut seen, &mut referenced);
+                        }
+                    }
                 }
+                _ => {}
             }
         }
     }
@@ -702,8 +729,18 @@ async fn redact_hidden_channels(db: &mut PgConnection, actor: &Actor, rows: &mut
     .into_iter()
     .collect();
     for row in rows.iter_mut() {
-        if let Some(channels) = row.details.0.get_mut("channels").and_then(Value::as_array_mut) {
-            channels.retain(|value| value.as_str().and_then(|s| s.parse::<ChannelId>().ok()).is_some_and(|id| visible.contains(&id)));
+        for key in ["channels", "default_channels"] {
+            match row.details.0.get_mut(key) {
+                Some(Value::Array(list)) => retain_visible_channel_ids(list, &visible),
+                Some(Value::Object(diff)) => {
+                    for side in ["from", "to"] {
+                        if let Some(Value::Array(list)) = diff.get_mut(side) {
+                            retain_visible_channel_ids(list, &visible);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
     Ok(())

@@ -10,13 +10,14 @@ use uuid::Uuid;
 
 use crate::bookmarks::Bookmark;
 use crate::channel::{Channel, ChannelEntry, Membership};
+use crate::group::Group;
 use crate::message::Message;
 use crate::pins::Pin;
 use crate::saved::SavedEntry;
 use crate::sections::{BuiltInSection, SectionMeta};
 use crate::thread::ThreadState;
 use crate::workspace::{Member, Workspace};
-use crate::{ApiError, BookmarkId, ChannelId, EventSeq, MemberId, MessageId, SectionId};
+use crate::{ApiError, BookmarkId, ChannelId, EventSeq, GroupId, MemberId, MessageId, SectionId};
 
 /// Something that changed for good. It's in the workspace's log, at one position.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -190,6 +191,11 @@ pub enum Event {
         /// The built-in group's settings as they are now.
         section: BuiltInSection,
     },
+    /// A new user group, or a change to one.
+    GroupUpdated {
+        /// The user group as it is now.
+        group: Group,
+    },
     /// From a newer server. The position still counts.
     #[serde(other)]
     Unknown,
@@ -198,8 +204,11 @@ pub enum Event {
 /// Whom a message calls for.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mentions {
-    /// The people mentioned by name, each once.
+    /// The people mentioned directly or through an enabled user group in the channel, each once.
     pub members: Vec<MemberId>,
+    /// The user groups mentioned by handle, each once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<GroupId>,
     /// `@channel`, `@here` or `@everyone`.
     pub everyone: bool,
 }
@@ -341,6 +350,20 @@ mod tests {
                 },
             },
             Event::SavedItemRemoved { message: MessageId::new() },
+            Event::GroupUpdated {
+                group: Group {
+                    id: GroupId::new(),
+                    name: "Design".into(),
+                    handle: "design".into(),
+                    description: "Product design team".into(),
+                    default_channels: vec![ChannelId::new()],
+                    member_count: 3,
+                    created_by: Some(MemberId::new()),
+                    created_at: now,
+                    updated_at: now,
+                    disabled: false,
+                },
+            },
         ];
         for event in events {
             let json = serde_json::to_string(&event).unwrap();

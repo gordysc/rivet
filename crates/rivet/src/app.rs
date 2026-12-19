@@ -204,7 +204,8 @@ impl Home {
     #[must_use]
     pub fn plain(&self, source: &str) -> String {
         let channel = |id| self.channel_name(id).unwrap_or_else(|| "private channel".to_owned());
-        rivet_core::markup::plain(source, |id| self.member_name(id).to_owned(), channel)
+        let group = |id| self.store.group(id).map_or_else(|| "group".to_owned(), |g| g.handle.clone());
+        rivet_core::markup::plain(source, |id| self.member_name(id).to_owned(), channel, group)
     }
 
     /// Returns the display title of `id` if the current member belongs to that channel.
@@ -258,6 +259,10 @@ impl Names for Home {
 
     fn channel(&self, id: ChannelId) -> Option<String> {
         self.channel_name(id)
+    }
+
+    fn group(&self, id: rivet_core::GroupId) -> Option<String> {
+        self.store.group(id).map(|g| g.handle.clone())
     }
 
     fn is_me(&self, id: MemberId) -> bool {

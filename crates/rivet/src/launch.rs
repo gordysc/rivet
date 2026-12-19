@@ -32,6 +32,7 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("offline", demo::offline_scene),
     ("writing", demo::writing_scene),
     ("message-buttons", demo::hover_scene),
+    ("group-mention", demo::group_mention_scene),
     ("workspace-menu", demo::menu_scene),
     ("find-channel", demo::find_scene),
     ("make-channel", demo::create_scene),

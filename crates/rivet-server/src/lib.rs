@@ -21,6 +21,7 @@ pub mod config;
 pub mod error;
 pub mod files;
 pub mod gateway;
+pub mod groups;
 pub mod invites;
 pub mod limits;
 pub mod mail;

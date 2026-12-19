@@ -68,6 +68,8 @@ ids! {
     FileId,
     /// One entry in a workspace's administrative audit log.
     AuditLogId,
+    /// A mentionable group of members in a workspace, such as `@design`.
+    GroupId,
 }
 
 /// A position in a workspace's event log.
