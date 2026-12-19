@@ -23,6 +23,9 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 use uuid::Uuid;
 
+#[path = "sync/randomized.rs"]
+mod randomized;
+
 /// Shared password used by test accounts in this file.
 const PASSWORD: &str = "correct horse battery";
 
@@ -127,24 +130,35 @@ async fn drive_until(
     .expect("timed out waiting for gateway update")
 }
 
-/// Signs up Ada and Bob in one workspace, boots both stores, and connects both gateways.
-async fn sign_up_and_boot(
-    server: SocketAddr,
-) -> (Api, Store, GatewayHandle, mpsc::Receiver<Update>, ChannelId, Api, Store, GatewayHandle, mpsc::Receiver<Update>) {
+/// Registers two accounts that can share any number of workspaces.
+async fn accounts(server: SocketAddr) -> [Api; 2] {
     let base = api_for(server);
     let ada_session =
         base.call(SignUp { email: "ada@example.com".into(), name: "Ada Lovelace".into(), password: Secret::new(PASSWORD) }).await.unwrap();
     let ada_account = base.with_token(ada_session.token);
+    let bob_session =
+        base.call(SignUp { email: "bob@example.com".into(), name: "Bob Builder".into(), password: Secret::new(PASSWORD) }).await.unwrap();
+    let bob_account = base.with_token(bob_session.token);
+    [ada_account, bob_account]
+}
+
+/// Creates an independent workspace with Ada as owner and Bob as a member.
+async fn workspace([ada_account, bob_account]: &[Api; 2]) -> [Api; 2] {
     let ws = ada_account.call(Create { name: "Acme".into(), org_id: None }).await.unwrap();
     let ada_api = ada_account.with_workspace(ws.workspace.id);
 
     let invite = ada_api.call(CreateInvite { role: Role::Member, max_uses: Some(1), expires_in_days: 1 }).await.unwrap();
-    let bob_session =
-        base.call(SignUp { email: "bob@example.com".into(), name: "Bob Builder".into(), password: Secret::new(PASSWORD) }).await.unwrap();
-    let bob_account = base.with_token(bob_session.token);
     let bob_ws = bob_account.call(AcceptInvite { code: invite.code }).await.unwrap();
     let bob_api = bob_account.with_workspace(bob_ws.workspace.id);
 
+    [ada_api, bob_api]
+}
+
+/// Signs up Ada and Bob in one workspace, boots both stores, and connects both gateways.
+async fn sign_up_and_boot(
+    server: SocketAddr,
+) -> (Api, Store, GatewayHandle, mpsc::Receiver<Update>, ChannelId, Api, Store, GatewayHandle, mpsc::Receiver<Update>) {
+    let [ada_api, bob_api] = workspace(&accounts(server).await).await;
     let ada_boot = ada_api.call(Boot {}).await.unwrap();
     let general = ada_boot.channels.iter().find(|c| c.channel.name == "general").unwrap().channel.id;
     let mut ada_store = Store::new(ada_boot).unwrap();
