@@ -18,6 +18,7 @@ use rivet_server::app::AppOptions;
 use rivet_server::bus::Bus;
 use rivet_server::storage::Storage;
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -35,6 +36,37 @@ pub const SECRET_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
 /// than usual, and a test that passes never waits this long.
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
+/// Opens a separate pool for the same database. Workers can outlive the test body.
+pub fn server_pool(test_db: &PgPool) -> PgPool {
+    // sqlx needs a shared permit to drop the database. The test pool returns its permits
+    // only when its last clone drops, so the server takes only the connection settings.
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .idle_timeout(Duration::from_secs(1))
+        .connect_lazy_with((*test_db.connect_options()).clone());
+
+    // The event lets us start closing connections as soon as sqlx starts cleanup.
+    // It holds no reference to the test pool.
+    let closed = test_db.close_event();
+    let shutdown = pool.clone();
+    tokio::spawn(async move {
+        closed.await;
+        shutdown.close().await;
+    });
+    pool
+}
+
+/// A server can keep its pool while sqlx drops the test pool and takes back its permits.
+#[tokio::test]
+async fn server_releases_the_test_pool() {
+    // Lazy pools let us check their lifetimes without opening a connection.
+    let db = PgPool::connect_lazy_with(Default::default());
+    let server = server_pool(&db);
+    assert!(!server.is_closed());
+    drop(db);
+    timeout(PATIENCE, server.close_event()).await.expect("the server should close when the test pool drops");
+}
+
 /// Starts a server that keeps files in memory, and returns its address, such as `127.0.0.1:4000`.
 pub async fn serve(db: PgPool, bus: Bus) -> String {
     let options = AppOptions { limit_prefix: format!("rivet:limit:test:{}", Uuid::now_v7().simple()), ..AppOptions::default() };
@@ -45,11 +77,10 @@ pub async fn serve(db: PgPool, bus: Bus) -> String {
 pub async fn serve_with(db: PgPool, bus: Bus, options: AppOptions) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
+    let db = server_pool(&db);
     let shutdown_db = db.clone();
     let app = App::with_options(db, bus, options);
     tokio::spawn(async move {
-        // Stop accepting connections once `sqlx::test` closes the test pool so `App` drops and
-        // returns its permits to sqlx's shared master pool.
         let _ = axum::serve(listener, app.router().into_make_service_with_connect_info::<SocketAddr>())
             .with_graceful_shutdown(async move {
                 while !shutdown_db.is_closed() {
