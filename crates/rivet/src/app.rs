@@ -850,6 +850,7 @@ impl App {
             home.editing = old.editing;
             home.sidebar.unread_only = old.sidebar.unread_only;
             home.later = old.later;
+            home.later.reset_loaded_for_store_replace();
             let thread = old.thread.as_ref().and_then(Transcript::place);
             if home.transcript.place().is_some_and(|shown| thread.is_some_and(|thread| thread.channel == shown.channel)) {
                 home.thread = thread.map(|place| Transcript::new(place, None));
@@ -1502,7 +1503,18 @@ impl App {
             .map(|place| place.channel)
             .filter(|channel| !home.store.pins_loaded(*channel) && !home.pins_retry.contains_key(channel));
         let need_saved = !home.saved_loaded && home.saved_retry.is_none();
-        let need_reminders = !home.store.reminders_loaded() && home.later.reminders_retry.is_none();
+        let need_saved_state = (home.later.open
+            && home.later.tab == crate::later::LaterTab::Saved
+            && home.later.saved_filter != core_saved::SavedState::InProgress
+            && !home.later.saved_states_loaded.contains(&home.later.saved_filter)
+            && !home.later.saved_state_retry.contains_key(&home.later.saved_filter))
+        .then_some(home.later.saved_filter);
+        let include_completed = home.later.show_completed_reminders;
+        let need_reminders = if include_completed {
+            !home.later.completed_reminders_loaded && home.later.reminders_retry.is_none()
+        } else {
+            !home.store.reminders_loaded() && home.later.reminders_retry.is_none()
+        };
         let need_scheduled = !home.store.scheduled_loaded() && home.later.scheduled_retry.is_none();
         let need_drafts = !home.store.drafts_loaded() && home.later.drafts_retry.is_none();
         for place in empty {
@@ -1514,8 +1526,11 @@ impl App {
         if need_saved {
             self.load_saved(None);
         }
+        if let Some(state) = need_saved_state {
+            self.load_saved_state(state, None);
+        }
         if need_reminders {
-            self.load_reminders(false);
+            self.load_reminders(include_completed);
         }
         if need_scheduled {
             self.load_scheduled();
@@ -1681,6 +1696,9 @@ impl App {
     pub fn send(&mut self, place: Place) {
         let now = self.now;
         let Some(home) = &mut self.home else { return };
+        if home.later.is_scheduling(place) {
+            return;
+        }
         let raw = compose::to_markup(home.draft(place));
         let text = raw.trim().to_owned();
         let has_files = home.attach.has_files(place);

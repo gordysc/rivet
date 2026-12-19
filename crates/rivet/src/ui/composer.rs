@@ -189,6 +189,7 @@ pub fn channel_view(home: &Home, place: Place, placeholder: &str, ui: &mut Ui<'_
             attachments,
             has_files,
             waiting_to_send: home.attach.is_waiting(place),
+            scheduling: home.later.is_scheduling(place),
             focused_extra: focused_rename,
             schedule_menu_open: home.later.schedule_menu == Some(place),
         },
@@ -220,6 +221,7 @@ pub fn edit_view(k: &Kit, toolbar_visible: bool, editing: &Editing, window_heigh
             attachments: None,
             has_files: false,
             waiting_to_send: false,
+            scheduling: false,
             focused_extra: false,
             schedule_menu_open: false,
         },
@@ -269,6 +271,8 @@ struct CardSpec<'a> {
     has_files: bool,
     /// Whether Send is waiting for running uploads to finish.
     waiting_to_send: bool,
+    /// Whether a `scheduled.create` request is currently in flight for this composer.
+    scheduling: bool,
     /// Whether an auxiliary field inside the card (such as inline file rename) holds focus.
     focused_extra: bool,
     /// Whether this composer's quick-schedule menu beside Send is currently open.
@@ -459,7 +463,7 @@ fn link_bar(k: &Kit, target: ComposerTarget, keys: Keys, link: &LinkEditor) -> E
 /// optional keyboard hint, and either the Send button or Save/Cancel buttons.
 fn footer(k: &Kit, target: ComposerTarget, keys: Keys, spec: &CardSpec<'_>, has_files: bool, waiting_to_send: bool) -> El {
     let toolbar_visible = spec.toolbar_visible;
-    let ready = (!spec.edit.text.trim().is_empty() || has_files) && !waiting_to_send;
+    let ready = (!spec.edit.text.trim().is_empty() || has_files) && !waiting_to_send && !spec.scheduling;
     let btn_h = k.text_size(if spec.compact { 24.0 } else { 26.0 });
     let icon_side = k.text_size(14.0);
     let mut toggle = row()
