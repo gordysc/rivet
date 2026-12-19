@@ -65,8 +65,12 @@ pub enum ShortcutId {
     MoveSidebarItemUp,
     /// Moves the focused conversation or custom section down in the sidebar.
     MoveSidebarItemDown,
-    /// Closes the topmost open menu, dialog, editor, or thread.
+    /// Opens channel details for the active channel.
+    ChannelDetails,
+    /// Closes the topmost open menu, dialog, editor, or pane.
     CloseTop,
+    /// Opens the status dialog to set or clear the current member's status.
+    SetStatus,
     /// Sends the current draft in a focused composer.
     SendMessage,
     /// Inserts a newline in a focused composer without sending.
@@ -231,6 +235,7 @@ impl ChordSpec {
             KeySpec::Char('t') => "T",
             KeySpec::Char('u') => "U",
             KeySpec::Char('x') => "X",
+            KeySpec::Char('y') => "Y",
             KeySpec::Char('7') => "7",
             KeySpec::Char('8') => "8",
             KeySpec::Char('9') => "9",
@@ -396,10 +401,24 @@ pub const SHORTCUTS: &[Shortcut] = &[
         handler: Handler::Sidebar,
     },
     Shortcut {
+        id: ShortcutId::ChannelDetails,
+        group: Group::Navigation,
+        label: "Open channel details",
+        chord: ChordSpec { command: true, shift: true, alt: false, key: KeySpec::Char('i') },
+        handler: Handler::Workspace,
+    },
+    Shortcut {
         id: ShortcutId::CloseTop,
         group: Group::Conversation,
-        label: "Close top menu, dialog or thread",
+        label: "Close top menu, dialog, thread or profile",
         chord: ChordSpec { command: false, shift: false, alt: false, key: KeySpec::Escape },
+        handler: Handler::Workspace,
+    },
+    Shortcut {
+        id: ShortcutId::SetStatus,
+        group: Group::Conversation,
+        label: "Set a status",
+        chord: ChordSpec { command: true, shift: true, alt: false, key: KeySpec::Char('y') },
         handler: Handler::Workspace,
     },
     Shortcut {

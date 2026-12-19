@@ -10,8 +10,9 @@ use rivet_core::channel::{BrowseEntry, Channel, ChannelEntry, ChannelKind, Membe
 use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::file::{File, FileKind};
 use rivet_core::group::Group;
-use rivet_core::member::Member;
-use rivet_core::message::{Anchor, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post, Reaction, ThreadSummary};
+use rivet_core::links::LinkPreview;
+use rivet_core::member::{DndSchedule, Member, Status, Weekday};
+use rivet_core::message::{Anchor, Forwarded, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post, Reaction, ThreadSummary};
 use rivet_core::pins::{self, Pin};
 use rivet_core::saved::{self, SavedItem, SavedState as CoreSavedState};
 use rivet_core::sections::{BuiltInGroup, BuiltInSection, Section, SectionSort, SidebarSections};
@@ -27,6 +28,7 @@ use crate::attach::{Attachment, Renaming, UploadState, demo_preview_pixels};
 use crate::backend::Backend;
 use crate::compose::ComposerTarget;
 use crate::pages::message_actions::{JUMP_HIGHLIGHT_DURATION, MenuAnchor, ReactionPicker};
+use crate::pages::{details, profile};
 use crate::preferences::{Density, Section as PrefSection, ThemeId};
 use crate::providers::{Provider, Readiness};
 use crate::sidebar::{MenuTarget, SectionDialog, SidebarMenu, SidebarSubmenu};
@@ -104,22 +106,58 @@ fn ago(minutes: i64) -> Timestamp {
 fn members() -> Vec<Member> {
     let people = PEOPLE.iter().zip(0..);
     people
-        .map(|((display_name, full_name, title), n)| Member {
-            id: member_id(n),
-            display_name: (*display_name).into(),
-            full_name: (*full_name).into(),
-            title: (*title).into(),
-            pronouns: String::new(),
-            phone: String::new(),
-            time_zone: None,
-            status: None,
-            paused_until: None,
-            dnd_schedule: None,
-            role: if n == MAYA { Role::Owner } else { Role::Member },
-            bot: false,
-            deactivated: false,
-            guest_expires_at: None,
-            joined_at: ago(60 * 24 * 90),
+        .map(|((display_name, full_name, title), n)| {
+            let (pronouns, phone, time_zone, status, dnd_schedule, role) = match n {
+                MAYA => (
+                    "she/her",
+                    "+44 20 7946 0182",
+                    Some("Europe/London"),
+                    Some(Status {
+                        emoji: "sparkles".into(),
+                        text: "Reviewing Mk II launch checklist".into(),
+                        until: now().checked_add(SignedDuration::from_hours(3)).ok(),
+                    }),
+                    Some(DndSchedule {
+                        start: jiff::civil::Time::constant(22, 0, 0, 0),
+                        end: jiff::civil::Time::constant(8, 0, 0, 0),
+                        days: vec![Weekday::Mon, Weekday::Tue, Weekday::Wed, Weekday::Thu, Weekday::Fri],
+                    }),
+                    Role::Owner,
+                ),
+                TOMAS => (
+                    "he/him",
+                    "+1 415 555 0148",
+                    Some("America/New_York"),
+                    Some(Status {
+                        emoji: "headphones".into(),
+                        text: "In the thermal lab".into(),
+                        until: now().checked_add(SignedDuration::from_hours(2)).ok(),
+                    }),
+                    None,
+                    Role::Admin,
+                ),
+                YUKI => ("she/her", "+81 3 5555 0190", Some("Asia/Tokyo"), None, None, Role::Member),
+                INGRID => ("she/her", "", Some("Europe/Oslo"), None, None, Role::Member),
+                DEV => ("he/him", "", Some("Asia/Kolkata"), None, None, Role::Member),
+                _ => ("", "", None, None, None, Role::Member),
+            };
+            Member {
+                id: member_id(n),
+                display_name: (*display_name).into(),
+                full_name: (*full_name).into(),
+                title: (*title).into(),
+                pronouns: pronouns.into(),
+                phone: phone.into(),
+                time_zone: time_zone.map(str::to_owned),
+                status,
+                paused_until: None,
+                dnd_schedule,
+                role,
+                bot: false,
+                deactivated: false,
+                guest_expires_at: None,
+                joined_at: ago(60 * 24 * 90),
+            }
         })
         .collect()
 }
@@ -643,7 +681,7 @@ pub fn people_scene(app: &mut App) {
 /// An invite to send.
 pub fn invite_scene(app: &mut App) {
     let expires = now().saturating_add(SignedDuration::from_hours(24 * 14)).unwrap_or(Timestamp::MAX);
-    app.invite = Some(InviteCode { code: Secret::new("northwind-7f3k-q2mx-84tz"), expires });
+    app.invite = Some(InviteCode::member(Secret::new("northwind-7f3k-q2mx-84tz"), expires));
 }
 
 /// A question before deleting.
@@ -1211,4 +1249,211 @@ pub fn composer_attachments_compact_scene(app: &mut App) {
     composer_attachments_scene(app);
     app.preferences.density = Density::Compact;
     app.preferences.theme = ThemeId::Forest;
+}
+
+/// Builds sample pinned messages for `#launch-mk2`, including an attachment, link preview, and
+/// forwarded message so the Pins tab exercises every message content shape.
+fn demo_pins() -> Vec<Pin> {
+    let msgs = launch_messages();
+    let files = demo_files();
+    let first = msgs.iter().find(|m| m.id == MessageId(id(3, THREAD))).cloned().map(|mut message| {
+        message.files = vec![files[0].clone()];
+        message.previews = vec![LinkPreview {
+            url: "https://foundry.example/mk2/thermal-spec".into(),
+            site_name: Some("Foundry Docs".into()),
+            title: Some("Mk2 Thermal Sign-off Checklist".into()),
+            description: Some("Continuous 4-hour soak limits and enclosure tolerances for Rev 3 boards.".into()),
+            image: None,
+            image_width: None,
+            image_height: None,
+        }];
+        Pin { channel: channel_id(LAUNCH), message, pinned_by: member_id(MAYA), pinned_at: ago(40) }
+    });
+    let second = msgs.iter().find(|m| m.id == MessageId(id(3, 4))).cloned().map(|mut message| {
+        message.forwarded = Some(Box::new(Forwarded {
+            message: MessageId(id(3, 99)),
+            channel: channel_id(3),
+            author: member_id(YUKI),
+            created_at: ago(180),
+            text: "Packaging sign-off is locked for Monday's print run.".into(),
+            files: vec![files[1].clone()],
+        }));
+        Pin { channel: channel_id(LAUNCH), message, pinned_by: member_id(INGRID), pinned_at: ago(95) }
+    });
+    [first, second].into_iter().flatten().collect()
+}
+
+/// Builds sample shared files for `#launch-mk2`.
+fn demo_files() -> Vec<File> {
+    vec![
+        File {
+            id: FileId(id(5, 11)),
+            name: "mk2-thermal-report-rev3.pdf".into(),
+            size: 2_480_128,
+            media_type: "application/pdf".into(),
+            kind: FileKind::Pdf,
+            width: None,
+            height: None,
+            has_thumbnail: false,
+            uploaded_by: member_id(TOMAS),
+            created_at: ago(62),
+        },
+        File {
+            id: FileId(id(5, 12)),
+            name: "packaging-orange-proof.png".into(),
+            size: 1_842_900,
+            media_type: "image/png".into(),
+            kind: FileKind::Image,
+            width: Some(2400),
+            height: Some(1600),
+            has_thumbnail: true,
+            uploaded_by: member_id(YUKI),
+            created_at: ago(33),
+        },
+        File {
+            id: FileId(id(5, 13)),
+            name: "battery-cold-chamber.csv".into(),
+            size: 18_432,
+            media_type: "text/csv".into(),
+            kind: FileKind::Text,
+            width: None,
+            height: None,
+            has_thumbnail: false,
+            uploaded_by: member_id(DEV),
+            created_at: ago(51),
+        },
+        File {
+            id: FileId(id(5, 14)),
+            name: "enclosure-drop-test.mp4".into(),
+            size: 14_680_064,
+            media_type: "video/mp4".into(),
+            kind: FileKind::Video,
+            width: Some(1920),
+            height: Some(1080),
+            has_thumbnail: true,
+            uploaded_by: member_id(LUCA),
+            created_at: ago(210),
+        },
+    ]
+}
+
+/// Channel details dialog on the About tab.
+pub fn details_about_scene(app: &mut App) {
+    app.details.show_demo(channel_id(LAUNCH), details::Tab::About);
+}
+
+/// Channel details dialog editing the channel name in place.
+pub fn details_about_edit_scene(app: &mut App) {
+    app.details.show_demo(channel_id(LAUNCH), details::Tab::About);
+    app.details.show_demo_edit(details::AboutField::Name, "Launch Mk2 Final");
+}
+
+/// Channel details dialog on the Members tab.
+pub fn details_members_scene(app: &mut App) {
+    app.details.show_demo(channel_id(LAUNCH), details::Tab::Members);
+    app.details.set_demo_members([MAYA, TOMAS, INGRID, DEV, YUKI, SAM, AMARA, LUCA, NOOR].map(member_id).to_vec());
+}
+
+/// Channel details Members tab with the "Add people" picker open.
+pub fn details_add_members_scene(app: &mut App) {
+    app.details.show_demo(channel_id(LAUNCH), details::Tab::Members);
+    app.details.set_demo_members([MAYA, TOMAS, INGRID].map(member_id).to_vec());
+    app.details.show_demo_add_members(vec![member_id(DEV), member_id(YUKI)]);
+}
+
+/// Channel details dialog on the Pins tab.
+pub fn details_pins_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.store.set_pins(channel_id(LAUNCH), pins::ListOutput { pins: demo_pins(), seq: EventSeq(1_000) });
+    }
+    app.details.show_demo(channel_id(LAUNCH), details::Tab::Pins);
+}
+
+/// Channel details dialog on the Files tab.
+pub fn details_files_scene(app: &mut App) {
+    app.details.show_demo(channel_id(LAUNCH), details::Tab::Files);
+    app.details.set_demo_files(demo_files());
+}
+
+/// Channel details dialog on the Settings tab.
+pub fn details_settings_scene(app: &mut App) {
+    app.details.show_demo(channel_id(LAUNCH), details::Tab::Settings);
+}
+
+/// Create-channel dialog showing live name rules and Public/Private explanations.
+pub fn create_filled_scene(app: &mut App) {
+    app.browser.show_create();
+    app.browser.fill_create("Design Crit", "Weekly hardware and packaging reviews.", true);
+}
+
+/// Follow-up "Add people" dialog straight after creating a channel.
+pub fn create_add_people_scene(app: &mut App) {
+    app.browser.show_add_people(channel_id(3), "design-crit", true, vec![member_id(DEV), member_id(INGRID)]);
+}
+
+/// Right-hand profile pane open for Tomás.
+pub fn profile_scene(app: &mut App) {
+    app.open_profile(member_id(TOMAS));
+}
+
+/// Right-hand profile pane open for a deactivated colleague.
+pub fn profile_deactivated_scene(app: &mut App) {
+    if let Some(home) = &mut app.home
+        && let Some(mut member) = home.store.member(member_id(LUCA)).cloned()
+    {
+        member.deactivated = true;
+        let next_seq = EventSeq(home.store.seq().0 + 1);
+        home.store.apply(next_seq, Event::MemberUpdated { member });
+    }
+    app.open_profile(member_id(LUCA));
+}
+
+/// Floating hover card anchored to Tomás's author name in `#launch-mk2`.
+pub fn hover_card_scene(app: &mut App) {
+    let msg_id = MessageId(id(3, THREAD));
+    app.profile.show_hover_card(member_id(TOMAS), profile::HoverAnchor::Key(format!("msg-author-{msg_id}")));
+}
+
+/// The reader's own avatar menu open in the toolbar.
+pub fn self_menu_scene(app: &mut App) {
+    app.profile.self_menu = true;
+}
+
+/// The "Set a status" dialog with presets and clear-after options.
+pub fn set_status_scene(app: &mut App) {
+    app.profile.status_dialog = Some(profile::StatusDialog {
+        emoji: "calendar".into(),
+        text: TextEdit::new("In a meeting"),
+        clear_after: profile::ClearAfter::OneHour,
+        emoji_picker: false,
+        error: None,
+    });
+}
+
+/// The "Edit profile" dialog pre-filled with Maya's profile details.
+pub fn edit_profile_scene(app: &mut App) {
+    if let Some(home) = &app.home {
+        let me = home.store.me();
+        app.profile.edit_dialog = Some(profile::EditProfileDialog {
+            display_name: TextEdit::new(me.display_name.clone()),
+            full_name: TextEdit::new(me.full_name.clone()),
+            title: TextEdit::new(me.title.clone()),
+            pronouns: TextEdit::new(me.pronouns.clone()),
+            phone: TextEdit::new(me.phone.clone()),
+            time_zone: TextEdit::new(me.time_zone.clone().unwrap_or_default()),
+            error: None,
+        });
+    }
+}
+
+/// Channel details dialog at 150% text size for verifying large-text layout in small windows.
+pub fn details_large_text_scene(app: &mut App) {
+    details_about_scene(app);
+    app.preferences.text_size = 150;
+}
+
+/// Profile pane at 150% text size for verifying large-text layout in small windows.
+pub fn profile_large_text_scene(app: &mut App) {
+    profile_scene(app);
+    app.preferences.text_size = 150;
 }

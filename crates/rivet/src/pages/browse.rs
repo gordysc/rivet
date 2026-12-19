@@ -1,9 +1,9 @@
-//! Finding, joining and making channels, and choosing who to write to.
+//! Finding, joining and making channels, adding people after creating, and choosing who to write to.
 
-use rivet_core::channel::{Browse, BrowseEntry, BrowseOutput, Create};
-use rivet_core::{ApiError, MemberId};
-use rune::{El, TextEdit, Tx, col, el, icon, row, text};
-use rune_kit::{Dialog, Switch};
+use rivet_core::channel::{Browse, BrowseEntry, BrowseOutput, ChannelKind, Create, Invite, MAX_NAME, MAX_PURPOSE, normalize_name};
+use rivet_core::{ApiError, ChannelId, MemberId};
+use rune::{El, Icon, TextEdit, Tx, col, el, icon, row, text};
+use rune_kit::{Dialog, Kit, TextInput};
 
 use crate::app::{App, Home};
 use crate::icons;
@@ -21,8 +21,21 @@ enum Open {
     Find,
     /// Making a channel.
     Create,
+    /// Adding people straight after creating a channel.
+    AddPeople,
     /// Choosing who to write to.
     People,
+}
+
+/// Metadata for a channel just created, shown in the follow-up "Add people" step.
+#[derive(Clone, Debug)]
+struct CreatedChannel {
+    /// Newly created channel's ID.
+    id: ChannelId,
+    /// Normalized channel name without `#`.
+    name: String,
+    /// Whether the new channel is private.
+    private: bool,
 }
 
 /// The state of the dialogs that lead to a conversation.
@@ -30,7 +43,7 @@ enum Open {
 pub struct Browser {
     /// Which dialog is currently shown, if any.
     open: Option<Open>,
-    /// Filter text shared by the channel search and people picker dialogs.
+    /// Filter text shared by channel search, add-people, and new-message dialogs.
     query: TextEdit,
     /// Channels returned by the latest `channels.browse` request.
     found: Vec<BrowseEntry>,
@@ -44,9 +57,11 @@ pub struct Browser {
     purpose: TextEdit,
     /// Whether the channel being created is private.
     private: bool,
-    /// Members currently checked in the new-message dialog.
+    /// Channel just created, awaiting optional teammate invites in [`Open::AddPeople`].
+    created: Option<CreatedChannel>,
+    /// Members currently checked in the new-message or add-people dialog.
     chosen: Vec<MemberId>,
-    /// Waiting on a search or create request.
+    /// Waiting on a search, create, or invite request.
     busy: bool,
     /// Waiting on a follow-up page of channel search results.
     loading_more: bool,
@@ -54,28 +69,48 @@ pub struct Browser {
     error: Option<String>,
     /// Error message when loading an additional page of channels failed.
     more_error: Option<String>,
+    /// Element key to refocus when this dialog closes.
+    return_focus: Option<&'static str>,
 }
 
 impl Browser {
-    /// Resets dialog fields, opens `open`, and schedules focus on [`FIRST_FIELD`].
-    fn show(&mut self, open: Open, tx: &mut Tx) {
-        *self = Self { open: Some(open), asked: self.asked + 1, ..Self::default() };
+    /// Whether any channel or people dialog is currently open.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// Resets dialog fields, opens `open`, records `return_focus`, and schedules focus on [`FIRST_FIELD`].
+    fn show(&mut self, open: Open, return_focus: &'static str, tx: &mut Tx) {
+        *self = Self { open: Some(open), asked: self.asked + 1, return_focus: Some(return_focus), ..Self::default() };
         tx.focus_when_shown(FIRST_FIELD, false);
     }
 
     /// Opens the list of channels. Follow it with [`App::search_channels`].
     pub fn find(&mut self, tx: &mut Tx) {
-        self.show(Open::Find, tx);
+        self.show(Open::Find, "find", tx);
     }
 
     /// Opens the form for a new channel.
     pub fn create(&mut self, tx: &mut Tx) {
-        self.show(Open::Create, tx);
+        self.show(Open::Create, "add-channel", tx);
     }
 
     /// Opens the list of people to write to.
     pub fn people(&mut self, tx: &mut Tx) {
-        self.show(Open::People, tx);
+        self.show(Open::People, "new-direct", tx);
+    }
+
+    /// Transitions to the follow-up "Add people" step right after creating a channel.
+    fn add_people_for(&mut self, id: ChannelId, name: String, private: bool) {
+        let return_focus = self.return_focus;
+        *self = Self {
+            open: Some(Open::AddPeople),
+            asked: self.asked + 1,
+            created: Some(CreatedChannel { id, name, private }),
+            return_focus,
+            ..Self::default()
+        };
     }
 
     /// Closes whichever is open.
@@ -83,10 +118,13 @@ impl Browser {
         *self = Self { asked: self.asked + 1, ..Self::default() };
     }
 
-    /// Whether any channel or people dialog is open.
-    #[must_use]
-    pub const fn is_open(&self) -> bool {
-        self.open.is_some()
+    /// Closes whichever dialog is open and returns keyboard focus to its trigger.
+    pub fn close_with_focus(&mut self, tx: &mut Tx) {
+        let target = self.return_focus;
+        self.close();
+        if let Some(key) = target {
+            tx.focus(key, false);
+        }
     }
 
     /// Opens the list of channels, for snapshots.
@@ -97,6 +135,20 @@ impl Browser {
     /// Opens the form for a new channel, for snapshots.
     pub fn show_create(&mut self) {
         self.open = Some(Open::Create);
+    }
+
+    /// Pre-fills the create-channel form for snapshots and tests.
+    pub fn fill_create(&mut self, name: &str, purpose: &str, private: bool) {
+        self.name = TextEdit::new(name);
+        self.purpose = TextEdit::new(purpose);
+        self.private = private;
+    }
+
+    /// Opens the follow-up "Add people" step with `chosen` checked, for snapshots.
+    pub fn show_add_people(&mut self, id: ChannelId, name: impl Into<String>, private: bool, chosen: Vec<MemberId>) {
+        self.open = Some(Open::AddPeople);
+        self.created = Some(CreatedChannel { id, name: name.into(), private });
+        self.chosen = chosen;
     }
 
     /// Opens the list of people with some chosen, for snapshots.
@@ -126,6 +178,11 @@ impl Browser {
     /// Mutable reference to the search filter text field.
     pub fn query_mut(&mut self) -> &mut TextEdit {
         &mut self.query
+    }
+
+    /// Mutable reference to the new channel name field.
+    pub fn name_mut(&mut self) -> &mut TextEdit {
+        &mut self.name
     }
 
     /// Drops `member` from the people picker's current selection when they are no longer visible.
@@ -190,20 +247,101 @@ impl App {
         }
     }
 
-    /// Makes the channel described in the form.
-    fn create_channel(&mut self) {
-        if self.browser.busy || self.browser.name.text.trim().is_empty() {
+    /// Validates and creates the channel described in the form, then offers to add people to it.
+    pub fn create_channel(&mut self) {
+        if self.browser.busy {
             return;
         }
+        let name = match normalize_name(&self.browser.name.text) {
+            Ok(name) => name,
+            Err(err) => {
+                self.browser.error = Some(err.message);
+                return;
+            }
+        };
+        let purpose = self.browser.purpose.text.trim().to_owned();
+        if purpose.chars().count() > MAX_PURPOSE {
+            self.browser.error = Some(format!("Channel descriptions can be up to {MAX_PURPOSE} characters."));
+            return;
+        }
+        let asked = self.browser.asked;
+        let workspace = self.home.as_ref().map(|h| h.store.workspace().id);
         self.browser.busy = true;
         self.browser.error = None;
-        let request =
-            Create { name: self.browser.name.text.clone(), purpose: self.browser.purpose.text.clone(), private: self.browser.private };
-        self.backend.call(request, |app, answer| {
-            app.browser.busy = false;
+        let request = Create { name, purpose, private: self.browser.private };
+        self.backend.call(request, move |app, answer| {
+            let same_workspace = app.home.as_ref().map(|h| h.store.workspace().id) == workspace;
+            let same_dialog = same_workspace && app.browser.asked == asked && app.browser.open == Some(Open::Create);
+            if same_dialog {
+                app.browser.busy = false;
+            }
             match answer {
-                Ok(entry) => app.entered(Ok(entry.channel.id)),
-                Err(error) => app.browser.error = Some(error.message),
+                Ok(entry) => {
+                    if !same_workspace {
+                        return;
+                    }
+                    let id = entry.channel.id;
+                    let name = entry.channel.name.clone();
+                    let private = entry.channel.kind == ChannelKind::Private;
+                    if same_dialog {
+                        // Open or queue opening the new channel behind the follow-up dialog.
+                        app.entered(Ok(id));
+                        // Offer adding teammates right away instead of dropping into an empty room.
+                        app.browser.add_people_for(id, name, private);
+                    } else {
+                        app.toast(format!("Created #{name}."));
+                    }
+                }
+                Err(error) => {
+                    if same_dialog {
+                        app.browser.error = Some(error.message);
+                    } else if same_workspace {
+                        app.toast_error(error.message);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Invites the members checked in [`Open::AddPeople`] to the newly created channel.
+    fn add_chosen_to_created(&mut self) {
+        if self.browser.busy {
+            return;
+        }
+        let Some(created) = self.browser.created.clone() else { return };
+        let members = self.browser.chosen.clone();
+        if members.is_empty() {
+            self.browser.close();
+            return;
+        }
+        let count = members.len();
+        let asked = self.browser.asked;
+        let workspace = self.home.as_ref().map(|h| h.store.workspace().id);
+        self.browser.busy = true;
+        self.browser.error = None;
+        self.backend.call(Invite { channel: created.id, members }, move |app, answer| {
+            let same_workspace = app.home.as_ref().map(|h| h.store.workspace().id) == workspace;
+            let same_dialog = same_workspace && app.browser.asked == asked && app.browser.open == Some(Open::AddPeople);
+            if same_dialog {
+                app.browser.busy = false;
+            }
+            match answer {
+                Ok(_) => {
+                    if same_dialog {
+                        app.browser.close();
+                    }
+                    if same_workspace {
+                        let who = if count == 1 { "1 person".to_owned() } else { format!("{count} people") };
+                        app.toast(format!("Added {who} to #{}.", created.name));
+                    }
+                }
+                Err(error) => {
+                    if same_dialog {
+                        app.browser.error = Some(error.message);
+                    } else if same_workspace {
+                        app.toast_error(error.message);
+                    }
+                }
             }
         });
     }
@@ -226,17 +364,20 @@ fn list_height(ui: &Ui<'_>) -> f32 {
 pub fn view(app: &App, ui: &mut Ui<'_>) {
     let (Some(open), Some(home)) = (app.browser.open, &app.home) else { return };
     let (title, body) = match open {
-        Open::Find => ("Find a channel", find(app, ui)),
-        Open::Create => ("Make a channel", create(app, ui)),
-        Open::People => ("New message", people(app, home, ui)),
+        Open::Find => ("Find a channel".into(), find(app, ui)),
+        Open::Create => ("Make a channel".into(), create(app, ui)),
+        Open::AddPeople => {
+            let name = app.browser.created.as_ref().map_or("channel", |c| c.name.as_str());
+            (format!("Add people to #{name}"), add_people(app, home, ui))
+        }
+        Open::People => ("New message".into(), people(app, home, ui)),
     };
-    Dialog::new("browse", title)
-        .width(520.0)
-        .fit()
-        .open(true)
-        .on_close(|s: &mut App| s.browser.close())
-        .child(body)
-        .build(ui.k, &mut ui.layer);
+    let width = (ui.width - 32.0).min(ui.k.text_size(520.0).min(680.0));
+    let mut dialog = Dialog::new("browse", title).width(width).fit().open(true).on_close(|s: &mut App| s.browser.close());
+    if let Some(target) = app.browser.return_focus {
+        dialog = dialog.focus_return(target);
+    }
+    dialog.child(body).build(ui.k, &mut ui.layer);
 }
 
 /// Draws the "Find a channel" search input, scrollable result list, and footer.
@@ -244,7 +385,7 @@ fn find(app: &App, ui: &Ui<'_>) -> El {
     let k = ui.k;
     let browser = &app.browser;
     let first_found = browser.found.first().map(|entry| format!("found-{}", entry.channel.id));
-    let field = rune_kit::TextInput::new(&browser.query)
+    let field = TextInput::new(&browser.query)
         .label("Search channels")
         .placeholder("Search by name or purpose")
         .width(None)
@@ -309,12 +450,18 @@ fn find(app: &App, ui: &Ui<'_>) -> El {
         }
         widgets::scroll(k, "found", rows)
     };
-    col().w_full().child(row().w_full().px(20.0).pb(12.0).child(field.grow(1.0))).child(el().w_full().h(list_height(ui)).child(list)).child(
-        dialogs::footer(
-            widgets::quiet(k, "Close", |s: &mut App| s.browser.close()),
-            widgets::secondary(k, "Make a channel", |s: &mut App, tx: &mut Tx| s.browser.create(tx)),
-        ),
-    )
+    let can_create = app.home.as_ref().is_some_and(|h| h.store.me().role >= rivet_core::workspace::Role::Member);
+    let action = if can_create {
+        widgets::secondary(k, "Make a channel", |s: &mut App, tx: &mut Tx| s.browser.create(tx)).key("find-make-channel")
+    } else {
+        el()
+    };
+    col()
+        .key("browse-find")
+        .w_full()
+        .child(row().w_full().px(20.0).pb(12.0).child(field.grow(1.0)))
+        .child(el().w_full().h(list_height(ui)).child(list))
+        .child(dialogs::footer(widgets::quiet(k, "Close", |s: &mut App| s.browser.close()), action))
 }
 
 /// Draws one channel row in the "Find a channel" search results.
@@ -356,44 +503,290 @@ fn found(entry: &BrowseEntry, ui: &Ui<'_>) -> El {
         }))
 }
 
-/// Draws the "Make a channel" form with name, purpose, privacy switch, and footer.
+/// Draws the "Make a channel" form with live name rules, purpose counter, and visibility cards.
 fn create(app: &App, ui: &Ui<'_>) -> El {
     let k = ui.k;
     let browser = &app.browser;
     let submit = |s: &mut App, _: &mut Tx| s.create_channel();
-    let mut form = col()
+
+    let raw_name = browser.name.text.trim();
+    let (name_invalid, name_hint, name_hint_color) = if raw_name.is_empty() {
+        (false, format!("Lowercase letters, numbers, hyphens and underscores, up to {MAX_NAME} characters."), k.c.text_muted)
+    } else {
+        match normalize_name(raw_name) {
+            Ok(normalized) => {
+                let len = normalized.chars().count();
+                let message = if normalized == raw_name {
+                    format!("#{normalized} · {len}/{MAX_NAME}")
+                } else {
+                    format!("Will be created as #{normalized} · {len}/{MAX_NAME}")
+                };
+                (false, message, k.c.text_muted)
+            }
+            Err(err) => (true, err.message, k.c.danger.fg),
+        }
+    };
+
+    let name_input = TextInput::new(&browser.name)
+        .label("Name")
+        .placeholder("launch-plans")
+        .invalid(name_invalid)
+        .width(None)
+        .on_edit(|s: &mut App| &mut s.browser.name)
+        .on_change(|s: &mut App, _| s.browser.error = None)
+        .on_submit(submit)
+        .build(k)
+        .key(FIRST_FIELD);
+
+    let name_block = col()
         .w_full()
-        .px(20.0)
-        .gap(16.0)
-        .child(widgets::field(k, &browser.name, "Name", "launch-plans", |s| &mut s.browser.name, submit).key(FIRST_FIELD))
-        .child(widgets::field(k, &browser.purpose, "Purpose", "What it's for (optional)", |s| &mut s.browser.purpose, submit))
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(text("Private").font(k.ty.ui_medium).color(k.c.text_base))
-                        .child(text("Only people added to it can find or read it.").font(k.ty.text_small).color(k.c.text_muted).wrap()),
-                )
-                .child(
-                    Switch::new(browser.private)
-                        .label("Private")
-                        .hide_label()
-                        .on_toggle(|s: &mut App| s.browser.private = !s.browser.private)
-                        .build(k),
-                ),
+        .gap(6.0)
+        .child(text("Name").font(k.ty.text_small_medium).color(k.c.text_base))
+        .child(name_input)
+        .child(text(name_hint).key("create-name-hint").font(k.ty.small).color(name_hint_color).wrap());
+
+    let purpose_len = browser.purpose.text.trim().chars().count();
+    let purpose_over = purpose_len > MAX_PURPOSE;
+    let purpose_input = TextInput::new(&browser.purpose)
+        .label("Description")
+        .placeholder("What this channel is for (optional)")
+        .invalid(purpose_over)
+        .width(None)
+        .on_edit(|s: &mut App| &mut s.browser.purpose)
+        .on_change(|s: &mut App, _| s.browser.error = None)
+        .on_submit(submit)
+        .build(k)
+        .key("create-purpose");
+
+    let mut purpose_block =
+        col().w_full().gap(6.0).child(text("Description").font(k.ty.text_small_medium).color(k.c.text_base)).child(purpose_input);
+    if purpose_len > 0 {
+        purpose_block = purpose_block.child(
+            text(format!("{purpose_len}/{MAX_PURPOSE} characters")).key("create-purpose-count").font(k.ty.small).color(if purpose_over {
+                k.c.danger.fg
+            } else {
+                k.c.text_muted
+            }),
         );
-    if let Some(error) = &browser.error {
-        form = form.child(widgets::problem(k, error));
     }
-    col().w_full().child(form).child(dialogs::footer(
-        widgets::quiet(k, "Cancel", |s: &mut App| s.browser.close()),
-        if browser.busy { widgets::busy(k, "Making it…") } else { widgets::primary(k, "Make channel", |s: &mut App| s.create_channel()) },
+
+    let visibility = col().w_full().gap(8.0).child(text("Visibility").font(k.ty.text_small_medium).color(k.c.text_base)).child(
+        col()
+            .w_full()
+            .gap(8.0)
+            .role("radiogroup")
+            .label("Channel visibility")
+            .child(visibility_choice(
+                k,
+                "create-visibility-public",
+                &icons::HASH,
+                "Public",
+                "Anyone in the workspace can find, read, and join.",
+                !browser.private,
+                |s: &mut App| s.browser.private = false,
+            ))
+            .child(visibility_choice(
+                k,
+                "create-visibility-private",
+                &icons::LOCK,
+                "Private",
+                "Only people invited to this channel can find or read it.",
+                browser.private,
+                |s: &mut App| s.browser.private = true,
+            )),
+    );
+
+    let mut form = col().w_full().px(20.0).gap(14.0).child(name_block).child(purpose_block).child(visibility);
+    if let Some(error) = &browser.error {
+        form = form.child(widgets::problem(k, error).key("create-error"));
+    }
+
+    col().key("browse-create").w_full().child(form).child(dialogs::footer(
+        widgets::quiet(k, "Cancel", |s: &mut App| s.browser.close()).key("create-cancel"),
+        if browser.busy {
+            widgets::busy(k, "Making it…")
+        } else {
+            widgets::primary(k, "Make channel", |s: &mut App| s.create_channel()).key("create-submit")
+        },
+    ))
+}
+
+/// Draws one selectable Public or Private radio card in the create-channel dialog.
+fn visibility_choice(
+    k: &Kit,
+    key: &'static str,
+    glyph: &'static Icon,
+    title: &'static str,
+    detail: &'static str,
+    selected: bool,
+    on_pick: fn(&mut App),
+) -> El {
+    let border = if selected { k.c.text_accent } else { k.c.border_weak };
+    let fill = if selected { k.c.text_accent.alpha(0.08) } else { k.c.layer_01 };
+    let dot_size = k.text_size(16.0).min(22.0);
+    let inner_dot = (dot_size * 0.375).round();
+    let dot = if selected {
+        row()
+            .size(dot_size, dot_size)
+            .center()
+            .radius(dot_size * 0.5)
+            .fill(k.c.text_accent)
+            .a11y_hidden()
+            .child(el().size(inner_dot, inner_dot).radius(inner_dot * 0.5).fill(k.c.white))
+    } else {
+        el().size(dot_size, dot_size).radius(dot_size * 0.5).border(1.5, k.c.border_strong).a11y_hidden()
+    };
+    row()
+        .key(key)
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(12.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(fill)
+        .border(1.0, border)
+        .hover_fill(k.c.hover)
+        .role("radio")
+        .label(format!("{title}. {detail}"))
+        .focusable(true)
+        .checked(selected)
+        .on_press(on_pick)
+        .child(icon(glyph, k.text_size(16.0).min(22.0)).color(if selected { k.c.text_accent } else { k.c.icon_muted }).a11y_hidden())
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(text(title).font(k.ty.ui_medium).color(k.c.text_base))
+                .child(text(detail).font(k.ty.text_small).color(k.c.text_muted).wrap()),
+        )
+        .child(dot)
+}
+
+/// Draws the follow-up "Add people" step straight after creating a channel.
+fn add_people(app: &App, home: &Home, ui: &Ui<'_>) -> El {
+    let k = ui.k;
+    let compact = ui.prefs.density == crate::preferences::Density::Compact;
+    let browser = &app.browser;
+    let private = browser.created.as_ref().is_some_and(|c| c.private);
+    let subtitle = if private {
+        "Only people you invite can find or read this private channel."
+    } else {
+        "Add teammates now, or skip and let anyone join whenever they like."
+    };
+
+    let query = browser.query.text.trim().to_lowercase();
+    let me = home.store.me().id;
+    let mut matching: Vec<_> = home
+        .store
+        .members()
+        .filter(|member| !member.deactivated && member.id != me)
+        .filter(|member| member.display_name.to_lowercase().contains(&query) || member.full_name.to_lowercase().contains(&query))
+        .collect();
+    matching.sort_by_cached_key(|member| (member.display_name.to_lowercase(), member.id));
+
+    let first_add = matching.first().map(|member| format!("add-person-{}", member.id));
+    let field = TextInput::new(&browser.query)
+        .label("Search people")
+        .placeholder("Search people to add")
+        .width(None)
+        .on_edit(|s: &mut App| &mut s.browser.query)
+        .on_submit(|s: &mut App, _| s.add_chosen_to_created())
+        .build(k)
+        .key(FIRST_FIELD)
+        .on_key_preview(move |_: &mut App, event, tx| {
+            if event.key == rune::Key::Down
+                && event.mods == rune::Mods::default()
+                && let Some(target) = &first_add
+            {
+                tx.focus(target.clone(), true);
+                return true;
+            }
+            false
+        });
+
+    let list = if matching.is_empty() {
+        widgets::empty(k, &icons::USERS, "Nobody found", "Try another name.", None)
+    } else {
+        let rows = matching.iter().take(PEOPLE_SHOWN).fold(
+            col().w_full().gap(1.0).px(12.0).pb(12.0).role("list").label("People to add").focus_group(),
+            |list, member| {
+                let id = member.id;
+                let chosen = browser.chosen.contains(&id);
+                let full_name = Some(member.full_name.as_str()).filter(|name| *name != member.display_name);
+                let detail =
+                    [full_name, Some(member.title.as_str())].into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>();
+                let detail = detail.join(" · ");
+                let mark_size = k.text_size(16.0).min(22.0);
+                let mark = if chosen {
+                    icon(&icons::CHECK, mark_size).color(k.c.text_accent).a11y_hidden()
+                } else {
+                    el().size(mark_size, mark_size)
+                };
+                list.child(
+                    row()
+                        .key(format!("add-person-{id}"))
+                        .w_full()
+                        .px(8.0)
+                        .py(if compact { 4.0 } else { 6.0 })
+                        .gap(12.0)
+                        .center_y()
+                        .radius(k.radius.md)
+                        .hover_fill(k.c.hover)
+                        .role("checkbox")
+                        .label(member.display_name.clone())
+                        .focusable(true)
+                        .checked(chosen)
+                        .on_press(move |s: &mut App, tx: &mut Tx| {
+                            if !tx.focus_visible() {
+                                tx.focus(FIRST_FIELD, false);
+                            }
+                            let chosen = &mut s.browser.chosen;
+                            match chosen.iter().position(|other| *other == id) {
+                                Some(at) => drop(chosen.remove(at)),
+                                None => chosen.push(id),
+                            }
+                        })
+                        .child(avatar::member(k, member, k.text_size(28.0).min(36.0)))
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(text(member.display_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+                                .children(
+                                    (!detail.is_empty()).then(|| text(detail).font(k.ty.text_small).color(k.c.text_muted).truncate()),
+                                ),
+                        )
+                        .child(mark),
+                )
+            },
+        );
+        widgets::scroll(k, "add-people", rows)
+    };
+
+    let go = if browser.busy {
+        widgets::busy(k, "Adding…")
+    } else {
+        match browser.chosen.len() {
+            0 => text("Choose someone, or skip").font(k.ty.ui).color(k.c.text_faint),
+            1 => widgets::primary(k, "Add 1 person", |s: &mut App| s.add_chosen_to_created()).key("create-add-people"),
+            n => widgets::primary(k, &format!("Add {n} people"), |s: &mut App| s.add_chosen_to_created()).key("create-add-people"),
+        }
+    };
+
+    let mut body = col()
+        .key("browse-add-people")
+        .w_full()
+        .child(row().w_full().px(20.0).pb(10.0).child(text(subtitle).font(k.ty.text_small).color(k.c.text_muted).wrap()))
+        .child(row().w_full().px(20.0).pb(12.0).child(field.grow(1.0)))
+        .child(el().w_full().h(list_height(ui)).child(list));
+    if let Some(error) = &browser.error {
+        body = body.child(row().key("add-people-error").w_full().px(20.0).pt(8.0).child(widgets::problem(k, error)));
+    }
+    body.child(dialogs::footer(
+        widgets::quiet(k, "Skip for now", |s: &mut App| s.browser.close()).key("create-skip-add"),
+        row().h(32.0).center_y().child(go),
     ))
 }
 
@@ -412,7 +805,7 @@ fn people(app: &App, home: &Home, ui: &Ui<'_>) -> El {
     // `sort_by_cached_key` lowercases each display name once rather than on every comparison.
     matching.sort_by_cached_key(|member| (member.id == me, member.display_name.to_lowercase(), member.id));
     let first_person = matching.first().map(|member| format!("person-{}", member.id));
-    let field = rune_kit::TextInput::new(&browser.query)
+    let field = TextInput::new(&browser.query)
         .label("Search people")
         .placeholder("Search by name")
         .width(None)
@@ -489,7 +882,13 @@ fn people(app: &App, home: &Home, ui: &Ui<'_>) -> El {
         1 => widgets::primary(k, "Write", |s: &mut App| s.write_to_chosen()),
         n => widgets::primary(k, &format!("Write to {n} people"), |s: &mut App| s.write_to_chosen()),
     };
-    col().w_full().child(row().w_full().px(20.0).pb(12.0).child(field.grow(1.0))).child(el().w_full().h(list_height(ui)).child(list)).child(
-        dialogs::footer(widgets::quiet(k, "Cancel", |s: &mut App| s.browser.close()), row().min_h(k.text_size(32.0)).center_y().child(go)),
-    )
+    col()
+        .key("browse-people")
+        .w_full()
+        .child(row().w_full().px(20.0).pb(12.0).child(field.grow(1.0)))
+        .child(el().w_full().h(list_height(ui)).child(list))
+        .child(dialogs::footer(
+            widgets::quiet(k, "Cancel", |s: &mut App| s.browser.close()),
+            row().min_h(k.text_size(32.0)).center_y().child(go),
+        ))
 }

@@ -30,7 +30,9 @@ use crate::attach::{AttachState, UploadState};
 use crate::backend::Backend;
 use crate::compose::{self, ComposerState, Editing};
 use crate::pages::browse::Browser;
+use crate::pages::details::DetailsUi;
 use crate::pages::message_actions::{JumpTarget, MessageMenu, ReactionPicker};
+use crate::pages::profile::ProfileUi;
 use crate::pages::sidebar;
 use crate::pages::sign_in::SignIn;
 use crate::pages::transcript::Transcript;
@@ -38,7 +40,7 @@ use crate::pages::writing_help::WritingHelp;
 use crate::preferences::{Appearance, Density, Preferences, Section, ThemeId};
 use crate::saved;
 use crate::sidebar::SidebarOrg;
-use crate::ui::dialogs::{Confirm, InviteCode};
+use crate::ui::dialogs::{Confirm, InviteCode, IssuedInvite};
 use crate::ui::markup::Names;
 
 /// Messages asked for at a time: about three screens.
@@ -413,6 +415,10 @@ pub struct App {
     pub sign_in: SignIn,
     /// Finding, joining and making channels.
     pub browser: Browser,
+    /// Channel details dialog: about, members, pins, files, and settings.
+    pub details: DetailsUi,
+    /// Member profiles, hover cards, status editor, profile editor, and self menu.
+    pub profile: ProfileUi,
     /// The sidebar's width, and whether it's open.
     pub sidebar: PaneState,
     /// The same for the pane on the right.
@@ -421,8 +427,10 @@ pub struct App {
     pub confirm: Option<Confirm>,
     /// Notices, oldest first.
     pub toasts: Vec<Toast>,
-    /// An invite just made, to copy and send.
+    /// An invite dialog, loading or showing a code to copy and send.
     pub invite: Option<InviteCode>,
+    /// Monotonic counter identifying the newest workspace-invite request so stale codes never apply.
+    invite_asked: u64,
     /// The menu under the workspace's name is open.
     pub workspace_menu: bool,
     /// Preferences kept on this computer across workspaces.
@@ -468,11 +476,14 @@ impl App {
             home: None,
             sign_in: SignIn::default(),
             browser: Browser::default(),
+            details: DetailsUi::default(),
+            profile: ProfileUi::default(),
             sidebar: PaneState::new(304.0).range(240.0, 420.0),
             pane: PaneState::new(400.0).range(320.0, 640.0),
             confirm: None,
             toasts: Vec::new(),
             invite: None,
+            invite_asked: 0,
             workspace_menu: false,
             preferences: Preferences::default(),
             preferences_saver: None,
@@ -505,11 +516,11 @@ impl App {
         self.preferences_saver = Some(saved::Saver::new(path));
     }
 
-    /// Whether an open thread replaces the main conversation at `window_width`.
+    /// Whether an open right-hand pane (thread or profile) replaces the main conversation at `window_width`.
     #[must_use]
     pub fn thread_hides_channel(&self, window_width: f32) -> bool {
-        let has_thread = self.home.as_ref().is_some_and(|home| home.thread.is_some());
-        has_thread && window_width - self.sidebar.shown_width() - self.pane.width() < crate::ui::MIN_CONVERSATION
+        let has_pane = self.home.as_ref().is_some_and(|home| home.thread.is_some()) || self.profile.open.is_some();
+        has_pane && window_width - self.sidebar.shown_width() - self.pane.width() < crate::ui::MIN_CONVERSATION
     }
 
     /// Whether the main conversation is currently visible on screen.
@@ -552,7 +563,7 @@ impl App {
         self.mark_read();
     }
 
-    /// Moves the clock on, expiring old notices and firing due backoff retries.
+    /// Moves the clock on, expiring old notices, hover cards, and firing due backoff retries.
     pub fn tick(&mut self, now: Timestamp) {
         self.now = now;
         self.toasts.retain(|toast| toast.until > now);
@@ -562,6 +573,7 @@ impl App {
                 thread.clear_expired_highlight(now);
             }
         }
+        self.profile.tick(now);
         if self.home.as_ref().is_some_and(|home| home.reload.is_some_and(|retry| retry.ready(now))) {
             self.reload_workspace();
         }
@@ -612,6 +624,8 @@ impl App {
                     }
                     app.save();
                     app.browser.close();
+                    app.details.close();
+                    app.profile.reset();
                     let seq = store.seq();
                     app.show(store);
                     app.backend.follow(seq);
@@ -679,6 +693,7 @@ impl App {
         if let Some(old) = &old {
             store.carry_pending_from(&old.store);
         }
+        let switching_workspace = old.is_none();
         let mut home = Home::new(store, last);
         if let Some(old) = old {
             home.drafts = old.drafts;
@@ -700,6 +715,12 @@ impl App {
                     home.drafts.insert(place, edit);
                 }
             }
+        }
+        if switching_workspace {
+            self.close_invite();
+            self.browser.close();
+            self.details.close();
+            self.profile.reset();
         }
         if let Some(place) = home.transcript.place() {
             home.focus(place);
@@ -732,8 +753,22 @@ impl App {
                 if let rivet_core::Event::MessagePosted { nonce: Some(nonce), .. } = &event {
                     home.attach.finish_pending(*nonce);
                 }
+                // Detect membership changes for the channel currently open in Details before `apply`
+                // updates the store's confirmed member count.
+                let details_membership_changed = self.details.channel.filter(|&ch| match &event {
+                    rivet_core::Event::ChannelUpdated { channel } if channel.id == ch => {
+                        home.store.confirmed_member_count(ch).is_some_and(|prev| prev != channel.member_count)
+                    }
+                    rivet_core::Event::MessagePosted { message, .. } if message.channel == ch => {
+                        matches!(message.kind, MessageKind::Joined | MessageKind::Left | MessageKind::Notice)
+                    }
+                    _ => false,
+                });
                 let applied = home.store.apply(seq, event);
                 self.react_to(applied);
+                if let Some(ch) = details_membership_changed {
+                    self.on_channel_membership_changed(ch);
+                }
             }
             Update::Reload => self.reload_workspace(),
             Update::SignedOut(error) => {
@@ -750,6 +785,14 @@ impl App {
             && home.store.member(member).is_none()
         {
             self.browser.forget_chosen(member);
+            self.details.forget_member(member);
+            self.profile.forget_member(member);
+        }
+        if let Some(channel) = applied.channel
+            && self.details.channel == Some(channel)
+            && home.store.channel(channel).is_none()
+        {
+            self.details.close();
         }
         let shown = home.transcript.place().map(|place| place.channel);
         if let Some(channel) = applied.channel
@@ -781,14 +824,52 @@ impl App {
         self.backend.unfollow();
         self.backend.set_workspace(None);
         self.home = None;
+        self.close_invite();
+        self.browser.close();
+        self.details.close();
+        self.profile.reset();
         self.sign_in.error = None;
+    }
+
+    /// Closes the workspace invite dialog and invalidates any in-flight invite request.
+    pub fn close_invite(&mut self) {
+        self.invite_asked += 1;
+        self.invite = None;
     }
 
     /// Makes an invite to the workspace, for the reader to send.
     pub fn invite(&mut self) {
-        self.backend.call(CreateInvite { role: Role::Member, max_uses: None, expires_in_days: INVITE_DAYS }, |app, answer| match answer {
-            Ok(invite) => app.invite = Some(InviteCode { code: invite.code, expires: invite.expires_at }),
-            Err(error) => app.toast_error(error.message),
+        self.invite_with_role(Role::Member);
+    }
+
+    /// Requests a fresh workspace invite granting `role`, clearing any previously issued code at
+    /// once so a Member code can never be copied while a Guest code is loading.
+    pub fn invite_with_role(&mut self, role: Role) {
+        let can_pick_role = self.home.as_ref().is_some_and(|h| h.store.me().role >= Role::Admin);
+        let role = if can_pick_role { role } else { Role::Member };
+        let workspace = self.home.as_ref().map(|h| h.store.workspace().id);
+        self.invite_asked += 1;
+        let asked = self.invite_asked;
+        self.invite = Some(InviteCode::loading(role));
+        self.backend.call(CreateInvite { role, max_uses: None, expires_in_days: INVITE_DAYS }, move |app, answer| {
+            if app.invite_asked != asked || app.home.as_ref().map(|h| h.store.workspace().id) != workspace {
+                return;
+            }
+            let Some(dialog) = &mut app.invite else { return };
+            if dialog.role != role {
+                return;
+            }
+            match answer {
+                Ok(invite) => {
+                    dialog.issued = Some(IssuedInvite { code: invite.code, expires: invite.expires_at });
+                    dialog.error = None;
+                }
+                Err(error) => {
+                    dialog.issued = None;
+                    dialog.error = Some(error.message.clone());
+                    app.toast_error(error.message);
+                }
+            }
         });
     }
 
@@ -831,8 +912,10 @@ impl App {
         // `mem::take` moves the typed server field out and leaves a default `TextEdit` in place.
         let server = std::mem::take(&mut self.sign_in.server);
         self.sign_in = SignIn { server, ..SignIn::default() };
-        self.invite = None;
+        self.close_invite();
         self.browser.close();
+        self.details.close();
+        self.profile.reset();
     }
 
     // What's kept
@@ -948,9 +1031,19 @@ impl App {
         self.changed();
     }
 
-    /// Opens the direct message with these people.
+    /// Opens the direct message with these people, closing any open profile pane once the DM opens.
     pub fn open_direct(&mut self, members: Vec<MemberId>) {
-        self.backend.call(OpenDirect { members }, |app, answer| app.entered(answer.map(|entry| entry.channel.id)));
+        let workspace = self.home.as_ref().map(|home| home.store.workspace().id);
+        self.backend.call(OpenDirect { members }, move |app, answer| {
+            if app.home.as_ref().map(|home| home.store.workspace().id) != workspace {
+                return;
+            }
+            if answer.is_ok() {
+                app.profile.open = None;
+                app.profile.close_hover_card();
+            }
+            app.entered(answer.map(|entry| entry.channel.id));
+        });
     }
 
     /// Shows a channel just joined or made. The answer often comes before the event that adds the
@@ -988,6 +1081,7 @@ impl App {
         let Some(home) = &mut self.home else { return };
         let Some(place) = home.transcript.place() else { return };
         let place = Place { channel: place.channel, thread: Some(message) };
+        self.profile.open = None;
         home.thread = Some(Transcript::new(place, None));
         home.focus(place);
         self.pane.set_open(true);
@@ -1038,7 +1132,7 @@ impl App {
 
     /// Fetches pinned messages for `channel` and stores them in [`Store`], retrying with
     /// exponential backoff on transport failure or when the store refuses a stale snapshot.
-    fn load_pins(&mut self, channel: ChannelId) {
+    pub(crate) fn load_pins(&mut self, channel: ChannelId) {
         let now = self.now;
         let Some(home) = &mut self.home else { return };
         if home.store.pins_loaded(channel) {
@@ -1062,6 +1156,20 @@ impl App {
                 home.pins_retry.entry(channel).or_insert_with(Retry::in_flight).failed(now);
             }
         });
+    }
+
+    /// Clears any backoff for `channel`'s `pins.list` retry and fetches it immediately.
+    pub(crate) fn reload_pins(&mut self, channel: ChannelId) {
+        if let Some(home) = &mut self.home {
+            home.pins_retry.remove(&channel);
+        }
+        self.load_pins(channel);
+    }
+
+    /// Reports whether `pins.list` for `channel` failed at least once and is waiting to retry.
+    #[must_use]
+    pub(crate) fn pins_load_failed(&self, channel: ChannelId) -> bool {
+        self.home.as_ref().is_some_and(|home| home.pins_retry.get(&channel).is_some_and(|retry| retry.failures > 0))
     }
 
     /// Fetches one page of the signed-in member's in-progress saved items and follows `next`,
@@ -1652,30 +1760,70 @@ impl App {
         }
     }
 
-    /// Closes the topmost open overlay in one consistent Escape order: confirmation dialog,
-    /// invite dialog, preferences, channel browser, workspace menu, reaction picker, message
-    /// context menu, sidebar section dialog, sidebar context menu, file-drop highlight, composer
-    /// suggestions or link form, inline attachment rename, waiting-to-send bar, inline editor,
-    /// then thread pane.
+    /// Closes the topmost open overlay in one consistent Escape order:
+    /// 1. Confirmation dialog (`confirm`)
+    /// 2. Workspace invite dialog (`invite`)
+    /// 3. Status dialog emoji picker (`profile` inner)
+    /// 4. Status or edit-profile dialog (`profile` dialogs)
+    /// 5. Preferences dialog (`preferences_open`)
+    /// 6. Channel browser / create-channel / direct-message dialog (`browser`)
+    /// 7. Channel details inner editor or add-people picker (`details` inner)
+    /// 8. Channel details dialog (`details`)
+    /// 9. Workspace menu (`workspace_menu`)
+    /// 10. Own-avatar account menu (`profile.self_menu`)
+    /// 11. Reaction picker (`home.reaction_picker`)
+    /// 12. Message context menu (`home.message_menu`)
+    /// 13. Sidebar section dialog (`home.sidebar.dialog`)
+    /// 14. Sidebar context menu (`home.sidebar.menu`)
+    /// 15. File-drop highlight (`home.attach.drop_hover`)
+    /// 16. Member hover card (`profile` hover card)
+    /// 17. Composer suggestions or link form
+    /// 18. Inline attachment rename (`home.attach.renaming`)
+    /// 19. Waiting-to-send attachment bar (`cancel_active_waiting_send`)
+    /// 20. Inline message edit (`home.editing`)
+    /// 21. Thread pane (`home.thread`)
+    /// 22. Profile pane (`profile.open`)
     ///
     /// Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
         if self.confirm.take().is_some() {
             return true;
         }
-        if self.invite.take().is_some() {
+        if self.invite.is_some() {
+            self.close_invite();
+            tx.focus("workspace", false);
+            return true;
+        }
+        if self.profile.close_inner_escape(tx) {
+            return true;
+        }
+        if self.profile.close_dialogs(tx) {
             return true;
         }
         if self.preferences_open.is_some() {
             self.close_preferences();
+            tx.focus("workspace", false);
             return true;
         }
         if self.browser.is_open() {
-            self.browser.close();
+            self.browser.close_with_focus(tx);
+            return true;
+        }
+        if self.details.close_inner_escape(tx) {
+            return true;
+        }
+        if self.details.is_open() {
+            self.details.close_with_focus(tx);
             return true;
         }
         if self.workspace_menu {
             self.workspace_menu = false;
+            tx.focus("workspace", false);
+            return true;
+        }
+        if self.profile.self_menu {
+            self.profile.self_menu = false;
+            tx.focus("self-menu-trigger", false);
             return true;
         }
         if self.home.as_ref().is_some_and(|home| home.reaction_picker.is_some()) {
@@ -1697,6 +1845,10 @@ impl App {
         if self.home.as_mut().is_some_and(|home| home.attach.drop_hover.take().is_some()) {
             return true;
         }
+        if self.profile.has_hover_card() {
+            self.profile.close_hover_card();
+            return true;
+        }
         if self.close_composer_overlays(tx) {
             return true;
         }
@@ -1712,7 +1864,15 @@ impl App {
             return true;
         }
         if self.home.as_ref().is_some_and(|home| home.thread.is_some()) {
+            let main_place = self.home.as_ref().and_then(|home| home.transcript.place());
             self.close_thread();
+            if let Some(place) = main_place {
+                tx.focus(crate::pages::transcript::focus_key(place), false);
+            }
+            return true;
+        }
+        if self.profile.open.is_some() {
+            self.close_profile_with_focus(tx);
             return true;
         }
         false

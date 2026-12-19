@@ -5,28 +5,51 @@ use rune_kit::shell::toolbar_height;
 
 use crate::app::{App, Home};
 use crate::icons;
-use crate::pages::{composer, transcript};
-use crate::ui::{Ui, attach, avatar, composer as ui_composer, dialogs::Confirm, widgets};
+use crate::pages::{composer, details, profile, transcript};
+use crate::shortcuts::{self, ShortcutId};
+use crate::ui::{Ui, attach, avatar, composer as ui_composer, widgets};
 
-/// The channel's name and topic, for the toolbar.
+/// The channel's name and topic, for the toolbar. Clicking the name opens channel details.
 pub fn title(home: &Home, ui: &Ui<'_>) -> El {
     let k = ui.k;
     let Some(channel) = home.channel() else { return row() };
-    let mut line = row().gap(8.0).center_y().shrink().min_w(0.0);
-    line = line.child(match home.other_person(channel) {
-        Some(member) => avatar::member(k, member, k.text_size(22.0).min(30.0)),
-        None => icon(widgets::channel_icon(channel.kind), k.text_size(17.0).min(24.0)).color(k.c.icon_base).a11y_hidden(),
-    });
-    line = line.child(
-        text(home.channel_title(channel))
-            .key("page-title")
-            .font(k.text(TextStyle::new(16.0, 650.0)))
-            .color(k.c.text_base)
-            .role("heading")
-            .truncate()
-            .shrink()
-            .min_w(0.0),
-    );
+    let channel_title = home.channel_title(channel);
+    let details_hint = shortcuts::hint(ShortcutId::ChannelDetails);
+    let mut name_btn = row()
+        .key("channel-header-title")
+        .h(k.text_size(32.0))
+        .px(6.0)
+        .ml(-6.0)
+        .gap(7.0)
+        .center_y()
+        .shrink()
+        .min_w(0.0)
+        .radius(k.radius.md)
+        .hover_fill(k.c.hover)
+        .role("button")
+        .label(format!("{channel_title}, open channel details"))
+        .help(format!("Channel details ({details_hint})"))
+        .focusable(true)
+        .on_press(|s: &mut App| s.open_channel_details(details::Tab::About))
+        .child(match home.other_person(channel) {
+            Some(member) => avatar::member(k, member, k.text_size(22.0).min(30.0)),
+            None => icon(widgets::channel_icon(channel.kind), k.text_size(17.0).min(24.0)).color(k.c.icon_base).a11y_hidden(),
+        })
+        .child(
+            text(channel_title)
+                .key("page-title")
+                .font(k.text(TextStyle::new(16.0, 650.0)))
+                .color(k.c.text_base)
+                .role("heading")
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(icon(&icons::CHEVRON_DOWN, k.text_size(13.0).min(18.0)).color(k.c.icon_muted).a11y_hidden());
+    if channel.archived {
+        name_btn = name_btn.child(text("Archived").font(k.ty.small_medium).color(k.c.text_muted));
+    }
+    let mut line = row().gap(8.0).center_y().shrink().min_w(0.0).child(name_btn);
     if !channel.topic.is_empty() {
         // High shrink weight lets the topic give way before the channel name truncates.
         line = line.child(
@@ -36,31 +59,30 @@ pub fn title(home: &Home, ui: &Ui<'_>) -> El {
     line
 }
 
-/// The buttons at the toolbar's end.
-pub fn actions(home: &Home, ui: &Ui<'_>) -> Vec<El> {
+/// The buttons at the toolbar's end: member count (for channels) and the reader's own avatar menu.
+pub fn actions(app: &App, home: &Home, ui: &mut Ui<'_>) -> Vec<El> {
     let k = ui.k;
-    let Some(channel) = home.channel().filter(|channel| !channel.kind.is_direct()) else { return Vec::new() };
-    let (id, name) = (channel.id, channel.name.clone());
-    let people = row()
-        .key("people")
-        .h(k.text_size(28.0))
-        .px(8.0)
-        .gap(6.0)
-        .center_y()
-        .role("status")
-        .label(format!("{} members", channel.member_count))
-        .child(icon(&icons::USERS, k.text_size(15.0).min(21.0)).color(k.c.icon_muted).a11y_hidden())
-        .child(text(channel.member_count.to_string()).font(k.ty.text_small_medium).color(k.c.text_muted).a11y_hidden());
-    // `move` transfers owned `name` and `Copy` `id` into the button handler; the inner `move` moves `id` again.
-    let leave = widgets::icon_button(k, &icons::LOGOUT, "Leave channel", move |s: &mut App| {
-        s.confirm = Some(Confirm::new(
-            format!("Leave #{name}?"),
-            "You can come back to a public channel whenever you like. Someone has to add you to a private one.",
-            "Leave",
-            move |s| s.leave_channel(id),
-        ));
-    });
-    vec![people, leave.key("leave")]
+    let mut out = Vec::new();
+    if let Some(channel) = home.channel().filter(|channel| !channel.kind.is_direct()) {
+        let people = row()
+            .key("people")
+            .h(k.text_size(28.0))
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .radius(k.radius.md)
+            .hover_fill(k.c.hover)
+            .role("button")
+            .label(format!("{} members, view channel members", channel.member_count))
+            .help("View channel members")
+            .focusable(true)
+            .on_press(|s: &mut App| s.open_channel_details_from(details::Tab::Members, "people"))
+            .child(icon(&icons::USERS, k.text_size(15.0).min(21.0)).color(k.c.icon_muted).a11y_hidden())
+            .child(text(channel.member_count.to_string()).font(k.ty.text_small_medium).color(k.c.text_muted).a11y_hidden());
+        out.push(people);
+    }
+    out.push(profile::self_menu(app, home, ui));
+    out
 }
 
 /// The conversation and its composer.
