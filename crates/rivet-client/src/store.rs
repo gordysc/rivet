@@ -1452,6 +1452,12 @@ impl Store {
         self.workspace.settings.manage_groups.allows(self.me.role)
     }
 
+    /// Whether the current member may manage workspace apps under the workspace's settings.
+    #[must_use]
+    pub fn can_manage_apps(&self) -> bool {
+        !self.me.bot && self.workspace.settings.manage_apps.allows(self.me.role)
+    }
+
     /// Whether the current member may add custom emoji and aliases under the workspace's settings.
     #[must_use]
     pub fn can_add_emoji(&self) -> bool {
@@ -8001,26 +8007,32 @@ mod tests {
         assert!(applied.notify.is_some());
         assert_eq!(store.unread(general).mentions, 1);
 
-        // `manage_groups` setting gates `can_manage_groups()`, and guests never qualify.
+        // `manage_groups` and `manage_apps` gate their helpers, and guests never qualify.
         let mut ws_members = store.workspace().clone();
         ws_members.settings.manage_groups = WhoCan::Members;
+        ws_members.settings.manage_apps = WhoCan::Members;
         store.apply(EventSeq(9), Event::WorkspaceUpdated { workspace: ws_members });
         assert!(store.can_manage_groups());
+        assert!(store.can_manage_apps());
 
         me.role = Role::Guest;
         store.apply(EventSeq(10), Event::MemberUpdated { member: me.clone() });
         assert!(!store.can_manage_groups(), "guests never manage groups");
+        assert!(!store.can_manage_apps(), "guests never manage apps");
 
         me.role = Role::Admin;
         store.apply(EventSeq(11), Event::MemberUpdated { member: me.clone() });
         let mut ws_owners = store.workspace().clone();
         ws_owners.settings.manage_groups = WhoCan::Owners;
+        ws_owners.settings.manage_apps = WhoCan::Owners;
         store.apply(EventSeq(12), Event::WorkspaceUpdated { workspace: ws_owners });
         assert!(!store.can_manage_groups());
+        assert!(!store.can_manage_apps());
 
         me.role = Role::Owner;
         store.apply(EventSeq(13), Event::MemberUpdated { member: me });
         assert!(store.can_manage_groups());
+        assert!(store.can_manage_apps());
     }
 
     /// Link preview events update loaded timelines, replay onto late history pages, and expansions

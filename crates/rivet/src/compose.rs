@@ -352,6 +352,8 @@ pub enum Suggestion {
         detail: String,
         /// Whether the member is currently active.
         active: bool,
+        /// Whether this member is a workspace app's bot user.
+        bot: bool,
     },
     /// An enabled user group mentioned with `@`.
     Group {
@@ -1538,7 +1540,7 @@ fn mention_suggestions(store: &Store, query: &str) -> Vec<Suggestion> {
             // When query is empty, show active members first, then groups, then @channel/@here, then away members.
             if empty_query { if active { 0 } else { 3 } } else { 0 },
             sort_name,
-            Suggestion::Member { id: member.id, display_name: member.display_name.clone(), detail, active },
+            Suggestion::Member { id: member.id, display_name: member.display_name.clone(), detail, active, bot: member.bot },
         ));
     }
 

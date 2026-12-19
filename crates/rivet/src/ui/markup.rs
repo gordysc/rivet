@@ -23,6 +23,11 @@ pub trait Names {
     }
     /// Whether a mention of this member is a mention of the reader.
     fn is_me(&self, id: MemberId) -> bool;
+    /// Whether this member is a workspace app's bot user.
+    fn is_bot(&self, id: MemberId) -> bool {
+        let _ = id;
+        false
+    }
 }
 
 /// Where a press on part of a message goes. It's written as a link's ID and read back by [`follow`].
@@ -174,6 +179,12 @@ fn build_line(k: &Kit, names: &dyn Names, content: &[Inline]) -> Line {
                 let fill = if names.is_me(*id) { theme::tokens(k).mention.alpha(0.28) } else { k.c.text_accent.alpha(0.12) };
                 line.pills.push((range.clone(), chip(fill).fg(k.c.text_accent)));
                 line.links.push((range, Target::Member(*id)));
+                if names.is_bot(*id) {
+                    let _ = line.push(" ");
+                    let badge = line.push("App");
+                    line.spans.push(Span::new(badge.start, badge.end).size(k.text_size(11.0)).weight(600.0));
+                    line.pills.push((badge, chip(k.c.layer_02).fg(k.c.text_muted)));
+                }
             }
             Inline::Channel(id) => match names.channel(*id) {
                 Some(name) => {

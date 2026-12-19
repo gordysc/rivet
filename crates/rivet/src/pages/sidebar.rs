@@ -1198,7 +1198,8 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
             },
         ));
     }
-    menu.separator()
+    menu = menu
+        .separator()
         .item(MenuItem::new("Add a workspace…").key("add-workspace").on_select(|s: &mut App| {
             s.workspace_menu = false;
             s.leave_workspace();
@@ -1209,8 +1210,13 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         }))
         .item(MenuItem::new("User groups…").key("user-groups").on_select(|s: &mut App| {
             s.open_groups();
-        }))
-        .separator()
+        }));
+    if home.store.can_manage_apps() {
+        menu = menu.item(MenuItem::new("Apps…").key("workspace-apps").on_select_tx(|s: &mut App, tx: &mut Tx| {
+            s.open_apps(tx);
+        }));
+    }
+    menu.separator()
         .item(
             MenuItem::new("Preferences…")
                 .key("preferences")

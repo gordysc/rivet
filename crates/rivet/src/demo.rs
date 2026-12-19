@@ -8,6 +8,7 @@ use jiff::{SignedDuration, Timestamp};
 use rivet_client::session::{SavedAccount, SavedServer, SavedState};
 use rivet_client::store::{ReminderNotice, Store};
 use rivet_core::account::{Account, Secret};
+use rivet_core::apps::{BotApp, BotScope, BotTokenInfo, WebhookInfo};
 use rivet_core::channel::{BrowseEntry, Channel, ChannelEntry, ChannelKind, Membership};
 use rivet_core::drafts::{self, Draft};
 use rivet_core::event::{Mentions, Presence, Signal};
@@ -24,8 +25,8 @@ use rivet_core::search::{Excerpt, FileHit, Highlight, MessageHit, QuickChannel};
 use rivet_core::sections::{BuiltInGroup, BuiltInSection, Section, SectionSort, SidebarSections};
 use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceEntry, WorkspaceSettings};
 use rivet_core::{
-    AccountId, ApiError, ChannelId, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, OrgId, ReminderId,
-    ScheduledMessageId, SectionId, WorkspaceId,
+    AccountId, ApiError, BotAppId, BotTokenId, ChannelId, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, OrgId,
+    ReminderId, ScheduledMessageId, SectionId, WebhookId, WorkspaceId,
 };
 use rune::TextEdit;
 use url::Url;
@@ -38,6 +39,7 @@ use crate::compose::ComposerTarget;
 use crate::find::{QuickItemId, SearchTab, SearchViewMode};
 use crate::later::{self, ForwardDialog, ForwardSource, ForwardTarget, LaterTab, RemindDialog, RemindMode, ScheduleDialog};
 use crate::link_previews::{DemoImage, demo_card_image};
+use crate::pages::apps::{RevealedToken, RevealedWebhook};
 use crate::pages::message_actions::{JUMP_HIGHLIGHT_DURATION, MenuAnchor, ReactionPicker};
 use crate::pages::{details, profile};
 use crate::preferences::{Density, Section as PrefSection, ThemeId};
@@ -2400,4 +2402,229 @@ pub fn later_empty_scene(app: &mut App) {
 pub fn later_large_text_scene(app: &mut App) {
     later_scheduled_scene(app);
     app.preferences.text_size = 150;
+}
+
+/// Stable demo bot member ID for Build Bot.
+fn build_bot_member_id() -> MemberId {
+    MemberId(id(1, 50))
+}
+
+/// Stable demo bot member ID for Release Helper.
+fn release_bot_member_id() -> MemberId {
+    MemberId(id(1, 51))
+}
+
+/// Stable demo bot member ID for Pager Bot.
+fn pager_bot_member_id() -> MemberId {
+    MemberId(id(1, 52))
+}
+
+/// Sample demo apps (two enabled, one turned off) for the workspace apps scenes.
+fn demo_apps() -> Vec<BotApp> {
+    vec![
+        BotApp {
+            id: BotAppId(id(7, 1)),
+            name: "Build Bot".into(),
+            description: "Posts CI build status and release alerts to engineering channels.".into(),
+            bot_member: build_bot_member_id(),
+            created_by: member_id(MAYA),
+            scopes: vec![BotScope::ChannelsRead, BotScope::MessagesRead, BotScope::MessagesWrite, BotScope::ReactionsWrite],
+            enabled: true,
+            created_at: ago(60 * 24 * 24),
+            updated_at: ago(60 * 6),
+        },
+        BotApp {
+            id: BotAppId(id(7, 2)),
+            name: "Release Helper".into(),
+            description: "Summarises release notes and uploads firmware checksums.".into(),
+            bot_member: release_bot_member_id(),
+            created_by: member_id(TOMAS),
+            scopes: vec![BotScope::MessagesWrite, BotScope::FilesWrite],
+            enabled: true,
+            created_at: ago(60 * 24 * 12),
+            updated_at: ago(60 * 24 * 2),
+        },
+        BotApp {
+            id: BotAppId(id(7, 3)),
+            name: "Pager Bot".into(),
+            description: "Legacy incident relay kept off after moving to the new on-call bridge.".into(),
+            bot_member: pager_bot_member_id(),
+            created_by: member_id(MAYA),
+            scopes: Vec::new(),
+            enabled: false,
+            created_at: ago(60 * 24 * 60),
+            updated_at: ago(60 * 24 * 5),
+        },
+    ]
+}
+
+/// Workspace apps list showing enabled and turned-off apps with plain-word scopes.
+pub fn apps_list_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.apps.show_list_demo(demo_apps(), "");
+    }
+}
+
+/// Workspace apps dialog while the app list is loading.
+pub fn apps_loading_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.apps.show_loading_demo();
+    }
+}
+
+/// Workspace apps dialog when no apps have been created yet.
+pub fn apps_empty_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.apps.show_list_demo(Vec::new(), "");
+    }
+}
+
+/// Workspace apps dialog showing a load error with a Try again button.
+pub fn apps_error_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.apps.show_error_demo("Couldn't reach the server to load workspace apps.");
+    }
+}
+
+/// Workspace apps dialog as a regular member who is not allowed to manage apps.
+pub fn apps_no_permission_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let mut me = home.store.me().clone();
+        me.role = Role::Member;
+        home.store.apply(EventSeq(1_001), Event::MemberUpdated { member: me });
+        home.apps.show_no_permission_demo();
+    }
+}
+
+/// Create app form with scope checkboxes and an inline name validation error.
+pub fn apps_form_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.apps.show_form_demo(
+            None,
+            "",
+            "Posts deployment status and release checklists to #launch-mk2.",
+            vec![BotScope::ChannelsRead, BotScope::MessagesWrite, BotScope::FilesRead],
+            Some("Give the app a name, in up to 80 characters."),
+        );
+    }
+}
+
+/// App detail on the Tokens tab with existing tokens and a one-time placeholder token revealed.
+pub fn apps_tokens_scene(app: &mut App) {
+    let apps = demo_apps();
+    let app_id = apps[0].id;
+    let fresh = BotTokenInfo {
+        id: BotTokenId(id(8, 1)),
+        app: app_id,
+        name: "GitHub Actions release".into(),
+        created_by: member_id(MAYA),
+        created_at: ago(1),
+        last_used_at: None,
+        revoked_at: None,
+    };
+    let existing = BotTokenInfo {
+        id: BotTokenId(id(8, 2)),
+        app: app_id,
+        name: "Nightly firmware runner".into(),
+        created_by: member_id(TOMAS),
+        created_at: ago(60 * 24 * 18),
+        last_used_at: Some(ago(14)),
+        revoked_at: None,
+    };
+    let revealed = RevealedToken { info: fresh.clone(), token: Secret::new("example-bot-token-shown-once-copy-now") };
+    if let Some(home) = &mut app.home {
+        home.apps.show_tokens_demo(apps, app_id, vec![fresh, existing], Some(revealed));
+    }
+}
+
+/// App detail on the Webhooks tab with webhooks grouped by channel, a one-time placeholder URL,
+/// and the copyable `curl` example.
+pub fn apps_webhooks_scene(app: &mut App) {
+    let apps = demo_apps();
+    let app_id = apps[0].id;
+    let fresh = WebhookInfo {
+        id: WebhookId(id(9, 1)),
+        app: app_id,
+        channel: channel_id(LAUNCH),
+        name: "Release deploys".into(),
+        created_by: member_id(MAYA),
+        created_at: ago(2),
+        rotated_at: None,
+        last_used_at: None,
+        revoked_at: None,
+    };
+    let firmware_hook = WebhookInfo {
+        id: WebhookId(id(9, 2)),
+        app: app_id,
+        channel: channel_id(FIRMWARE),
+        name: "Bench CI alerts".into(),
+        created_by: member_id(TOMAS),
+        created_at: ago(60 * 24 * 14),
+        rotated_at: Some(ago(60 * 24 * 2)),
+        last_used_at: Some(ago(40)),
+        revoked_at: None,
+    };
+    let revealed = RevealedWebhook {
+        info: fresh.clone(),
+        url: Secret::new("https://chat.northwind.example/hooks/example/placeholder-secret-shown-once"),
+        rotated: false,
+    };
+    if let Some(home) = &mut app.home {
+        home.apps.show_webhooks_demo(apps, app_id, vec![fresh, firmware_hook], Some(revealed), false, Vec::new());
+    }
+}
+
+/// App detail on the Webhooks tab with the searchable channel-picker creation form open.
+pub fn apps_webhook_form_scene(app: &mut App) {
+    let apps = demo_apps();
+    let app_id = apps[0].id;
+    let browsed: Vec<Channel> = channels().into_iter().map(|e| e.channel).filter(|c| !c.kind.is_direct()).collect();
+    if let Some(home) = &mut app.home {
+        home.apps.show_webhooks_demo(apps, app_id, Vec::new(), None, true, browsed);
+    }
+}
+
+/// Channel showing a bot message with the shared App badge and the bot's profile pane open.
+pub fn bot_profile_scene(app: &mut App) {
+    let bot_id = build_bot_member_id();
+    let bot = Member {
+        id: bot_id,
+        display_name: "Build Bot".into(),
+        full_name: "Build Bot".into(),
+        title: "Posts CI build status and release alerts to engineering channels.".into(),
+        pronouns: String::new(),
+        phone: String::new(),
+        time_zone: None,
+        status: None,
+        paused_until: None,
+        dnd_schedule: None,
+        role: Role::Member,
+        bot: true,
+        deactivated: false,
+        guest_expires_at: None,
+        joined_at: ago(60 * 24 * 24),
+    };
+    let bot_msg = Message {
+        id: MessageId(id(3, 99)),
+        channel: channel_id(LAUNCH),
+        seq: EventSeq(1_002),
+        author: bot_id,
+        text: format!("Build #418 passed on `main`. Ready for <@{}> to tag v2.4.", member_id(TOMAS)),
+        kind: MessageKind::Text,
+        thread: None,
+        broadcast: false,
+        replies: None,
+        reactions: Vec::new(),
+        files: Vec::new(),
+        previews: Vec::new(),
+        forwarded: None,
+        created_at: ago(3),
+        edited_at: None,
+        deleted: false,
+    };
+    if let Some(home) = &mut app.home {
+        home.store.apply(EventSeq(1_001), Event::MemberUpdated { member: bot });
+        home.store.apply(EventSeq(1_002), Event::MessagePosted { message: bot_msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.open_profile(bot_id);
 }

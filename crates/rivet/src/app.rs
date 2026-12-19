@@ -35,6 +35,7 @@ use crate::find::{DirectoryState, QuickSwitcherState, SearchState, record_recent
 use crate::later::{DueToastTarget, LaterState};
 use crate::link_previews::PreviewImageCache;
 use crate::notifications::NotificationsState;
+use crate::pages::apps::AppsState;
 use crate::pages::browse::Browser;
 use crate::pages::details::DetailsUi;
 use crate::pages::groups::GroupsState;
@@ -192,6 +193,8 @@ pub struct Home {
     pub reaction_picker: Option<ReactionPicker>,
     /// Open group card and user groups management dialog state.
     pub groups: GroupsState,
+    /// Workspace apps, bot tokens, and incoming webhooks management dialog state.
+    pub apps: AppsState,
     /// Thread composers currently checked for "Also send to #channel".
     pub broadcast_places: HashSet<Place>,
     /// Exponential backoff per channel for initial `pins.list` fetches (in-flight or retrying).
@@ -252,6 +255,7 @@ impl Home {
             message_menu: None,
             reaction_picker: None,
             groups: GroupsState::default(),
+            apps: AppsState::default(),
             broadcast_places: HashSet::new(),
             pins_retry: HashMap::new(),
             saved_loaded: false,
@@ -440,6 +444,10 @@ impl Names for Home {
 
     fn is_me(&self, id: MemberId) -> bool {
         self.store.me().id == id
+    }
+
+    fn is_bot(&self, id: MemberId) -> bool {
+        self.store.member(id).is_some_and(|m| m.bot)
     }
 }
 
@@ -641,10 +649,9 @@ impl App {
             || self.browser.is_dialog_open()
             || self.details.is_open()
             || self.profile.has_dialog()
-            || self
-                .home
-                .as_ref()
-                .is_some_and(|home| home.sidebar.dialog.is_some() || home.groups.manager.is_some() || home.later.has_blocking_dialog())
+            || self.home.as_ref().is_some_and(|home| {
+                home.sidebar.dialog.is_some() || home.groups.manager.is_some() || home.apps.is_open() || home.later.has_blocking_dialog()
+            })
     }
 
     /// Records the laid-out window width in points and updates read state when visibility changes.
@@ -999,6 +1006,11 @@ impl App {
                     _ => None,
                 };
                 let notify_event = event.clone();
+                let apps_may_have_changed = match &event {
+                    rivet_core::Event::WorkspaceUpdated { .. } => true,
+                    rivet_core::Event::MemberUpdated { member } => member.bot || member.id == home.store.me().id,
+                    _ => false,
+                };
                 let applied = home.store.apply(seq, event);
                 if applied.applied {
                     home.synced_at = Some(now);
@@ -1017,6 +1029,9 @@ impl App {
                     self.request_expansions_for(&message);
                 }
                 self.on_gateway_event_notify(&notify_event, &applied, during_catch_up);
+                if apps_may_have_changed {
+                    self.on_apps_workspace_event();
+                }
             }
             Update::Reload => self.reload_workspace(),
             Update::SignedOut(error) => {
@@ -1087,6 +1102,9 @@ impl App {
         self.sign_in.busy = false;
         self.backend.unfollow();
         self.backend.set_workspace(None);
+        if let Some(home) = &mut self.home {
+            home.apps.clear_secrets();
+        }
         self.home = None;
         self.close_invite();
         self.close_workspace_pages();
@@ -1194,6 +1212,9 @@ impl App {
             );
         } else if let Some(writer) = active_writer {
             self.backend.background(move || writer.wipe_and_wait(), |_, ()| {});
+        }
+        if let Some(home) = &mut self.home {
+            home.apps.clear_secrets();
         }
         self.home = None;
         self.save();
@@ -2385,29 +2406,30 @@ impl App {
     /// 10. Channel details dialog (`details`)
     /// 11. User groups dialog, or a group card opened over it (`home.groups.manager`)
     /// 12. Forward, Remind, Schedule, or Edit-scheduled dialog (`home.later` dialogs)
-    /// 13. Workspace menu (`workspace_menu`)
-    /// 14. Own-avatar account menu (`profile.self_menu`)
-    /// 15. Search filter or sort menu (`search.menu`)
-    /// 16. Schedule-send menu (`home.later.schedule_menu`)
-    /// 17. Reaction picker (`home.reaction_picker`)
-    /// 18. Message context menu (`home.message_menu`)
-    /// 19. Sidebar section dialog (`home.sidebar.dialog`)
-    /// 20. Sidebar context menu (`home.sidebar.menu`)
-    /// 21. File-drop highlight (`home.attach.drop_hover`)
-    /// 22. Member hover card (`profile` hover card)
-    /// 23. Standalone user group card (`home.groups.card`)
-    /// 24. Composer suggestions or link form
-    /// 25. Inline attachment rename (`home.attach.renaming`)
-    /// 26. Waiting-to-send attachment bar (`cancel_active_waiting_send`)
-    /// 27. Inline message edit (`home.editing`)
-    /// 28. Thread pane (`home.thread`)
-    /// 29. Profile pane (`profile.open`)
-    /// 30. Full search page (`search.is_page()`)
-    /// 31. Channel browser page (`browser.is_page()`)
-    /// 32. People directory page (`directory.open`)
-    /// 33. Later page (`home.later.open`)
-    /// 34. Read-only channel preview (`home.is_previewing()`)
-    /// 35. Docked search results pane (`search.is_docked()`)
+    /// 13. Workspace apps dialog, stepping back one inner layer at a time (`home.apps.manager`)
+    /// 14. Workspace menu (`workspace_menu`)
+    /// 15. Own-avatar account menu (`profile.self_menu`)
+    /// 16. Search filter or sort menu (`search.menu`)
+    /// 17. Schedule-send menu (`home.later.schedule_menu`)
+    /// 18. Reaction picker (`home.reaction_picker`)
+    /// 19. Message context menu (`home.message_menu`)
+    /// 20. Sidebar section dialog (`home.sidebar.dialog`)
+    /// 21. Sidebar context menu (`home.sidebar.menu`)
+    /// 22. File-drop highlight (`home.attach.drop_hover`)
+    /// 23. Member hover card (`profile` hover card)
+    /// 24. Standalone user group card (`home.groups.card`)
+    /// 25. Composer suggestions or link form
+    /// 26. Inline attachment rename (`home.attach.renaming`)
+    /// 27. Waiting-to-send attachment bar (`cancel_active_waiting_send`)
+    /// 28. Inline message edit (`home.editing`)
+    /// 29. Thread pane (`home.thread`)
+    /// 30. Profile pane (`profile.open`)
+    /// 31. Full search page (`search.is_page()`)
+    /// 32. Channel browser page (`browser.is_page()`)
+    /// 33. People directory page (`directory.open`)
+    /// 34. Later page (`home.later.open`)
+    /// 35. Read-only channel preview (`home.is_previewing()`)
+    /// 36. Docked search results pane (`search.is_docked()`)
     ///
     /// Restores keyboard focus cleanly on close. Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
@@ -2455,6 +2477,9 @@ impl App {
             return true;
         }
         if self.home.as_mut().is_some_and(|home| home.later.close_top_dialog()) {
+            return true;
+        }
+        if self.close_apps_top(tx) {
             return true;
         }
         if self.workspace_menu {

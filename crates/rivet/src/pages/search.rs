@@ -1349,10 +1349,12 @@ fn people_tab(app: &App, home: &Home, docked: bool, ui: &Ui<'_>) -> El {
         if !member.title.is_empty() {
             meta_parts.push(member.title.clone());
         }
-        if let Some(local) = format_member_local_time(member, app.now) {
+        if !member.bot
+            && let Some(local) = format_member_local_time(member, app.now)
+        {
             meta_parts.push(local);
         }
-        let status_line = member.active_status(app.now).map(|st| {
+        let status_line = (!member.bot).then(|| member.active_status(app.now)).flatten().map(|st| {
             let icon_part = emoji::glyph(&st.emoji).unwrap_or("");
             if icon_part.is_empty() { st.text.clone() } else { format!("{icon_part} {}", st.text) }
         });
@@ -1363,6 +1365,7 @@ fn people_tab(app: &App, home: &Home, docked: bool, ui: &Ui<'_>) -> El {
                 .center_y()
                 .flex_wrap()
                 .child(text(member.display_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+                .children(member.bot.then(|| widgets::app_badge(k)))
                 .children(profile::role_badge(k, member)),
         );
         if !meta_parts.is_empty() {
@@ -1372,6 +1375,31 @@ fn people_tab(app: &App, home: &Home, docked: bool, ui: &Ui<'_>) -> El {
             info = info.child(text(st).font(k.ty.text_small).color(k.c.text_muted).truncate());
         }
 
+        let card_label = if member.bot {
+            format!("{}, App", member.display_name)
+        } else {
+            format!("{}, {}", member.display_name, profile::role_label(member.role))
+        };
+        let avatar_box = row()
+            .size(avatar_size, avatar_size)
+            .center()
+            .child(profile::author_avatar(home, k, id, avatar_size, format!("search-person-avatar-{index}")))
+            .children((!member.bot).then(|| {
+                el().pin(None, None, Some(-2.0), Some(-2.0))
+                    .padding(1.5)
+                    .radius(6.0)
+                    .fill(k.c.bg_base)
+                    .child(avatar::presence(k, active))
+                    .a11y_hidden()
+            }));
+        let action_btn = if member.bot {
+            widgets::secondary(k, "Profile", move |s: &mut App| s.open_member_profile(id))
+        } else {
+            widgets::secondary(k, "Message", move |s: &mut App| {
+                s.search.close();
+                s.open_or_start_direct(id);
+            })
+        };
         let mut card = row()
             .key(result_row_key(SearchTab::People, index))
             .w_full()
@@ -1384,28 +1412,12 @@ fn people_tab(app: &App, home: &Home, docked: bool, ui: &Ui<'_>) -> El {
             .hover_fill(k.c.hover)
             .role("option")
             .a11y_selected(selected)
-            .label(format!("{}, {}", member.display_name, profile::role_label(member.role)))
+            .label(card_label)
             .focusable(true)
             .on_press(move |s: &mut App| s.open_member_profile(id))
-            .child(
-                row()
-                    .size(avatar_size, avatar_size)
-                    .center()
-                    .child(profile::author_avatar(home, k, id, avatar_size, format!("search-person-avatar-{index}")))
-                    .child(
-                        el().pin(None, None, Some(-2.0), Some(-2.0))
-                            .padding(1.5)
-                            .radius(6.0)
-                            .fill(k.c.bg_base)
-                            .child(avatar::presence(k, active))
-                            .a11y_hidden(),
-                    ),
-            )
+            .child(avatar_box)
             .child(info)
-            .child(widgets::secondary(k, "Message", move |s: &mut App| {
-                s.search.close();
-                s.open_or_start_direct(id);
-            }));
+            .child(action_btn);
         if selected {
             card = card.fill(k.c.layer_02);
         }
@@ -1541,6 +1553,8 @@ fn message_hit_card(app: &App, home: &Home, hit: &MessageHit, style: HitCardStyl
     let display_conv = if ch.kind.is_direct() { home.channel_title(ch) } else { ch.name.clone() };
     let spoken_conv = if ch.kind.is_direct() { display_conv.clone() } else { format!("#{display_conv}") };
     let author_name = home.member_name(hit.message.author).to_owned();
+    let author_is_bot = home.store.member(hit.message.author).is_some_and(|m| m.bot);
+    let spoken_author = if author_is_bot { format!("{author_name} (App)") } else { author_name };
     let when = format_hit_time(hit.message.created_at, app.now, &app.zone);
     let avatar_size = k.text_size(if compact { 20.0 } else { 24.0 }).min(32.0);
 
@@ -1587,7 +1601,7 @@ fn message_hit_card(app: &App, home: &Home, hit: &MessageHit, style: HitCardStyl
         .hover_fill(k.c.hover)
         .role("option")
         .a11y_selected(selected || active)
-        .label(format!("{author_name} in {spoken_conv}, {when}: {}", hit.excerpt.text))
+        .label(format!("{spoken_author} in {spoken_conv}, {when}: {}", hit.excerpt.text))
         .focusable(true)
         .on_press(move |s: &mut App, tx: &mut Tx| s.open_search_message(index, tx))
         .child(header)

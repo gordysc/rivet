@@ -1363,7 +1363,7 @@ fn members_tab(app: &App, home: &Home, channel: &Channel, perms: Permissions, k:
                     } else {
                         avatar::member(k, member, avatar_size)
                     })
-                    .children((!member.deactivated).then(|| {
+                    .children((!member.deactivated && !member.bot).then(|| {
                         el().pin(None, None, Some(-2.0), Some(-2.0))
                             .padding(1.5)
                             .radius(6.0)
@@ -1376,10 +1376,14 @@ fn members_tab(app: &App, home: &Home, channel: &Channel, perms: Permissions, k:
                     .center_y()
                     .min_w(0.0)
                     .child(text(member.display_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate());
+                if member.bot {
+                    name_line = name_line.child(widgets::app_badge(k));
+                }
                 if is_me {
                     name_line = name_line.child(text("(you)").font(k.ty.small).color(k.c.text_faint));
                 }
-                if let Some(status) = member.active_status(app.now)
+                if !member.bot
+                    && let Some(status) = member.active_status(app.now)
                     && !status.emoji.is_empty()
                     && let Some(glyph) = emoji::glyph(&status.emoji)
                 {
@@ -1389,6 +1393,11 @@ fn members_tab(app: &App, home: &Home, channel: &Channel, perms: Permissions, k:
                     name_line = name_line.child(badge);
                 }
 
+                let profile_label = if member.bot {
+                    format!("View {}'s profile, App", member.display_name)
+                } else {
+                    format!("View {}'s profile", member.display_name)
+                };
                 let info_btn =
                     row()
                         .key(format!("details-member-{member_id}"))
@@ -1401,7 +1410,7 @@ fn members_tab(app: &App, home: &Home, channel: &Channel, perms: Permissions, k:
                         .radius(k.radius.md)
                         .hover_fill(k.c.hover)
                         .role("button")
-                        .label(format!("View {}'s profile", member.display_name))
+                        .label(profile_label)
                         .focusable(true)
                         .on_press(move |s: &mut App| {
                             s.details.close();
@@ -1486,6 +1495,13 @@ fn add_members_view(app: &App, home: &Home, channel: &Channel, adding: &AddPeopl
             let chosen = adding.chosen.contains(&id);
             let mark =
                 if chosen { icon(&icons::CHECK, mark_size).color(k.c.text_accent).a11y_hidden() } else { el().size(mark_size, mark_size) };
+            let name_row = row()
+                .gap(6.0)
+                .center_y()
+                .min_w(0.0)
+                .child(text(member.display_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+                .children(member.bot.then(|| widgets::app_badge(k)));
+            let checkbox_label = if member.bot { format!("{}, App", member.display_name) } else { member.display_name.clone() };
             col_el.child(
                 row()
                     .key(format!("details-add-candidate-{id}"))
@@ -1497,7 +1513,7 @@ fn add_members_view(app: &App, home: &Home, channel: &Channel, adding: &AddPeopl
                     .radius(k.radius.md)
                     .hover_fill(k.c.hover)
                     .role("checkbox")
-                    .label(member.display_name.clone())
+                    .label(checkbox_label)
                     .focusable(true)
                     .checked(chosen)
                     .on_press(move |s: &mut App, tx: &mut Tx| {
@@ -1515,14 +1531,10 @@ fn add_members_view(app: &App, home: &Home, channel: &Channel, adding: &AddPeopl
                     })
                     .child(avatar::member(k, member, avatar_size))
                     .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .child(text(member.display_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
-                            .children(
-                                (!member.title.is_empty())
-                                    .then(|| text(member.title.clone()).font(k.ty.text_small).color(k.c.text_muted).truncate()),
-                            ),
+                        col().grow(1.0).min_w(0.0).child(name_row).children(
+                            (!member.title.is_empty())
+                                .then(|| text(member.title.clone()).font(k.ty.text_small).color(k.c.text_muted).truncate()),
+                        ),
                     )
                     .child(mark),
             )
@@ -1613,6 +1625,12 @@ fn pin_card(app: &App, home: &Home, k: &Kit, pin: &Pin, can_unpin: bool, compact
     };
     let jump_link =
         MessageLink { workspace: home.store.workspace().id, channel: pin.channel, message: msg.id, thread: msg.thread, seq: Some(msg.seq) };
+    let author_is_bot = home.store.member(author).is_some_and(|m| m.bot);
+    let author_label = if author_is_bot {
+        format!("View {}'s profile, App", home.member_name(author))
+    } else {
+        format!("View {}'s profile", home.member_name(author))
+    };
     let mut header = row()
         .w_full()
         .gap(8.0)
@@ -1623,16 +1641,19 @@ fn pin_card(app: &App, home: &Home, k: &Kit, pin: &Pin, can_unpin: bool, compact
             row()
                 .px(3.0)
                 .ml(-3.0)
+                .gap(5.0)
+                .center_y()
                 .radius(k.radius.sm)
                 .hover_fill(k.c.hover)
                 .role("button")
-                .label(format!("View {}'s profile", home.member_name(author)))
+                .label(author_label)
                 .focusable(true)
                 .on_press(move |s: &mut App| {
                     s.details.close();
                     s.open_profile(author);
                 })
-                .child(text(home.member_name(author).to_owned()).font(k.ty.ui_medium).color(k.c.text_base)),
+                .child(text(home.member_name(author).to_owned()).font(k.ty.ui_medium).color(k.c.text_base))
+                .children(author_is_bot.then(|| widgets::app_badge(k))),
         )
         .child(text(posted).font(k.ty.small).color(k.c.text_faint).grow(1.0).min_w(0.0).truncate())
         .child(
@@ -1700,6 +1721,7 @@ fn pin_forwarded(app: &App, home: &Home, k: &Kit, forwarded: &Forwarded, compact
         },
     );
     let author = home.member_name(forwarded.author).to_owned();
+    let author_is_bot = home.store.member(forwarded.author).is_some_and(|m| m.bot);
     let posted = format!("{}, {}", time::date_long(forwarded.created_at, &app.zone), time::clock(forwarded.created_at, &app.zone));
 
     let mut body = col()
@@ -1714,6 +1736,7 @@ fn pin_forwarded(app: &App, home: &Home, k: &Kit, forwarded: &Forwarded, compact
                 .gap(6.0)
                 .center_y()
                 .child(text(author).font(k.ty.text_small_medium).color(k.c.text_base).truncate())
+                .children(author_is_bot.then(|| widgets::app_badge(k)))
                 .child(text(posted).font(k.ty.small).color(k.c.text_faint).truncate()),
         );
     if !forwarded.text.is_empty() {
