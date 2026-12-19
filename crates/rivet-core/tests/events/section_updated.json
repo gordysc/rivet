@@ -1,0 +1,11 @@
+{
+  "type": "section_updated",
+  "section": {
+    "id": "019ae000-0000-7000-8000-000000000071",
+    "name": "Launch",
+    "emoji": "rocket",
+    "position": 0,
+    "collapsed": false,
+    "sort": "manual"
+  }
+}

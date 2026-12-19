@@ -10,14 +10,16 @@ use rivet_core::channel::{BrowseEntry, Channel, ChannelEntry, ChannelKind, Membe
 use rivet_core::event::{Presence, Signal};
 use rivet_core::member::Member;
 use rivet_core::message::{Anchor, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post, Reaction, ThreadSummary};
+use rivet_core::sections::{BuiltInGroup, BuiltInSection, Section, SectionSort, SidebarSections};
 use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceEntry, WorkspaceSettings};
-use rivet_core::{AccountId, ApiError, ChannelId, ErrorCode, EventSeq, MemberId, MessageId, OrgId, WorkspaceId};
+use rivet_core::{AccountId, ApiError, ChannelId, ErrorCode, EventSeq, MemberId, MessageId, OrgId, SectionId, WorkspaceId};
 use rune::TextEdit;
 use uuid::Uuid;
 
 use crate::app::{App, Connection, Place};
 use crate::backend::Backend;
-use crate::preferences::{Density, Section, ThemeId};
+use crate::preferences::{Density, Section as PrefSection, ThemeId};
+use crate::sidebar::{MenuTarget, SectionDialog, SidebarMenu, SidebarSubmenu};
 use crate::ui::dialogs::InviteCode;
 
 /// IDs that never change, so faces keep their colours from one snapshot to the next.
@@ -33,6 +35,11 @@ fn member_id(n: u128) -> MemberId {
 /// Builds a stable demo [`ChannelId`] from index `n`.
 fn channel_id(n: u128) -> ChannelId {
     ChannelId(id(2, n))
+}
+
+/// Builds a stable demo [`SectionId`] from index `n`.
+fn section_id(n: u128) -> SectionId {
+    SectionId(id(5, n))
 }
 
 /// The people: display name, full name and title. The first is the reader.
@@ -305,6 +312,37 @@ fn direct_messages() -> Vec<Message> {
     ]
 }
 
+/// Builds the default custom sections shown in the demo sidebar.
+fn demo_sections() -> SidebarSections {
+    SidebarSections {
+        custom: vec![
+            Section {
+                id: section_id(1),
+                name: "Hardware".into(),
+                emoji: Some("rocket".into()),
+                position: 0,
+                collapsed: false,
+                sort: SectionSort::Manual,
+                channels: vec![channel_id(FIRMWARE), channel_id(3)],
+            },
+            Section {
+                id: section_id(2),
+                name: "Operations".into(),
+                emoji: Some("briefcase".into()),
+                position: 1,
+                collapsed: false,
+                sort: SectionSort::Alphabetical,
+                channels: vec![channel_id(5), channel_id(7)],
+            },
+        ],
+        built_in: vec![
+            BuiltInSection::default_for(BuiltInGroup::Starred),
+            BuiltInSection::default_for(BuiltInGroup::Channels),
+            BuiltInSection::default_for(BuiltInGroup::DirectMessages),
+        ],
+    }
+}
+
 /// The workspace's history as a server would send it, everything loaded.
 fn store() -> Option<Store> {
     let workspace = Workspace {
@@ -324,6 +362,7 @@ fn store() -> Option<Store> {
         channels: channels(),
         unread_threads: 0,
         followed_threads: Vec::new(),
+        sections: demo_sections(),
         seq: EventSeq(1_000),
     };
     let mut store = Store::new(boot).ok()?;
@@ -682,17 +721,17 @@ pub fn channel_draft_scene(app: &mut App) {
 
 /// Preferences open to the Appearance section.
 pub fn preferences_appearance_scene(app: &mut App) {
-    app.open_preferences(Section::Appearance);
+    app.open_preferences(PrefSection::Appearance);
 }
 
 /// Preferences open to the Accessibility section.
 pub fn preferences_accessibility_scene(app: &mut App) {
-    app.open_preferences(Section::Accessibility);
+    app.open_preferences(PrefSection::Accessibility);
 }
 
 /// Preferences open to the Keyboard shortcuts section.
 pub fn preferences_shortcuts_scene(app: &mut App) {
-    app.open_preferences(Section::Shortcuts);
+    app.open_preferences(PrefSection::Shortcuts);
 }
 
 /// The main channel in compact message layout.
@@ -744,4 +783,72 @@ pub fn composer_forest_scene(app: &mut App) {
 pub fn suggest_mention_forest_scene(app: &mut App) {
     suggest_mention_scene(app);
     app.preferences.theme = ThemeId::Forest;
+}
+
+/// Collapsed sidebar sections still showing unread conversations and the currently open one.
+pub fn sidebar_collapsed_scene(app: &mut App) {
+    let firmware = channel_id(FIRMWARE);
+    let messages = vec![
+        message(70, FIRMWARE, DEV, 180, "`2.4.0-rc2` is flashed on bench units 12 through 18. Cold-soak run starts at noon."),
+        message(71, FIRMWARE, TOMAS, 95, "Looks clean on the scope. Night-dimming PWM curve drops smoothly below 8 lux."),
+    ];
+    let request = History { channel: firmware, thread: None, from: Anchor::Latest, limit: MAX_PAGE };
+    if let Some(home) = &mut app.home {
+        home.store.add_page(request, HistoryOutput { messages, more_before: false, more_after: false, seq: EventSeq(1_000) });
+    }
+    app.open_channel(firmware);
+    if let Some(home) = &mut app.home {
+        home.store.sections_mut().set_local_section(section_id(1), None, None, Some(true), None);
+        home.store.sections_mut().set_local_section(section_id(2), None, None, Some(true), None);
+        home.store.sections_mut().set_local_built_in(BuiltInGroup::Channels, Some(true), None);
+        home.store.sections_mut().set_local_built_in(BuiltInGroup::DirectMessages, Some(true), None);
+    }
+}
+
+/// Sidebar filtered to show unread conversations only.
+pub fn sidebar_unread_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.sidebar.unread_only = true;
+    }
+}
+
+/// Context menu open on a channel with its "Move to" submenu expanded.
+pub fn sidebar_channel_menu_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.sidebar.menu = Some(SidebarMenu {
+            target: MenuTarget::Channel(channel_id(4)),
+            at: Some((160.0, 505.0)),
+            anchor: None,
+            submenu: Some(SidebarSubmenu::MoveTo),
+        });
+    }
+}
+
+/// Context menu open on a custom section header with its "Sort by" submenu expanded.
+pub fn sidebar_section_menu_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.sidebar.menu = Some(SidebarMenu {
+            target: MenuTarget::CustomSection(section_id(1)),
+            at: Some((160.0, 265.0)),
+            anchor: None,
+            submenu: Some(SidebarSubmenu::Sort),
+        });
+    }
+}
+
+/// Dialog open to create a new custom sidebar section with a chosen emoji.
+pub fn sidebar_new_section_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let mut dialog = SectionDialog::create(None);
+        dialog.name = TextEdit::new("Customer launch");
+        dialog.name.focused = true;
+        dialog.emoji = TextEdit::new("sparkles");
+        home.sidebar.dialog = Some(dialog);
+    }
+}
+
+/// New section dialog and organised sidebar at 150% text size for verifying small-window layout.
+pub fn sidebar_large_text_scene(app: &mut App) {
+    sidebar_new_section_scene(app);
+    app.preferences.text_size = 150;
 }

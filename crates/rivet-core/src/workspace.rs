@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::account::Secret;
 use crate::channel::ChannelEntry;
 pub use crate::member::Member;
+use crate::sections::SidebarSections;
 use crate::thread::FollowedThread;
 use crate::{EventSeq, FileId, InviteId, MemberId, OrgId, WorkspaceId, method};
 
@@ -190,6 +191,10 @@ pub struct BootOutput {
     /// Followed threads with replies in channels the caller may read.
     #[serde(default)]
     pub followed_threads: Vec<FollowedThread>,
+    /// The caller's sidebar sections and built-in group preferences.
+    // Snapshots recorded before sidebar sections existed omit this field.
+    #[serde(default)]
+    pub sections: SidebarSections,
     /// Where the log stood when this was read. The gateway resumes from here, so nothing is missed.
     pub seq: EventSeq,
 }

@@ -46,6 +46,11 @@ stored_events!(
     SavedItemUpdated,
     SavedItemRemoved,
     ThreadUpdated,
+    SectionUpdated,
+    SectionDeleted,
+    SectionsReordered,
+    SectionChannelMoved,
+    BuiltInSectionUpdated,
 );
 
 /// Each stored event still decodes and keeps every value the server wrote.

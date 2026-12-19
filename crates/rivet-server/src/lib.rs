@@ -31,6 +31,7 @@ pub mod presence;
 pub mod rpc;
 pub mod saved;
 pub mod search;
+pub mod sections;
 pub mod storage;
 pub mod threads;
 pub mod totp;

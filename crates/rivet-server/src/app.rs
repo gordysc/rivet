@@ -24,7 +24,9 @@ use crate::presence::{Presence, PresenceTimings};
 use crate::rpc::Rpc;
 use crate::storage::Storage;
 use crate::totp::SecretKey;
-use crate::{accounts, admin, bookmarks, channels, files, invites, members, messages, pins, presence, saved, search, threads, workspaces};
+use crate::{
+    accounts, admin, bookmarks, channels, files, invites, members, messages, pins, presence, saved, search, sections, threads, workspaces,
+};
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
 /// far-future deadlines while keeping idle wakeups negligible.
@@ -307,6 +309,7 @@ impl App {
         let rpc = pins::routes(rpc);
         let rpc = bookmarks::routes(rpc);
         let rpc = saved::routes(rpc);
+        let rpc = sections::routes(rpc);
         let rpc = files::routes(rpc);
         let rpc = threads::routes(rpc);
         let rpc = search::routes(rpc);

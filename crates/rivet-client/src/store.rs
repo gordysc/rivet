@@ -18,6 +18,7 @@ use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceSettings};
 use rivet_core::{ApiError, BookmarkId, ChannelId, ErrorCode, Event, EventSeq, MemberId, MessageId};
 use uuid::Uuid;
 
+use crate::sections::SectionStore;
 use crate::threads::ThreadStore;
 
 /// How long a typing indicator stays visible without being refreshed.
@@ -62,6 +63,8 @@ pub struct Applied {
     pub threads: bool,
     /// A followed thread whose preview text is stale or missing and should be reloaded with `threads.get`.
     pub reload_thread: Option<(ChannelId, MessageId)>,
+    /// One of the current member's sidebar sections or built-in group settings changed.
+    pub sections: bool,
     /// A message that calls for the current member in an unmuted channel.
     pub notify: Option<Notify>,
 }
@@ -440,6 +443,8 @@ pub struct Store {
     removed_names: HashMap<MemberId, String>,
     /// Channels the current member belongs to, indexed by ID.
     channels: HashMap<ChannelId, ChannelEntry>,
+    /// The current member's custom sidebar sections and built-in group preferences.
+    sections: SectionStore,
     /// Members currently reported as active by presence updates.
     active: HashSet<MemberId>,
     /// Active typing entries keyed by `(channel, thread)`, storing `(member, last_seen)`.
@@ -500,6 +505,8 @@ impl Store {
         })?;
         let followed = ThreadStore::new(boot.unread_threads, &boot.followed_threads, &boot.channels, boot.seq);
         let channels: HashMap<ChannelId, ChannelEntry> = boot.channels.into_iter().map(|c| (c.channel.id, c)).collect();
+        let joined: HashSet<ChannelId> = channels.keys().copied().collect();
+        let sections = SectionStore::from_boot(boot.sections, &joined, boot.seq);
         Ok(Self {
             workspace: boot.workspace,
             me,
@@ -508,6 +515,7 @@ impl Store {
             members,
             removed_names: HashMap::new(),
             channels,
+            sections,
             active: HashSet::new(),
             typing: HashMap::new(),
             timelines: HashMap::new(),
@@ -615,6 +623,31 @@ impl Store {
     /// Every channel the current member is in.
     pub fn channels(&self) -> impl ExactSizeIterator<Item = &ChannelEntry> {
         self.channels.values()
+    }
+
+    /// The current member's custom sidebar sections and built-in group preferences.
+    #[must_use]
+    pub fn sections(&self) -> &SectionStore {
+        &self.sections
+    }
+
+    /// Mutable access to sidebar sections for optimistic updates and rollback in the UI.
+    pub fn sections_mut(&mut self) -> &mut SectionStore {
+        &mut self.sections
+    }
+
+    /// Optimistically updates a channel's local membership state (such as star, mute, or read
+    /// position), returning the previous [`Membership`](rivet_core::channel::Membership) so the
+    /// caller can undo the change if the server refuses.
+    pub fn update_membership_local(
+        &mut self,
+        channel: ChannelId,
+        f: impl FnOnce(&mut rivet_core::channel::Membership),
+    ) -> Option<rivet_core::channel::Membership> {
+        let entry = self.channels.get_mut(&channel)?;
+        let previous = entry.membership.clone();
+        f(&mut entry.membership);
+        Some(previous)
     }
 
     /// Whether `id` is currently active.
@@ -1111,6 +1144,31 @@ impl Store {
                     applied.reload_thread = Some((channel, thread));
                 }
             }
+            Event::SectionUpdated { section } => {
+                if self.sections.apply_updated_at(seq, section) {
+                    applied.sections = true;
+                }
+            }
+            Event::SectionDeleted { section } => {
+                self.sections.apply_deleted_at(seq, section);
+                applied.sections = true;
+            }
+            Event::SectionsReordered { order } => {
+                if self.sections.apply_reordered_at(seq, &order) {
+                    applied.sections = true;
+                }
+            }
+            Event::SectionChannelMoved { channel, section, order } => {
+                let channels = &self.channels;
+                if self.sections.apply_channel_moved_at(seq, channel, section, &order, |id| channels.contains_key(&id)) {
+                    applied.sections = true;
+                }
+            }
+            Event::BuiltInSectionUpdated { section } => {
+                if self.sections.apply_built_in_updated_at(seq, section) {
+                    applied.sections = true;
+                }
+            }
             Event::Unknown => {
                 // We couldn't decode this event, so buffered history before it may be incomplete.
                 self.recent_floor = self.recent_floor.max(seq);
@@ -1498,6 +1556,9 @@ impl Store {
     fn remove_channel(&mut self, channel: ChannelId, at: EventSeq, drop_saved: bool, applied: &mut Applied) {
         self.removed_channels.insert(channel, at);
         self.channels.remove(&channel);
+        if self.sections.remove_channel_at(at, channel) {
+            applied.sections = true;
+        }
         self.timelines.remove(&channel);
         self.pins.remove(&channel);
         self.pins_seq.remove(&channel);
@@ -2223,6 +2284,7 @@ mod tests {
             channels: vec![general, dm],
             unread_threads: 0,
             followed_threads: Vec::new(),
+            sections: Default::default(),
             seq: EventSeq(5),
         };
         (Store::new(boot).unwrap(), me, bob, general_id, dm_id)
@@ -2667,6 +2729,7 @@ mod tests {
             channels,
             unread_threads: 0,
             followed_threads: Vec::new(),
+            sections: Default::default(),
             seq: EventSeq(10),
         };
         let mut store = Store::new(boot).unwrap();
@@ -2873,6 +2936,7 @@ mod tests {
             channels: Vec::new(),
             unread_threads: 0,
             followed_threads: Vec::new(),
+            sections: Default::default(),
             seq: EventSeq(1),
         };
         let err = Store::new(boot).unwrap_err();
@@ -3643,6 +3707,7 @@ mod tests {
             channels: kept_channels,
             unread_threads: 0,
             followed_threads: Vec::new(),
+            sections: Default::default(),
             seq: EventSeq(10),
         };
         let mut reloaded = Store::new(boot).unwrap();

@@ -23,12 +23,13 @@ pub mod pins;
 pub mod presence;
 pub mod saved;
 pub mod search;
+pub mod sections;
 pub mod thread;
 pub mod workspace;
 
 pub use error::{ApiError, ErrorCode};
 pub use event::Event;
 pub use id::{
-    AccountId, AuditLogId, BookmarkId, ChannelId, EventSeq, FileId, InviteId, MemberId, MessageId, OrgId, SessionId, WorkspaceId,
+    AccountId, AuditLogId, BookmarkId, ChannelId, EventSeq, FileId, InviteId, MemberId, MessageId, OrgId, SectionId, SessionId, WorkspaceId,
 };
 pub use method::{Empty, Method};

@@ -961,6 +961,7 @@ mod tests {
         let secret = channel_entry(ChannelKind::Private, "secret");
         let (general_ch, secret_ch) = (general.channel.clone(), secret.channel.clone());
         let boot = BootOutput {
+            sections: Default::default(),
             workspace: Workspace {
                 id: WorkspaceId::new(),
                 org_id: OrgId::new(),
@@ -1326,6 +1327,7 @@ mod tests {
         let _ = general_placeholder;
         // Rebuild with the actual #general ID in boot.followed_threads.
         let boot = BootOutput {
+            sections: Default::default(),
             workspace: store.workspace().clone(),
             me: store.me().id,
             away: false,
@@ -1364,6 +1366,7 @@ mod tests {
         let (base, me, _, general, secret) = fixture(Role::Member, 0);
         let priv_root = MessageId::new();
         let boot1 = BootOutput {
+            sections: Default::default(),
             workspace: base.workspace().clone(),
             me: me.id,
             away: false,

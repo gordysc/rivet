@@ -20,6 +20,7 @@ use rivet_core::message::{Anchor, Delete, Edit, History, HistoryOutput, MAX_PAGE
 use rivet_core::workspace::{Boot, CreateInvite, Role, WorkspaceEntry};
 use rivet_core::{ApiError, ChannelId, EventSeq, MemberId, MessageId, WorkspaceId};
 use rune::{TextEdit, Tx};
+use rune_kit::SortableState;
 use rune_kit::shell::PaneState;
 use uuid::Uuid;
 
@@ -31,6 +32,7 @@ use crate::pages::sign_in::SignIn;
 use crate::pages::transcript::Transcript;
 use crate::preferences::{Appearance, Density, Preferences, Section, ThemeId};
 use crate::saved;
+use crate::sidebar::SidebarOrg;
 use crate::ui::dialogs::{Confirm, InviteCode};
 use crate::ui::markup::Names;
 
@@ -131,6 +133,8 @@ pub struct Home {
     pub(crate) drafts_dirty: bool,
     /// The message being edited in place, if any.
     pub editing: Option<Editing>,
+    /// Sidebar organisation state: custom section dialogs, context menus, drag state, and filters.
+    pub sidebar: SidebarOrg,
     /// When the server was last told that the reader is writing, and where.
     typing_told: Option<(Place, Timestamp)>,
     /// Reads sent and not yet confirmed, so that each is sent once.
@@ -159,6 +163,7 @@ impl Home {
             toolbar_visible: true,
             drafts_dirty: false,
             editing: None,
+            sidebar: SidebarOrg::default(),
             typing_told: None,
             read_told: HashMap::new(),
             read_retry: HashMap::new(),
@@ -311,6 +316,8 @@ pub struct App {
     pub preferences_open: Option<Section>,
     /// What a field edits when what it belonged to went away with its last key on the way.
     pub(crate) stray: TextEdit,
+    /// Fallback sortable state if a sidebar drag handler ever fires after a workspace closes.
+    pub(crate) stray_sort: SortableState,
     /// Monotonic counter assigning a unique ID to each [`Toast`].
     next_id: u64,
     /// Monotonic counter identifying the newest in-flight workspace switch.
@@ -350,6 +357,7 @@ impl App {
             preferences_saver: None,
             preferences_open: None,
             stray: TextEdit::default(),
+            stray_sort: SortableState::default(),
             next_id: 0,
             switch_id: 0,
             switching: None,
@@ -538,6 +546,7 @@ impl App {
             home.toolbar_visible = old.toolbar_visible;
             home.drafts_dirty = old.drafts_dirty;
             home.editing = old.editing;
+            home.sidebar.unread_only = old.sidebar.unread_only;
             let thread = old.thread.as_ref().and_then(Transcript::place);
             if home.transcript.place().is_some_and(|shown| thread.is_some_and(|thread| thread.channel == shown.channel)) {
                 home.thread = thread.map(|place| Transcript::new(place, None));
@@ -1248,27 +1257,45 @@ impl App {
     /// Moves to the next (`forward == true`) or previous channel in sidebar order.
     ///
     /// When `unread_only` is `true`, skips muted channels and already-read channels, staying put if
-    /// no other unread channel exists.
+    /// no other unread channel exists. When the open channel is not among the visible sidebar rows
+    /// (for example, hidden by the "Unread only" filter), forward picks the first visible candidate
+    /// and backward picks the last.
     pub fn step_channel(&mut self, forward: bool, unread_only: bool) {
         let Some(home) = &self.home else { return };
         let ordered = sidebar::ordered_channels(home);
         if ordered.is_empty() {
             return;
         }
+        let is_unread = |id: ChannelId| {
+            let Some(entry) = home.store.channel(id) else { return false };
+            home.store.unread(id).has_unread && !entry.membership.muted
+        };
         let current = home.channel().map(|channel| channel.id);
-        let index = current.and_then(|id| ordered.iter().position(|other| *other == id)).unwrap_or(0);
         let len = ordered.len();
-        let target = if unread_only {
-            (1..len).find_map(|offset| {
+        let target = match current.and_then(|id| ordered.iter().position(|other| *other == id)) {
+            Some(index) if unread_only => (1..len).find_map(|offset| {
                 let candidate = if forward { (index + offset) % len } else { (index + len - offset) % len };
                 let id = ordered[candidate];
-                let entry = home.store.channel(id)?;
-                let unread = home.store.unread(id);
-                (unread.has_unread && !entry.membership.muted).then_some(id)
-            })
-        } else {
-            let next = if forward { (index + 1) % len } else { (index + len - 1) % len };
-            Some(ordered[next])
+                is_unread(id).then_some(id)
+            }),
+            Some(index) => {
+                let next = if forward { (index + 1) % len } else { (index + len - 1) % len };
+                Some(ordered[next])
+            }
+            None if unread_only => {
+                if forward {
+                    ordered.iter().copied().find(|&id| is_unread(id))
+                } else {
+                    ordered.iter().rev().copied().find(|&id| is_unread(id))
+                }
+            }
+            None => {
+                if forward {
+                    ordered.first().copied()
+                } else {
+                    ordered.last().copied()
+                }
+            }
         };
         if let Some(channel) = target
             && current != Some(channel)
@@ -1280,6 +1307,14 @@ impl App {
     /// Closes the topmost open dialog, menu, inline editor, or thread. Returns `true` if one closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
         if self.confirm.take().is_some() {
+            return true;
+        }
+        if self.home.as_ref().is_some_and(|home| home.sidebar.dialog.is_some()) {
+            self.close_section_dialog();
+            return true;
+        }
+        if self.home.as_ref().is_some_and(|home| home.sidebar.menu.is_some()) {
+            self.close_sidebar_menu();
             return true;
         }
         if self.invite.take().is_some() {

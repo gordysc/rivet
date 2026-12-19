@@ -2062,6 +2062,7 @@ mod tests {
             ],
             unread_threads: 0,
             followed_threads: Vec::new(),
+            sections: Default::default(),
             seq: EventSeq(1),
         };
         let store = Store::new(boot).expect("valid boot");

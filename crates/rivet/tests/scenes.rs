@@ -243,6 +243,7 @@ fn boot_output_from(app: &rivet::app::App, workspace_id: WorkspaceId, seq: Event
         channels: home.store.channels().cloned().collect(),
         unread_threads: 0,
         followed_threads: Vec::new(),
+        sections: home.store.sections().snapshot(),
         seq,
     }
 }
@@ -1120,14 +1121,24 @@ fn alt_arrows_step_channels_and_shift_jumps_to_unread() {
     key_mods(&mut runtime, Key::Up, alt);
     assert_eq!(shown(&runtime), Some(ordered[0]));
 
-    // Start on `#leadership` (right before muted unread `#random`) so Alt+Shift+Down must skip it.
-    let leadership = ordered[4];
-    runtime.update(|s, _| s.open_channel(leadership));
+    // Start on `#general` (right before muted unread `#random`) so Alt+Shift+Down must skip it.
+    let general = runtime
+        .state
+        .home
+        .as_ref()
+        .expect("signed in")
+        .store
+        .channels()
+        .find(|entry| entry.channel.name == "general")
+        .expect("general channel")
+        .channel
+        .id;
+    runtime.update(|s, _| s.open_channel(general));
     settle(&mut runtime);
 
     key_mods(&mut runtime, Key::Down, alt_shift);
     let jumped = shown(&runtime).expect("channel open");
-    assert_ne!(jumped, leadership);
+    assert_ne!(jumped, general);
     let home = runtime.state.home.as_ref().expect("signed in");
     let entry = home.store.channel(jumped).expect("channel exists");
     assert!(!entry.membership.muted, "Alt+Shift+Down must skip muted channels");
@@ -1139,12 +1150,22 @@ fn alt_arrows_step_channels_and_shift_jumps_to_unread() {
 fn tab_shift_tab_and_arrows_navigate_the_sidebar() {
     let mut runtime = window("channel", DEFAULT_SIZE);
     let ordered = sidebar::ordered_channels(runtime.state.home.as_ref().expect("signed in"));
+    let first_custom = runtime.state.home.as_ref().expect("signed in").store.sections().custom()[0].id;
     runtime.update(|_, tx| tx.focus("workspace", true));
     settle(&mut runtime);
     assert_eq!(focused_key(&runtime).as_deref(), Some("workspace"));
 
     key(&mut runtime, Key::Tab);
     assert_eq!(focused_key(&runtime).as_deref(), Some("find"));
+
+    key(&mut runtime, Key::Tab);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("filter-unread"));
+
+    key(&mut runtime, Key::Tab);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("new-section"));
+
+    key(&mut runtime, Key::Tab);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("section-header-starred"));
 
     key(&mut runtime, Key::Tab);
     assert_eq!(focused_key(&runtime).as_deref(), Some(format!("channel-{}", ordered[0]).as_str()));
@@ -1154,9 +1175,19 @@ fn tab_shift_tab_and_arrows_navigate_the_sidebar() {
     assert_eq!(current, Some(ordered[1]));
     assert_eq!(focused_key(&runtime).as_deref(), Some(format!("channel-{}", ordered[1]).as_str()));
 
-    // Shift+Tab leaves the roving channel list onto the Channels header action, then "Find a channel".
+    // Shift+Tab leaves the roving channel list onto the Hardware section header, then skips back
+    // over the rest of the channel focus group to the Starred header, new-section, filter, and find.
     key_mods(&mut runtime, Key::Tab, Mods { shift: true, ..Mods::default() });
-    assert_eq!(focused_key(&runtime).as_deref(), Some("add-channel"));
+    assert_eq!(focused_key(&runtime).as_deref(), Some(format!("section-header-{first_custom}").as_str()));
+
+    key_mods(&mut runtime, Key::Tab, Mods { shift: true, ..Mods::default() });
+    assert_eq!(focused_key(&runtime).as_deref(), Some("section-header-starred"));
+
+    key_mods(&mut runtime, Key::Tab, Mods { shift: true, ..Mods::default() });
+    assert_eq!(focused_key(&runtime).as_deref(), Some("new-section"));
+
+    key_mods(&mut runtime, Key::Tab, Mods { shift: true, ..Mods::default() });
+    assert_eq!(focused_key(&runtime).as_deref(), Some("filter-unread"));
 
     key_mods(&mut runtime, Key::Tab, Mods { shift: true, ..Mods::default() });
     assert_eq!(focused_key(&runtime).as_deref(), Some("find"));

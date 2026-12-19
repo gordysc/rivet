@@ -189,6 +189,8 @@ fn dispatch(app: &mut App, id: ShortcutId, handler: Handler, tx: &mut Tx) -> boo
         | ShortcutId::FocusNext
         | ShortcutId::FocusPrevious
         | ShortcutId::ListNavigate
+        | ShortcutId::MoveSidebarItemUp
+        | ShortcutId::MoveSidebarItemDown
         | ShortcutId::SendMessage
         | ShortcutId::NewLine
         | ShortcutId::EditLastMessage
