@@ -509,7 +509,7 @@ pub struct Messages {
     #[serde(default)]
     pub limit: Option<u16>,
 }
-method!(Messages, "search.messages" => MessagesOutput);
+method!(Messages, "search.messages", bot: MessagesRead => MessagesOutput);
 
 /// A page of matching messages.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -571,7 +571,7 @@ pub struct Files {
     #[serde(default)]
     pub limit: Option<u16>,
 }
-method!(Files, "search.files" => FilesOutput);
+method!(Files, "search.files", bot: FilesRead => FilesOutput);
 
 /// A page of matching shared files.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

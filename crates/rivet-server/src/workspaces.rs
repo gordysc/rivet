@@ -45,6 +45,8 @@ struct WorkspaceRow {
     who_can_manage_groups: WhoCan,
     /// Who may add custom emoji and aliases.
     who_can_add_emoji: WhoCan,
+    /// Who may create and manage workspace apps, bot tokens, and webhooks.
+    who_can_manage_apps: WhoCan,
     /// Message edit time limit in seconds (`None` = always, `Some(0)` = never).
     message_edit_window_secs: Option<i32>,
     /// Lowercase email domains allowed to join without an invite.
@@ -69,6 +71,7 @@ impl From<WorkspaceRow> for Workspace {
                 mention_everyone: row.who_can_mention_everyone,
                 manage_groups: row.who_can_manage_groups,
                 add_emoji: row.who_can_add_emoji,
+                manage_apps: row.who_can_manage_apps,
                 message_edit_window: EditWindow::from_db_secs(row.message_edit_window_secs),
                 allowed_domains: row.allowed_domains,
                 link_previews: row.link_previews,
@@ -91,6 +94,8 @@ struct SettingsRow {
     who_can_manage_groups: WhoCan,
     /// Who may add custom emoji and aliases.
     who_can_add_emoji: WhoCan,
+    /// Who may create and manage workspace apps, bot tokens, and webhooks.
+    who_can_manage_apps: WhoCan,
     /// Message edit time limit in seconds (`None` = always, `Some(0)` = never).
     message_edit_window_secs: Option<i32>,
     /// Lowercase email domains allowed to join without an invite.
@@ -107,7 +112,7 @@ struct SettingsRow {
 pub(crate) async fn fetch_settings(db: &mut PgConnection, id: WorkspaceId) -> Result<WorkspaceSettings> {
     let row: SettingsRow = sqlx::query_as(
         "select who_can_create_channels, who_can_invite, who_can_mention_everyone,
-                who_can_manage_groups, who_can_add_emoji, message_edit_window_secs, allowed_domains, link_previews
+                who_can_manage_groups, who_can_add_emoji, who_can_manage_apps, message_edit_window_secs, allowed_domains, link_previews
            from workspaces where id = $1",
     )
     .bind(id)
@@ -119,6 +124,7 @@ pub(crate) async fn fetch_settings(db: &mut PgConnection, id: WorkspaceId) -> Re
         mention_everyone: row.who_can_mention_everyone,
         manage_groups: row.who_can_manage_groups,
         add_emoji: row.who_can_add_emoji,
+        manage_apps: row.who_can_manage_apps,
         message_edit_window: EditWindow::from_db_secs(row.message_edit_window_secs),
         allowed_domains: row.allowed_domains,
         link_previews: row.link_previews,
@@ -388,7 +394,7 @@ async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
     let members = members::visible(&mut tx, &actor, now).await?;
     let channels = channels::entries(&mut tx, actor.member).await?;
     let groups = groups::boot_groups(&mut tx, &actor).await?;
-    let followed_threads = threads::boot_followed(&mut tx, actor.workspace, actor.member, actor.role > Role::Guest).await?;
+    let followed_threads = threads::boot_followed(&mut tx, actor.workspace, actor.member, actor.can_read_public_channels()).await?;
     let unread_threads = i64::try_from(followed_threads.iter().filter(|t| t.unread > 0).count()).unwrap_or(i64::MAX);
     let sections = sections::load(&mut tx, actor.workspace, actor.member).await?;
     let emoji = emoji::list_in(&mut tx, actor.workspace).await?;
@@ -419,8 +425,8 @@ async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
 pub(crate) async fn fetch_workspace(db: &mut PgConnection, id: WorkspaceId) -> Result<Workspace> {
     let row: WorkspaceRow = sqlx::query_as(
         "select id, org_id, name, slug, icon_file_id, who_can_create_channels, who_can_invite,
-                who_can_mention_everyone, who_can_manage_groups, who_can_add_emoji, message_edit_window_secs, allowed_domains,
-                link_previews, created_at
+                who_can_mention_everyone, who_can_manage_groups, who_can_add_emoji, who_can_manage_apps, message_edit_window_secs,
+                allowed_domains, link_previews, created_at
            from workspaces where id = $1",
     )
     .bind(id)
@@ -451,11 +457,12 @@ struct EntryRow {
 pub async fn entries(db: &PgPool, account: AccountId, now: Timestamp) -> Result<Vec<WorkspaceEntry>> {
     let rows: Vec<EntryRow> = sqlx::query_as(
         "select w.id, w.org_id, w.name, w.slug, w.icon_file_id, w.who_can_create_channels, w.who_can_invite,
-                w.who_can_mention_everyone, w.who_can_manage_groups, w.who_can_add_emoji, w.message_edit_window_secs,
+                w.who_can_mention_everyone, w.who_can_manage_groups, w.who_can_add_emoji, w.who_can_manage_apps, w.message_edit_window_secs,
                 w.allowed_domains, w.link_previews, w.created_at,
                 o.name as org_name, m.id as member_id, m.role
            from members m join workspaces w on w.id = m.workspace_id join organizations o on o.id = w.org_id
           where m.account_id = $1
+            and not m.is_bot
             and m.deactivated_at is null
             and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $2)
           order by lower(w.name), w.id",

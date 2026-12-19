@@ -29,6 +29,8 @@ pub const DEFAULT_SIGN_IN_PER_IP: u32 = 600;
 pub const DEFAULT_SIGN_UP_PER_IP: u32 = 200;
 /// Default per-address cap for public mail-sending endpoints per 15-minute window.
 pub const DEFAULT_MAIL_PER_IP: u32 = 200;
+/// Default per-webhook request cap per 1-minute window.
+pub const DEFAULT_WEBHOOK_PER_MINUTE: u32 = 60;
 
 /// How long to wait on Redis before falling back to local memory.
 const REDIS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -83,6 +85,8 @@ pub struct LimitRules {
     pub mail_ip: Rule,
     /// Submitting email verification or password reset codes, per account or email.
     pub code_verify: Rule,
+    /// Incoming webhook posts, per webhook ID.
+    pub webhook: Rule,
 }
 
 impl Default for LimitRules {
@@ -95,6 +99,7 @@ impl Default for LimitRules {
             mail_account: Rule { max: 5, window: Duration::from_secs(15 * 60) },
             mail_ip: Rule { max: DEFAULT_MAIL_PER_IP, window: Duration::from_secs(15 * 60) },
             code_verify: Rule { max: 10, window: Duration::from_secs(15 * 60) },
+            webhook: Rule { max: DEFAULT_WEBHOOK_PER_MINUTE, window: Duration::from_secs(60) },
         }
     }
 }
@@ -128,6 +133,8 @@ pub enum Bucket {
     MailIp,
     /// Submitting a verification or reset code, keyed by account or email.
     CodeVerify,
+    /// Incoming webhook calls, keyed by webhook ID.
+    Webhook,
 }
 
 impl Bucket {
@@ -141,6 +148,7 @@ impl Bucket {
             Self::MailAccount => "mail_account",
             Self::MailIp => "mail_ip",
             Self::CodeVerify => "code_verify",
+            Self::Webhook => "webhook",
         }
     }
 
@@ -154,6 +162,7 @@ impl Bucket {
             Self::MailAccount => rules.mail_account,
             Self::MailIp => rules.mail_ip,
             Self::CodeVerify => rules.code_verify,
+            Self::Webhook => rules.webhook,
         }
     }
 }

@@ -19,6 +19,7 @@ use futures_util::StreamExt as _;
 use image::codecs::jpeg::JpegEncoder;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader, Limits};
+use rivet_core::apps::BotScope;
 use rivet_core::file::{Delete, File, FileKind, List, ListOutput, Rename, clean_name};
 use rivet_core::workspace::Role;
 use rivet_core::{ApiError, ChannelId, Empty, ErrorCode, Event, FileId, MemberId, MessageId, WorkspaceId};
@@ -156,7 +157,8 @@ struct UploadQuery {
 
 /// Streams a file upload straight to storage, sniffs its type, and makes a thumbnail if it's an
 /// image.
-async fn upload(State(app): State<App>, actor: Actor, Query(query): Query<UploadQuery>, body: Body) -> Result<Json<File>> {
+async fn upload(State(app): State<App>, mut actor: Actor, Query(query): Query<UploadQuery>, body: Body) -> Result<Json<File>> {
+    actor.require_scope_for(BotScope::FilesWrite, "upload files")?;
     let name = match query.name {
         Some(raw) => clean_name(&raw)?,
         None => "file".to_owned(),
@@ -469,8 +471,9 @@ fn make_thumbnail(bytes: &[u8]) -> Option<Thumbnail> {
 }
 
 /// Downloads a file's bytes, supporting `Range` requests and `If-None-Match`.
-async fn download(State(app): State<App>, actor: Actor, Path(id): Path<FileId>, headers: HeaderMap) -> Result<Response> {
-    let file = load_readable(&app, &actor, id).await?;
+async fn download(State(app): State<App>, mut actor: Actor, Path(id): Path<FileId>, headers: HeaderMap) -> Result<Response> {
+    actor.require_scope_for(BotScope::FilesRead, "download files")?;
+    let file = load_readable(&app, actor, id).await?;
     let size = u64::try_from(file.size).unwrap_or_default();
     let inline = is_inline_safe(&file.media_type);
     let disposition = content_disposition(&file.name, inline);
@@ -479,8 +482,9 @@ async fn download(State(app): State<App>, actor: Actor, Path(id): Path<FileId>, 
 }
 
 /// Downloads an image file's thumbnail.
-async fn thumbnail(State(app): State<App>, actor: Actor, Path(id): Path<FileId>, headers: HeaderMap) -> Result<Response> {
-    let file = load_readable(&app, &actor, id).await?;
+async fn thumbnail(State(app): State<App>, mut actor: Actor, Path(id): Path<FileId>, headers: HeaderMap) -> Result<Response> {
+    actor.require_scope_for(BotScope::FilesRead, "download file thumbnails")?;
+    let file = load_readable(&app, actor, id).await?;
     let (Some(key), Some(media_type), Some(size)) = (file.thumbnail_key, file.thumbnail_media_type, file.thumbnail_size) else {
         return Err(ApiError::not_found("That file has no thumbnail.").into());
     };
@@ -490,11 +494,12 @@ async fn thumbnail(State(app): State<App>, actor: Actor, Path(id): Path<FileId>,
     serve_object(&app.storage, &key, size, &media_type, &disposition, &etag, &headers).await
 }
 
-/// Loads a file if `actor` may read it, using a repeatable-read snapshot so the file lookup and
-/// channel access check see one moment of the database.
-async fn load_readable(app: &App, actor: &Actor, id: FileId) -> Result<StoredFile> {
+/// Loads a file if `actor` may read it, using a repeatable-read snapshot so actor refresh, file
+/// lookup, and channel access checks see one moment of the database.
+async fn load_readable(app: &App, actor: Actor, id: FileId) -> Result<StoredFile> {
     let mut tx = app.snapshot().await?;
-    let file = load_readable_in(&mut tx, actor, id).await?;
+    let actor = actor.refresh(&mut tx, app.now()).await?;
+    let file = load_readable_in(&mut tx, &actor, id).await?;
     tx.commit().await?;
     Ok(file)
 }
@@ -532,7 +537,7 @@ async fn load_readable_in(db: &mut PgConnection, actor: &Actor, id: FileId) -> R
     };
     if !readable {
         // Also allow access when a forwarded message in a channel `actor` may read shows this file.
-        let sees_public = actor.role > Role::Guest;
+        let sees_public = actor.can_read_public_channels();
         let via_forward: bool = sqlx::query_scalar(
             "select exists(
                  select from forwarded_files ff
@@ -637,10 +642,11 @@ pub(crate) async fn serve_object(
 /// Lists shared files in channels the caller may read, filtered and paged newest first.
 async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
     let mut tx = app.snapshot().await?;
+    let actor = actor.refresh(&mut tx, app.now()).await?;
     if let Some(channel) = req.channel {
         access(&mut tx, &actor, channel).await?;
     }
-    let sees_public = actor.role > Role::Guest;
+    let sees_public = actor.can_read_public_channels();
     let mut rows: Vec<FileRow> = sqlx::query_as(
         "with candidates as (
              (

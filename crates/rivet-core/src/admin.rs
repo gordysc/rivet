@@ -307,6 +307,9 @@ pub struct UpdateWorkspaceSettings {
     /// Who may add custom emoji and aliases.
     #[serde(default)]
     pub add_emoji: Option<WhoCan>,
+    /// Who may create and manage workspace apps, bot tokens, and incoming webhooks.
+    #[serde(default)]
+    pub manage_apps: Option<WhoCan>,
     /// How long after posting members may edit their own messages.
     #[serde(default)]
     pub message_edit_window: Option<EditWindow>,

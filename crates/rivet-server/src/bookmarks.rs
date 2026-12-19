@@ -264,6 +264,7 @@ async fn remove(app: App, actor: Actor, req: Remove) -> Result<Empty> {
 /// Lists a channel's bookmarks in display order.
 async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
     let mut tx = app.snapshot().await?;
+    let actor = actor.refresh(&mut tx, app.now()).await?;
     access(&mut tx, &actor, req.channel).await?;
     let seq: EventSeq =
         sqlx::query_scalar("select event_seq from workspaces where id = $1").bind(actor.workspace).fetch_one(&mut *tx).await?;

@@ -6,6 +6,7 @@
 
 mod accounts;
 mod admin;
+mod apps;
 mod bookmarks;
 mod channels;
 mod drafts;

@@ -144,7 +144,7 @@ pub fn check_custom_name(input: &str) -> Result<&str, ApiError> {
 /// Lists every custom emoji and alias in the workspace, ordered by name.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct List {}
-method!(List, "emoji.list" => ListOutput);
+method!(List, "emoji.list", bot: MessagesRead => ListOutput);
 
 /// All custom emoji in a workspace, paired with the event log position of the snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

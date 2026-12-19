@@ -187,6 +187,7 @@ fn parse_cursor(after: Option<&str>) -> Result<(String, MemberId)> {
 pub(super) async fn members(app: App, actor: Actor, req: Members) -> Result<MembersOutput> {
     let (after_name, after_id) = parse_cursor(req.after.as_deref())?;
     let mut tx = app.snapshot().await?;
+    let actor = actor.refresh(&mut tx, app.now()).await?;
     access(&mut tx, &actor, req.channel).await?;
 
     /// One member row returned by the channel-members paging query.

@@ -20,6 +20,7 @@ use image::codecs::gif::{GifDecoder, GifEncoder, Repeat};
 use image::codecs::jpeg::JpegEncoder;
 use image::metadata::{LoopCount, Orientation};
 use image::{AnimationDecoder as _, DynamicImage, Frame, ImageDecoder as _, ImageError, ImageFormat, ImageReader, Limits};
+use rivet_core::apps::BotScope;
 use rivet_core::emoji::{
     Add, Alias, CustomEmoji, EmojiImage, EmojiSource, List, ListOutput, MAX_ALIAS_DEPTH, MAX_CUSTOM_EMOJI, MAX_GIF_FRAMES, MAX_IMAGE_BYTES,
     MAX_IMAGE_SIDE, Remove, Rename, check_custom_name, check_name, is_builtin_name,
@@ -261,6 +262,7 @@ async fn check_name_and_capacity(db: &mut PgConnection, workspace: WorkspaceId, 
 /// Handles `emoji.list`: returns all custom emoji in the workspace and the log cursor.
 async fn list(app: App, actor: Actor, _: List) -> Result<ListOutput> {
     let mut tx = app.snapshot().await?;
+    let actor = actor.refresh(&mut tx, app.now()).await?;
     let seq: EventSeq =
         sqlx::query_scalar("select event_seq from workspaces where id = $1").bind(actor.workspace).fetch_one(&mut *tx).await?;
     let emoji = list_in(&mut tx, actor.workspace).await?;
@@ -608,11 +610,15 @@ async fn remove(app: App, actor: Actor, req: Remove) -> Result<Empty> {
     Ok(Empty {})
 }
 
-/// Serves a custom emoji picture from `GET /emoji/{id}` to any active member of its workspace.
+/// Serves a custom emoji picture from `GET /emoji/{id}` to any active member of its workspace
+/// (or a bot holding [`BotScope::MessagesRead`]).
 ///
 /// Aliases have no stored picture and answer `404 NotFound`; clients resolve aliases to the target
 /// emoji's ID or built-in glyph.
-async fn download(State(app): State<App>, actor: Actor, Path(id): Path<EmojiId>, headers: HeaderMap) -> Result<Response> {
+async fn download(State(app): State<App>, mut actor: Actor, Path(id): Path<EmojiId>, headers: HeaderMap) -> Result<Response> {
+    actor.require_scope_for(BotScope::MessagesRead, "download custom emoji")?;
+    let mut tx = app.snapshot().await?;
+    let actor = actor.refresh(&mut tx, app.now()).await?;
     let row: Option<StoredEmoji> = sqlx::query_as(
         "select name, storage_key, media_type, size
            from custom_emoji
@@ -620,8 +626,9 @@ async fn download(State(app): State<App>, actor: Actor, Path(id): Path<EmojiId>,
     )
     .bind(id)
     .bind(actor.workspace)
-    .fetch_optional(&app.db)
+    .fetch_optional(&mut *tx)
     .await?;
+    tx.commit().await?;
     let Some(emoji) = row else {
         return Err(ApiError::not_found("That emoji doesn't exist.").into());
     };

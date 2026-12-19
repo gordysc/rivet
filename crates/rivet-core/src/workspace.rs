@@ -95,6 +95,11 @@ const fn default_manage_groups() -> WhoCan {
     WhoCan::Admins
 }
 
+/// Default policy for [`WorkspaceSettings::manage_apps`]: admins and owners.
+const fn default_manage_apps() -> WhoCan {
+    WhoCan::Admins
+}
+
 /// Default `true` helper for serde fields added to stored workspace settings.
 const fn default_true() -> bool {
     true
@@ -118,6 +123,10 @@ pub struct WorkspaceSettings {
     /// Who may add custom emoji and aliases.
     #[serde(default)]
     pub add_emoji: WhoCan,
+    /// Who may create and manage workspace apps, bot tokens, and incoming webhooks. Defaults to
+    /// [`WhoCan::Admins`].
+    #[serde(default = "default_manage_apps")]
+    pub manage_apps: WhoCan,
     /// How long after posting a member may edit their own message.
     #[serde(default)]
     pub message_edit_window: EditWindow,
@@ -137,6 +146,7 @@ impl Default for WorkspaceSettings {
             mention_everyone: WhoCan::Members,
             manage_groups: default_manage_groups(),
             add_emoji: WhoCan::Members,
+            manage_apps: default_manage_apps(),
             message_edit_window: EditWindow::Always,
             allowed_domains: Vec::new(),
             link_previews: true,

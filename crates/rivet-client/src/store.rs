@@ -5912,6 +5912,7 @@ mod tests {
             mention_everyone: WhoCan::Admins,
             manage_groups: WhoCan::Owners,
             add_emoji: WhoCan::Admins,
+            manage_apps: WhoCan::Admins,
             message_edit_window: EditWindow::Seconds(60),
             allowed_domains: vec!["acme.example".into()],
             link_previews: true,

@@ -261,7 +261,7 @@ pub async fn on_reply(
     .await?;
     if !was_following || had_unread {
         let state = ThreadState { following: true, last_read: replier_read, unread: 0, has_mention: false };
-        let unread_threads = unread_count(change.db(), actor.workspace, actor.member, actor.role > Role::Guest).await?;
+        let unread_threads = unread_count(change.db(), actor.workspace, actor.member, actor.can_read_public_channels()).await?;
         let event = Event::ThreadUpdated { channel, thread: root, state, unread_threads };
         change.log(Audience::Member(actor.member), &event).await?;
     }
@@ -294,7 +294,7 @@ pub async fn on_reply(
                     and m.deactivated_at is null
                     and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $3)
                     and (
-                        (c.kind = 'public' and m.role <> 'guest')
+                        (c.kind = 'public' and m.role <> 'guest' and not m.is_bot)
                         or exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = m.id)
                     )",
             )
@@ -322,7 +322,7 @@ pub async fn on_reply(
                and m.deactivated_at is null
                and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $5)
                and (
-                   (c.kind = 'public' and m.role <> 'guest')
+                   (c.kind = 'public' and m.role <> 'guest' and not m.is_bot)
                    or exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = m.id)
                )
         ),
@@ -631,7 +631,7 @@ async fn follow_from_mentions(
                and m.deactivated_at is null
                and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $6)
                and (
-                   (c.kind = 'public' and m.role <> 'guest')
+                   (c.kind = 'public' and m.role <> 'guest' and not m.is_bot)
                    or exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = m.id)
                )
         ),
@@ -684,6 +684,7 @@ async fn notify_unjoined_public_followers(
             and c.kind = 'public'
             and m.deactivated_at is null
             and m.role <> 'guest'
+            and not m.is_bot
             and not (tf.member_id = any($3))
             and not exists(
                 select from channel_members cm
@@ -937,7 +938,7 @@ async fn get(app: App, actor: Actor, req: Get) -> Result<GetOutput> {
     let _ = find_root(&mut tx, req.channel, req.thread).await?;
     let seq: EventSeq =
         sqlx::query_scalar("select event_seq from workspaces where id = $1").bind(actor.workspace).fetch_one(&mut *tx).await?;
-    let unread_threads = unread_count(&mut tx, actor.workspace, actor.member, actor.role > Role::Guest).await?;
+    let unread_threads = unread_count(&mut tx, actor.workspace, actor.member, actor.can_read_public_channels()).await?;
 
     let last_read: Option<EventSeq> =
         sqlx::query_scalar("select last_read from thread_follows where member_id = $1 and thread_id = $2 and following")
@@ -1142,7 +1143,7 @@ async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
     let actor = actor.refresh(&mut tx, app.now()).await?;
     let seq: EventSeq =
         sqlx::query_scalar("select event_seq from workspaces where id = $1").bind(actor.workspace).fetch_one(&mut *tx).await?;
-    let unread_threads = unread_count(&mut tx, actor.workspace, actor.member, actor.role > Role::Guest).await?;
+    let unread_threads = unread_count(&mut tx, actor.workspace, actor.member, actor.can_read_public_channels()).await?;
     let mut page: Vec<ListedRow> = sqlx::query_as(
         "select tf.thread_id, tf.channel_id, tf.last_read, m.last_reply_seq
            from thread_follows tf
@@ -1164,7 +1165,7 @@ async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
     )
     .bind(actor.member)
     .bind(actor.workspace)
-    .bind(actor.role > Role::Guest)
+    .bind(actor.can_read_public_channels())
     .bind(before_seq)
     .bind(before_id)
     .bind(limit + 1)

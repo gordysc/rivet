@@ -31,6 +31,7 @@ pub fn member() -> Member {
         paused_until: None,
         dnd_schedule: None,
         role: Role::Member,
+        bot: false,
         deactivated: false,
         guest_expires_at: None,
         joined_at: Timestamp::UNIX_EPOCH,

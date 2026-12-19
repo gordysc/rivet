@@ -71,7 +71,7 @@ pub struct List {
     #[serde(default)]
     pub limit: Option<u16>,
 }
-method!(List, "threads.list" => ListOutput);
+method!(List, "threads.list", bot: MessagesRead => ListOutput);
 
 /// A page of followed threads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,7 +98,7 @@ pub struct Get {
     /// The thread's root message.
     pub thread: MessageId,
 }
-method!(Get, "threads.get" => GetOutput);
+method!(Get, "threads.get", bot: MessagesRead => GetOutput);
 
 /// One thread's preview, or `None` when the caller does not follow it or all replies were deleted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

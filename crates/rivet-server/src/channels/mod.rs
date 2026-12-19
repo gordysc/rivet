@@ -161,7 +161,7 @@ pub async fn access(db: &mut PgConnection, actor: &Actor, channel: ChannelId) ->
     .bind(actor.member)
     .fetch_optional(db)
     .await?;
-    row.filter(|r| r.joined || (r.channel.kind == ChannelKind::Public && actor.role > Role::Guest))
+    row.filter(|r| r.joined || (r.channel.kind == ChannelKind::Public && actor.can_read_public_channels()))
         .map(|r| Access { channel: r.channel.into(), joined: r.joined })
         .ok_or_else(|| ApiError::not_found("That channel doesn't exist, or you aren't in it.").into())
 }
@@ -391,6 +391,8 @@ async fn create(app: App, actor: Actor, req: Create) -> Result<ChannelEntry> {
 
 /// Handles `channels.browse`, paging non-archived channels visible to regular members.
 async fn browse(app: App, actor: Actor, req: Browse) -> Result<BrowseOutput> {
+    let mut tx = app.snapshot().await?;
+    let actor = actor.refresh(&mut tx, app.now()).await?;
     actor.require(Role::Member, "browse channels")?;
     /// Channel row paired with whether the caller is a member.
     #[derive(sqlx::FromRow)]
@@ -416,8 +418,9 @@ async fn browse(app: App, actor: Actor, req: Browse) -> Result<BrowseOutput> {
     .bind(req.after.unwrap_or_default())
     .bind(query)
     .bind(PAGE as i64 + 1)
-    .fetch_all(&app.db)
+    .fetch_all(&mut *tx)
     .await?;
+    tx.commit().await?;
     let more = rows.len() > PAGE;
     rows.truncate(PAGE);
     let next = rows.last().filter(|_| more).map(|r| r.channel.name.clone());
@@ -448,6 +451,14 @@ async fn open_direct(app: App, actor: Actor, req: OpenDirect) -> Result<ChannelE
     }
     if !members::all_visible(change.db(), &actor, &members).await? {
         return Err(ApiError::not_found("Someone you chose isn't in this workspace any more.").into());
+    }
+    let has_bot: bool = sqlx::query_scalar("select exists(select from members where workspace_id = $1 and id = any($2) and is_bot)")
+        .bind(actor.workspace)
+        .bind(&members)
+        .fetch_one(change.db())
+        .await?;
+    if has_bot {
+        return Err(ApiError::invalid("You can't open a direct message with a bot.").into());
     }
     let id = ChannelId::new();
     sqlx::query("insert into channels (id, workspace_id, kind, created_by, dm_key) values ($1, $2, $3, $4, $5)")

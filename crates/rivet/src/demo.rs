@@ -116,6 +116,7 @@ fn members() -> Vec<Member> {
             paused_until: None,
             dnd_schedule: None,
             role: if n == MAYA { Role::Owner } else { Role::Member },
+            bot: false,
             deactivated: false,
             guest_expires_at: None,
             joined_at: ago(60 * 24 * 90),

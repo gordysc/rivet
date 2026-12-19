@@ -80,7 +80,7 @@ async fn require_another_owner(db: &mut PgConnection, workspace: WorkspaceId, lo
     // Ordering by `id` avoids lock inversion if anything else locks multiple member rows.
     let owners: Vec<MemberId> = sqlx::query_scalar(
         "select id from members
-          where workspace_id = $1 and role = 'owner' and deactivated_at is null
+          where workspace_id = $1 and role = 'owner' and not is_bot and deactivated_at is null
           order by id
           for update",
     )
@@ -138,6 +138,9 @@ async fn set_role(app: App, actor: Actor, req: SetRole) -> Result<Member> {
     let before = members::fetch_member(change.db(), actor.workspace, req.member)
         .await?
         .ok_or_else(|| ApiError::not_found("That member doesn't exist."))?;
+    if before.is_bot {
+        return Err(ApiError::forbidden("A bot's role can't be changed.").into());
+    }
     if before.is_inactive(now) {
         return Err(ApiError::conflict("Reactivate that member before changing their role.").into());
     }
@@ -210,6 +213,9 @@ async fn deactivate(app: App, actor: Actor, req: Deactivate) -> Result<Member> {
     let before = members::fetch_member(change.db(), actor.workspace, req.member)
         .await?
         .ok_or_else(|| ApiError::not_found("That member doesn't exist."))?;
+    if before.is_bot {
+        return Err(ApiError::invalid("Disable the app instead of deactivating its bot.").into());
+    }
     if before.role == Role::Owner && actor.role < Role::Owner {
         return Err(ApiError::forbidden("Only an owner can deactivate an owner.").into());
     }
@@ -263,6 +269,9 @@ async fn reactivate(app: App, actor: Actor, req: Reactivate) -> Result<Member> {
     let before = members::fetch_member(change.db(), actor.workspace, req.member)
         .await?
         .ok_or_else(|| ApiError::not_found("That member doesn't exist."))?;
+    if before.is_bot {
+        return Err(ApiError::invalid("Enable the app instead of reactivating its bot.").into());
+    }
     if before.role == Role::Owner && actor.role < Role::Owner {
         return Err(ApiError::forbidden("Only an owner can reactivate an owner.").into());
     }
@@ -311,13 +320,16 @@ async fn transfer_ownership(app: App, actor: Actor, req: TransferOwnership) -> R
     let before = members::fetch_member(change.db(), actor.workspace, req.member)
         .await?
         .ok_or_else(|| ApiError::not_found("That member doesn't exist."))?;
+    if before.is_bot {
+        return Err(ApiError::forbidden("Workspace ownership can't be transferred to a bot.").into());
+    }
     if before.is_inactive(now) {
         return Err(ApiError::conflict("Reactivate that member before transferring ownership to them.").into());
     }
 
     // Lock active owner rows in deterministic order alongside the workspace row lock.
     let _: Vec<MemberId> = sqlx::query_scalar(
-        "select id from members where workspace_id = $1 and role = 'owner' and deactivated_at is null order by id for update",
+        "select id from members where workspace_id = $1 and role = 'owner' and not is_bot and deactivated_at is null order by id for update",
     )
     .bind(actor.workspace)
     .fetch_all(change.db())
@@ -363,6 +375,7 @@ async fn transfer_ownership(app: App, actor: Actor, req: TransferOwnership) -> R
 async fn leave_workspace(app: App, actor: Actor, _: LeaveWorkspace) -> Result<Empty> {
     let now = app.now();
     let (mut change, actor) = Change::begin(&app, actor).await?;
+    actor.require_human("leave a workspace")?;
     if actor.role == Role::Owner {
         require_another_owner(change.db(), actor.workspace, actor.member).await?;
     }
@@ -411,7 +424,7 @@ async fn set_guest_access(app: App, actor: Actor, req: SetGuestAccess) -> Result
     let before = members::fetch_member(change.db(), actor.workspace, req.member)
         .await?
         .ok_or_else(|| ApiError::not_found("That member doesn't exist."))?;
-    if before.role != Role::Guest {
+    if before.is_bot || before.role != Role::Guest {
         return Err(ApiError::invalid("That member isn't a guest.").into());
     }
     if before.deactivated_at.is_some() {
@@ -559,6 +572,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     let next_mention_everyone = req.mention_everyone.unwrap_or(before.settings.mention_everyone);
     let next_manage_groups = req.manage_groups.unwrap_or(before.settings.manage_groups);
     let next_add_emoji = req.add_emoji.unwrap_or(before.settings.add_emoji);
+    let next_manage_apps = req.manage_apps.unwrap_or(before.settings.manage_apps);
     let next_edit_window = edit_window.unwrap_or(before.settings.message_edit_window);
     let next_domains = allowed_domains.unwrap_or_else(|| before.settings.allowed_domains.clone());
     let next_link_previews = req.link_previews.unwrap_or(before.settings.link_previews);
@@ -570,6 +584,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
         (before.settings.mention_everyone, next_mention_everyone),
         (before.settings.manage_groups, next_manage_groups),
         (before.settings.add_emoji, next_add_emoji),
+        (before.settings.manage_apps, next_manage_apps),
     ]
     .into_iter()
     .any(|(old, new)| old != new && (old == WhoCan::Owners || new == WhoCan::Owners));
@@ -599,6 +614,9 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     if next_add_emoji != before.settings.add_emoji {
         details.insert("add_emoji".into(), json!({ "from": before.settings.add_emoji, "to": next_add_emoji }));
     }
+    if next_manage_apps != before.settings.manage_apps {
+        details.insert("manage_apps".into(), json!({ "from": before.settings.manage_apps, "to": next_manage_apps }));
+    }
     if next_edit_window != before.settings.message_edit_window {
         details.insert("message_edit_window".into(), json!({ "from": before.settings.message_edit_window, "to": next_edit_window }));
     }
@@ -621,9 +639,10 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
                 who_can_mention_everyone = $6,
                 who_can_manage_groups = $7,
                 who_can_add_emoji = $8,
-                message_edit_window_secs = $9,
-                allowed_domains = $10,
-                link_previews = $11
+                who_can_manage_apps = $9,
+                message_edit_window_secs = $10,
+                allowed_domains = $11,
+                link_previews = $12
           where id = $1",
     )
     .bind(actor.workspace)
@@ -634,6 +653,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     .bind(next_mention_everyone)
     .bind(next_manage_groups)
     .bind(next_add_emoji)
+    .bind(next_manage_apps)
     .bind(next_edit_window.to_db_secs())
     .bind(&next_domains)
     .bind(next_link_previews)
@@ -706,8 +726,8 @@ fn retain_visible_channel_ids(values: &mut Vec<Value>, visible: &HashSet<Channel
     values.retain(|value| value.as_str().and_then(|s| s.parse::<ChannelId>().ok()).is_some_and(|id| visible.contains(&id)));
 }
 
-/// Removes private channel IDs that `actor` cannot access from `"channels"` and `"default_channels"`
-/// fields in audit-row `details`, matching [`access`] visibility rules.
+/// Removes private channel IDs that `actor` cannot access from `"channels"`, `"default_channels"`,
+/// and `"channel_id"` fields in audit-row `details`, matching [`access`] visibility rules.
 async fn redact_hidden_channels(db: &mut PgConnection, actor: &Actor, rows: &mut [AuditRow]) -> Result<()> {
     let mut referenced = Vec::new();
     let mut seen = HashSet::new();
@@ -724,6 +744,11 @@ async fn redact_hidden_channels(db: &mut PgConnection, actor: &Actor, rows: &mut
                 }
                 _ => {}
             }
+        }
+        if let Some(id) = row.details.0.get("channel_id").and_then(Value::as_str).and_then(|s| s.parse::<ChannelId>().ok())
+            && seen.insert(id)
+        {
+            referenced.push(id);
         }
     }
     if referenced.is_empty() {
@@ -758,6 +783,12 @@ async fn redact_hidden_channels(db: &mut PgConnection, actor: &Actor, rows: &mut
                 }
                 _ => {}
             }
+        }
+        if let Some(obj) = row.details.0.as_object_mut()
+            && let Some(id) = obj.get("channel_id").and_then(Value::as_str).and_then(|s| s.parse::<ChannelId>().ok())
+            && !visible.contains(&id)
+        {
+            obj.remove("channel_id");
         }
     }
     Ok(())

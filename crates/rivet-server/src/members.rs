@@ -27,19 +27,23 @@ use std::time::Duration;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rivet_core::member::{
-    DndSchedule, MAX_DISPLAY_NAME, MAX_FULL_NAME, MAX_PHONE, MAX_PRONOUNS, MAX_STATUS_TEXT, MAX_TITLE, Member, SetDnd, SetStatus, Status,
-    Update, UpdateProfile,
+    DndSchedule, List, ListOutput, MAX_DISPLAY_NAME, MAX_FULL_NAME, MAX_PHONE, MAX_PRONOUNS, MAX_STATUS_TEXT, MAX_TITLE, Member, SetDnd,
+    SetStatus, Status, Update, UpdateProfile,
 };
 use rivet_core::workspace::Role;
 use rivet_core::{ApiError, ChannelId, Event, MemberId, WorkspaceId, markup};
 use sqlx::types::Json;
 use sqlx::{PgConnection, Postgres, QueryBuilder};
 use tokio::time::{self, MissedTickBehavior};
+use uuid::Uuid;
 
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::rpc::Rpc;
 use crate::{App, Error, Result};
+
+/// Members returned on one page of `members.list`.
+const PAGE: usize = 50;
 
 /// How often to look for expired statuses.
 const EXPIRE_INTERVAL: Duration = Duration::from_secs(1);
@@ -83,6 +87,8 @@ macro_rules! member_columns {
             $p,
             "role, ",
             $p,
+            "is_bot, ",
+            $p,
             "deactivated_at, ",
             $p,
             "deactivated_by, ",
@@ -100,7 +106,7 @@ pub(crate) use member_columns;
 /// The methods of [`rivet_core::member`].
 #[must_use]
 pub fn routes(rpc: Rpc) -> Rpc {
-    rpc.on(update_profile).on(set_status).on(set_dnd)
+    rpc.on(list).on(update_profile).on(set_status).on(set_dnd)
 }
 
 /// A row read from `members` using [`member_columns!`].
@@ -132,6 +138,8 @@ pub(crate) struct MemberRow {
     dnd_schedule: Option<Json<DndSchedule>>,
     /// Workspace role.
     pub(crate) role: Role,
+    /// Whether this member is a bot owned by a workspace app rather than a person.
+    pub(crate) is_bot: bool,
     /// When the member was deactivated, or `None` while active.
     pub(crate) deactivated_at: Option<jiff_sqlx::Timestamp>,
     /// Admin who deactivated this member, or `None` while active or after voluntary departure.
@@ -188,6 +196,7 @@ impl MemberRow {
             // Unwrap sqlx's `Json` wrapper into the plain `DndSchedule`.
             dnd_schedule: self.dnd_schedule.map(|schedule| schedule.0),
             role: self.role,
+            bot: self.is_bot,
             deactivated,
             guest_expires_at,
             joined_at: self.joined_at.to_jiff(),
@@ -225,7 +234,7 @@ pub(crate) fn push_guest_visible_filter(qb: &mut QueryBuilder<Postgres>, workspa
 /// members and must stay under 20 ms, so they compose this predicate directly into indexed SQL
 /// rather than materialising every visible member in Rust.
 pub(crate) fn push_visible_filter(qb: &mut QueryBuilder<Postgres>, actor: &Actor, alias: &'static str) {
-    if actor.role > Role::Guest {
+    if actor.can_read_all_members() {
         qb.push(alias).push(".workspace_id = ").push_bind(actor.workspace);
     } else {
         push_guest_visible_filter(qb, actor.workspace, actor.member, alias);
@@ -608,6 +617,71 @@ fn check_time_zone(value: &str) -> Result<Option<String>> {
     Ok(Some(tz))
 }
 
+/// Parses a `members.list` cursor formatted as `<member_id>:<lowercase_display_name>`.
+fn parse_list_cursor(after: Option<&str>) -> Result<(String, MemberId)> {
+    let Some(cursor) = after else {
+        return Ok((String::new(), MemberId(Uuid::nil())));
+    };
+    let (id, name) = cursor.split_once(':').ok_or_else(|| ApiError::invalid("That cursor isn't valid."))?;
+    let id = id.parse().map_err(|_| ApiError::invalid("That cursor isn't valid."))?;
+    Ok((name.to_owned(), id))
+}
+
+/// Escapes SQL `ilike` wildcards for name filtering.
+fn escape_like(input: &str) -> String {
+    input.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+/// Handles `members.list`, returning a name-sorted page of workspace members visible to `actor`.
+async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
+    /// One member row paired with Postgres's `lower(m.display_name)` for exact keyset pagination.
+    #[derive(sqlx::FromRow)]
+    struct ListRow {
+        /// Embedded member columns from [`member_columns!`].
+        #[sqlx(flatten)]
+        member: MemberRow,
+        /// Postgres-lowercased display name used verbatim in the next-page cursor.
+        sort_name: String,
+    }
+
+    let (after_name, after_id) = parse_list_cursor(req.after.as_deref())?;
+    let now = app.now();
+    let mut tx = app.snapshot().await?;
+    let actor = actor.refresh(&mut tx, now).await?;
+    let query = req.query.trim();
+    let limit = i64::try_from(PAGE + 1).unwrap_or(51);
+
+    let mut qb: QueryBuilder<Postgres> =
+        QueryBuilder::new(concat!("select ", member_columns!("m."), ", lower(m.display_name) as sort_name from members m where "));
+    push_visible_filter(&mut qb, &actor, "m");
+    if !req.include_deactivated {
+        qb.push(" and ");
+        push_active_filter(&mut qb, "m", now);
+    }
+    if !query.is_empty() {
+        let escaped = escape_like(query);
+        qb.push(" and (m.display_name ilike '%' || ")
+            .push_bind(escaped.clone())
+            .push(" || '%' or m.full_name ilike '%' || ")
+            .push_bind(escaped)
+            .push(" || '%')");
+    }
+    qb.push(" and (lower(m.display_name), m.id) > (")
+        .push_bind(after_name)
+        .push(", ")
+        .push_bind(after_id)
+        .push(") order by lower(m.display_name), m.id limit ")
+        .push_bind(limit);
+
+    let mut rows: Vec<ListRow> = qb.build_query_as().fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+    let more = rows.len() > PAGE;
+    rows.truncate(PAGE);
+    let next = rows.last().filter(|_| more).map(|row| format!("{}:{}", row.member.id, row.sort_name));
+    let members = rows.into_iter().map(|row| row.member.into_member(now)).collect();
+    Ok(ListOutput { members, next })
+}
+
 /// Handles `members.updateProfile`.
 async fn update_profile(app: App, actor: Actor, req: UpdateProfile) -> Result<Member> {
     let target = req.member.unwrap_or(actor.member);
@@ -633,6 +707,9 @@ async fn update_profile(app: App, actor: Actor, req: UpdateProfile) -> Result<Me
         // Nothing can change; avoid locking the workspace row while still enforcing target checks.
         let mut conn = app.db.acquire().await?;
         let current = fetch_active(&mut conn, actor.workspace, target, now).await?;
+        if current.is_bot {
+            return Err(ApiError::invalid("Update the app to change its bot's name or details.").into());
+        }
         if editing_other && current.role > actor.role {
             return Err(ApiError::forbidden("You can't edit the profile of someone with a higher role.").into());
         }
@@ -644,6 +721,9 @@ async fn update_profile(app: App, actor: Actor, req: UpdateProfile) -> Result<Me
         actor.require(Role::Admin, "edit someone else's profile")?;
     }
     let before = fetch_active(change.db(), actor.workspace, target, now).await?;
+    if before.is_bot {
+        return Err(ApiError::invalid("Update the app to change its bot's name or details.").into());
+    }
     if editing_other && before.role > actor.role {
         return Err(ApiError::forbidden("You can't edit the profile of someone with a higher role.").into());
     }

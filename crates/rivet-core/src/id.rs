@@ -78,6 +78,12 @@ ids! {
     ReminderId,
     /// A message scheduled to be posted later.
     ScheduledMessageId,
+    /// An app installed in a workspace, owning one bot member, tokens, and webhooks.
+    BotAppId,
+    /// One scoped bearer token issued for an app's bot.
+    BotTokenId,
+    /// One incoming webhook that posts into a fixed channel as an app's bot.
+    WebhookId,
 }
 
 /// A position in a workspace's event log.

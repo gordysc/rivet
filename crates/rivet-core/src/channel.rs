@@ -196,7 +196,7 @@ pub struct Browse {
     /// Where the last page stopped.
     pub after: Option<String>,
 }
-method!(Browse, "channels.browse" => BrowseOutput);
+method!(Browse, "channels.browse", bot: ChannelsRead => BrowseOutput);
 
 /// A page of channels.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -338,7 +338,7 @@ pub struct Members {
     /// Where the last page stopped.
     pub after: Option<String>,
 }
-method!(Members, "channels.members" => MembersOutput);
+method!(Members, "channels.members", bot: ChannelsRead => MembersOutput);
 
 /// A page of a channel's members.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

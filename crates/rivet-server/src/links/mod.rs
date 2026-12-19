@@ -31,6 +31,7 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::get;
 use jiff::{SignedDuration, Timestamp};
+use rivet_core::apps::BotScope;
 use rivet_core::links::{
     Expand, ExpandOutput, LinkPreview, MAX_EXPAND_MESSAGES, MAX_EXPANSIONS_PER_MESSAGE, MAX_PREVIEWS_PER_MESSAGE, MAX_URL_LEN,
     MessageExpansion, MessageLink, RemovePreview, message_links, preview_image_path,
@@ -486,7 +487,7 @@ async fn expand(app: App, actor: Actor, req: Expand) -> Result<ExpandOutput> {
     let now = app.now();
     let mut tx = app.snapshot().await?;
     let actor = actor.refresh(&mut tx, now).await?;
-    let sees_public = actor.role > Role::Guest;
+    let sees_public = actor.can_read_public_channels();
     // Only inspect parent messages in this workspace that the caller may currently read.
     let sources: Vec<SourceTextRow> = sqlx::query_as(
         "select m.id, m.text
@@ -570,7 +571,7 @@ async fn expand_for_source_texts(db: &mut PgConnection, actor: &Actor, sources: 
     target_ids.sort_unstable();
     target_ids.dedup();
 
-    let sees_public = actor.role > Role::Guest;
+    let sees_public = actor.can_read_public_channels();
     let rows: Vec<TargetMessageRow> = sqlx::query_as(
         "select m.id, m.channel_id, c.name as channel_name, m.author_id, m.created_at, m.text
            from messages m
@@ -629,12 +630,13 @@ struct StoredPreviewImage {
 
 /// Handles `GET /links/images/{id}` with the same channel access checks and security headers as
 /// uploaded files. Never serves SVG or HTML.
-async fn serve_image(State(app): State<App>, actor: Actor, Path(id): Path<PreviewImageId>, headers: HeaderMap) -> Result<Response> {
+async fn serve_image(State(app): State<App>, mut actor: Actor, Path(id): Path<PreviewImageId>, headers: HeaderMap) -> Result<Response> {
+    actor.require_scope_for(BotScope::MessagesRead, "read link preview images")?;
     let gone = || ApiError::not_found("That preview image doesn't exist.");
     let now = app.now();
     let mut tx = app.snapshot().await?;
     let actor = actor.refresh(&mut tx, now).await?;
-    let sees_public = actor.role > Role::Guest;
+    let sees_public = actor.can_read_public_channels();
     // Allow access only when the image belongs to this workspace AND is currently attached to at
     // least one non-deleted message in a channel the caller may read.
     let row: Option<StoredPreviewImage> = sqlx::query_as(

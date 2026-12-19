@@ -9,7 +9,7 @@ use futures_util::StreamExt as _;
 use redis::AsyncCommands as _;
 use redis::aio::ConnectionManager;
 use rivet_core::event::Signal;
-use rivet_core::{ChannelId, MemberId, SessionId, WorkspaceId};
+use rivet_core::{BotAppId, BotTokenId, ChannelId, MemberId, SessionId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -78,6 +78,16 @@ pub enum Notice {
         workspace: WorkspaceId,
         /// The deactivated or departed member.
         member: MemberId,
+    },
+    /// One scoped bot token was revoked, so open gateway connections using it should close at once.
+    BotTokenEnded {
+        /// The revoked bot token ID.
+        token: BotTokenId,
+    },
+    /// A workspace app's scopes changed, so open gateway connections for that app should reload.
+    BotAppUpdated {
+        /// The updated app ID.
+        app: BotAppId,
     },
 }
 

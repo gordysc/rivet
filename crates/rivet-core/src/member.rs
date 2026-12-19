@@ -52,6 +52,9 @@ pub struct Member {
     pub dnd_schedule: Option<DndSchedule>,
     /// What they may do.
     pub role: Role,
+    /// Whether this member is a bot owned by a workspace app rather than a person.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bot: bool,
     /// They left, were removed, or their guest access expired. Their messages stay.
     pub deactivated: bool,
     /// When a guest's access ends automatically. `None` for non-guests or guests with no end date.
@@ -66,6 +69,12 @@ impl Member {
     #[must_use]
     pub fn is_deactivated(&self, at: Timestamp) -> bool {
         self.deactivated || (self.role == Role::Guest && self.guest_expires_at.is_some_and(|until| at >= until))
+    }
+
+    /// Whether this member is an active human person (neither a bot nor deactivated/expired at `at`).
+    #[must_use]
+    pub fn is_active_person(&self, at: Timestamp) -> bool {
+        !self.bot && !self.is_deactivated(at)
     }
 
     /// The member's status if it hasn't expired at `at`.
@@ -311,6 +320,30 @@ pub struct SetDnd {
     pub schedule: Update<DndSchedule>,
 }
 method!(SetDnd, "members.setDnd" => Member);
+
+/// Lists workspace members visible to the caller, sorted by display name.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct List {
+    /// Part of a display name or full name. Empty lists everyone visible to the caller.
+    #[serde(default)]
+    pub query: String,
+    /// Include deactivated and expired members when `true`.
+    #[serde(default)]
+    pub include_deactivated: bool,
+    /// Where the last page stopped.
+    #[serde(default)]
+    pub after: Option<String>,
+}
+method!(List, "members.list", bot: PeopleRead => ListOutput);
+
+/// One page of workspace members.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListOutput {
+    /// Matching visible members, sorted by display name.
+    pub members: Vec<Member>,
+    /// Ask with this as [`List::after`] for more. `None` at the end.
+    pub next: Option<String>,
+}
 
 #[cfg(test)]
 mod tests {
@@ -618,11 +651,12 @@ mod tests {
             "joined_at": "2026-01-01T00:00:00Z"
         }"#;
         let member: Member = serde_json::from_str(old).unwrap();
+        assert!(!member.bot);
         assert!(member.pronouns.is_empty() && member.phone.is_empty() && member.time_zone.is_none());
         assert!(member.status.is_none() && member.paused_until.is_none() && member.dnd_schedule.is_none());
 
         let written = serde_json::to_string(&member).unwrap();
-        for omitted in ["pronouns", "phone", "time_zone", "status", "paused_until", "dnd_schedule"] {
+        for omitted in ["bot", "pronouns", "phone", "time_zone", "status", "paused_until", "dnd_schedule"] {
             assert!(!written.contains(omitted), "empty {omitted} should be omitted from {written}");
         }
     }

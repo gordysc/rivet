@@ -131,7 +131,7 @@ pub struct Post {
     #[serde(default)]
     pub files: Vec<FileId>,
 }
-method!(Post, "messages.post" => Message);
+method!(Post, "messages.post", bot: MessagesWrite => Message);
 
 /// Forwards a message the caller may read into another channel, direct message or thread, with
 /// optional text from the caller.
@@ -158,7 +158,7 @@ pub struct Forward {
     /// Client deduplication key, same as [`Post::nonce`].
     pub nonce: Uuid,
 }
-method!(Forward, "messages.forward" => Message);
+method!(Forward, "messages.forward", bot: MessagesWrite => Message);
 
 /// Changes what one of the caller's messages says.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -168,7 +168,7 @@ pub struct Edit {
     /// What it should say instead.
     pub text: String,
 }
-method!(Edit, "messages.edit" => Message);
+method!(Edit, "messages.edit", bot: MessagesWrite => Message);
 
 /// Deletes a message: the caller's own, or anyone's for an admin.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -176,7 +176,7 @@ pub struct Delete {
     /// The message to delete.
     pub message: MessageId,
 }
-method!(Delete, "messages.delete" => Empty);
+method!(Delete, "messages.delete", bot: MessagesWrite => Empty);
 
 /// Adds the caller's reaction, or takes it back.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -188,7 +188,7 @@ pub struct React {
     /// Whether the reaction should be there afterwards.
     pub on: bool,
 }
-method!(React, "messages.react" => Empty);
+method!(React, "messages.react", bot: ReactionsWrite => Empty);
 
 /// A page of a channel's messages, or of a thread's replies, oldest first.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -202,7 +202,7 @@ pub struct History {
     /// Up to [`MAX_PAGE`].
     pub limit: u16,
 }
-method!(History, "messages.history" => HistoryOutput);
+method!(History, "messages.history", bot: MessagesRead => HistoryOutput);
 
 /// The most messages one page holds.
 pub const MAX_PAGE: u16 = 200;

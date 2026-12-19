@@ -1,0 +1,13 @@
+{
+  "type": "member_updated",
+  "member": {
+    "id": "019ae000-0000-7000-8000-000000000055",
+    "display_name": "Deploy Bot",
+    "full_name": "Deploy Bot",
+    "title": "",
+    "role": "member",
+    "bot": true,
+    "deactivated": false,
+    "joined_at": "2026-12-19T20:50:00.000000Z"
+  }
+}

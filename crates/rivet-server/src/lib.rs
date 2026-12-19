@@ -12,6 +12,7 @@
 pub mod accounts;
 pub mod admin;
 pub mod app;
+pub mod apps;
 pub mod auth;
 pub mod bookmarks;
 pub mod bus;
