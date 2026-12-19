@@ -1,0 +1,19 @@
+{
+  "type": "link_previews_updated",
+  "channel": "019ae000-0000-7000-8000-000000000021",
+  "message": "019ae000-0000-7000-8000-000000000035",
+  "previews": [
+    {
+      "url": "https://example.com/moon-peas",
+      "site_name": "Lunar Gardening",
+      "title": "Growing Moon Peas in Low Gravity",
+      "description": "Tips for crater soil and watering schedules.",
+      "image": "/links/images/019ae000-0000-7000-8000-000000000090",
+      "image_width": 640,
+      "image_height": 360
+    }
+  ],
+  "dismissed": [
+    "rivet://workspaces/019ae000-0000-7000-8000-000000000002/channels/019ae000-0000-7000-8000-000000000021/messages/019ae000-0000-7000-8000-000000000031?seq=41"
+  ]
+}

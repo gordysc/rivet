@@ -379,7 +379,10 @@ fn reloading_same_workspace_carries_pending_and_failed_messages() {
     boot.deliver(&mut app, Ok(reload_boot));
 
     let history = app.backend.take_call(History::NAME).expect("history after reload");
-    history.deliver(&mut app, Ok(HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(1_005) }));
+    history.deliver(
+        &mut app,
+        Ok(HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(1_005), expansions: Vec::new() }),
+    );
 
     let items = app.home.as_ref().unwrap().store.timeline(place.channel).unwrap().items();
     assert_eq!(items.len(), 2);
@@ -389,6 +392,7 @@ fn reloading_same_workspace_carries_pending_and_failed_messages() {
     // When the in-flight send settles after reload, it replaces its carried pending item cleanly.
     let confirmed = rivet_core::message::Message {
         files: Vec::new(),
+        previews: Vec::new(),
         id: MessageId::new(),
         channel: place.channel,
         seq: EventSeq(1_006),

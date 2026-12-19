@@ -19,14 +19,15 @@ use crate::bus::Bus;
 use crate::config::Config;
 use crate::gateway::{self, Hub};
 use crate::limits::{LimitRules, Limiter};
+use crate::links::{LinkPreviewOptions, LinkRuntime};
 use crate::mail::Mailer;
 use crate::presence::{Presence, PresenceTimings};
 use crate::rpc::Rpc;
 use crate::storage::Storage;
 use crate::totp::SecretKey;
 use crate::{
-    accounts, admin, bookmarks, channels, files, groups, invites, members, messages, pins, presence, saved, search, sections, threads,
-    workspaces,
+    accounts, admin, bookmarks, channels, files, groups, invites, links, members, messages, pins, presence, saved, search, sections,
+    threads, workspaces,
 };
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
@@ -152,6 +153,8 @@ pub struct AppOptions {
     pub max_file_bytes: u64,
     /// Maximum time a search transaction may spend on a single SQL statement.
     pub search_timeout: Duration,
+    /// Timeouts, size limits, cache lifetimes, and test-only targets for link preview fetches.
+    pub links: LinkPreviewOptions,
 }
 
 impl Default for AppOptions {
@@ -168,6 +171,7 @@ impl Default for AppOptions {
             storage: Storage::memory(),
             max_file_bytes: 1024 * 1024 * 1024,
             search_timeout: Duration::from_secs(3),
+            links: LinkPreviewOptions::default(),
         }
     }
 }
@@ -205,6 +209,8 @@ pub struct App {
     pub thumbnail_wait: Duration,
     /// Maximum time a search transaction may spend on a single SQL statement.
     pub search_timeout: Duration,
+    /// Background link preview runtime, TLS config, concurrency limits, and worker wake handle.
+    pub links: Arc<LinkRuntime>,
 }
 
 impl App {
@@ -272,9 +278,11 @@ impl App {
             thumbnail_slots: Arc::new(Semaphore::new(files::MAX_THUMBNAIL_JOBS)),
             thumbnail_wait: files::THUMBNAIL_WAIT,
             search_timeout: options.search_timeout,
+            links: Arc::new(LinkRuntime::new(options.links)),
         };
-        // Clone the cheap shared handles into the spawned task so the future is `Send + 'static`.
+        // Clone the cheap shared handles into the spawned tasks so each future is `Send + 'static`.
         tokio::spawn(members::expire_statuses(app.clone()));
+        tokio::spawn(links::run_worker(app.clone()));
         app
     }
 
@@ -313,14 +321,16 @@ impl App {
         let rpc = saved::routes(rpc);
         let rpc = sections::routes(rpc);
         let rpc = files::routes(rpc);
+        let rpc = links::routes(rpc);
         let rpc = threads::routes(rpc);
         let rpc = search::routes(rpc);
         Router::new()
             .route("/health", get(health))
             .route("/gateway", get(gateway::connect))
-            // Keep gzip off `/files` so streamed downloads and byte ranges keep exact lengths.
+            // Keep gzip off `/files` and `/links/images` so streamed downloads and byte ranges keep exact lengths.
             .merge(rpc.into_router().layer(CompressionLayer::new()))
             .merge(files::http_routes())
+            .merge(links::http_routes())
             .layer(CatchPanicLayer::new())
             .layer(TraceLayer::new_for_http())
             .with_state(self)

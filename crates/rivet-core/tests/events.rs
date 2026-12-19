@@ -35,6 +35,7 @@ stored_events!(
     MembershipUpdated,
     MessagePosted,
     MessageUpdated,
+    LinkPreviewsUpdated,
     ReactionUpdated,
     AwayUpdated,
     PinAdded,
@@ -78,6 +79,9 @@ fn stored_events_survive_replay() {
             }
             Event::ChannelJoined { entry } if stored["entry"]["channel"].get("is_default").is_none() => {
                 assert!(!entry.channel.is_default, "{file}: missing is_default must mean false");
+            }
+            Event::WorkspaceUpdated { workspace } if stored["workspace"].get("settings").and_then(|s| s.get("link_previews")).is_none() => {
+                assert!(workspace.settings.link_previews, "{file}: missing link_previews must mean true");
             }
             _ => {}
         }

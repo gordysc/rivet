@@ -26,10 +26,22 @@ base64.workspace = true
 chacha20poly1305.workspace = true
 # The command line, whose options can also come from the environment.
 clap.workspace = true
+# Streaming gzip and deflate decompression with strict post-decompression size limits for link previews.
+flate2.workspace = true
 futures-util.workspace = true
 # Deriving encryption keys with domain separation.
 hkdf.workspace = true
-# Thumbnails for uploaded images (png, jpeg, gif and webp decoders/encoders only).
+# HTML5 tokenizer for extracting Open Graph, Twitter Card and title metadata and decoding entities.
+html5gum.workspace = true
+# HTTP request and response types for the link preview fetcher.
+http.workspace = true
+# Chunked body streaming for bounded link preview downloads.
+http-body-util.workspace = true
+# HTTP/1.1 client over pre-checked sockets so DNS cannot rebind between check and connect.
+hyper.workspace = true
+# Tokio stream adapter for hyper HTTP/1.1 connections.
+hyper-util.workspace = true
+# Thumbnails for uploaded images and re-encoded link preview images (png, jpeg, gif and webp only).
 image.workspace = true
 # Sniffs uploaded file types from their leading magic bytes.
 infer.workspace = true
@@ -44,6 +56,10 @@ object_store.workspace = true
 rand.workspace = true
 # Tells other servers about new events, when there's more than one.
 redis.workspace = true
+# TLS client config for outbound HTTPS link preview fetches (aws-lc-rs crypto provider, TLS 1.2+).
+rustls.workspace = true
+# Typed DNS and IP server names passed to rustls during TLS handshakes.
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # Tokens are stored as hashes.
@@ -53,12 +69,18 @@ sqlx.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+# Async TLS wrapper around checked TCP connections for HTTPS link preview fetches.
+tokio-rustls.workspace = true
 # Time-based one-time passwords (RFC 6238).
 totp-rs.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# Parses, normalizes and resolves URLs for outbound link preview fetches and redirects.
+url.workspace = true
 uuid.workspace = true
+# Bundled Mozilla root certificates for outbound HTTPS link preview fetches.
+webpki-roots.workspace = true
 
 [dev-dependencies]
 # The tests talk to a real server as a client would.

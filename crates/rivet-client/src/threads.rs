@@ -4,6 +4,7 @@ use std::collections::{HashMap, VecDeque};
 
 use rivet_core::channel::{Channel, ChannelEntry};
 use rivet_core::event::Mentions;
+use rivet_core::links::LinkPreview;
 use rivet_core::message::{Message, MessageKind, ThreadSummary};
 use rivet_core::thread::{FollowedThread, GetOutput, List, ListOutput, PREVIEW_REPLIES, ThreadEntry, ThreadState};
 use rivet_core::{ChannelId, EventSeq, MemberId, MessageId};
@@ -66,6 +67,15 @@ enum RecentThreadEvent {
         member: MemberId,
         /// Whether the reaction is now present.
         on: bool,
+    },
+    /// A message's external link previews changed.
+    LinkPreviewsUpdated {
+        /// Channel holding the message.
+        channel: ChannelId,
+        /// Message whose previews changed.
+        message: MessageId,
+        /// New previews list.
+        previews: Vec<LinkPreview>,
     },
 }
 
@@ -325,6 +335,31 @@ impl ThreadStore {
                 continue;
             };
             if apply_reaction_to_entry(entry, message, emoji, member, on) {
+                tracked.entry_at = seq;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Updates link previews on a loaded thread's root or preview replies.
+    pub(crate) fn on_link_previews_updated(
+        &mut self,
+        seq: EventSeq,
+        channel: ChannelId,
+        message: MessageId,
+        previews: &[LinkPreview],
+    ) -> bool {
+        self.record(seq, RecentThreadEvent::LinkPreviewsUpdated { channel, message, previews: previews.to_vec() });
+        let mut changed = false;
+        for tracked in self.threads.values_mut() {
+            if tracked.channel != channel || seq <= tracked.entry_at {
+                continue;
+            }
+            let Some(entry) = tracked.entry.as_mut() else {
+                continue;
+            };
+            if apply_previews_to_entry(entry, message, previews) {
                 tracked.entry_at = seq;
                 changed = true;
             }
@@ -809,6 +844,24 @@ fn apply_reaction_to_entry(entry: &mut ThreadEntry, message: MessageId, emoji: &
     false
 }
 
+/// Replaces link previews on the root or any preview reply in `entry`, returning whether it changed.
+fn apply_previews_to_entry(entry: &mut ThreadEntry, message: MessageId, previews: &[LinkPreview]) -> bool {
+    if entry.root.id == message {
+        if entry.root.previews != previews {
+            entry.root.previews = previews.to_vec();
+            return true;
+        }
+        return false;
+    }
+    if let Some(reply) = entry.replies.iter_mut().find(|r| r.id == message)
+        && reply.previews != previews
+    {
+        reply.previews = previews.to_vec();
+        return true;
+    }
+    false
+}
+
 /// Replays buffered thread events newer than `after` onto `tracked`, returning any unread-thread
 /// count delta from events newer than `unread_at`.
 fn replay_recent_for_thread(
@@ -853,6 +906,15 @@ fn replay_recent_for_thread(
             {
                 if let Some(entry) = tracked.entry.as_mut()
                     && apply_reaction_to_entry(entry, *message, emoji, *member, *on)
+                {
+                    tracked.entry_at = seq;
+                }
+            }
+            RecentThreadEvent::LinkPreviewsUpdated { channel, message, previews }
+                if *channel == tracked.channel && seq > tracked.entry_at =>
+            {
+                if let Some(entry) = tracked.entry.as_mut()
+                    && apply_previews_to_entry(entry, *message, previews)
                 {
                     tracked.entry_at = seq;
                 }
@@ -938,6 +1000,7 @@ mod tests {
             replies: None,
             reactions: Vec::new(),
             files: Vec::new(),
+            previews: Vec::new(),
             created_at: ts(seq),
             edited_at: None,
             deleted: false,

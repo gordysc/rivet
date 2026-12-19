@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::file::File;
+use crate::links::{LinkPreview, MessageExpansion};
 use crate::{ChannelId, Empty, EventSeq, FileId, MemberId, MessageId, method};
 
 /// The longest message, in characters. Anything longer belongs in a file.
@@ -36,6 +37,9 @@ pub struct Message {
     /// Files shared with this message, in the order they were attached.
     #[serde(default)]
     pub files: Vec<File>,
+    /// External link previews attached to this message, in the order their URLs appear.
+    #[serde(default)]
+    pub previews: Vec<LinkPreview>,
     /// When it was posted.
     pub created_at: Timestamp,
     /// When it was last edited, if it was.
@@ -178,4 +182,8 @@ pub struct HistoryOutput {
     /// Read before the messages are fetched, so the page may already reflect events newer than
     /// `seq`, but never misses any event at or before `seq`.
     pub seq: EventSeq,
+    /// Same-workspace message links found in [`messages`](Self::messages) that the caller may
+    /// read now. Decided per reader on read and never stored in events.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expansions: Vec<MessageExpansion>,
 }

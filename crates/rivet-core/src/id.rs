@@ -66,6 +66,8 @@ ids! {
     InviteId,
     /// An uploaded file.
     FileId,
+    /// A stored image copy fetched for a link preview.
+    PreviewImageId,
     /// One entry in a workspace's administrative audit log.
     AuditLogId,
     /// A mentionable group of members in a workspace, such as `@design`.

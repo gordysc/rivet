@@ -203,6 +203,7 @@ fn message(n: u128, channel: u128, author: u128, minutes: i64, text: &str) -> Me
         replies: None,
         reactions: Vec::new(),
         files: Vec::new(),
+        previews: Vec::new(),
         created_at: ago(minutes),
         edited_at: None,
         deleted: false,
@@ -392,7 +393,10 @@ fn store() -> Option<Store> {
     ];
     for (channel, thread, messages) in pages {
         let request = History { channel: channel_id(channel), thread, from: Anchor::Latest, limit: MAX_PAGE };
-        store.add_page(request, HistoryOutput { messages, more_before: false, more_after: false, seq: EventSeq(1_000) });
+        store.add_page(
+            request,
+            HistoryOutput { messages, more_before: false, more_after: false, seq: EventSeq(1_000), expansions: Vec::new() },
+        );
     }
     store.set_active([MAYA, TOMAS, DEV, YUKI, NOOR].map(member_id).to_vec());
     Some(store)
@@ -487,7 +491,10 @@ pub fn older_failed_scene(app: &mut App) {
     ];
     let request = History { channel, thread: None, from: Anchor::Latest, limit: MAX_PAGE };
     if let Some(home) = &mut app.home {
-        home.store.add_page(request, HistoryOutput { messages, more_before: true, more_after: false, seq: EventSeq(1_000) });
+        home.store.add_page(
+            request,
+            HistoryOutput { messages, more_before: true, more_after: false, seq: EventSeq(1_000), expansions: Vec::new() },
+        );
     }
     app.open_channel(channel);
     if let Some(home) = &mut app.home {
@@ -499,7 +506,10 @@ pub fn older_failed_scene(app: &mut App) {
 pub fn empty_channel_scene(app: &mut App) {
     let request = History { channel: channel_id(5), thread: None, from: Anchor::Latest, limit: MAX_PAGE };
     if let Some(home) = &mut app.home {
-        home.store.add_page(request, HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(1_000) });
+        home.store.add_page(
+            request,
+            HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(1_000), expansions: Vec::new() },
+        );
     }
     app.open_channel(channel_id(5));
 }
@@ -824,7 +834,10 @@ pub fn sidebar_collapsed_scene(app: &mut App) {
     ];
     let request = History { channel: firmware, thread: None, from: Anchor::Latest, limit: MAX_PAGE };
     if let Some(home) = &mut app.home {
-        home.store.add_page(request, HistoryOutput { messages, more_before: false, more_after: false, seq: EventSeq(1_000) });
+        home.store.add_page(
+            request,
+            HistoryOutput { messages, more_before: false, more_after: false, seq: EventSeq(1_000), expansions: Vec::new() },
+        );
     }
     app.open_channel(firmware);
     if let Some(home) = &mut app.home {

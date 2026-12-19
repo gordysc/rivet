@@ -93,6 +93,11 @@ const fn default_manage_groups() -> WhoCan {
     WhoCan::Admins
 }
 
+/// Default `true` helper for serde fields added to stored workspace settings.
+const fn default_true() -> bool {
+    true
+}
+
 /// Workspace-wide policies and allowed sign-up domains.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSettings {
@@ -114,6 +119,9 @@ pub struct WorkspaceSettings {
     /// Lowercase email domains whose verified accounts may join without an invite.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_domains: Vec<String>,
+    /// Whether the server fetches link previews for external URLs posted in this workspace.
+    #[serde(default = "default_true")]
+    pub link_previews: bool,
 }
 
 impl Default for WorkspaceSettings {
@@ -125,6 +133,7 @@ impl Default for WorkspaceSettings {
             manage_groups: default_manage_groups(),
             message_edit_window: EditWindow::Always,
             allowed_domains: Vec::new(),
+            link_previews: true,
         }
     }
 }
