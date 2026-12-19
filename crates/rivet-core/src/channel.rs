@@ -360,28 +360,6 @@ mod tests {
     }
 
     #[test]
-    fn channel_without_is_default_deserializes_for_older_events() {
-        let payload = serde_json::json!({
-            "type": "channel_updated",
-            "channel": {
-                "id": ChannelId::new(),
-                "kind": "public",
-                "name": "general",
-                "topic": "",
-                "purpose": "",
-                "created_by": null,
-                "created_at": "2026-12-19T12:00:00Z",
-                "archived": false,
-                "member_count": 1,
-                "dm_members": [],
-                "last_seq": 0
-            }
-        });
-        let event: crate::Event = serde_json::from_value(payload).unwrap();
-        assert!(matches!(event, crate::Event::ChannelUpdated { channel } if !channel.is_default));
-    }
-
-    #[test]
     fn channel_permissions_follow_role_and_channel_state() {
         use ChannelKind::{Dm, Group, Private, Public};
         use Role::{Admin, Guest, Member, Owner};

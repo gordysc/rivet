@@ -1,0 +1,40 @@
+{
+  "type": "message_updated",
+  "message": {
+    "id": "019ae000-0000-7000-8000-000000000035",
+    "channel": "019ae000-0000-7000-8000-000000000021",
+    "seq": 15,
+    "author": "019ae000-0000-7000-8000-000000000011",
+    "text": "Plant the moon peas in crater seven.",
+    "kind": "text",
+    "thread": null,
+    "broadcast": false,
+    "replies": {
+      "count": 2,
+      "last_seq": 17,
+      "last_at": "2026-12-18T10:17:00.901Z",
+      "members": [
+        "019ae000-0000-7000-8000-000000000012",
+        "019ae000-0000-7000-8000-000000000013"
+      ]
+    },
+    "reactions": [
+      {
+        "emoji": "seedling",
+        "members": [
+          "019ae000-0000-7000-8000-000000000013",
+          "019ae000-0000-7000-8000-000000000012"
+        ]
+      },
+      {
+        "emoji": "rocket",
+        "members": [
+          "019ae000-0000-7000-8000-000000000012"
+        ]
+      }
+    ],
+    "created_at": "2026-12-18T10:15:00Z",
+    "edited_at": "2026-12-18T10:16:00.000001Z",
+    "deleted": false
+  }
+}

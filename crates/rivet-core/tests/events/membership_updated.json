@@ -1,0 +1,10 @@
+{
+  "type": "membership_updated",
+  "channel": "019ae000-0000-7000-8000-000000000021",
+  "membership": {
+    "last_read": 14,
+    "mentions": 2,
+    "muted": true,
+    "starred": true
+  }
+}

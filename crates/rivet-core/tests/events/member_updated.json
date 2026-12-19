@@ -1,0 +1,12 @@
+{
+  "type": "member_updated",
+  "member": {
+    "id": "019ae000-0000-7000-8000-000000000011",
+    "display_name": "Pip",
+    "full_name": "Pip Parsnip",
+    "title": "Lunar gardener",
+    "role": "admin",
+    "deactivated": false,
+    "joined_at": "2026-12-18T10:01:00.123456Z"
+  }
+}

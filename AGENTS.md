@@ -25,7 +25,8 @@ changing how the parts fit.
 - **Every write** to a workspace goes through a `Change`: `begin`, change rows with `change.db()`, `log`
   an event for whoever should know, `commit`. Inside one, never use `app.db` and never do anything
   slow. `change.rs` says why. Events in the log are kept, so a field added to anything inside one
-  needs `#[serde(default)]`.
+  needs `#[serde(default)]`. When an event changes shape, add a sample in
+  `crates/rivet-core/tests/events/` and never edit old ones.
 - **Every read and write is limited** to `actor.workspace`, and to channels that `channels::access` or
   `channels::writable` allows. Answer "not found" for what the caller may not know exists. A read that
   checks access and queries in separate statements uses `app.snapshot()` so both see one moment.

@@ -1,0 +1,22 @@
+{
+  "type": "message_posted",
+  "message": {
+    "id": "019ae000-0000-7000-8000-000000000031",
+    "channel": "019ae000-0000-7000-8000-000000000021",
+    "seq": 11,
+    "author": "019ae000-0000-7000-8000-000000000011",
+    "text": "",
+    "kind": "joined",
+    "thread": null,
+    "broadcast": false,
+    "replies": null,
+    "reactions": [],
+    "created_at": "2026-12-18T10:11:00Z",
+    "edited_at": null,
+    "deleted": false
+  },
+  "mentions": {
+    "members": [],
+    "everyone": false
+  }
+}

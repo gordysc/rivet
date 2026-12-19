@@ -1,0 +1,91 @@
+//! The gateway replays stored events verbatim, so today's client must still understand them.
+
+use std::collections::BTreeSet;
+use std::fs;
+
+use rivet_core::Event;
+use serde_json::Value;
+
+/// Keep the required samples and the exhaustive match in step as variants are added.
+macro_rules! stored_events {
+    ($($variant:ident),+ $(,)?) => {
+        /// Every variant that needs a sample in tests/events.
+        const REQUIRED: &[&str] = &[$(stringify!($variant)),+];
+
+        /// The variant the client decoded, or none for an unrecognized tag.
+        fn variant(event: &Event) -> Option<&'static str> {
+            match event {
+                $(Event::$variant { .. } => Some(stringify!($variant)),)+
+                Event::Unknown => None,
+            }
+        }
+    };
+}
+
+// Add each new variant here and save its JSON in tests/events.
+stored_events!(
+    WorkspaceUpdated,
+    MemberUpdated,
+    ChannelUpdated,
+    ChannelJoined,
+    ChannelLeft,
+    ChannelDeleted,
+    MembershipUpdated,
+    MessagePosted,
+    MessageUpdated,
+    ReactionUpdated,
+);
+
+/// Each stored event still decodes and keeps every value the server wrote.
+#[test]
+fn stored_events_survive_replay() {
+    let mut missing = BTreeSet::from_iter(REQUIRED.iter().copied());
+    let mut files = fs::read_dir("tests/events")
+        .expect("Cannot read tests/events.")
+        .map(|file| file.expect("Cannot list a sample in tests/events.").path())
+        .collect::<Vec<_>>();
+    files.sort();
+
+    for path in files {
+        let file = path.display();
+        let json = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let event: Event = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{file}: cannot decode Event: {e}"));
+        let stored: Value = serde_json::from_str(&json).unwrap_or_else(|e| panic!("{file}: {e}"));
+        let name = variant(&event).unwrap_or_else(|| panic!("{file}: {} decoded as Event::Unknown", stored["type"]));
+        missing.remove(name);
+
+        match &event {
+            Event::ChannelUpdated { channel } if stored["channel"].get("is_default").is_none() => {
+                assert!(!channel.is_default, "{file}: missing is_default must mean false");
+            }
+            Event::ChannelJoined { entry } if stored["entry"]["channel"].get("is_default").is_none() => {
+                assert!(!entry.channel.is_default, "{file}: missing is_default must mean false");
+            }
+            _ => {}
+        }
+
+        let written = serde_json::to_value(&event).unwrap_or_else(|e| panic!("{file}: cannot encode Event: {e}"));
+        assert_preserved(&file.to_string(), &stored, &written);
+    }
+    assert!(missing.is_empty(), "Add a JSON sample in tests/events for each missing Event variant: {missing:?}");
+}
+
+/// Objects may gain fields, but even an explicit null must survive. Arrays keep their order and length.
+fn assert_preserved(path: &str, stored: &Value, written: &Value) {
+    match (stored, written) {
+        (Value::Object(before), Value::Object(after)) => {
+            for (key, value) in before {
+                let field = format!("{path}.{key}");
+                let current = after.get(key).unwrap_or_else(|| panic!("{field} disappeared"));
+                assert_preserved(&field, value, current);
+            }
+        }
+        (Value::Array(before), Value::Array(after)) => {
+            assert_eq!(before.len(), after.len(), "{path} changed length");
+            for (index, (old, new)) in before.iter().zip(after).enumerate() {
+                assert_preserved(&format!("{path}[{index}]"), old, new);
+            }
+        }
+        _ => assert!(stored == written, "{path} changed value"),
+    }
+}
