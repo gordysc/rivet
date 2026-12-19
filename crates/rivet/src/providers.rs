@@ -15,8 +15,8 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
-use std::{env, io};
+use std::time::{Duration, SystemTime};
+use std::{env, fs, io};
 
 use anthropic::types::beta::messages::{
     BetaEffortLevel, BetaFallbacksParam, BetaMessageParam, BetaOutputConfig, BetaStopReason, MessageCreateParams,
@@ -152,7 +152,11 @@ pub async fn ask(provider: Provider, prompt: String, cancelled: oneshot::Receive
         Provider::Claude => until(ANSWER_TIMEOUT, cancelled, ask_claude(prompt)).await,
         Provider::Codex => until(ANSWER_TIMEOUT, cancelled, ask_codex(prompt)).await,
         // It handles `cancelled` itself, because it has something to clean up afterwards.
-        Provider::Antigravity => ask_antigravity(prompt, cancelled).await,
+        Provider::Antigravity => {
+            let tool =
+                Tool::find("agy").ok_or("Rivet can't find the Antigravity CLI. Install it, or choose another provider in Preferences.")?;
+            ask_antigravity(&tool, &Leftovers::here().ok_or(NOT_NOTED)?, &prompt, cancelled).await
+        }
     }
 }
 
@@ -449,12 +453,96 @@ struct AntigravityResult {
     response: String,
 }
 
-/// Asks Antigravity through its documented headless mode, then deletes the conversation.
+/// What to say when the conversation can't be noted. The draft hasn't been sent then.
+const NOT_NOTED: &str = "Rivet couldn't write to its settings folder, so your draft wasn't sent. Check that your disk isn't full.";
+
+/// Notes of the conversations that Rivet started and still has to delete.
 ///
 /// Antigravity keeps every conversation on disk and has no option to turn that off, so a draft would
-/// stay there. The conversation is deleted also after a failure, a timeout or `cancelled`.
-async fn ask_antigravity(prompt: String, cancelled: oneshot::Receiver<()>) -> Result<String, String> {
-    let tool = Tool::find("agy").ok_or("Rivet can't find the Antigravity CLI. Install it, or choose another provider in Preferences.")?;
+/// stay there. Rivet can quit or crash before it deletes one, and the note tells the next start.
+struct Leftovers {
+    /// Holds an empty file for each conversation, with its ID as the name. Separate files need no lock
+    /// when several requests run at once.
+    folder: PathBuf,
+}
+
+impl Leftovers {
+    /// The notes beside the app's other saved files. `None` when the system doesn't say where home is.
+    fn here() -> Option<Self> {
+        saved::folder().map(|folder| Self { folder: folder.join("antigravity-leftovers") })
+    }
+
+    /// Notes that `conversation` has to be deleted.
+    fn note(&self, conversation: Uuid) -> io::Result<()> {
+        fs::create_dir_all(&self.folder)?;
+        fs::write(self.folder.join(conversation.to_string()), [])
+    }
+
+    /// Removes the note about `conversation`.
+    fn forget(&self, conversation: Uuid) {
+        if let Err(error) = fs::remove_file(self.folder.join(conversation.to_string())) {
+            tracing::warn!(%error, "couldn't remove the note about a deleted conversation");
+        }
+    }
+
+    /// Every noted conversation, and when it was noted. Empty when there is no folder yet.
+    fn all(&self) -> Vec<(Uuid, SystemTime)> {
+        let Ok(files) = fs::read_dir(&self.folder) else { return Vec::new() };
+        // `?` in this closure skips a file that can't be read or whose name isn't an ID.
+        let noted = |file: io::Result<fs::DirEntry>| {
+            let file = file.ok()?;
+            Some((file.file_name().to_str()?.parse().ok()?, file.metadata().ok()?.modified().ok()?))
+        };
+        files.filter_map(noted).collect()
+    }
+}
+
+/// Deletes the Antigravity conversations that an earlier run of Rivet couldn't. Call it once at the
+/// start, in the background: it can wait for two minutes.
+pub async fn clean_up() {
+    let Some(leftovers) = Leftovers::here() else { return };
+    clean_up_after(&leftovers, ANSWER_TIMEOUT + CHECK_TIMEOUT, || Tool::find("agy")).await;
+}
+
+/// Deletes each noted conversation once its note is `age` old. Until then the conversation can still be
+/// in use, by another window or by a tool that outlived the last run.
+async fn clean_up_after(leftovers: &Leftovers, age: Duration, find: impl Fn() -> Option<Tool>) {
+    for (conversation, noted) in leftovers.all() {
+        // `elapsed` fails when the clock was set back, and then the note counts as new.
+        tokio::time::sleep(age.saturating_sub(noted.elapsed().unwrap_or_default())).await;
+        let Some(tool) = find() else { return };
+        delete_conversation(&tool, leftovers, conversation).await;
+    }
+}
+
+/// Deletes `conversation` with Antigravity's own command, and then the note about it. The note stays
+/// when that fails, so that the next start tries again.
+async fn delete_conversation(tool: &Tool, leftovers: &Leftovers, conversation: Uuid) {
+    let output = tool
+        .command(&env::temp_dir())
+        // The ID was read as a UUID, so it can't be mistaken for an option.
+        .args(["conversations", "clean", "--yes", &conversation.to_string()])
+        .stdin(Stdio::null())
+        // This command gets no draft, so what it says is safe to read. It isn't logged all the same.
+        .stderr(Stdio::piped())
+        .output();
+    let gone = match tokio::time::timeout(CHECK_TIMEOUT, output).await {
+        // Somebody may have deleted it already, for example in Antigravity.
+        Ok(Ok(output)) => output.status.success() || String::from_utf8_lossy(&output.stderr).contains("not found"),
+        Ok(Err(_)) | Err(_) => false,
+    };
+    if gone {
+        leftovers.forget(conversation);
+    } else {
+        tracing::warn!("couldn't delete a conversation that Antigravity kept; the next start tries again");
+    }
+}
+
+/// Asks Antigravity through its documented headless mode, then deletes the conversation.
+///
+/// The conversation is deleted also after a failure, a timeout or `cancelled`. When Rivet quits first,
+/// [`clean_up`] deletes it at the next start.
+async fn ask_antigravity(tool: &Tool, leftovers: &Leftovers, prompt: &str, cancelled: oneshot::Receiver<()>) -> Result<String, String> {
     let folder = empty_folder()?;
     let mut child = tool
         .command(folder.path())
@@ -464,48 +552,50 @@ async fn ask_antigravity(prompt: String, cancelled: oneshot::Receiver<()>) -> Re
         .spawn()
         .map_err(|_| ANTIGRAVITY_FAILED.to_owned())?;
     let mut conversation = None;
-    let answer = until(ANSWER_TIMEOUT, cancelled, talk_to_antigravity(&mut child, &prompt, &mut conversation)).await;
+    let answer = until(ANSWER_TIMEOUT, cancelled, talk_to_antigravity(&mut child, leftovers, prompt, &mut conversation)).await;
     // It has finished already after an answer, and then there is nothing to stop.
     let _ = child.kill().await;
     if let Some(conversation) = conversation {
-        // The ID was read as a UUID, so it can't be mistaken for an option.
-        let delete = tool
-            .command(folder.path())
-            .args(["conversations", "clean", "--yes", &conversation.to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .status();
-        if !matches!(tokio::time::timeout(CHECK_TIMEOUT, delete).await, Ok(Ok(status)) if status.success()) {
-            tracing::warn!("couldn't delete the conversation that Antigravity kept");
-        }
+        delete_conversation(tool, leftovers, conversation).await;
     }
     answer
 }
 
-/// Sends `prompt` and reads events until the answer. Puts the conversation's ID in `conversation` as
-/// soon as it's known, so that the caller has it even when this is dropped halfway.
-async fn talk_to_antigravity(child: &mut Child, prompt: &str, conversation: &mut Option<Uuid>) -> Result<String, String> {
+/// Waits for the conversation's ID, notes it, and only then sends `prompt` and reads events until the
+/// answer. So there is no moment when a draft is kept and Rivet doesn't know where.
+///
+/// Puts the ID in `conversation` as soon as it's known, so that the caller has it even when this is
+/// dropped halfway.
+async fn talk_to_antigravity(
+    child: &mut Child,
+    leftovers: &Leftovers,
+    prompt: &str,
+    conversation: &mut Option<Uuid>,
+) -> Result<String, String> {
     let failed = || ANTIGRAVITY_FAILED.to_owned();
     let output = child.stdout.take().ok_or_else(failed)?;
-    let mut input = serde_json::json!({ "event": "user", "message": { "role": "user", "content": prompt } }).to_string();
-    input.push('\n');
-    feed(child, &input).await.map_err(|_| failed())?;
     let mut lines = BufReader::new(output.take(MAX_OUTPUT)).lines();
     while let Some(line) = lines.next_line().await.map_err(|_| failed())? {
+        let known = conversation.is_some();
         if let Some(answer) = read_antigravity(&line, conversation) {
             return answer;
+        }
+        if !known && let Some(id) = *conversation {
+            leftovers.note(id).map_err(|_| NOT_NOTED.to_owned())?;
+            let mut input = serde_json::json!({ "event": "user", "message": { "role": "user", "content": prompt } }).to_string();
+            input.push('\n');
+            feed(child, &input).await.map_err(|_| failed())?;
         }
     }
     Err(failed())
 }
 
-/// Reads one line from Antigravity. `None` means that the answer is still to come.
+/// Reads one line from Antigravity, and puts the conversation's ID in `conversation` the first time.
+/// `None` means that the answer is still to come.
 fn read_antigravity(line: &str, conversation: &mut Option<Uuid>) -> Option<Result<String, String>> {
     // A newer version can add other lines, so one that can't be read isn't an error.
     let event: AntigravityEvent = serde_json::from_str(line).ok()?;
-    if event.conversation_id.is_some() {
-        *conversation = event.conversation_id;
-    }
+    *conversation = conversation.or(event.conversation_id);
     if let Some(step) = event.step_update
         && !matches!(step.step_type.as_str(), "user_input" | "agent_response")
     {
@@ -574,6 +664,74 @@ mod tests {
         let found = folders(Some("/usr/bin:bin:.".into()), Some(Path::new("/home/maya")));
         assert_eq!(found[..2], [PathBuf::from("/usr/bin"), PathBuf::from("/home/maya/.local/bin")]);
         assert!(found.iter().all(|folder| folder.is_absolute()));
+    }
+
+    /// The conversation that `tests/fake-agy.sh` starts and can delete.
+    #[cfg(unix)]
+    const KNOWN: Uuid = Uuid::from_u128(0x9f53_a9f6_14bf_45c4_81a6_f6a7_194a_4927);
+
+    /// The stand-in for Antigravity, which writes to a `log` in `dir`, and the notes in `dir`.
+    #[cfg(unix)]
+    fn fake_agy(dir: &Path) -> (Tool, Leftovers) {
+        let path = env::join_paths([dir, Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+        let program = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-agy.sh");
+        (Tool { program, path }, Leftovers { folder: dir.join("leftovers") })
+    }
+
+    /// Checks that the conversation is noted before the draft is sent, and deleted after the answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_keeps_no_conversation_after_an_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tool, leftovers) = fake_agy(dir.path());
+        // `_cancel` lives until the end of the test. A plain `_` would drop it here, and stop the work.
+        let (_cancel, cancelled) = oneshot::channel();
+        assert_eq!(ask_antigravity(&tool, &leftovers, "hello", cancelled).await.as_deref(), Ok("Better."));
+        assert!(leftovers.all().is_empty());
+        let log = fs::read_to_string(dir.path().join("log")).unwrap();
+        assert_eq!(log, format!("noted first\nconversations clean --yes {KNOWN}\n"));
+    }
+
+    /// Checks that a conversation is deleted by the next start when Rivet quits during a request.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_next_start_deletes_what_quitting_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tool, leftovers) = fake_agy(dir.path());
+        let (_cancel, cancelled) = oneshot::channel();
+        let sent = async {
+            while !dir.path().join("log").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        // `select!` drops the request once the draft is on its way, as quitting does.
+        tokio::select! {
+            answer = ask_antigravity(&tool, &leftovers, "hang", cancelled) => panic!("{answer:?} came too early"),
+            () = sent => {}
+        }
+        assert_eq!(leftovers.all().iter().map(|(id, _)| *id).collect::<Vec<_>>(), [KNOWN]);
+
+        clean_up_after(&leftovers, Duration::ZERO, || Some(fake_agy(dir.path()).0)).await;
+        assert!(leftovers.all().is_empty());
+        assert!(fs::read_to_string(dir.path().join("log")).unwrap().ends_with(&format!("clean --yes {KNOWN}\n")));
+    }
+
+    /// Checks that a note goes when its conversation is gone already, and stays when deleting fails or
+    /// the tool isn't there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_note_stays_until_its_conversation_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, leftovers) = fake_agy(dir.path());
+        let (gone, stuck) = (Uuid::from_u128(7), Uuid::from_u128(u128::MAX));
+        leftovers.note(gone).unwrap();
+        leftovers.note(stuck).unwrap();
+        fs::write(leftovers.folder.join("not-an-id"), "").unwrap();
+
+        clean_up_after(&leftovers, Duration::ZERO, || None).await;
+        assert_eq!(leftovers.all().len(), 2);
+        clean_up_after(&leftovers, Duration::ZERO, || Some(fake_agy(dir.path()).0)).await;
+        assert_eq!(leftovers.all().iter().map(|(id, _)| *id).collect::<Vec<_>>(), [stuck]);
     }
 
     /// Checks that a dropped sender stops the work, which is how the app cancels.

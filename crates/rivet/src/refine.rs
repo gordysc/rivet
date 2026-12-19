@@ -37,8 +37,26 @@ struct Kept {
     token: String,
     /// The text that the token replaced, as the field shows it.
     text: String,
-    /// The ID that a mention carries, such as `@<member-id>`. `None` for links and code.
-    pill: Option<String>,
+    /// The mentions in `text`: the bytes of each one and the ID that it carries, such as
+    /// `@<member-id>`. A mention on its own covers all of `text`, and code can hold several.
+    pills: Vec<(Range<usize>, String)>,
+}
+
+impl Kept {
+    /// Types this piece into `edit` at the caret, with its mentions as mentions again.
+    fn put_back(&self, edit: &mut TextEdit) {
+        let mut copied = 0;
+        for (range, id) in &self.pills {
+            if range.start > copied {
+                edit.insert(&self.text[copied..range.start]);
+            }
+            edit.insert_pill(id.clone(), &self.text[range.clone()]);
+            copied = range.end;
+        }
+        if copied < self.text.len() {
+            edit.insert(&self.text[copied..]);
+        }
+    }
 }
 
 /// A draft with a token in the place of each mention, link and piece of code.
@@ -95,13 +113,19 @@ impl Masked {
         let mut number = 0_usize;
         let mut words = false;
         let mut copied = 0;
-        for (range, pill) in protected(edit) {
+        for range in protected(edit) {
             let between = &edit.text[copied..range.start];
             words |= between.chars().any(char::is_alphanumeric);
             masked.text.push_str(between);
             let token = next_token(&mut number, &edit.text);
             masked.text.push_str(&token);
-            masked.kept.push(Kept { token, text: edit.text[range.clone()].to_owned(), pill });
+            // The ranges of mentions count from the start of the draft, and those in `Kept` from its own.
+            let pills = edit
+                .pills()
+                .filter(|(pill, _)| range.start <= pill.start && pill.end <= range.end)
+                .map(|(pill, id)| (pill.start - range.start..pill.end - range.start, id.to_owned()))
+                .collect();
+            masked.kept.push(Kept { token, text: edit.text[range.clone()].to_owned(), pills });
             copied = range.end;
         }
         let rest = &edit.text[copied..];
@@ -123,7 +147,7 @@ impl Masked {
     ///
     /// # Errors
     ///
-    /// When the answer is empty or too long, or doesn't hold each token exactly once.
+    /// When the answer is empty or too long, or when its tokens aren't exactly those of the draft.
     pub fn restore(&self, answer: &str, edit: &mut TextEdit) -> Result<(), Refusal> {
         if answer.len() > MAX_ANSWER {
             return Err(Refusal::AnswerTooLong);
@@ -133,16 +157,17 @@ impl Masked {
         if answer.is_empty() {
             return Err(Refusal::Empty);
         }
+        // Comparing which tokens there are, and not only how many, also protects a `[[1]]` that the
+        // person wrote: it can't turn into another number.
+        if tokens(answer) != tokens(&self.text) {
+            return Err(Refusal::ChangedToken);
+        }
         // Where each token is in the answer. The provider may have put them in another order.
         let mut places: Vec<(usize, &Kept)> = Vec::with_capacity(self.kept.len());
         for kept in &self.kept {
             let mut found = answer.match_indices(&kept.token);
             let (Some((at, _)), None) = (found.next(), found.next()) else { return Err(Refusal::ChangedToken) };
             places.push((at, kept));
-        }
-        // A token that stands for nothing would stay in the message as `[[7]]`.
-        if tokens(answer) > tokens(&self.text) {
-            return Err(Refusal::ChangedToken);
         }
         places.sort_unstable_by_key(|(at, _)| *at);
 
@@ -156,10 +181,7 @@ impl Masked {
                 if at > copied {
                     edit.insert(&answer[copied..at]);
                 }
-                match &kept.pill {
-                    Some(id) => edit.insert_pill(id.clone(), &kept.text),
-                    None => edit.insert(&kept.text),
-                }
+                kept.put_back(edit);
                 copied = at + kept.token.len();
             }
             if copied < answer.len() {
@@ -170,18 +192,20 @@ impl Masked {
     }
 }
 
-/// The parts of a draft that a provider must not see or change, in order and without overlaps: each
-/// byte range, and the ID if it's a mention.
-fn protected(edit: &TextEdit) -> Vec<(Range<usize>, Option<String>)> {
-    let mut parts: Vec<(Range<usize>, Option<String>)> = edit.pills().map(|(range, id)| (range, Some(id.to_owned()))).collect();
-    let literal = compose::literal_ranges(&edit.text);
-    // A mention inside code or a link's label is hidden with the whole of it only when it isn't a
-    // pill: a pill has to come back as a pill, so it wins and the text around it stays visible.
-    let free = |range: &Range<usize>| !parts.iter().any(|(pill, _)| pill.start < range.end && range.start < pill.end);
-    let literal: Vec<_> = literal.into_iter().filter(free).map(|range| (range, None)).collect();
-    parts.extend(literal);
-    parts.sort_unstable_by_key(|(range, _)| range.start);
-    parts
+/// The byte ranges of a draft that a provider must not see or change, in order and without overlaps.
+///
+/// Ranges that overlap become one. So code or a link that holds a mention is hidden whole.
+fn protected(edit: &TextEdit) -> Vec<Range<usize>> {
+    let mut parts: Vec<Range<usize>> = edit.pills().map(|(range, _)| range).chain(compose::literal_ranges(&edit.text)).collect();
+    parts.sort_unstable_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(parts.len());
+    for part in parts {
+        match merged.last_mut() {
+            Some(last) if part.start < last.end => last.end = last.end.max(part.end),
+            _ => merged.push(part),
+        }
+    }
+    merged
 }
 
 /// The next token that `text` doesn't hold already, so that a person who writes `[[1]]` keeps it.
@@ -199,14 +223,22 @@ fn next_token(number: &mut usize, text: &str) -> String {
     }
 }
 
-/// How many pieces of `text` look like a token.
-fn tokens(text: &str) -> usize {
-    text.match_indices("[[")
-        .filter(|(at, _)| {
-            let rest = &text[at + 2..];
-            rest.find("]]").is_some_and(|end| end > 0 && rest[..end].bytes().all(|byte| byte.is_ascii_digit()))
-        })
-        .count()
+/// Every piece of `text` that looks like a token, sorted, so that two texts can be compared.
+fn tokens(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(next) = text[at..].find("[[") {
+        at += next;
+        let number = &text[at + 2..];
+        let digits = number.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && number[digits..].starts_with("]]") {
+            found.push(&text[at..at + digits + 4]);
+        }
+        // Moving on by one bracket finds the token in `[[[1]]]`, which is a token in brackets.
+        at += 1;
+    }
+    found.sort_unstable();
+    found
 }
 
 /// The answer without the space around it and without the `<draft>` tags that a model can repeat.
@@ -295,6 +327,40 @@ mod tests {
         let prompt = Masked::new(&edit).unwrap().prompt();
         assert!(prompt.contains("read this first [[1]], then reply"), "{prompt}");
         assert!(!prompt.contains(id), "{prompt}");
+    }
+
+    /// Checks that code stays hidden when someone is mentioned in it, and that the mention comes back.
+    #[test]
+    fn code_that_holds_a_mention_is_one_token() {
+        let mut edit = TextEdit::new("pls run `deploy --as ");
+        edit.set_caret(edit.text.len());
+        edit.insert_pill("@member-1", "@Tomás");
+        edit.insert(" --key hunter2` today");
+        let before = edit.text.clone();
+        let masked = Masked::new(&edit).unwrap();
+        let prompt = masked.prompt();
+        assert!(prompt.contains("pls run [[1]] today"), "{prompt}");
+        for hidden in ["deploy", "Tomás", "hunter2"] {
+            assert!(!prompt.contains(hidden), "{hidden} reached the provider");
+        }
+
+        masked.restore("Please run [[1]] today.", &mut edit).unwrap();
+        assert_eq!(edit.text, "Please run `deploy --as @Tomás --key hunter2` today.");
+        let pills: Vec<_> = edit.pills().map(|(range, id)| (edit.text[range].to_owned(), id.to_owned())).collect();
+        assert_eq!(pills, [("@Tomás".to_owned(), "@member-1".to_owned())]);
+        edit.undo();
+        assert_eq!(edit.text, before);
+    }
+
+    /// Checks that a person's own `[[1]]` can't be swapped for another number, also in brackets.
+    #[test]
+    fn an_answer_with_other_numbers_is_refused() {
+        let mut edit = TextEdit::new("see note [[1]] in `notes.md`");
+        let masked = Masked::new(&edit).unwrap();
+        for bad in ["See [[3]] in [[2]].", "See [[2]].", "See [[1]] and [[1]] in [[2]].", "See [[1]] in [[2]], [[[3]]]."] {
+            assert_eq!(masked.restore(bad, &mut edit), Err(Refusal::ChangedToken), "{bad}");
+        }
+        assert_eq!(tokens("[[[1]]] [[x]] [[]] [[12]]"), ["[[12]]", "[[1]]"]);
     }
 
     /// Checks fenced code, which spans lines.

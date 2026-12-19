@@ -77,6 +77,8 @@ computer and the provider. The server takes no part and doesn't know.
 - **Codex** and **Antigravity** run as the command-line tools that the person installed and signed in
   to. Rivet starts them unmodified, through the modes that their makers document, and never reads what
   they sign in with. Don't call those providers' private APIs with a tool's sign-in: their terms forbid it.
+- Antigravity keeps every conversation on disk. Rivet notes the conversation's ID before it sends the
+  draft, and deletes the conversation afterwards. If Rivet quits first, the next start deletes it.
 - Mentions, links and code are replaced with tokens such as `[[1]]` before a draft leaves the computer.
   An answer that changes a token is refused.
 - The answer replaces the draft, as one step to undo. Rivet never sends it.

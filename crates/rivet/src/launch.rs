@@ -10,7 +10,7 @@ use rune::{AppSpec, Chrome};
 
 use crate::app::App;
 use crate::backend::Backend;
-use crate::{demo, saved, ui};
+use crate::{demo, providers, saved, ui};
 
 /// Names the app to the system, for its windows, keychain entries and links.
 pub const APP_ID: &str = "dev.rivet.Rivet";
@@ -197,6 +197,9 @@ pub fn run() {
             clock.update(|s, _| s.tick(Timestamp::now()));
         }
     });
+
+    // A draft must not stay in Antigravity's history because Rivet quit too early the last time.
+    runtime.spawn(providers::clean_up());
 
     app.chrome(chrome).run();
     // Calls may be on their way; nothing they're doing is worth waiting for.
