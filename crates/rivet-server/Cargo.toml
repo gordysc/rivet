@@ -22,12 +22,18 @@ argon2.workspace = true
 axum.workspace = true
 # Tokens as text.
 base64.workspace = true
+# Encrypting two-factor secrets at rest.
+chacha20poly1305.workspace = true
 # The command line, whose options can also come from the environment.
 clap.workspace = true
 futures-util.workspace = true
+# Deriving encryption keys with domain separation.
+hkdf.workspace = true
 jiff.workspace = true
 # Timestamps in and out of Postgres.
 jiff-sqlx.workspace = true
+# Outgoing mail over SMTP with rustls.
+lettre.workspace = true
 # Tokens nobody can guess.
 rand.workspace = true
 # Tells other servers about new events, when there's more than one.
@@ -37,8 +43,12 @@ serde_json.workspace = true
 # Tokens are stored as hashes.
 sha2.workspace = true
 sqlx.workspace = true
+# Constant-time comparisons for codes and hashes.
+subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+# Time-based one-time passwords (RFC 6238).
+totp-rs.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

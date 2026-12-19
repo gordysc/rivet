@@ -9,7 +9,7 @@ use futures_util::StreamExt as _;
 use redis::AsyncCommands as _;
 use redis::aio::ConnectionManager;
 use rivet_core::event::Signal;
-use rivet_core::{MemberId, WorkspaceId};
+use rivet_core::{MemberId, SessionId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
@@ -41,6 +41,11 @@ pub enum Notice {
         from: MemberId,
         /// What it is.
         signal: Signal,
+    },
+    /// These sessions have ended, so any open gateway connections using them should close.
+    SessionsEnded {
+        /// The ended session IDs.
+        sessions: Vec<SessionId>,
     },
 }
 
@@ -94,6 +99,12 @@ impl Bus {
     #[must_use]
     pub fn listen(&self) -> broadcast::Receiver<Notice> {
         self.heard.subscribe()
+    }
+
+    /// A shared handle to Redis, when this bus is backed by one.
+    #[must_use]
+    pub fn redis_connection(&self) -> Option<ConnectionManager> {
+        self.redis.clone()
     }
 }
 

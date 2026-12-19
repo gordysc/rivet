@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use rivet_core::account::{Secret, SignIn};
+use rivet_core::account::{Secret, SignIn, SignInOutput};
 use rivet_core::channel::{Invite, Members, Remove, SetPreferences};
 use rivet_core::message::MessageKind;
 use rivet_core::workspace::Role;
@@ -231,8 +231,11 @@ async fn set_preferences_reaches_only_callers_own_devices_and_keeps_mentions(db:
     assert!((g_pref2.muted, g_pref2.starred) == (true, false), "None leaves muted untouched");
 
     // Sign Bob in on a second device, and verify MembershipUpdated reaches Bob's phone but NOT Ada.
-    let phone_session =
-        Person::stranger(&address).call(SignIn { email: "bob@example.com".into(), password: Secret::new(PASSWORD) }).await.unwrap();
+    let SignInOutput::SignedIn { session: phone_session } =
+        Person::stranger(&address).call(SignIn { email: "bob@example.com".into(), password: Secret::new(PASSWORD) }).await.unwrap()
+    else {
+        panic!("expected a direct session without two-factor enabled");
+    };
     let bobs_phone = Person { token: Some(phone_session.token), ..bob.clone() };
     let (mut phone_ws, mut ada_ws) = (bobs_phone.listen().await, ada.listen().await);
 

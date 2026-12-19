@@ -8,8 +8,6 @@
 //! The database is what's followed, not the notices: they only say when to look. That's why events
 //! can't be lost or arrive out of order, whatever happens to the bus.
 
-#![allow(clippy::missing_docs_in_private_items, reason = "not documented in full yet: #44")]
-
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -18,11 +16,12 @@ use anyhow::Context as _;
 use axum::extract::State;
 use axum::extract::ws::{Message as Frame, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::response::Response;
+use jiff::Timestamp;
 use rivet_core::event::{ClientFrame, ServerFrame, Signal};
 use rivet_core::workspace::Role;
-use rivet_core::{ApiError, ChannelId, ErrorCode, Event, EventSeq, MemberId, WorkspaceId};
+use rivet_core::{ApiError, ChannelId, ErrorCode, Event, EventSeq, MemberId, SessionId, WorkspaceId};
 use sqlx::PgPool;
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, watch};
 use tokio::time::{self, Instant, MissedTickBehavior};
 use uuid::Uuid;
 
@@ -51,13 +50,48 @@ const MAX_FRAME: usize = 16 * 1024;
 /// The feeds of the workspaces with someone connected to this server.
 #[derive(Debug)]
 pub struct Hub {
+    /// Database pool shared by workspace log readers.
     db: PgPool,
+    /// Weak handles to active workspace feeds so idle workspaces stop automatically.
     feeds: Mutex<HashMap<WorkspaceId, Weak<Feed>>>,
+    /// Open connections keyed by session, so ending a session closes all of its sockets immediately.
+    sessions: Mutex<HashMap<SessionId, watch::Sender<bool>>>,
+}
+
+/// Watches whether a session has been ended, and cleans up the hub entry when dropped.
+struct SessionWatch {
+    /// Owning hub whose `sessions` map this guard cleans up on drop.
+    hub: Arc<Hub>,
+    /// The session ID being watched.
+    session: SessionId,
+    /// Level-triggered receiver: becomes `true` once the session ends, even before `wait_ended` is polled.
+    ended: watch::Receiver<bool>,
+}
+
+impl SessionWatch {
+    /// Resolves once the session has ended.
+    async fn wait_ended(&mut self) {
+        if self.ended.wait_for(|ended| *ended).await.is_err() {
+            // Only possible if the sender was dropped without ending the session.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl Drop for SessionWatch {
+    fn drop(&mut self) {
+        let mut sessions = self.hub.sessions.lock().expect("the sessions lock is never poisoned");
+        // Only remove if this was the last receiver on the entry currently registered.
+        if sessions.get(&self.session).is_some_and(|tx| tx.receiver_count() <= 1) {
+            sessions.remove(&self.session);
+        }
+    }
 }
 
 /// One workspace's events, as they happen. It stops when the last connection lets go of it.
 #[derive(Debug)]
 struct Feed {
+    /// Broadcast channel carrying pre-serialised frames to every connection in the workspace.
     items: broadcast::Sender<Item>,
     /// Woken when the log may have grown.
     grew: Arc<Notify>,
@@ -66,12 +100,15 @@ struct Feed {
 /// Something to pass to the connections that may see it.
 #[derive(Clone, Debug)]
 struct Item {
+    /// Who is allowed to receive this item.
     audience: Audience,
+    /// Whether this item is a durable log event or an ephemeral signal.
     kind: ItemKind,
     /// A whole [`ServerFrame`], as JSON.
     frame: Utf8Bytes,
 }
 
+/// Distinguishes durable workspace log events from ephemeral signals.
 #[derive(Clone, Debug)]
 enum ItemKind {
     /// An event, at its position.
@@ -83,14 +120,21 @@ enum ItemKind {
 /// What an event changes about who sees what.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Effect {
+    /// Membership and permissions did not change.
     Nothing,
+    /// The member joined this channel.
     Joined(ChannelId),
+    /// The member left this channel.
     Left(ChannelId),
+    /// This channel was deleted.
     Deleted(ChannelId),
     /// A member's role, or whether they're still here, may have changed.
     Member {
+        /// Which member changed.
         id: MemberId,
+        /// Their updated workspace role.
         role: Role,
+        /// Whether they were deactivated.
         deactivated: bool,
     },
 }
@@ -99,7 +143,24 @@ impl Hub {
     /// A hub with nobody connected.
     #[must_use]
     pub fn new(db: PgPool) -> Self {
-        Self { db, feeds: Mutex::default() }
+        Self { db, feeds: Mutex::default(), sessions: Mutex::default() }
+    }
+
+    /// Registers a gateway connection for `session` so it wakes if that session is ended.
+    fn watch_session(self: &Arc<Self>, session: SessionId) -> SessionWatch {
+        let mut sessions = self.sessions.lock().expect("the sessions lock is never poisoned");
+        let ended = sessions.entry(session).or_insert_with(|| watch::channel(false).0).subscribe();
+        SessionWatch { hub: Arc::clone(self), session, ended }
+    }
+
+    /// Signals every open gateway connection belonging to one of `ended` to close.
+    fn end_sessions(&self, ended: &[SessionId]) {
+        let mut sessions = self.sessions.lock().expect("the sessions lock is never poisoned");
+        for id in ended {
+            if let Some(tx) = sessions.remove(id) {
+                let _ = tx.send(true);
+            }
+        }
     }
 
     /// The feed of a workspace, starting it if this is the first connection.
@@ -143,6 +204,7 @@ pub async fn listen(bus: Bus, hub: Arc<Hub>) {
                     }
                 }
             }
+            Ok(Notice::SessionsEnded { sessions }) => hub.end_sessions(&sessions),
             // Each feed looks at its log by itself before long.
             Err(broadcast::error::RecvError::Lagged(missed)) => tracing::warn!(missed, "fell behind the bus"),
             Err(broadcast::error::RecvError::Closed) => return,
@@ -180,13 +242,18 @@ async fn follow(db: PgPool, workspace: WorkspaceId, mut seq: EventSeq, feed: Wea
 /// A row of the log.
 #[derive(Debug, sqlx::FromRow)]
 struct Logged {
+    /// Position of the event in its workspace log.
     seq: EventSeq,
+    /// Audience kind stored in Postgres.
     audience: String,
+    /// Channel or member ID when the audience targets one.
     audience_id: Option<Uuid>,
+    /// Raw JSON text of the logged [`Event`].
     payload: String,
 }
 
 impl Logged {
+    /// Converts a database log row into a broadcast [`Item`] with its audience and membership effect.
     fn into_item(self) -> Item {
         let audience = Audience::from_columns(&self.audience, self.audience_id).unwrap_or_else(|| {
             tracing::error!(seq = %self.seq, audience = self.audience, "an event is for nobody");
@@ -204,6 +271,7 @@ impl Logged {
     }
 }
 
+/// Inspects an event's JSON payload for changes to channel membership or member roles.
 fn effect(payload: &str) -> Effect {
     match serde_json::from_str(payload) {
         Ok(Event::ChannelJoined { entry }) => Effect::Joined(entry.channel.id),
@@ -214,6 +282,7 @@ fn effect(payload: &str) -> Effect {
     }
 }
 
+/// Fetches the next batch of workspace log rows after `after`.
 async fn read_log(db: &PgPool, workspace: WorkspaceId, after: EventSeq) -> sqlx::Result<Vec<Logged>> {
     sqlx::query_as(
         "select seq, audience, audience_id, payload::text as payload from events
@@ -267,7 +336,9 @@ impl<E: Into<Error>> From<E> for Ended {
 
 /// One client's WebSocket.
 struct Connection {
+    /// Underlying Axum WebSocket stream.
     socket: WebSocket,
+    /// Authenticated workspace member and session behind this socket.
     actor: Actor,
     /// The channels the member is in, kept in step with the events sent.
     channels: HashSet<ChannelId>,
@@ -278,7 +349,13 @@ struct Connection {
 }
 
 impl Connection {
+    /// Runs the WebSocket handshake, catch-up, and live event loop until the socket or session ends.
     async fn run(&mut self, app: &App) -> Result<(), Ended> {
+        // Watch before checking the database so an end-session notice arriving during the upgrade
+        // handshake cannot be missed.
+        let mut session_watch = app.hub.watch_session(self.actor.signed_in.session);
+        self.check_session(&app.db, app.now()).await?;
+
         let hello = time::timeout(PATIENCE, self.receive()).await.map_err(|_| Ended::Gone)??;
         let ClientFrame::Hello { seq } = hello else {
             return Err(ApiError::invalid("Say hello first.").into());
@@ -296,6 +373,9 @@ impl Connection {
         let mut heard_from = Instant::now();
         loop {
             tokio::select! {
+                () = session_watch.wait_ended() => {
+                    return Err(ApiError::new(ErrorCode::Unauthenticated, "Your session has ended. Sign in again.").into());
+                }
                 item = items.recv() => match item {
                     Ok(item) => self.pass_on(item).await?,
                     Err(broadcast::error::RecvError::Lagged(_)) => self.catch_up(&app.db).await?,
@@ -309,7 +389,7 @@ impl Connection {
                     if heard_from.elapsed() > CHECK_UP * 3 {
                         return Err(Ended::Gone);
                     }
-                    self.check_session(&app.db).await?;
+                    self.check_session(&app.db, app.now()).await?;
                 }
             }
         }
@@ -398,6 +478,7 @@ impl Connection {
         Ok(())
     }
 
+    /// Reports whether this connection's member is permitted to see an item with `audience`.
     fn may_see(&self, audience: Audience) -> bool {
         match audience {
             Audience::Workspace => true,
@@ -408,6 +489,7 @@ impl Connection {
         }
     }
 
+    /// Processes one inbound [`ClientFrame`] from the WebSocket.
     async fn handle(&mut self, app: &App, frame: ClientFrame) -> Result<(), Ended> {
         match frame {
             ClientFrame::Hello { .. } => return Err(ApiError::invalid("You've already said hello.").into()),
@@ -428,9 +510,10 @@ impl Connection {
     }
 
     /// Ends the connection once its session has: after signing out, say.
-    async fn check_session(&mut self, db: &PgPool) -> Result<(), Ended> {
-        let alive: bool = sqlx::query_scalar("select exists(select from sessions where id = $1 and expires_at > now())")
+    async fn check_session(&mut self, db: &PgPool, now: Timestamp) -> Result<(), Ended> {
+        let alive: bool = sqlx::query_scalar("select exists(select from sessions where id = $1 and expires_at > $2)")
             .bind(self.actor.signed_in.session)
+            .bind(jiff_sqlx::Timestamp::from(now))
             .fetch_one(db)
             .await?;
         if alive { Ok(()) } else { Err(ApiError::new(ErrorCode::Unauthenticated, "Your session has ended. Sign in again.").into()) }
@@ -451,10 +534,12 @@ impl Connection {
         }
     }
 
+    /// Serialises and sends one [`ServerFrame`] to the client.
     async fn send(&mut self, frame: &ServerFrame) -> Result<(), Ended> {
         self.send_text(to_frame(frame)?).await
     }
 
+    /// Writes a pre-serialised JSON text frame with a timeout so slow clients do not stall tasks.
     async fn send_text(&mut self, text: Utf8Bytes) -> Result<(), Ended> {
         match time::timeout(PATIENCE, self.socket.send(Frame::Text(text))).await {
             Ok(Ok(())) => Ok(()),
@@ -470,6 +555,7 @@ impl Connection {
     }
 }
 
+/// Serialises a [`ServerFrame`] to a WebSocket UTF-8 text payload.
 fn to_frame(frame: &ServerFrame) -> Result<Utf8Bytes> {
     Ok(serde_json::to_string(frame).context("couldn't write a frame as JSON")?.into())
 }

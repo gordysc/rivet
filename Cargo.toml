@@ -17,10 +17,18 @@ anyhow = "1"
 argon2 = "0.6"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23"
+# Authenticated encryption (XChaCha20-Poly1305) for two-factor secrets at rest.
+chacha20poly1305 = "0.11"
 clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
+# HKDF-SHA256 key derivation from RIVET_SECRET_KEY with domain separation.
+hkdf = "0.13"
 jiff = { version = "1.1", features = ["serde"] }
 jiff-sqlx = { version = "1", features = ["postgres"] }
+# Plain-text SMTP delivery without OpenSSL: `builder` formats messages, `hostname` supplies EHLO,
+# `pool` reuses connections, `smtp-transport` enables the SMTP client, and `tokio1-rustls-tls` runs
+# it asynchronously over Tokio using rustls with bundled webpki root certificates.
+lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "pool", "smtp-transport", "tokio1-rustls-tls"] }
 rand = "0.10"
 redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
@@ -28,9 +36,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "macros", "migrate", "json"] }
+# Constant-time equality for comparing code hashes without timing leaks.
+subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs", "io-util"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+# RFC 6238 time-based one-time passwords; `otpauth` builds `otpauth://` URLs for authenticator apps.
+totp-rs = { version = "6", features = ["otpauth"] }
 tower-http = { version = "0.7", features = ["trace", "limit", "catch-panic", "compression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }

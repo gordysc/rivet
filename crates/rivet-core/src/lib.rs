@@ -19,5 +19,5 @@ pub mod workspace;
 
 pub use error::{ApiError, ErrorCode};
 pub use event::Event;
-pub use id::{AccountId, ChannelId, EventSeq, InviteId, MemberId, MessageId, OrgId, WorkspaceId};
+pub use id::{AccountId, ChannelId, EventSeq, InviteId, MemberId, MessageId, OrgId, SessionId, WorkspaceId};
 pub use method::{Empty, Method};

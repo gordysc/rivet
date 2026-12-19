@@ -46,6 +46,8 @@ macro_rules! ids {
 ids! {
     /// One person's login. It can belong to many workspaces.
     AccountId,
+    /// One signed-in device for an account.
+    SessionId,
     /// A company, which owns workspaces.
     OrgId,
     /// A place people work together.
