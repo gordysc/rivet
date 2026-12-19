@@ -618,6 +618,7 @@ mod tests {
     fn make_store(channels: Vec<ChannelEntry>, sections: SidebarSections) -> Store {
         let now = Timestamp::from_second(1_700_000_000).expect("valid timestamp");
         let me = Member {
+            guest_expires_at: None,
             id: MemberId::new(),
             display_name: "Ada".into(),
             full_name: "Ada Lovelace".into(),
@@ -636,6 +637,8 @@ mod tests {
             unread_threads: 0,
             followed_threads: Vec::new(),
             workspace: Workspace {
+                icon_file: None,
+                settings: Default::default(),
                 id: WorkspaceId::new(),
                 org_id: OrgId::new(),
                 name: "Acme".into(),
