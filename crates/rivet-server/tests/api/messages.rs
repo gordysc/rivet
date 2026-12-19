@@ -1,7 +1,6 @@
 //! Messages, threads and reactions.
 
 use rivet_core::channel::{Create as CreateChannel, Leave, MarkRead, OpenDirect};
-use rivet_core::event::{ClientFrame, ServerFrame};
 use rivet_core::message::{Anchor, Delete, Edit, History, MAX_TEXT, Message, Post, React};
 use rivet_core::workspace::Role;
 use rivet_core::{ChannelId, ErrorCode, Event, EventSeq, MessageId};
@@ -177,8 +176,7 @@ async fn editing_and_deleting_messages_updates_affected_members_mentions_only(db
     // Carol was NOT mentioned, so she receives MessageUpdated and NO MembershipUpdated.
     let (_, ev) = carols.event().await;
     assert!(matches!(ev, Event::MessageUpdated { .. }));
-    carols.send(&ClientFrame::Ping).await;
-    assert_eq!(carols.next().await, ServerFrame::Pong);
+    carols.assert_quiet().await;
 
     // Editing to remove Bob's mention drops his count back to 0.
     ada.call(Edit { message: posted.id, text: "never mind".into() }).await.unwrap();
@@ -203,8 +201,7 @@ async fn editing_and_deleting_messages_updates_affected_members_mentions_only(db
 
     let (_, ev) = carols.event().await;
     assert!(matches!(ev, Event::MessageUpdated { .. }));
-    carols.send(&ClientFrame::Ping).await;
-    assert_eq!(carols.next().await, ServerFrame::Pong);
+    carols.assert_quiet().await;
 
     // Deleting an unread DM message also updates the recipient's mention count.
     let dm = ada.call(OpenDirect { members: vec![bob.member()] }).await.unwrap().channel.id;

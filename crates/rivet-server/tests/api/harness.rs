@@ -393,6 +393,9 @@ impl Gateway {
 
     /// Waits until this connection's feed has passed the current log position, failing if any
     /// unexpected frame arrives before then.
+    ///
+    /// Use this, and not a ping, to show that no event comes. The gateway answers a ping at once,
+    /// so an event that is still on its way can arrive after the pong.
     pub async fn assert_quiet(&mut self) {
         // Marking a self-DM read logs a member-only event strictly after everything already
         // committed, without sending anything to other connections in the workspace.

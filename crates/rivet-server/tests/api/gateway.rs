@@ -42,9 +42,8 @@ async fn members_hear_only_what_they_may(db: PgPool) {
     assert_eq!(bobs.message().await.text, "", "the note that he left");
     assert_eq!(bobs.message().await.text, "back here");
 
-    // The guest, who's in no channels, has heard none of it. A pong would come after it all.
-    guests.send(&ClientFrame::Ping).await;
-    assert_eq!(guests.next().await, ServerFrame::Pong);
+    // The guest, who's in no channels, has heard none of it.
+    guests.assert_quiet().await;
 }
 
 /// Reconnecting from an older sequence replays missed events in order or asks for a reload.

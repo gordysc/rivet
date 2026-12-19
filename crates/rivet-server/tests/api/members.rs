@@ -10,7 +10,7 @@ use rivet_core::channel::{
     Create as CreateChannel, Delete as DeleteChannel, Invite as InviteToChannel, Leave as LeaveChannel, OpenDirect,
     Remove as RemoveFromChannel,
 };
-use rivet_core::event::{ClientFrame, ServerFrame};
+use rivet_core::event::ServerFrame;
 use rivet_core::member::{
     DndSchedule, MAX_DISPLAY_NAME, MAX_FULL_NAME, MAX_PHONE, MAX_PRONOUNS, MAX_STATUS_TEXT, MAX_TITLE, Member, SetDnd, SetStatus, Status,
     Update, UpdateProfile, Weekday,
@@ -514,21 +514,18 @@ async fn guests_see_only_channel_peers_at_boot_live_and_on_catch_up(db: PgPool) 
             other => panic!("unexpected event for Gus: {other:?}"),
         }
     }
-    // Drain any trailing ChannelUpdated from the same DM creation before asserting on the next event.
-    guss.send(&ClientFrame::Ping).await;
-    loop {
-        match guss.next().await {
-            ServerFrame::Event { event: Event::ChannelUpdated { channel }, .. } if channel.id == dm => {}
-            ServerFrame::Pong => break,
-            other => panic!("unexpected frame for Gus: {other:?}"),
-        }
-    }
     let boot_ids: HashSet<MemberId> = gus.boot().await.members.into_iter().map(|m| m.id).collect();
     assert_eq!(boot_ids, HashSet::from([ada.member(), gus.member()]));
 
     // Live: Gus now hears Ada's profile update and expiring status, and still nothing about Cleo.
     ada.call(UpdateProfile { title: Some("Co-worker".into()), ..Default::default() }).await.unwrap();
-    let (_, event) = guss.event().await;
+    // Opening the DM can log one more `ChannelUpdated`. The log keeps its order, so it comes first.
+    let event = loop {
+        match guss.event().await.1 {
+            Event::ChannelUpdated { channel } if channel.id == dm => {}
+            other => break other,
+        }
+    };
     assert!(matches!(event, Event::MemberUpdated { member } if member.id == ada.member() && member.title == "Co-worker"));
 
     // Mentioning a stranger as a guest must not confirm the stranger's existence in the mention list.
