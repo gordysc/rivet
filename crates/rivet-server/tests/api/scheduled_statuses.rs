@@ -157,9 +157,9 @@ async fn scheduled_status_lifecycle_privacy_edit_cancel_and_limits(db: PgPool) {
         assert_eq!(other.refused(CancelScheduledStatus { scheduled: s1.id }).await, ErrorCode::NotFound);
     }
     assert!(member_from(&owner.boot().await.members, bob.member()).status.is_none());
-    owner_ws.assert_quiet().await;
-    admin_ws.assert_quiet().await;
-    gus_ws.assert_quiet().await;
+    owner_ws.assert_no_events().await;
+    admin_ws.assert_no_events().await;
+    gus_ws.assert_no_events().await;
 
     // Edit before start: updates fields, supports clearing `ends_at`, and ignores no-ops.
     let edited = bob
@@ -217,7 +217,7 @@ async fn scheduled_status_lifecycle_privacy_edit_cancel_and_limits(db: PgPool) {
     clock.advance(Duration::from_secs(600));
     sleep(Duration::from_millis(350)).await;
     assert!(member_from(&owner.boot().await.members, bob.member()).status.is_none());
-    owner_ws.assert_quiet().await;
+    owner_ws.assert_no_events().await;
 
     // Count limit: at most MAX_SCHEDULED_STATUSES pending entries per member; cancelling frees a slot.
     let base = clock.now() + SignedDuration::from_secs(3600);
@@ -311,7 +311,7 @@ async fn scheduled_status_starts_and_ends_on_time_restores_earlier_and_handles_e
         peer_ws.event().await.1,
         Event::MemberUpdated { member } if member.id == ada.member() && member.status.as_ref().is_some_and(|s| s.text == "On holiday")
     ));
-    stranger_ws.assert_quiet().await;
+    stranger_ws.assert_no_events().await;
 
     // Once started, editing or cancelling s1 returns Conflict.
     assert_eq!(
