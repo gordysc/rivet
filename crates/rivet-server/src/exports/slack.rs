@@ -7,6 +7,9 @@
 //! `files/<file_id>/<safe_name>`.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures_util::StreamExt as _;
 use jiff::civil::Date;
@@ -18,20 +21,31 @@ use rivet_core::message::MessageKind;
 use rivet_core::workspace::Role;
 use rivet_core::{ChannelId, EventSeq, ExportId, FileId, GroupId, MemberId, MessageId, PreservedMessageId, WorkspaceId, markup};
 use serde_json::{Map, Value, json};
+use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
 use crate::App;
+use crate::app::Clock;
 use crate::exports::zip::{Method, StreamingZip, ZipError};
+use crate::ops::Drain;
 use crate::reminders::pg_timestamp;
 
 /// Members read per database page when streaming `users.json`.
 const MEMBER_PAGE: i64 = 500;
 /// Live or preserved messages read per database page for one conversation.
 const MESSAGE_PAGE: i64 = 200;
-/// Maximum character length for a sanitized single path segment (folder or filename).
-const MAX_PATH_SEGMENT_CHARS: usize = 100;
+/// Thread replies read per database page when streaming a thread root's `replies` array.
+const REPLY_PAGE: i64 = 200;
+/// Maximum UTF-8 byte length of a single filesystem path segment (Linux/macOS/Windows limit).
+const MAX_FS_SEGMENT_BYTES: usize = 255;
+/// Worst-case byte length of a disambiguation suffix (`-` plus 32 lowercase hex UUID digits).
+const MAX_FOLDER_SUFFIX_BYTES: usize = 33;
+/// Maximum UTF-8 byte length for a folder base name before any collision disambiguation suffix.
+const MAX_FOLDER_BASE_BYTES: usize = MAX_FS_SEGMENT_BYTES - MAX_FOLDER_SUFFIX_BYTES;
+/// Maximum ASCII byte length preserved for a file extension when truncating long filenames.
+const MAX_FILE_EXT_BYTES: usize = 12;
 /// Maximum distinct recent repliers listed in Slack's `reply_users` array.
-const MAX_REPLY_USERS: usize = 5;
+const MAX_REPLY_USERS: i64 = 5;
 
 /// Reserved top-level archive names (lowercased) that no conversation folder may collide with.
 const RESERVED_ROOT_NAMES: &[&str] = &["files", "users.json", "channels.json", "groups.json", "dms.json", "mpims.json"];
@@ -67,6 +81,8 @@ pub(crate) struct ExportJob {
     pub snapshot_seq: EventSeq,
     /// Worker lease token verified on every heartbeat and on completion.
     pub lease_token: Uuid,
+    /// Initial lease expiry recorded when this worker attempt claimed the row.
+    pub lease_expires_at: Timestamp,
     /// Server clock timestamp when this worker attempt began.
     pub attempt_started_at: Timestamp,
 }
@@ -101,81 +117,210 @@ impl From<sqlx::Error> for ExportStop {
     }
 }
 
-/// Tracks live progress, heartbeats, cancellation, drain, and time limits while building one archive.
+/// Shared lock-free progress counters read by the independent lease-renewal task and updated by
+/// the archive builder.
+#[derive(Default)]
+struct LiveProgress {
+    /// Conversations completely written so far.
+    channels_done: AtomicU64,
+    /// Total conversations selected for this export.
+    channels_total: AtomicU64,
+    /// Message entries written so far.
+    messages_written: AtomicU64,
+    /// File byte payloads streamed so far.
+    files_written: AtomicU64,
+    /// Compressed ZIP bytes written so far.
+    bytes_written: AtomicU64,
+}
+
+impl LiveProgress {
+    /// Captures a point-in-time [`ExportProgress`] snapshot for database updates.
+    fn snapshot(&self) -> ExportProgress {
+        ExportProgress {
+            channels_done: self.channels_done.load(Ordering::Relaxed),
+            channels_total: self.channels_total.load(Ordering::Relaxed),
+            messages_written: self.messages_written.load(Ordering::Relaxed),
+            files_written: self.files_written.load(Ordering::Relaxed),
+            bytes_written: self.bytes_written.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Captures a final [`ExportProgress`] snapshot with the finalized ZIP size.
+    fn snapshot_with_bytes(&self, size_bytes: u64) -> ExportProgress {
+        self.bytes_written.store(size_bytes, Ordering::Relaxed);
+        self.snapshot()
+    }
+}
+
+/// Tracks live progress and writes immediate progress flushes at channel boundaries while the
+/// independent lease-keeper task renews the lease on a timer regardless of slow storage I/O.
 struct JobControl<'a> {
-    /// Server state for database heartbeats, clock reads, and drain checks.
+    /// Server state for database progress flushes and drain checks.
     app: &'a App,
     /// Export job ID.
     export_id: ExportId,
     /// Lease token owned by this worker attempt.
     lease_token: Uuid,
-    /// When this attempt began (measured against `app.exports.options.max_duration`).
-    started_at: Timestamp,
-    /// Last time the database lease and progress counters were updated.
-    last_heartbeat: Timestamp,
-    /// Accumulated progress written back on heartbeats and completion.
-    progress: ExportProgress,
+    /// Shared atomic progress counters published by both this controller and the lease keeper.
+    progress: Arc<LiveProgress>,
 }
 
 impl<'a> JobControl<'a> {
-    /// Creates a new progress and lease controller for a claimed job.
-    fn new(app: &'a App, job: &ExportJob) -> Self {
-        Self {
-            app,
-            export_id: job.id,
-            lease_token: job.lease_token,
-            started_at: job.attempt_started_at,
-            last_heartbeat: job.attempt_started_at,
-            progress: ExportProgress::default(),
-        }
+    /// Creates a new progress controller sharing `progress` with the background lease keeper.
+    fn new(app: &'a App, job: &ExportJob, progress: Arc<LiveProgress>) -> Self {
+        Self { app, export_id: job.id, lease_token: job.lease_token, progress }
     }
 
-    /// Checks drain and duration limits, and renews the database lease + progress counters when
-    /// `force` is `true` or `heartbeat_interval` has elapsed.
-    async fn checkpoint(&mut self, bytes_written: u64, force: bool) -> Result<(), ExportStop> {
-        self.progress.bytes_written = bytes_written;
+    /// Records the latest written byte count and checks for server drain.
+    fn note_bytes(&self, bytes_written: u64) -> Result<(), ExportStop> {
+        self.progress.bytes_written.store(bytes_written, Ordering::Relaxed);
         if self.app.drain.is_stopping() {
             return Err(ExportStop::Draining);
         }
-        let now = pg_timestamp(self.app.now()).map_err(|e| ExportStop::Internal(anyhow::anyhow!("{e}")))?;
-        let max_duration = SignedDuration::try_from(self.app.exports.options.max_duration).unwrap_or(SignedDuration::from_secs(1800));
-        if now.duration_since(self.started_at) >= max_duration {
-            return Err(ExportStop::TimeLimitExceeded);
-        }
-        let heartbeat_every =
-            SignedDuration::try_from(self.app.exports.options.heartbeat_interval).unwrap_or(SignedDuration::from_secs(15));
-        if !force && now.duration_since(self.last_heartbeat) < heartbeat_every {
-            return Ok(());
-        }
-        let lease_ttl = SignedDuration::try_from(self.app.exports.options.lease_ttl).unwrap_or(SignedDuration::from_secs(60));
-        let next_lease = now.checked_add(lease_ttl).unwrap_or(now);
-        let updated = sqlx::query(
-            "update workspace_exports
-                set lease_expires_at = $3,
-                    channels_done = $4,
-                    channels_total = $5,
-                    messages_written = $6,
-                    files_written = $7,
-                    bytes_written = $8,
-                    updated_at = $9
-              where id = $1 and status = 'running' and lease_token = $2",
-        )
-        .bind(self.export_id)
-        .bind(self.lease_token)
-        .bind(jiff_sqlx::Timestamp::from(next_lease))
-        .bind(i64::try_from(self.progress.channels_done).unwrap_or(i64::MAX))
-        .bind(i64::try_from(self.progress.channels_total).unwrap_or(i64::MAX))
-        .bind(i64::try_from(self.progress.messages_written).unwrap_or(i64::MAX))
-        .bind(i64::try_from(self.progress.files_written).unwrap_or(i64::MAX))
-        .bind(i64::try_from(self.progress.bytes_written).unwrap_or(i64::MAX))
-        .bind(jiff_sqlx::Timestamp::from(now))
-        .execute(&self.app.db)
-        .await?;
-        if updated.rows_affected() == 0 {
+        Ok(())
+    }
+
+    /// Writes the current progress counters and renews the lease in Postgres, failing with
+    /// [`ExportStop::CancelledOrLost`] if the export was cancelled or its lease was taken over.
+    async fn flush_progress(&self, bytes_written: u64) -> Result<(), ExportStop> {
+        self.note_bytes(bytes_written)?;
+        let snapshot = self.progress.snapshot();
+        if renew_lease_and_progress(self.app, self.export_id, self.lease_token, snapshot).await?.is_none() {
             return Err(ExportStop::CancelledOrLost);
         }
-        self.last_heartbeat = now;
         Ok(())
+    }
+}
+
+/// Renews `lease_expires_at` and writes `progress` for `(export_id, lease_token)`. Returns the new
+/// lease expiry, or `None` when zero rows matched because the export was cancelled or another
+/// server took over the lease.
+async fn renew_lease_and_progress(
+    app: &App,
+    export_id: ExportId,
+    lease_token: Uuid,
+    progress: ExportProgress,
+) -> Result<Option<Timestamp>, ExportStop> {
+    let now = pg_timestamp(app.now()).map_err(|e| ExportStop::Internal(anyhow::anyhow!("{e}")))?;
+    let lease_ttl = SignedDuration::try_from(app.exports.options.lease_ttl).unwrap_or(SignedDuration::from_secs(60));
+    let next_lease = now.checked_add(lease_ttl).unwrap_or(now);
+    let updated = sqlx::query(
+        "update workspace_exports
+            set lease_expires_at = $3,
+                channels_done = $4,
+                channels_total = $5,
+                messages_written = $6,
+                files_written = $7,
+                bytes_written = $8,
+                updated_at = $9
+          where id = $1 and status = 'running' and lease_token = $2",
+    )
+    .bind(export_id)
+    .bind(lease_token)
+    .bind(jiff_sqlx::Timestamp::from(next_lease))
+    .bind(i64::try_from(progress.channels_done).unwrap_or(i64::MAX))
+    .bind(i64::try_from(progress.channels_total).unwrap_or(i64::MAX))
+    .bind(i64::try_from(progress.messages_written).unwrap_or(i64::MAX))
+    .bind(i64::try_from(progress.files_written).unwrap_or(i64::MAX))
+    .bind(i64::try_from(progress.bytes_written).unwrap_or(i64::MAX))
+    .bind(jiff_sqlx::Timestamp::from(now))
+    .execute(&app.db)
+    .await?;
+    Ok((updated.rows_affected() > 0).then_some(next_lease))
+}
+
+/// Spawns an independent background task that renews `lease_token` every `heartbeat_interval`
+/// regardless of whether archive generation or object-storage uploads are blocked on I/O.
+///
+/// Signals `lost_tx` immediately if Postgres reports zero affected rows or if transient renewal
+/// errors outlast the known `lease_expires_at`, so [`run_guarded`] aborts the build without
+/// waiting for slow storage to finish.
+#[expect(clippy::too_many_arguments, reason = "explicit lease context avoids bundling one-off handles")]
+fn spawn_lease_keeper(
+    app: App,
+    export_id: ExportId,
+    lease_token: Uuid,
+    started_at: Timestamp,
+    initial_lease_expires_at: Timestamp,
+    progress: Arc<LiveProgress>,
+    mut stop_rx: oneshot::Receiver<()>,
+    lost_tx: watch::Sender<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let interval = SignedDuration::try_from(app.exports.options.heartbeat_interval)
+            .unwrap_or(SignedDuration::from_secs(15))
+            .max(SignedDuration::from_millis(50));
+        let mut lease_expires_at = initial_lease_expires_at;
+        let mut next_beat = started_at.checked_add(interval).unwrap_or(started_at);
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop_rx => return,
+                () = app.drain.wait_stopping() => return,
+                () = app.clock.sleep_until(next_beat) => {}
+            }
+            if app.db.is_closed() || app.drain.is_stopping() {
+                return;
+            }
+            match renew_lease_and_progress(&app, export_id, lease_token, progress.snapshot()).await {
+                Ok(Some(next_lease)) => {
+                    lease_expires_at = next_lease;
+                }
+                Ok(None) => {
+                    let _ = lost_tx.send(true);
+                    return;
+                }
+                Err(ExportStop::Internal(error)) => {
+                    if app.db.is_closed() {
+                        return;
+                    }
+                    tracing::warn!(%error, export = %export_id, "export lease heartbeat failed; will retry");
+                    if app.now() >= lease_expires_at {
+                        let _ = lost_tx.send(true);
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+            let now = app.now();
+            next_beat = now.checked_add(interval).unwrap_or(now);
+        }
+    })
+}
+
+/// Runs `fut` bounded by the server's drain signal, lease-loss notifications from
+/// [`spawn_lease_keeper`], and the hard whole-build `deadline`.
+///
+/// Cancelling `fut` on timeout, drain, or lease loss drops its [`StreamingZip`] and underlying
+/// [`crate::storage::Upload`], aborting any open multipart upload cleanly.
+async fn run_guarded<T, F>(
+    drain: &Drain,
+    clock: &Clock,
+    deadline: Timestamp,
+    lost_rx: &mut watch::Receiver<bool>,
+    fut: F,
+) -> Result<T, ExportStop>
+where
+    F: Future<Output = Result<T, ExportStop>>,
+{
+    if drain.is_stopping() {
+        return Err(ExportStop::Draining);
+    }
+    if *lost_rx.borrow() {
+        return Err(ExportStop::CancelledOrLost);
+    }
+    if clock.now() >= deadline {
+        return Err(ExportStop::TimeLimitExceeded);
+    }
+    let wait_lost = async {
+        let _ = lost_rx.wait_for(|&lost| lost).await;
+    };
+    tokio::select! {
+        biased;
+        () = drain.wait_stopping() => Err(ExportStop::Draining),
+        () = wait_lost => Err(ExportStop::CancelledOrLost),
+        () = clock.sleep_until(deadline) => Err(ExportStop::TimeLimitExceeded),
+        res = fut => res,
     }
 }
 
@@ -187,29 +332,61 @@ pub(crate) struct BuiltArchive {
     pub progress: ExportProgress,
 }
 
-/// Builds the complete Slack-format ZIP archive for `job`, streaming directly into `zip`.
+/// Builds the complete Slack-format ZIP archive for `job`, streaming directly into `zip` under an
+/// independent lease-renewal task and a whole-build deadline covering the final `zip.finish()`.
 ///
-/// On error, the caller is responsible for releasing any claimed storage key; [`StreamingZip`] is
-/// aborted automatically when any error stops generation.
-pub(crate) async fn build_archive(app: &App, job: &ExportJob, mut zip: StreamingZip) -> Result<BuiltArchive, ExportStop> {
-    let mut ctrl = JobControl::new(app, job);
-    let result = build_archive_inner(app, job, &mut zip, &mut ctrl).await;
-    match result {
-        Ok(()) => {
-            ctrl.checkpoint(zip.bytes_written(), true).await?;
-            let size_bytes = zip.finish().await?;
-            ctrl.progress.bytes_written = size_bytes;
-            Ok(BuiltArchive { size_bytes, progress: ctrl.progress })
-        }
-        Err(stop) => {
-            zip.abort().await;
-            Err(stop)
-        }
+/// On error, the caller releases this attempt's claimed storage key; any open upload is aborted
+/// automatically when the build stops or is interrupted.
+pub(crate) async fn build_archive(app: &App, job: &ExportJob, zip: StreamingZip) -> Result<BuiltArchive, ExportStop> {
+    let max_duration = SignedDuration::try_from(app.exports.options.max_duration).unwrap_or(SignedDuration::from_secs(1800));
+    let deadline = job.attempt_started_at.checked_add(max_duration).unwrap_or(job.attempt_started_at);
+    if app.drain.is_stopping() {
+        zip.abort().await;
+        return Err(ExportStop::Draining);
     }
+    if app.now() >= deadline {
+        zip.abort().await;
+        return Err(ExportStop::TimeLimitExceeded);
+    }
+
+    let progress = Arc::new(LiveProgress::default());
+    let (stop_tx, stop_rx) = oneshot::channel();
+    let (lost_tx, mut lost_rx) = watch::channel(false);
+    let hb_task = spawn_lease_keeper(
+        app.clone(),
+        job.id,
+        job.lease_token,
+        job.attempt_started_at,
+        job.lease_expires_at,
+        Arc::clone(&progress),
+        stop_rx,
+        lost_tx,
+    );
+
+    let build_and_finish = async {
+        let mut zip = zip;
+        let ctrl = JobControl::new(app, job, Arc::clone(&progress));
+        match build_archive_inner(app, job, &mut zip, &ctrl).await {
+            Ok(()) => {
+                ctrl.flush_progress(zip.bytes_written()).await?;
+                let size_bytes = zip.finish().await?;
+                Ok(BuiltArchive { size_bytes, progress: progress.snapshot_with_bytes(size_bytes) })
+            }
+            Err(stop) => {
+                zip.abort().await;
+                Err(stop)
+            }
+        }
+    };
+
+    let outcome = run_guarded(&app.drain, &app.clock, deadline, &mut lost_rx, build_and_finish).await;
+    drop(stop_tx);
+    let _ = hb_task.await;
+    outcome
 }
 
 /// Streams all top-level metadata files, per-conversation day JSON files, and optional file bytes.
-async fn build_archive_inner(app: &App, job: &ExportJob, zip: &mut StreamingZip, ctrl: &mut JobControl<'_>) -> Result<(), ExportStop> {
+async fn build_archive_inner(app: &App, job: &ExportJob, zip: &mut StreamingZip, ctrl: &JobControl<'_>) -> Result<(), ExportStop> {
     let (from_ts, to_ts_exclusive) = date_bounds(job.from_date, job.to_date)?;
     let snapshot_at = job.snapshot_at;
 
@@ -269,17 +446,19 @@ async fn build_archive_inner(app: &App, job: &ExportJob, zip: &mut StreamingZip,
 
     write_conversation_manifests(app, job, &assigned, zip, ctrl).await?;
 
-    ctrl.progress.channels_total = assigned.len() as u64;
-    ctrl.checkpoint(zip.bytes_written(), true).await?;
+    ctrl.progress.channels_total.store(assigned.len() as u64, Ordering::Relaxed);
+    ctrl.flush_progress(zip.bytes_written()).await?;
 
     // 4. Stream each conversation's messages day-by-day and any referenced file payloads.
     let fmt_ctx = FormatContext { bot_members: &bot_members, visible_channel_names: &visible_channel_names, group_handles: &group_handles };
-    let mut written_files: HashSet<FileId> = HashSet::new();
+    // Maps each `FileId` to the single canonical archive path chosen on its first occurrence so
+    // forwarded copies after a rename always point to the real entry in `files/`.
+    let mut written_files: HashMap<FileId, String> = HashMap::new();
     for conv in &assigned {
-        ctrl.checkpoint(zip.bytes_written(), false).await?;
+        ctrl.note_bytes(zip.bytes_written())?;
         export_conversation(app, job, conv, from_ts, to_ts_exclusive, &fmt_ctx, zip, ctrl, &mut written_files).await?;
-        ctrl.progress.channels_done += 1;
-        ctrl.checkpoint(zip.bytes_written(), true).await?;
+        ctrl.progress.channels_done.fetch_add(1, Ordering::Relaxed);
+        ctrl.flush_progress(zip.bytes_written()).await?;
     }
 
     Ok(())
@@ -347,7 +526,7 @@ async fn write_users_json(
     app: &App,
     job: &ExportJob,
     zip: &mut StreamingZip,
-    ctrl: &mut JobControl<'_>,
+    ctrl: &JobControl<'_>,
 ) -> Result<HashSet<MemberId>, ExportStop> {
     let mut bots = HashSet::new();
     let workspace_str = job.workspace.to_string();
@@ -359,7 +538,7 @@ async fn write_users_json(
     let mut after: Option<MemberId> = None;
     let mut first = true;
     loop {
-        ctrl.checkpoint(zip.bytes_written(), false).await?;
+        ctrl.note_bytes(zip.bytes_written())?;
         let rows: Vec<ExportMemberRow> = sqlx::query_as(
             "select m.id, m.role, m.display_name, m.full_name, m.title, m.pronouns, m.phone,
                     m.time_zone, m.status_emoji, m.status_text, m.status_until,
@@ -600,7 +779,8 @@ async fn load_conversations(app: &App, job: &ExportJob) -> Result<Vec<ExportChan
     Ok(rows)
 }
 
-/// Finds deleted channel IDs that still have active-hold `preserved_messages` in scope.
+/// Finds deleted channel IDs that still have active-hold `preserved_messages` in scope, bounded
+/// by the original message's `seq <= snapshot_seq` cutoff rather than `captured_at`.
 async fn load_deleted_held_channels(
     app: &App,
     job: &ExportJob,
@@ -613,7 +793,7 @@ async fn load_deleted_held_channels(
         "select distinct pm.channel_id
            from preserved_messages pm
           where pm.workspace_id = $1
-            and pm.captured_at <= $2
+            and pm.seq <= $2
             and ($3::timestamptz is null or pm.message_created_at >= $3)
             and ($4::timestamptz is null or pm.message_created_at < $4)
             and ($5::uuid[] = '{}' or pm.channel_id = any($5))
@@ -628,7 +808,7 @@ async fn load_deleted_held_channels(
           order by pm.channel_id asc",
     )
     .bind(job.workspace)
-    .bind(jiff_sqlx::Timestamp::from(job.snapshot_at))
+    .bind(job.snapshot_seq)
     .bind(from_ts.map(jiff_sqlx::Timestamp::from))
     .bind(to_ts_exclusive.map(jiff_sqlx::Timestamp::from))
     .bind(&job.channels)
@@ -644,7 +824,7 @@ async fn write_conversation_manifests(
     job: &ExportJob,
     conversations: &[AssignedConversation],
     zip: &mut StreamingZip,
-    ctrl: &mut JobControl<'_>,
+    ctrl: &JobControl<'_>,
 ) -> Result<(), ExportStop> {
     let public: Vec<&AssignedConversation> = conversations.iter().filter(|c| c.kind == ChannelKind::Public).collect();
     write_manifest_file(app, job, "channels.json", &public, ManifestKind::Public, zip, ctrl).await?;
@@ -682,14 +862,14 @@ async fn write_manifest_file(
     items: &[&AssignedConversation],
     kind: ManifestKind,
     zip: &mut StreamingZip,
-    ctrl: &mut JobControl<'_>,
+    ctrl: &JobControl<'_>,
 ) -> Result<(), ExportStop> {
     zip.start_entry(file_name, job.snapshot_at, Method::Deflate).await?;
     zip.write_entry_bytes(b"[\n").await?;
 
     let snapshot_sql = jiff_sqlx::Timestamp::from(job.snapshot_at);
     for (idx, conv) in items.iter().enumerate() {
-        ctrl.checkpoint(zip.bytes_written(), false).await?;
+        ctrl.note_bytes(zip.bytes_written())?;
         if idx > 0 {
             zip.write_entry_bytes(b",\n").await?;
         }
@@ -923,17 +1103,30 @@ struct ParentMetaRow {
     seq: EventSeq,
 }
 
-/// Reply summary row used to populate `replies`, `reply_users`, and `latest_reply` on thread roots.
+/// One reply row loaded in keyset pages when streaming a thread root's `replies` array.
 #[derive(Debug, sqlx::FromRow)]
-struct ReplySummaryRow {
-    /// Owning thread root message ID.
-    thread_id: MessageId,
+struct ReplyPageRow {
+    /// Reply message ID (tie-breaker for keyset paging).
+    id: MessageId,
     /// Reply author ID.
     author_id: MemberId,
     /// Reply creation timestamp.
     created_at: jiff_sqlx::Timestamp,
     /// Reply sequence number.
     seq: EventSeq,
+}
+
+/// Constant-size thread root metadata computed over replies inside the export's snapshot and date
+/// bounds; individual reply entries are streamed in pages rather than held in memory.
+struct ThreadRootSummary {
+    /// Total exported non-deleted replies to this root.
+    reply_count: i64,
+    /// Number of distinct authors among those replies.
+    reply_users_count: i64,
+    /// Slack `ts` of the latest reply in range.
+    latest_reply: String,
+    /// Up to [`MAX_REPLY_USERS`] most recent distinct reply authors.
+    reply_users: Vec<MemberId>,
 }
 
 /// Pin metadata for messages inside one page.
@@ -975,14 +1168,16 @@ struct LiveCursor {
 struct LivePageExtra {
     /// Reactions grouped by emoji short name in order of first use.
     reactions: Vec<(String, Vec<MemberId>)>,
-    /// Directly attached files.
+    /// Directly attached live files.
     files: Vec<ExportFileRow>,
+    /// Files preserved under active legal hold after being deleted alone from this live message.
+    held_files: Vec<ExportFileRow>,
     /// Files attached to a forwarded snapshot.
     forwarded_files: Vec<ExportFileRow>,
     /// Thread parent `(author_id, ts)` when this message is a reply.
     parent: Option<(MemberId, String)>,
-    /// Replies summary when this message is a thread root.
-    replies: Vec<(MemberId, String)>,
+    /// Thread root aggregate summary when this message has at least one in-range reply.
+    thread_summary: Option<ThreadRootSummary>,
     /// Pin metadata when this message is pinned in its channel.
     pin: Option<(MemberId, Timestamp)>,
 }
@@ -1007,8 +1202,8 @@ async fn export_conversation(
     to_ts_exclusive: Option<Timestamp>,
     fmt_ctx: &FormatContext<'_>,
     zip: &mut StreamingZip,
-    ctrl: &mut JobControl<'_>,
-    written_files: &mut HashSet<FileId>,
+    ctrl: &JobControl<'_>,
+    written_files: &mut HashMap<FileId, String>,
 ) -> Result<(), ExportStop> {
     let mut live = LiveCursor { buf: std::collections::VecDeque::new(), last: None, done: conv.deleted_channel };
     let mut held = HeldCursor { buf: std::collections::VecDeque::new(), last: None, done: !job.include_held };
@@ -1022,11 +1217,11 @@ async fn export_conversation(
     loop {
         if live.buf.is_empty() && !live.done {
             refill_live_page(app, job, conv.id, from_ts, to_ts_exclusive, &mut live).await?;
-            ctrl.checkpoint(zip.bytes_written(), false).await?;
+            ctrl.note_bytes(zip.bytes_written())?;
         }
         if held.buf.is_empty() && !held.done {
             refill_held_page(app, job, conv.id, from_ts, to_ts_exclusive, &mut held).await?;
-            ctrl.checkpoint(zip.bytes_written(), false).await?;
+            ctrl.note_bytes(zip.bytes_written())?;
         }
 
         // Merge live and preserved streams in ascending `(created_at, seq)` order, placing live
@@ -1038,11 +1233,12 @@ async fn export_conversation(
             (Some((l, _)), Some((h, _, _))) => (l.created_at.to_jiff(), l.seq) <= (h.message_created_at.to_jiff(), h.seq),
         };
 
-        let (day, message_json) = if take_live {
+        let (day, message_json, stream_replies_for) = if take_live {
             let Some((row, extra)) = live.buf.pop_front() else { continue };
             let day = utc_date(row.created_at.to_jiff());
+            let stream_root = extra.thread_summary.is_some().then_some(row.id);
             let json = format_live_message(conv, &row, &extra, fmt_ctx, job.include_files, written_files, &mut pending_day_files);
-            (day, json)
+            (day, json, stream_root)
         } else {
             let Some((row, pfiles, parent)) = held.buf.pop_front() else { continue };
             let rev = held_revisions.entry(row.message_id).and_modify(|n| *n = n.saturating_add(1)).or_insert(1);
@@ -1058,7 +1254,7 @@ async fn export_conversation(
                 written_files,
                 &mut pending_day_files,
             );
-            (day, json)
+            (day, json, None)
         };
 
         if current_day != Some(day) {
@@ -1079,9 +1275,14 @@ async fn export_conversation(
         }
         first_in_day = false;
 
-        let encoded = serde_json::to_vec(&message_json).map_err(|e| ExportStop::Internal(e.into()))?;
-        zip.write_entry_bytes(&encoded).await?;
-        ctrl.progress.messages_written += 1;
+        if let Some(root_id) = stream_replies_for {
+            write_root_with_paginated_replies(app, job, root_id, &message_json, from_ts, to_ts_exclusive, zip, ctrl).await?;
+        } else {
+            let encoded = serde_json::to_vec(&message_json).map_err(|e| ExportStop::Internal(e.into()))?;
+            zip.write_entry_bytes(&encoded).await?;
+        }
+        ctrl.progress.messages_written.fetch_add(1, Ordering::Relaxed);
+        ctrl.note_bytes(zip.bytes_written())?;
     }
 
     if current_day.is_some() {
@@ -1089,6 +1290,75 @@ async fn export_conversation(
         zip.finish_entry().await?;
         flush_pending_files(app, zip, ctrl, &mut pending_day_files).await?;
     }
+    Ok(())
+}
+
+/// Writes a thread root JSON object and streams its `"replies"` array directly into `zip` in
+/// keyset pages of [`REPLY_PAGE`] bounded by `(snapshot_seq, [from_ts, to_ts_exclusive))`.
+#[expect(clippy::too_many_arguments, reason = "streams paginated replies with explicit snapshot and date bounds")]
+async fn write_root_with_paginated_replies(
+    app: &App,
+    job: &ExportJob,
+    root_id: MessageId,
+    root_json: &Value,
+    from_ts: Option<Timestamp>,
+    to_ts_exclusive: Option<Timestamp>,
+    zip: &mut StreamingZip,
+    ctrl: &JobControl<'_>,
+) -> Result<(), ExportStop> {
+    let encoded = serde_json::to_vec(root_json).map_err(|e| ExportStop::Internal(e.into()))?;
+    let prefix =
+        encoded.strip_suffix(b"}").ok_or_else(|| ExportStop::Internal(anyhow::anyhow!("serialized message is not a JSON object")))?;
+    zip.write_entry_bytes(prefix).await?;
+    zip.write_entry_bytes(b",\"replies\":[").await?;
+
+    let mut last: Option<(jiff_sqlx::Timestamp, EventSeq, MessageId)> = None;
+    let mut first = true;
+    loop {
+        ctrl.note_bytes(zip.bytes_written())?;
+        let page: Vec<ReplyPageRow> = sqlx::query_as(
+            "select id, author_id, created_at, seq
+               from messages
+              where thread_id = $1
+                and deleted_at is null
+                and seq <= $2
+                and ($3::timestamptz is null or created_at >= $3)
+                and ($4::timestamptz is null or created_at < $4)
+                and ($5::timestamptz is null or (created_at, seq, id) > ($5, $6, $7))
+              order by created_at asc, seq asc, id asc
+              limit $8",
+        )
+        .bind(root_id)
+        .bind(job.snapshot_seq)
+        .bind(from_ts.map(jiff_sqlx::Timestamp::from))
+        .bind(to_ts_exclusive.map(jiff_sqlx::Timestamp::from))
+        .bind(last.map(|(t, _, _)| t))
+        .bind(last.map(|(_, s, _)| s))
+        .bind(last.map(|(_, _, id)| id))
+        .bind(REPLY_PAGE)
+        .fetch_all(&app.db)
+        .await?;
+
+        let count = page.len();
+        for rep in page {
+            last = Some((rep.created_at, rep.seq, rep.id));
+            if !first {
+                zip.write_entry_bytes(b",").await?;
+            }
+            first = false;
+            let item = json!({
+                "user": rep.author_id.to_string(),
+                "ts": message_ts(rep.created_at.to_jiff(), rep.seq),
+            });
+            let item_bytes = serde_json::to_vec(&item).map_err(|e| ExportStop::Internal(e.into()))?;
+            zip.write_entry_bytes(&item_bytes).await?;
+        }
+        if count < usize::try_from(REPLY_PAGE).unwrap_or(200) {
+            break;
+        }
+    }
+
+    zip.write_entry_bytes(b"]}").await?;
     Ok(())
 }
 
@@ -1180,6 +1450,32 @@ async fn refill_live_page(
     .fetch_all(&app.db)
     .await?;
 
+    let held_live_files: Vec<ExportFileRow> = if job.include_held {
+        sqlx::query_as(
+            "select distinct on (pf.message_id, pf.file_id)
+                    pf.message_id, pf.file_id, pf.uploaded_by, pf.name, pf.size, pf.media_type,
+                    pf.width, pf.height, pf.storage_key, pf.file_created_at as created_at
+               from preserved_files pf
+              where pf.workspace_id = $1
+                and pf.message_id = any($2)
+                and exists (
+                    select 1 from legal_holds h
+                     where h.workspace_id = pf.workspace_id
+                       and h.released_at is null
+                       and ((h.target_kind = 'channel' and pf.channel_id is not null and h.target_id = pf.channel_id)
+                         or (h.target_kind = 'member'
+                             and (h.target_id = pf.uploaded_by or (pf.author_id is not null and h.target_id = pf.author_id))))
+                )
+              order by pf.message_id asc, pf.file_id asc, pf.id desc",
+        )
+        .bind(job.workspace)
+        .bind(&msg_ids)
+        .fetch_all(&app.db)
+        .await?
+    } else {
+        Vec::new()
+    };
+
     let parent_map: HashMap<MessageId, (MemberId, String)> = if parent_ids.is_empty() {
         HashMap::new()
     } else {
@@ -1190,23 +1486,72 @@ async fn refill_live_page(
         parents.into_iter().map(|p| (p.id, (p.author_id, message_ts(p.created_at.to_jiff(), p.seq)))).collect()
     };
 
-    let mut replies_map: HashMap<MessageId, Vec<(MemberId, String)>> = HashMap::new();
-    if !root_ids.is_empty() {
-        let replies: Vec<ReplySummaryRow> = sqlx::query_as(
-            "select thread_id, author_id, created_at, seq
+    let mut summary_map: HashMap<MessageId, ThreadRootSummary> = HashMap::new();
+    for root_id in root_ids {
+        let (reply_count, reply_users_count): (i64, i64) = sqlx::query_as(
+            "select count(*), count(distinct author_id)
                from messages
-              where thread_id = any($1)
+              where thread_id = $1
                 and deleted_at is null
                 and seq <= $2
-              order by thread_id asc, created_at asc, seq asc, id asc",
+                and ($3::timestamptz is null or created_at >= $3)
+                and ($4::timestamptz is null or created_at < $4)",
         )
-        .bind(&root_ids)
+        .bind(root_id)
         .bind(job.snapshot_seq)
+        .bind(from_ts.map(jiff_sqlx::Timestamp::from))
+        .bind(to_ts_exclusive.map(jiff_sqlx::Timestamp::from))
+        .fetch_one(&app.db)
+        .await?;
+        if reply_count == 0 {
+            continue;
+        }
+        let latest: Option<(jiff_sqlx::Timestamp, EventSeq)> = sqlx::query_as(
+            "select created_at, seq
+               from messages
+              where thread_id = $1
+                and deleted_at is null
+                and seq <= $2
+                and ($3::timestamptz is null or created_at >= $3)
+                and ($4::timestamptz is null or created_at < $4)
+              order by created_at desc, seq desc, id desc
+              limit 1",
+        )
+        .bind(root_id)
+        .bind(job.snapshot_seq)
+        .bind(from_ts.map(jiff_sqlx::Timestamp::from))
+        .bind(to_ts_exclusive.map(jiff_sqlx::Timestamp::from))
+        .fetch_optional(&app.db)
+        .await?;
+        let Some((latest_created_at, latest_seq)) = latest else { continue };
+        let reply_users: Vec<MemberId> = sqlx::query_scalar(
+            "select author_id
+               from messages
+              where thread_id = $1
+                and deleted_at is null
+                and seq <= $2
+                and ($3::timestamptz is null or created_at >= $3)
+                and ($4::timestamptz is null or created_at < $4)
+              group by author_id
+              order by max(created_at) desc, max(seq) desc, author_id asc
+              limit $5",
+        )
+        .bind(root_id)
+        .bind(job.snapshot_seq)
+        .bind(from_ts.map(jiff_sqlx::Timestamp::from))
+        .bind(to_ts_exclusive.map(jiff_sqlx::Timestamp::from))
+        .bind(MAX_REPLY_USERS)
         .fetch_all(&app.db)
         .await?;
-        for rep in replies {
-            replies_map.entry(rep.thread_id).or_default().push((rep.author_id, message_ts(rep.created_at.to_jiff(), rep.seq)));
-        }
+        summary_map.insert(
+            root_id,
+            ThreadRootSummary {
+                reply_count,
+                reply_users_count,
+                latest_reply: message_ts(latest_created_at.to_jiff(), latest_seq),
+                reply_users,
+            },
+        );
     }
 
     let pin_rows: Vec<MessagePinRow> = sqlx::query_as(
@@ -1220,6 +1565,7 @@ async fn refill_live_page(
     .await?;
 
     let mut extras: HashMap<MessageId, LivePageExtra> = HashMap::with_capacity(rows.len());
+    let mut live_file_keys: HashSet<(MessageId, FileId)> = HashSet::new();
     for r in reaction_rows {
         let entry = extras.entry(r.message_id).or_default();
         if let Some((_, users)) = entry.reactions.iter_mut().find(|(emoji, _)| *emoji == r.emoji) {
@@ -1229,10 +1575,17 @@ async fn refill_live_page(
         }
     }
     for f in direct_files {
+        live_file_keys.insert((f.message_id, f.file_id));
         extras.entry(f.message_id).or_default().files.push(f);
     }
     for f in fwd_files {
+        live_file_keys.insert((f.message_id, f.file_id));
         extras.entry(f.message_id).or_default().forwarded_files.push(f);
+    }
+    for f in held_live_files {
+        if !live_file_keys.contains(&(f.message_id, f.file_id)) {
+            extras.entry(f.message_id).or_default().held_files.push(f);
+        }
     }
     for p in pin_rows {
         extras.entry(p.message_id).or_default().pin = Some((p.pinned_by, p.pinned_at.to_jiff()));
@@ -1243,15 +1596,17 @@ async fn refill_live_page(
         if let Some(tid) = row.thread_id {
             extra.parent = parent_map.get(&tid).cloned();
         }
-        if let Some(reps) = replies_map.remove(&row.id) {
-            extra.replies = reps;
+        if let Some(summary) = summary_map.remove(&row.id) {
+            extra.thread_summary = Some(summary);
         }
         cursor.buf.push_back((row, extra));
     }
     Ok(())
 }
 
-/// Fetches the next page of active-hold `preserved_messages` and their preserved files.
+/// Fetches the next page of active-hold `preserved_messages` and their preserved files, bounded by
+/// the original message's `seq <= snapshot_seq` cutoff so messages edited or deleted while the
+/// export runs still preserve their earlier content.
 async fn refill_held_page(
     app: &App,
     job: &ExportJob,
@@ -1260,7 +1615,6 @@ async fn refill_held_page(
     to_ts_exclusive: Option<Timestamp>,
     cursor: &mut HeldCursor,
 ) -> Result<(), ExportStop> {
-    let snapshot_sql = jiff_sqlx::Timestamp::from(job.snapshot_at);
     let rows: Vec<PreservedExportRow> = sqlx::query_as(
         "select pm.id, pm.message_id, pm.author_id, pm.seq, pm.kind, pm.text, pm.thread_id, pm.broadcast,
                 pm.forwarded_message_id, pm.forwarded_channel_id, pm.forwarded_author_id,
@@ -1269,7 +1623,7 @@ async fn refill_held_page(
            from preserved_messages pm
           where pm.workspace_id = $1
             and pm.channel_id = $2
-            and pm.captured_at <= $3
+            and pm.seq <= $3
             and ($4::timestamptz is null or pm.message_created_at >= $4)
             and ($5::timestamptz is null or pm.message_created_at < $5)
             and ($6::timestamptz is null or (pm.message_created_at, pm.seq, pm.captured_at, pm.id) > ($6, $7, $8, $9))
@@ -1285,7 +1639,7 @@ async fn refill_held_page(
     )
     .bind(job.workspace)
     .bind(channel_id)
-    .bind(snapshot_sql)
+    .bind(job.snapshot_seq)
     .bind(from_ts.map(jiff_sqlx::Timestamp::from))
     .bind(to_ts_exclusive.map(jiff_sqlx::Timestamp::from))
     .bind(cursor.last.map(|(t, _, _, _)| t))
@@ -1314,7 +1668,6 @@ async fn refill_held_page(
            from preserved_files pf
           where pf.workspace_id = $1
             and pf.message_id = any($2)
-            and pf.captured_at <= $3
             and exists (
                 select 1 from legal_holds h
                  where h.workspace_id = pf.workspace_id
@@ -1327,7 +1680,6 @@ async fn refill_held_page(
     )
     .bind(job.workspace)
     .bind(&msg_ids)
-    .bind(snapshot_sql)
     .fetch_all(&app.db)
     .await?;
 
@@ -1349,11 +1701,11 @@ async fn refill_held_page(
         let missing: Vec<MessageId> = parent_ids.into_iter().filter(|id| !parent_map.contains_key(id)).collect();
         if !missing.is_empty() {
             let held_parents: Vec<ParentMetaRow> = sqlx::query_as(
-                "select distinct on (message_id)
-                        message_id as id, author_id, message_created_at as created_at, seq
-                   from preserved_messages
-                  where workspace_id = $1 and message_id = any($2)
-                  order by message_id asc, id desc",
+                "select distinct on (pm.message_id)
+                        pm.message_id as id, pm.author_id, pm.message_created_at as created_at, pm.seq
+                   from preserved_messages pm
+                  where pm.workspace_id = $1 and pm.message_id = any($2)
+                  order by pm.message_id asc, pm.id desc",
             )
             .bind(job.workspace)
             .bind(&missing)
@@ -1377,11 +1729,11 @@ async fn refill_held_page(
 async fn flush_pending_files(
     app: &App,
     zip: &mut StreamingZip,
-    ctrl: &mut JobControl<'_>,
+    ctrl: &JobControl<'_>,
     pending: &mut Vec<PendingFile>,
 ) -> Result<(), ExportStop> {
     for file in pending.drain(..) {
-        ctrl.checkpoint(zip.bytes_written(), false).await?;
+        ctrl.note_bytes(zip.bytes_written())?;
         let Some(mut stream) = app.storage.get_stream(&file.storage_key, None).await.map_err(ExportStop::Internal)? else {
             // A file deleted concurrently while the export ran (and not under hold) may already be gone.
             continue;
@@ -1391,10 +1743,10 @@ async fn flush_pending_files(
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| ExportStop::Internal(e.into()))?;
             zip.write_entry_bytes(&chunk).await?;
-            ctrl.checkpoint(zip.bytes_written(), false).await?;
+            ctrl.note_bytes(zip.bytes_written())?;
         }
         zip.finish_entry().await?;
-        ctrl.progress.files_written += 1;
+        ctrl.progress.files_written.fetch_add(1, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -1406,7 +1758,7 @@ fn format_live_message(
     extra: &LivePageExtra,
     fmt_ctx: &FormatContext<'_>,
     include_files: bool,
-    written_files: &mut HashSet<FileId>,
+    written_files: &mut HashMap<FileId, String>,
     pending_files: &mut Vec<PendingFile>,
 ) -> Value {
     let ts = message_ts(row.created_at.to_jiff(), row.seq);
@@ -1428,27 +1780,17 @@ fn format_live_message(
         obj.insert("bot_id".into(), json!(row.author_id.to_string()));
     }
 
-    // Thread reply link or thread root summary.
+    // Thread reply link or thread root summary (`replies` is streamed separately in pages).
     if let Some((parent_author, parent_ts)) = &extra.parent {
         obj.insert("thread_ts".into(), json!(parent_ts));
         obj.insert("parent_user_id".into(), json!(parent_author.to_string()));
-    } else if !extra.replies.is_empty() {
+    } else if let Some(summary) = &extra.thread_summary {
         obj.insert("thread_ts".into(), json!(ts));
-        obj.insert("reply_count".into(), json!(extra.replies.len()));
-        let mut distinct = HashSet::new();
-        let mut reply_users = Vec::new();
-        for (author, _) in extra.replies.iter().rev() {
-            if distinct.insert(*author) && reply_users.len() < MAX_REPLY_USERS {
-                reply_users.push(author.to_string());
-            }
-        }
-        obj.insert("reply_users_count".into(), json!(distinct.len()));
-        if let Some((_, latest)) = extra.replies.last() {
-            obj.insert("latest_reply".into(), json!(latest));
-        }
+        obj.insert("reply_count".into(), json!(summary.reply_count));
+        obj.insert("reply_users_count".into(), json!(summary.reply_users_count));
+        obj.insert("latest_reply".into(), json!(summary.latest_reply));
+        let reply_users: Vec<String> = summary.reply_users.iter().map(ToString::to_string).collect();
         obj.insert("reply_users".into(), json!(reply_users));
-        let replies: Vec<Value> = extra.replies.iter().map(|(u, rts)| json!({ "user": u.to_string(), "ts": rts })).collect();
-        obj.insert("replies".into(), Value::Array(replies));
     }
 
     if !row.deleted
@@ -1475,8 +1817,11 @@ fn format_live_message(
         obj.insert("reactions".into(), Value::Array(reactions));
     }
 
-    if !row.deleted && !extra.files.is_empty() {
-        let files = format_files(&extra.files, include_files, false, written_files, pending_files);
+    if !row.deleted && (!extra.files.is_empty() || !extra.held_files.is_empty()) {
+        let mut files = format_files(&extra.files, include_files, false, written_files, pending_files);
+        if !extra.held_files.is_empty() {
+            files.extend(format_files(&extra.held_files, include_files, true, written_files, pending_files));
+        }
         obj.insert("files".into(), Value::Array(files));
     }
 
@@ -1528,7 +1873,7 @@ fn format_held_message(
     parent: Option<&(MemberId, String)>,
     fmt_ctx: &FormatContext<'_>,
     include_files: bool,
-    written_files: &mut HashSet<FileId>,
+    written_files: &mut HashMap<FileId, String>,
     pending_files: &mut Vec<PendingFile>,
 ) -> Value {
     let orig_ts = message_ts(row.message_created_at.to_jiff(), row.seq);
@@ -1667,28 +2012,37 @@ fn parse_rename_notice(text: &str) -> Option<(&str, &str)> {
     rest.split_once(" to #")
 }
 
-/// Formats file metadata entries without any download tokens or unauthenticated URLs, queuing
-/// unique files for ZIP streaming when `include_files` is enabled.
+/// Formats file metadata entries without any download tokens or unauthenticated URLs, choosing one
+/// canonical archive path per [`FileId`] so renamed or forwarded copies all reference the single
+/// stored entry when `include_files` is enabled.
 fn format_files(
     files: &[ExportFileRow],
     include_files: bool,
     held: bool,
-    written_files: &mut HashSet<FileId>,
+    written_files: &mut HashMap<FileId, String>,
     pending_files: &mut Vec<PendingFile>,
 ) -> Vec<Value> {
     files
         .iter()
         .map(|f| {
-            let safe_name = safe_file_name(&f.name);
-            let archive_path = format!("files/{}/{safe_name}", f.file_id);
-            if include_files && written_files.insert(f.file_id) {
-                pending_files.push(PendingFile {
-                    storage_key: f.storage_key.clone(),
-                    archive_path: archive_path.clone(),
-                    media_type: f.media_type.clone(),
-                    created_at: f.created_at.to_jiff(),
-                });
-            }
+            let archive_path = if include_files {
+                if let Some(existing) = written_files.get(&f.file_id) {
+                    existing.clone()
+                } else {
+                    let safe_name = safe_file_name(&f.name);
+                    let path = format!("files/{}/{safe_name}", f.file_id);
+                    written_files.insert(f.file_id, path.clone());
+                    pending_files.push(PendingFile {
+                        storage_key: f.storage_key.clone(),
+                        archive_path: path.clone(),
+                        media_type: f.media_type.clone(),
+                        created_at: f.created_at.to_jiff(),
+                    });
+                    path
+                }
+            } else {
+                String::new()
+            };
             let created = f.created_at.to_jiff().as_second().max(0);
             let mut obj = Map::new();
             obj.insert("id".into(), json!(f.file_id.to_string()));
@@ -1897,53 +2251,81 @@ fn reserve_unique_folder(base: String, id: ChannelId, used: &mut HashSet<String>
     full
 }
 
-/// Sanitizes one path segment (folder name or filename) so it can never escape its directory or
-/// fail on Linux, macOS, or Windows filesystems.
-#[must_use]
-pub(crate) fn sanitize_path_segment(raw: &str, fallback: &str) -> String {
+/// Returns the longest UTF-8 prefix of `s` whose byte length is at most `max_bytes`.
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Sanitizes one path segment into at most `max_bytes` UTF-8 bytes (accounting for any `_` prefix
+/// added for Windows reserved device names) so it can never escape its directory or exceed
+/// filesystem byte limits on Linux, macOS, or Windows.
+fn sanitize_path_segment_bounded(raw: &str, fallback: &str, max_bytes: usize) -> String {
     let cleaned: String = raw
         .chars()
         .filter(|&c| !is_bidi_control(c))
         .map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
         .collect();
     let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
-    let mut segment: String = if trimmed.is_empty() { fallback.to_owned() } else { trimmed.chars().take(MAX_PATH_SEGMENT_CHARS).collect() };
+    if trimmed.is_empty() {
+        return truncate_utf8_bytes(fallback, max_bytes).to_owned();
+    }
+    let stem = trimmed.split('.').next().unwrap_or(trimmed).to_ascii_lowercase();
+    let needs_prefix = WINDOWS_RESERVED_NAMES.contains(&stem.as_str());
+    let body_budget = if needs_prefix { max_bytes.saturating_sub(1) } else { max_bytes };
+    let mut segment = truncate_utf8_bytes(trimmed, body_budget).to_owned();
     // Trim trailing dots/spaces again in case truncation landed on one.
     while segment.ends_with(['.', ' ']) {
         segment.pop();
     }
     if segment.is_empty() || segment == "." || segment == ".." {
-        segment = fallback.to_owned();
+        return truncate_utf8_bytes(fallback, max_bytes).to_owned();
     }
-    let stem = segment.split('.').next().unwrap_or(&segment).to_ascii_lowercase();
-    if WINDOWS_RESERVED_NAMES.contains(&stem.as_str()) {
+    if needs_prefix {
         segment.insert(0, '_');
     }
     segment
 }
 
-/// Sanitizes a filename for `files/<file_id>/<safe_name>`, preserving a short safe extension when
-/// truncating long names.
+/// Sanitizes a folder or export name segment with room left for a `-<uuid>` collision suffix
+/// within the 255-byte filesystem segment limit.
+#[must_use]
+pub(crate) fn sanitize_path_segment(raw: &str, fallback: &str) -> String {
+    sanitize_path_segment_bounded(raw, fallback, MAX_FOLDER_BASE_BYTES)
+}
+
+/// Sanitizes a filename for `files/<file_id>/<safe_name>` within [`MAX_FS_SEGMENT_BYTES`] UTF-8
+/// bytes, preserving a short ASCII extension when truncating long names.
 #[must_use]
 pub(crate) fn safe_file_name(raw: &str) -> String {
     // Take only the last path component if the stored display name somehow contains slashes.
     let base = raw.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or(raw);
-    let sanitized = sanitize_path_segment(base, "file");
-    if base.chars().count() <= MAX_PATH_SEGMENT_CHARS {
-        return sanitized;
+    let cleaned_full: String = base
+        .chars()
+        .filter(|&c| !is_bidi_control(c))
+        .map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+        .collect();
+    let trimmed_full = cleaned_full.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    let stem_check = trimmed_full.split('.').next().unwrap_or(trimmed_full).to_ascii_lowercase();
+    let extra_prefix = usize::from(WINDOWS_RESERVED_NAMES.contains(&stem_check.as_str()));
+    if trimmed_full.len() + extra_prefix <= MAX_FS_SEGMENT_BYTES {
+        return sanitize_path_segment_bounded(base, "file", MAX_FS_SEGMENT_BYTES);
     }
     if let Some((stem, ext)) = base.rsplit_once('.') {
-        let clean_ext: String = ext.chars().filter(char::is_ascii_alphanumeric).take(12).collect();
+        let clean_ext: String = ext.chars().filter(char::is_ascii_alphanumeric).take(MAX_FILE_EXT_BYTES).collect();
         if !clean_ext.is_empty() {
-            let max_stem = MAX_PATH_SEGMENT_CHARS.saturating_sub(clean_ext.len() + 1);
-            let clean_stem = sanitize_path_segment(stem, "file");
-            let truncated: String = clean_stem.chars().take(max_stem).collect();
-            let truncated = truncated.trim_end_matches(['.', ' ']);
-            let stem_final = if truncated.is_empty() { "file" } else { truncated };
+            let max_stem_bytes = MAX_FS_SEGMENT_BYTES.saturating_sub(clean_ext.len() + 1);
+            let stem_final = sanitize_path_segment_bounded(stem, "file", max_stem_bytes);
             return format!("{stem_final}.{clean_ext}");
         }
     }
-    sanitized
+    sanitize_path_segment_bounded(base, "file", MAX_FS_SEGMENT_BYTES)
 }
 
 /// Whether `c` is a Unicode bidirectional override/isolate control character.
@@ -2055,5 +2437,74 @@ mod tests {
         let f1 = assign_conversation_folder(ChannelKind::Public, ChannelId::new(), "files", &mut used);
         assert_ne!(f1.to_lowercase(), "files");
         assert!(f1.starts_with("files-"));
+    }
+
+    /// Verifies multi-byte UTF-8 folder and file names stay within the 255-byte filesystem segment
+    /// limit (including Windows prefixes, collision suffixes, and preserved file extensions).
+    #[test]
+    fn path_sanitization_enforces_255_utf8_byte_limit() {
+        let emoji_100 = "🎉".repeat(100); // 400 UTF-8 bytes
+        let folder = sanitize_path_segment(&emoji_100, "channel");
+        assert!(folder.len() <= MAX_FOLDER_BASE_BYTES, "folder base {} bytes > {MAX_FOLDER_BASE_BYTES}", folder.len());
+
+        let mut used: HashSet<String> = HashSet::new();
+        let first = assign_conversation_folder(ChannelKind::Public, ChannelId::new(), &emoji_100, &mut used);
+        let second = assign_conversation_folder(ChannelKind::Public, ChannelId::new(), &emoji_100, &mut used);
+        assert!(first.len() <= MAX_FS_SEGMENT_BYTES);
+        assert!(second.len() <= MAX_FS_SEGMENT_BYTES);
+        assert_ne!(first, second);
+
+        let long_pdf = format!("{emoji_100}.pdf");
+        let file = safe_file_name(&long_pdf);
+        assert!(file.len() <= MAX_FS_SEGMENT_BYTES, "file {} bytes > {MAX_FS_SEGMENT_BYTES}", file.len());
+        assert!(file.ends_with(".pdf"), "expected .pdf extension preserved in {file:?}");
+
+        let long_no_ext = "é".repeat(200); // 400 UTF-8 bytes
+        let file2 = safe_file_name(&long_no_ext);
+        assert!(file2.len() <= MAX_FS_SEGMENT_BYTES);
+        assert!(!file2.is_empty());
+    }
+
+    /// Verifies `run_guarded` interrupts a stalled build/finish future on deadline, lease loss, or
+    /// server drain without waiting for storage I/O to return.
+    #[tokio::test]
+    async fn run_guarded_interrupts_stalled_build_on_deadline_lease_loss_and_drain() {
+        // 1. Deadline interrupts a stalled upload/finish.
+        let drain = Drain::default();
+        let clock = Clock::default();
+        let deadline = clock.now() + SignedDuration::from_secs(30);
+        let (_lost_tx, mut lost_rx) = watch::channel(false);
+        let advance_clock = clock.clone();
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            advance_clock.advance(std::time::Duration::from_secs(31));
+        });
+        let res: Result<(), ExportStop> = run_guarded(&drain, &clock, deadline, &mut lost_rx, std::future::pending()).await;
+        assert!(matches!(res, Err(ExportStop::TimeLimitExceeded)));
+
+        // 2. Lease loss interrupts a stalled upload/finish immediately.
+        let drain = Drain::default();
+        let clock = Clock::default();
+        let deadline = clock.now() + SignedDuration::from_secs(300);
+        let (lost_tx, mut lost_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            let _ = lost_tx.send(true);
+        });
+        let res: Result<(), ExportStop> = run_guarded(&drain, &clock, deadline, &mut lost_rx, std::future::pending()).await;
+        assert!(matches!(res, Err(ExportStop::CancelledOrLost)));
+
+        // 3. Drain interrupts a stalled upload/finish immediately.
+        let drain = Arc::new(Drain::default());
+        let clock = Clock::default();
+        let deadline = clock.now() + SignedDuration::from_secs(300);
+        let (_lost_tx, mut lost_rx) = watch::channel(false);
+        let stop_drain = Arc::clone(&drain);
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            stop_drain.begin_stop();
+        });
+        let res: Result<(), ExportStop> = run_guarded(&drain, &clock, deadline, &mut lost_rx, std::future::pending()).await;
+        assert!(matches!(res, Err(ExportStop::Draining)));
     }
 }
