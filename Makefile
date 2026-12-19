@@ -48,11 +48,13 @@ help:
 	$(call print_targets,worktree/)
 	$(call section,34,💬 APP)
 	$(call print_targets,app/)
+	$(call section,33,📦 PACKAGE)
+	$(call print_targets,package/)
 	$(call section,32,✅ CHECK)
 	$(call print_targets,check/)
 
-.PHONY: dev/help server/help worktree/help app/help check/help
-dev/help server/help worktree/help app/help check/help: %/help:
+.PHONY: dev/help server/help worktree/help app/help package/help check/help
+dev/help server/help worktree/help app/help package/help check/help: %/help:
 	@echo 'Usage:'
 	$(call print_targets,$*/)
 
@@ -156,6 +158,32 @@ app/snap:
 app/sheet:
 	cargo build --locked -p rivet
 	@CARGO_TARGET_DIR="$(TARGET)" scripts/app-sheet.sh $(THEME) $(SIZE) $(SCENES)
+
+# ==================================================================================== #
+# PACKAGE
+# ==================================================================================== #
+
+## package/help: show the help for the package section
+
+## package/linux: build the Linux tarball, .deb and AppImage in target/package
+.PHONY: package/linux
+package/linux:
+	@CARGO_TARGET_DIR="$(TARGET)" scripts/package-linux.sh
+
+## package/macos: build the macOS .app and .dmg in target/package (macOS only)
+.PHONY: package/macos
+package/macos:
+	@CARGO_TARGET_DIR="$(TARGET)" scripts/package-macos.sh
+
+## package/windows: build the Windows zip in target/package (Windows only)
+.PHONY: package/windows
+package/windows:
+	@CARGO_TARGET_DIR="$(TARGET)" scripts/package-windows.sh
+
+## package/image: build the server container image locally
+.PHONY: package/image
+package/image:
+	docker build -t rivet-server:local .
 
 # ==================================================================================== #
 # CHECK

@@ -1,0 +1,9 @@
+# Reverse proxy with automatic TLS for Rivet.
+#
+# Caddy terminates TLS for RIVET_HOST and forwards API calls and /gateway WebSocket connections to
+# rivet-server over the internal Docker network. When RIVET_HOST is localhost, Caddy issues a local
+# TLS certificate automatically.
+
+{$RIVET_HOST} {
+	reverse_proxy server:7400
+}
