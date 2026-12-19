@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use rivet_core::channel::{
-    ChannelEntry, Invite, Join, Leave, MarkRead, Members, MembersOutput, Membership, Permissions, Remove, SetPreferences,
+    ChannelEntry, Invite, Join, Leave, MarkRead, MarkUnread, Members, MembersOutput, Membership, Permissions, Remove, SetPreferences,
 };
 use rivet_core::message::MessageKind;
 use rivet_core::workspace::Role;
@@ -242,6 +242,41 @@ pub(super) async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<M
     }
     let membership = entry(change.db(), req.channel, actor.member).await?.membership;
     let event = Event::MembershipUpdated { channel: req.channel, membership: membership.clone() };
+    change.log(Audience::Member(actor.member), &event).await?;
+    change.commit().await?;
+    Ok(membership)
+}
+
+/// Moves the caller's read position to just before `req.message`, on all their devices.
+pub(super) async fn mark_unread(app: App, actor: Actor, req: MarkUnread) -> Result<Membership> {
+    let mut change = Change::begin(&app, actor.workspace).await?;
+    let message = messages::find(change.db(), &actor, req.message).await?;
+    if message.kind != MessageKind::Text {
+        return Err(ApiError::invalid("Only regular messages can be marked unread.").into());
+    }
+    if message.thread.is_some() && !message.broadcast {
+        return Err(ApiError::invalid("Only messages in the channel can be marked unread.").into());
+    }
+    let current: Option<EventSeq> = sqlx::query_scalar("select last_read from channel_members where channel_id = $1 and member_id = $2")
+        .bind(message.channel)
+        .bind(actor.member)
+        .fetch_optional(change.db())
+        .await?;
+    let Some(current) = current else {
+        return Err(Error::from(ApiError::not_found("You aren't in that channel.")));
+    };
+    let target = EventSeq(message.seq.0.saturating_sub(1));
+    if current == target {
+        return Ok(entry(change.db(), message.channel, actor.member).await?.membership);
+    }
+    sqlx::query("update channel_members set last_read = $3 where channel_id = $1 and member_id = $2")
+        .bind(message.channel)
+        .bind(actor.member)
+        .bind(target)
+        .execute(change.db())
+        .await?;
+    let membership = entry(change.db(), message.channel, actor.member).await?.membership;
+    let event = Event::MembershipUpdated { channel: message.channel, membership: membership.clone() };
     change.log(Audience::Member(actor.member), &event).await?;
     change.commit().await?;
     Ok(membership)

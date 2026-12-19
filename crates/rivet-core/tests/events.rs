@@ -36,6 +36,14 @@ stored_events!(
     MessageUpdated,
     ReactionUpdated,
     AwayUpdated,
+    PinAdded,
+    PinRemoved,
+    BookmarkAdded,
+    BookmarkUpdated,
+    BookmarkRemoved,
+    BookmarksReordered,
+    SavedItemUpdated,
+    SavedItemRemoved,
 );
 
 /// Each stored event still decodes and keeps every value the server wrote.
