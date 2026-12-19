@@ -681,6 +681,7 @@ impl App {
     /// Opens the message context menu for `(place, message)` at `anchor`.
     pub fn open_message_menu(&mut self, place: Place, message: MessageId, anchor: MenuAnchor) {
         self.profile.close_hover_card();
+        self.close_group_card();
         let Some(home) = &mut self.home else { return };
         home.reaction_picker = None;
         home.message_menu = Some(MessageMenu { place, message, anchor });
@@ -696,6 +697,7 @@ impl App {
     /// Opens the emoji reaction picker for `(place, message)` anchored to `anchor_key`.
     pub fn open_reaction_picker(&mut self, place: Place, message: MessageId, anchor_key: String, tx: &mut Tx) {
         self.profile.close_hover_card();
+        self.close_group_card();
         let Some(home) = &mut self.home else { return };
         home.message_menu = None;
         let mut query = TextEdit::default();

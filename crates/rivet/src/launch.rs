@@ -119,6 +119,14 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("channel-preview", demo::channel_preview_scene),
     ("people-directory", demo::people_directory_scene),
     ("people-directory-compact", demo::people_directory_compact_scene),
+    ("suggest-mention-groups", demo::suggest_mention_groups_scene),
+    ("group-card", demo::group_card_scene),
+    ("group-card-disabled", demo::group_card_disabled_scene),
+    ("groups-list", demo::groups_list_scene),
+    ("groups-empty", demo::groups_empty_scene),
+    ("groups-form-error", demo::groups_form_error_scene),
+    ("groups-members", demo::groups_members_scene),
+    ("groups-readonly", demo::groups_readonly_scene),
 ];
 
 /// The app with the demo in it, which is what snapshots and tests draw.

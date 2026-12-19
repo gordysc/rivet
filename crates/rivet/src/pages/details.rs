@@ -379,6 +379,7 @@ impl App {
             home.attach.drop_hover = None;
         }
         self.profile.close_hover_card();
+        self.close_group_card();
         self.profile.close_self_menu();
         self.select_details_tab(tab);
     }

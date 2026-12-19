@@ -215,6 +215,8 @@ enum PendingTarget {
     Away,
     /// Deletion state of `message`.
     Delete(MessageId),
+    /// Disabled state of user group `group`.
+    GroupDisabled(GroupId),
 }
 
 /// Typed optimistic operation on a single target, layered on top of confirmed server state.
@@ -311,6 +313,13 @@ enum PendingOp {
         /// Target message ID.
         message: MessageId,
     },
+    /// Disable or enable user group `group` via `groups.disable` / `groups.enable`.
+    GroupDisabled {
+        /// Target user group.
+        group: GroupId,
+        /// Optimistic disabled state (`true` for disable, `false` for enable).
+        disabled: bool,
+    },
 }
 
 impl PendingOp {
@@ -328,6 +337,7 @@ impl PendingOp {
             Self::MemberPatch { member, patch } => patch.target_for(*member),
             Self::Away { .. } => PendingTarget::Away,
             Self::Delete { message, .. } => PendingTarget::Delete(*message),
+            Self::GroupDisabled { group, .. } => PendingTarget::GroupDisabled(*group),
         }
     }
 }
@@ -1050,12 +1060,16 @@ pub struct Store {
     confirmed_members: HashMap<MemberId, Member>,
     /// Confirmed channel memberships held while pending mark-unread changes exist for them.
     confirmed_memberships: HashMap<ChannelId, Membership>,
+    /// Confirmed user groups held while pending disable/enable changes exist for them.
+    confirmed_groups: HashMap<GroupId, Group>,
     /// Highest [`PendingId`] whose successful HTTP answer updated confirmed state for each target.
     settled_pending: HashMap<PendingTarget, PendingId>,
     /// Highest `MessageUpdated` event position observed per message ID.
     message_event_seq: HashMap<MessageId, EventSeq>,
     /// Highest `ReactionUpdated` (for `self.me`) or reaction-changing `MessageUpdated` event position.
     reaction_event_seq: HashMap<(MessageId, String), EventSeq>,
+    /// Highest `GroupUpdated` event position observed per group ID.
+    group_event_seq: HashMap<GroupId, EventSeq>,
     /// The current member's personal reminders, keyed by ID.
     reminders: HashMap<ReminderId, Reminder>,
     /// Highest event position reflected by each reminder's state.
@@ -1173,9 +1187,11 @@ impl Store {
             confirmed_channels: HashMap::new(),
             confirmed_members: HashMap::new(),
             confirmed_memberships: HashMap::new(),
+            confirmed_groups: HashMap::new(),
             settled_pending: HashMap::new(),
             message_event_seq: HashMap::new(),
             reaction_event_seq: HashMap::new(),
+            group_event_seq: HashMap::new(),
             reminders: HashMap::new(),
             reminders_known_at: HashMap::new(),
             reminders_removed_at: HashMap::new(),
@@ -1513,6 +1529,25 @@ impl Store {
     /// Every user group in the workspace, including disabled ones.
     pub fn groups(&self) -> impl ExactSizeIterator<Item = &Group> {
         self.groups.values()
+    }
+
+    /// Applies a confirmed [`Group`] returned by an HTTP request (`groups.create`, `groups.update`,
+    /// or `groups.setMembers`) started at workspace sequence `since`.
+    ///
+    /// Ignores the answer when a gateway `GroupUpdated` event strictly newer than `since` already
+    /// delivered a fresher version of the same group, keeping handle lookups and any pending
+    /// disable/enable state in step.
+    pub fn upsert_group(&mut self, group: Group, since: EventSeq) {
+        let id = group.id;
+        if self.group_event_seq.get(&id).copied().unwrap_or(EventSeq::ZERO) > since {
+            return;
+        }
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.confirmed_groups.entry(id) {
+            entry.insert(group);
+            self.reconcile_group(id);
+        } else {
+            self.store_visible_group(group);
+        }
     }
 
     /// Name of a forwarded message's source channel when the current member knows it, or `None`
@@ -2335,14 +2370,13 @@ impl Store {
             }
             Event::GroupUpdated { group } => {
                 let id = group.id;
-                if let Some(previous) = self.groups.get(&id)
-                    && previous.handle != group.handle
-                    && self.groups_by_handle.get(&previous.handle) == Some(&id)
-                {
-                    self.groups_by_handle.remove(&previous.handle);
+                self.group_event_seq.insert(id, seq);
+                if let std::collections::hash_map::Entry::Occupied(mut entry) = self.confirmed_groups.entry(id) {
+                    entry.insert(group);
+                    self.reconcile_group(id);
+                } else {
+                    self.store_visible_group(group);
                 }
-                self.groups_by_handle.insert(group.handle.clone(), id);
-                self.groups.insert(id, group);
                 applied.group = Some(id);
             }
             Event::SavedItemDue { item } => {
@@ -3389,6 +3423,40 @@ impl Store {
         self.reconcile_away();
     }
 
+    /// Queues an optimistic change to `group`'s `disabled` flag (`groups.disable` / `groups.enable`).
+    ///
+    /// Returns `None` if `group` is not in the store. Pass the returned [`PendingId`] to
+    /// [`Self::finish_group_disabled`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_group_disabled(&mut self, group: GroupId, disabled: bool) -> Option<PendingId> {
+        if !self.confirmed_groups.contains_key(&group) {
+            let current = self.groups.get(&group)?.clone();
+            self.confirmed_groups.insert(group, current);
+        }
+        let id = self.push_pending_change(PendingOp::GroupDisabled { group, disabled });
+        self.reconcile_group(group);
+        Some(id)
+    }
+
+    /// Settles a successful `groups.disable` or `groups.enable` call identified by `id`.
+    pub fn finish_group_disabled(&mut self, id: PendingId, group: Group) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::GroupDisabled { group: group_id, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            if let std::collections::hash_map::Entry::Occupied(mut entry) = self.confirmed_groups.entry(group_id) {
+                entry.insert(group);
+            } else {
+                self.store_visible_group(group);
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_group(group_id);
+    }
+
     /// Reports whether the still-pending change `id` has already been superseded by a newer event
     /// or settled answer for its target (or is no longer pending).
     #[must_use]
@@ -3450,6 +3518,7 @@ impl Store {
             }
             PendingTarget::Away => self.away_seq,
             PendingTarget::Delete(message) => self.message_event_seq.get(message).copied().unwrap_or(EventSeq::ZERO),
+            PendingTarget::GroupDisabled(group) => self.group_event_seq.get(group).copied().unwrap_or(EventSeq::ZERO),
         }
     }
 
@@ -3484,6 +3553,7 @@ impl Store {
             }
             PendingOp::MemberPatch { member, .. } => self.reconcile_member(*member),
             PendingOp::Away { .. } => self.reconcile_away(),
+            PendingOp::GroupDisabled { group, .. } => self.reconcile_group(*group),
         }
     }
 
@@ -3601,6 +3671,45 @@ impl Store {
             self.active.insert(self.me.id);
         } else {
             self.active.remove(&self.me.id);
+        }
+    }
+
+    /// Inserts `group` into `self.groups` and keeps `self.groups_by_handle` in sync on renames.
+    fn store_visible_group(&mut self, group: Group) {
+        let id = group.id;
+        if let Some(previous) = self.groups.get(&id)
+            && previous.handle != group.handle
+            && self.groups_by_handle.get(&previous.handle) == Some(&id)
+        {
+            self.groups_by_handle.remove(&previous.handle);
+        }
+        self.groups_by_handle.insert(group.handle.clone(), id);
+        self.groups.insert(id, group);
+    }
+
+    /// Recomputes visible `self.groups[group_id]` from `self.confirmed_groups` plus active,
+    /// non-superseded pending disable/enable changes, releasing the confirmed copy once none
+    /// remain.
+    fn reconcile_group(&mut self, group_id: GroupId) {
+        let Some(mut projected) = self.confirmed_groups.get(&group_id).cloned() else {
+            return;
+        };
+        let group_event_seq = self.group_event_seq.get(&group_id).copied().unwrap_or(EventSeq::ZERO);
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) || group_event_seq > change.since {
+                continue;
+            }
+            if let PendingOp::GroupDisabled { group, disabled } = change.op
+                && group == group_id
+            {
+                projected.disabled = disabled;
+            }
+        }
+        self.store_visible_group(projected);
+        let still_pending =
+            self.pending_changes.iter().any(|c| matches!(c.op, PendingOp::GroupDisabled { group, .. } if group == group_id));
+        if !still_pending {
+            self.confirmed_groups.remove(&group_id);
         }
     }
 
@@ -3966,7 +4075,7 @@ impl Store {
             | PendingOp::ChannelMemberCount { channel: ch, .. }
             | PendingOp::Delete { channel: ch, .. } => *ch != channel,
             PendingOp::Saved { record: Some(record), .. } if drop_saved => record.entry.channel != channel,
-            PendingOp::Saved { .. } | PendingOp::MemberPatch { .. } | PendingOp::Away { .. } => true,
+            PendingOp::Saved { .. } | PendingOp::MemberPatch { .. } | PendingOp::Away { .. } | PendingOp::GroupDisabled { .. } => true,
         });
         // Collect thread roots first because we cannot remove from `self.threads` while iterating it.
         let removed_threads: Vec<MessageId> =
@@ -7988,5 +8097,70 @@ mod tests {
         assert!(store.is_pending_superseded(tok_stale));
         store.finish_channel_member_count(tok_stale, Some(count_before));
         assert_eq!(store.channel(general).unwrap().channel.member_count, count_before + 4);
+    }
+
+    /// Confirms optimistic group disable/enable transitions through `begin_group_disabled`,
+    /// rolls back cleanly on `fail_pending`, yields to newer `GroupUpdated` events, settles on
+    /// `finish_group_disabled`, and guards `upsert_group` against late HTTP answers.
+    #[test]
+    fn pending_group_disabled_updates_optimistically_and_rolls_back_on_failure() {
+        let (mut store, me, _, general, _) = fixture();
+        let group = Group {
+            id: GroupId::new(),
+            description: "Design team".into(),
+            default_channels: vec![general],
+            member_count: 2,
+            created_by: Some(me.id),
+            created_at: ts(1),
+            updated_at: ts(1),
+            ..samples::group()
+        };
+        let boot_seq = store.seq();
+        store.upsert_group(group.clone(), boot_seq);
+        assert!(!store.group(group.id).unwrap().disabled);
+
+        // Optimistic disable flips immediately, then rolls back on failure.
+        let pending_fail = store.begin_group_disabled(group.id, true).expect("known group");
+        assert!(store.group(group.id).unwrap().disabled);
+        store.fail_pending(pending_fail);
+        assert!(!store.group(group.id).unwrap().disabled);
+
+        // Newer `GroupUpdated` event supersedes a still-pending disable toggle.
+        let pending_superseded = store.begin_group_disabled(group.id, true).expect("known group");
+        let mut server_event = group.clone();
+        server_event.disabled = false;
+        server_event.name = "Product Design".into();
+        store.apply(EventSeq(11), Event::GroupUpdated { group: server_event });
+        assert!(!store.group(group.id).unwrap().disabled);
+        assert!(store.is_pending_superseded(pending_superseded));
+        store.fail_pending(pending_superseded);
+        assert_eq!(store.group(group.id).unwrap().name, "Product Design");
+
+        // Late HTTP answer from before `EventSeq(11)` must not overwrite the newer `GroupUpdated`.
+        let mut stale_http = group.clone();
+        stale_http.name = "Stale Design".into();
+        store.upsert_group(stale_http, EventSeq(10));
+        assert_eq!(store.group(group.id).unwrap().name, "Product Design");
+
+        // Fresh HTTP answer started at `EventSeq(11)` (no newer `GroupUpdated` since) applies.
+        let mut fresh_http = group.clone();
+        fresh_http.name = "Brand Design".into();
+        store.upsert_group(fresh_http, EventSeq(11));
+        assert_eq!(store.group(group.id).unwrap().name, "Brand Design");
+
+        // Optimistic disable that succeeds commits the server's returned group.
+        let pending_ok = store.begin_group_disabled(group.id, true).expect("known group");
+        assert!(store.group(group.id).unwrap().disabled);
+        let mut confirmed = group;
+        confirmed.disabled = true;
+        confirmed.updated_at = ts(8);
+        store.finish_group_disabled(pending_ok, confirmed);
+        assert!(store.group(confirmed_id(&store, "design")).unwrap().disabled);
+        assert_eq!(store.group(confirmed_id(&store, "design")).unwrap().updated_at, ts(8));
+    }
+
+    /// Helper returning the group ID for `handle` in `store`.
+    fn confirmed_id(store: &Store, handle: &str) -> GroupId {
+        store.group_by_handle(handle).expect("group exists").id
     }
 }

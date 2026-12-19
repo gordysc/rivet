@@ -16,7 +16,9 @@ use rune_kit::Kit;
 use rune_kit::shell::{self, SidebarToggle, SplitView, Toolbar};
 
 use crate::app::{App, Home};
-use crate::pages::{browse, channel, details, directory, message_actions, preferences, profile, quick_switcher, search, sidebar, sign_in};
+use crate::pages::{
+    browse, channel, details, directory, groups, message_actions, preferences, profile, quick_switcher, search, sidebar, sign_in,
+};
 use crate::preferences::{Preferences, Section};
 use crate::shortcuts::{self, Handler, ShortcutId};
 use crate::theme;
@@ -60,9 +62,11 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         None => sign_in::view(app, &ui),
     };
     profile::hover_card(app, &mut ui);
+    groups::standalone_card_view(app, &mut ui);
     details::view(app, &mut ui);
     quick_switcher::view(app, &mut ui);
     browse::view(app, &mut ui);
+    groups::manager_view(app, &mut ui);
     preferences::view(app, &mut ui, cx);
     profile::dialogs(app, &mut ui);
     dialogs::invite(app, &mut ui);

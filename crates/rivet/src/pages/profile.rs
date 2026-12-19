@@ -332,6 +332,7 @@ impl App {
         home.thread = None;
         home.message_menu = None;
         home.reaction_picker = None;
+        home.groups.card = None;
         self.profile.hover = None;
         self.profile.close_self_menu();
         self.profile.open = Some(member);

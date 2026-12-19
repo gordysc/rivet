@@ -281,12 +281,44 @@ fn design_group() -> Group {
         name: "Design".into(),
         handle: "design".into(),
         description: "Enclosures, print and the web".into(),
-        default_channels: vec![channel_id(LAUNCH)],
+        default_channels: vec![channel_id(LAUNCH), channel_id(3)],
         member_count: 3,
         created_by: Some(member_id(MAYA)),
         created_at: ago(60 * 24 * 30),
         updated_at: ago(60 * 24 * 30),
         disabled: false,
+    }
+}
+
+/// Active engineering user group shown alongside [`design_group`] in demo scenes.
+fn firmware_group() -> Group {
+    Group {
+        id: GroupId(id(5, 3)),
+        name: "Firmware".into(),
+        handle: "firmware".into(),
+        description: "Bootloader, sensors and OTA updates".into(),
+        default_channels: vec![channel_id(FIRMWARE)],
+        member_count: 3,
+        created_by: Some(member_id(MAYA)),
+        created_at: ago(60 * 24 * 25),
+        updated_at: ago(60 * 24 * 12),
+        disabled: false,
+    }
+}
+
+/// Disabled user group kept in demo data to show disabled cards and list separation.
+fn legacy_group() -> Group {
+    Group {
+        id: GroupId(id(5, 4)),
+        name: "Mk I Support".into(),
+        handle: "mk1-support".into(),
+        description: "Retired first-generation field escalation".into(),
+        default_channels: Vec::new(),
+        member_count: 2,
+        created_by: Some(member_id(INGRID)),
+        created_at: ago(60 * 24 * 80),
+        updated_at: ago(60 * 24 * 5),
+        disabled: true,
     }
 }
 
@@ -437,7 +469,7 @@ fn store() -> Option<Store> {
         away: false,
         members: members(),
         channels: channels(),
-        groups: vec![design_group()],
+        groups: vec![design_group(), firmware_group(), legacy_group()],
         unread_threads: 0,
         followed_threads: Vec::new(),
         sections: demo_sections(),
@@ -1680,4 +1712,105 @@ pub fn people_directory_compact_scene(app: &mut App) {
     app.directory.open = true;
     app.preferences.density = Density::Compact;
     app.preferences.theme = ThemeId::Forest;
+}
+
+/// Mention suggestions matching both a person (`Dev`) and an enabled group (`@design`).
+pub fn suggest_mention_groups_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    if let Some(home) = &mut app.home {
+        let mut edit = TextEdit::new("Looping in @de");
+        edit.focused = true;
+        home.drafts.insert(place, edit);
+    }
+}
+
+/// Floating group card opened from a `@design` mention, showing members and current membership.
+pub fn group_card_scene(app: &mut App) {
+    group_mention_scene(app);
+    if let Some(home) = &mut app.home {
+        home.groups.show_card_demo(design_group().id, vec![member_id(MAYA), member_id(YUKI), member_id(NOOR)]);
+    }
+}
+
+/// Floating group card for a disabled user group, showing its disabled state and non-membership.
+pub fn group_card_disabled_scene(app: &mut App) {
+    group_mention_scene(app);
+    if let Some(home) = &mut app.home {
+        home.groups.show_card_demo(legacy_group().id, vec![member_id(SAM), member_id(INGRID)]);
+    }
+}
+
+/// Workspace user groups dialog listing active groups and disabled groups apart.
+pub fn groups_list_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.groups.show_list_demo("");
+    }
+}
+
+/// Workspace user groups dialog when no groups exist yet.
+pub fn groups_empty_scene(app: &mut App) {
+    let workspace = Workspace {
+        id: WorkspaceId(id(0, 1)),
+        org_id: OrgId(id(0, 2)),
+        name: "Northwind".into(),
+        slug: "northwind".into(),
+        icon_file: None,
+        settings: WorkspaceSettings::default(),
+        created_at: ago(60 * 24 * 90),
+    };
+    let boot = BootOutput {
+        workspace,
+        me: member_id(MAYA),
+        away: false,
+        members: members(),
+        channels: channels(),
+        groups: Vec::new(),
+        unread_threads: 0,
+        followed_threads: Vec::new(),
+        sections: demo_sections(),
+        max_file_bytes: Some(rivet_core::file::DEFAULT_MAX_FILE_BYTES),
+        emoji: Vec::new(),
+        notifications: rivet_core::notify::Preferences::default(),
+        seq: EventSeq(1_000),
+    };
+    if let Ok(store) = Store::new(boot) {
+        app.show(store);
+        if let Some(home) = &mut app.home {
+            home.connection = Connection::Online;
+            home.groups.show_list_demo("");
+        }
+    }
+}
+
+/// Create user group form showing an inline server error beneath the taken handle field.
+pub fn groups_form_error_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.groups.show_form_demo(
+            None,
+            "Design Systems",
+            "design",
+            "Shared components and typography",
+            vec![channel_id(LAUNCH), channel_id(3)],
+            Some("There's already a group called @design."),
+        );
+    }
+}
+
+/// Group members editor with a new member checked and the default-channel auto-join notice visible.
+pub fn groups_members_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let initial = vec![member_id(MAYA), member_id(YUKI), member_id(NOOR)];
+        let chosen = vec![member_id(MAYA), member_id(YUKI), member_id(NOOR), member_id(TOMAS)];
+        home.groups.show_members_demo(design_group().id, initial, chosen);
+    }
+}
+
+/// User groups list as a regular member who is not allowed to manage groups.
+pub fn groups_readonly_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let mut me = home.store.me().clone();
+        me.role = Role::Member;
+        home.store.apply(EventSeq(1_001), Event::MemberUpdated { member: me });
+        home.groups.show_list_demo("");
+    }
 }
