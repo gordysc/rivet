@@ -498,6 +498,8 @@ fn stale_answers_never_replace_newer_data_or_close_another_editor() {
     rt.update(|s, _| {
         s.profile.status_dialog.as_mut().unwrap().text = TextEdit::new("Local edit");
     });
+    // Draw the edit view first: the last frame still shows the first editor's disabled button.
+    settle(&mut rt);
     press(&mut rt, "status-save");
     let edit_s2 = rt.state.backend.take_call(EditScheduledStatus::NAME).expect("edit s2 call");
 

@@ -45,7 +45,7 @@ pub fn dialog(app: &App, ui: &mut Ui<'_>) {
     let scroll = widgets::scroll(k, "status-dialog-scroll", content).grow(1.0).min_h(0.0);
     // Route Escape through `App::close_top` from any focused element inside the dialog body so one
     // Escape closes one layer at a time, including from focused text and date-time fields.
-    let body = col()
+    let mut body = col()
         .key("status-dialog-body")
         .w_full()
         .grow(1.0)
@@ -54,6 +54,13 @@ pub fn dialog(app: &App, ui: &mut Ui<'_>) {
         .child(header)
         .child(scroll)
         .child(footer);
+    // The preview above only runs while something in the body has focus. Focus can be elsewhere, such
+    // as after a confirmation closes, and then Escape would close the whole dialog at once.
+    if dialog.has_inner_layer() {
+        body = body.on_escape(|s: &mut App, tx: &mut Tx| {
+            let _ = s.close_top(tx);
+        });
+    }
 
     let width = (ui.width - 32.0).min(k.text_size(520.0).min(680.0));
     let height = (ui.height - 48.0).clamp(320.0, 620.0);
