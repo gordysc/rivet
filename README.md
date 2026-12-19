@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/assets/logo.png" width="128" height="128" alt="Rivet">
+
 # Rivet
 
 **Team chat your company runs itself: fast, native, and yours.**
