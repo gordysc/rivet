@@ -28,8 +28,8 @@ use crate::rpc::Rpc;
 use crate::storage::Storage;
 use crate::totp::SecretKey;
 use crate::{
-    accounts, admin, apps, bookmarks, channels, drafts, emoji, files, groups, invites, links, members, messages, notify, pins, presence,
-    reminders, saved, scheduled, search, sections, threads, workspaces,
+    accounts, activity, admin, apps, bookmarks, channels, drafts, emoji, files, groups, invites, links, members, messages, notify, pins,
+    presence, reminders, saved, scheduled, search, sections, threads, workspaces,
 };
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
@@ -339,6 +339,7 @@ impl App {
         let rpc = links::routes(rpc);
         let rpc = emoji::routes(rpc);
         let rpc = threads::routes(rpc);
+        let rpc = activity::routes(rpc);
         search::routes(rpc)
     }
 

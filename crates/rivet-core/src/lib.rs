@@ -8,6 +8,7 @@
 //! definition here.
 
 pub mod account;
+pub mod activity;
 pub mod admin;
 pub mod apps;
 pub mod bookmarks;

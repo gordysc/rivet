@@ -51,6 +51,10 @@ pub enum ShortcutId {
     PeopleDirectory,
     /// Opens the workspace file browser (`Ctrl+Shift+F` / `Cmd+Shift+F`).
     FileBrowser,
+    /// Opens the Activity feed (`Ctrl+Shift+M` / `Cmd+Shift+M`).
+    Activity,
+    /// Opens followed Threads (`Ctrl+Shift+T` / `Cmd+Shift+T`).
+    Threads,
     /// Moves to the previous channel in sidebar order.
     PreviousChannel,
     /// Moves to the next channel in sidebar order.
@@ -359,6 +363,20 @@ pub const SHORTCUTS: &[Shortcut] = &[
         group: Group::Navigation,
         label: "Browse files",
         chord: ChordSpec { command: true, shift: true, alt: false, key: KeySpec::Char('f') },
+        handler: Handler::Workspace,
+    },
+    Shortcut {
+        id: ShortcutId::Activity,
+        group: Group::Navigation,
+        label: "Activity",
+        chord: ChordSpec { command: true, shift: true, alt: false, key: KeySpec::Char('m') },
+        handler: Handler::Workspace,
+    },
+    Shortcut {
+        id: ShortcutId::Threads,
+        group: Group::Navigation,
+        label: "Threads",
+        chord: ChordSpec { command: true, shift: true, alt: false, key: KeySpec::Char('t') },
         handler: Handler::Workspace,
     },
     Shortcut {

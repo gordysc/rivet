@@ -68,6 +68,7 @@ stored_events!(
     EmojiAdded,
     EmojiUpdated,
     EmojiRemoved,
+    ActivityUpdated,
 );
 
 /// Each stored event still decodes and keeps every value the server wrote.

@@ -2090,6 +2090,8 @@ impl App {
         if let Some(home) = &mut self.home {
             home.later.open = false;
             home.later.schedule_menu = None;
+            home.activity.close();
+            home.threads_page.close();
         }
         if self.file_browser.return_focus.is_none() {
             self.file_browser.return_focus = self.default_return_focus();

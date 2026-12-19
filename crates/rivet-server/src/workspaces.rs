@@ -10,7 +10,7 @@ use crate::auth::{Actor, SignedIn};
 use crate::change::Change;
 use crate::members::{MemberRow, member_columns};
 use crate::rpc::Rpc;
-use crate::{App, Result, channels, emoji, groups, members, notify, sections, threads};
+use crate::{App, Result, activity, channels, emoji, groups, members, notify, sections, threads};
 
 /// The channels every workspace starts with, and what they're for.
 const FIRST_CHANNELS: [(&str, &str); 2] =
@@ -396,6 +396,8 @@ async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
     let groups = groups::boot_groups(&mut tx, &actor).await?;
     let followed_threads = threads::boot_followed(&mut tx, actor.workspace, actor.member, actor.can_read_public_channels()).await?;
     let unread_threads = i64::try_from(followed_threads.iter().filter(|t| t.unread > 0).count()).unwrap_or(i64::MAX);
+    let (activity_last_read, unread_activity) =
+        activity::boot_state(&mut tx, actor.workspace, actor.member, actor.can_read_public_channels()).await?;
     let sections = sections::load(&mut tx, actor.workspace, actor.member).await?;
     let emoji = emoji::list_in(&mut tx, actor.workspace).await?;
     let notifications = notify::fetch(&mut tx, actor.workspace, actor.member).await?;
@@ -409,6 +411,8 @@ async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
         groups,
         unread_threads,
         followed_threads,
+        unread_activity,
+        activity_last_read,
         sections,
         emoji,
         notifications,

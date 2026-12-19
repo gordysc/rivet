@@ -10,6 +10,7 @@
 //! Servers hold nothing that matters, so any number of them can share one database.
 
 pub mod accounts;
+pub mod activity;
 pub mod admin;
 pub mod app;
 pub mod apps;

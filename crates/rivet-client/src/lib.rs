@@ -7,6 +7,7 @@
 //! - [`upload`] streams files to `/files` with progress updates and cancellation.
 //! - [`download`] streams files from `/files/{id}` safely to disk with progress and cancellation.
 
+mod activity;
 pub mod api;
 pub mod download;
 pub mod gateway;
