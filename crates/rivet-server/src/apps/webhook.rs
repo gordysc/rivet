@@ -1,6 +1,8 @@
 //! Incoming webhooks (`POST /hooks/{id}/{secret}`), accepting Slack-compatible JSON or
 //! form-encoded payloads and posting into one fixed channel as the app's bot.
 
+use std::time::Instant;
+
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -15,11 +17,17 @@ use rivet_core::workspace::Role;
 use rivet_core::{BotAppId, ChannelId, ErrorCode, MemberId, WebhookId, WorkspaceId, markup};
 use serde::Deserialize;
 use subtle::ConstantTimeEq as _;
+use tracing::Instrument as _;
 
 use crate::auth::{Actor, token_hash};
 use crate::change::Change;
 use crate::limits::Bucket;
+use crate::metrics::Outcome;
 use crate::{App, Error, links, messages, workspaces};
+
+/// Fixed Prometheus method label for incoming webhook deliveries; webhook IDs and secrets never
+/// enter metric labels.
+const WEBHOOK_METHOD: &str = "webhooks.receive";
 
 /// Maximum incoming webhook request body size (64 KiB).
 pub(crate) const MAX_WEBHOOK_BODY: usize = 64 * 1024;
@@ -149,8 +157,34 @@ struct SlackAttachment {
     text: Option<String>,
 }
 
-/// Handles `POST /hooks/{id}/{secret}`.
+/// Handles `POST /hooks/{id}/{secret}`, recording bounded metrics and a tracing span under the
+/// fixed label [`WEBHOOK_METHOD`] without ever exposing the webhook ID or secret.
 async fn receive(State(app): State<App>, Path((raw_id, secret)): Path<(String, String)>, headers: HeaderMap, body: Body) -> Response {
+    let started = Instant::now();
+    let span = tracing::info_span!("api.call", method = WEBHOOK_METHOD, outcome = tracing::field::Empty);
+    let response = receive_inner(&app, raw_id, secret, headers, body).instrument(span.clone()).await;
+    let outcome = outcome_for_status(response.status());
+    span.record("outcome", outcome.as_str());
+    app.metrics.record_api_call(WEBHOOK_METHOD, outcome, started.elapsed());
+    response
+}
+
+/// Maps an incoming webhook HTTP status code into its bounded metric [`Outcome`].
+fn outcome_for_status(status: StatusCode) -> Outcome {
+    match status {
+        StatusCode::OK => Outcome::Ok,
+        StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE => Outcome::Invalid,
+        StatusCode::UNAUTHORIZED => Outcome::Unauthenticated,
+        StatusCode::FORBIDDEN => Outcome::Forbidden,
+        StatusCode::NOT_FOUND => Outcome::NotFound,
+        StatusCode::CONFLICT | StatusCode::GONE => Outcome::Conflict,
+        StatusCode::TOO_MANY_REQUESTS => Outcome::RateLimited,
+        _ => Outcome::Internal,
+    }
+}
+
+/// Inner handler for `POST /hooks/{id}/{secret}` wrapped in metrics and tracing by [`receive`].
+async fn receive_inner(app: &App, raw_id: String, secret: String, headers: HeaderMap, body: Body) -> Response {
     let Ok(webhook_id) = raw_id.parse::<WebhookId>() else {
         return plain(StatusCode::NOT_FOUND, "no_service");
     };
@@ -166,7 +200,7 @@ async fn receive(State(app): State<App>, Path((raw_id, secret)): Path<(String, S
     {
         Ok(row) => row,
         Err(error) => {
-            tracing::error!(%error, %webhook_id, "webhook lookup failed");
+            tracing::error!(%error, "webhook lookup failed");
             return plain(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
         }
     };
@@ -187,7 +221,7 @@ async fn receive(State(app): State<App>, Path((raw_id, secret)): Path<(String, S
         return match error {
             Error::Api(api) if api.code == ErrorCode::RateLimited => plain(StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
             other => {
-                tracing::error!(error = %other, %webhook_id, "webhook rate limit check failed");
+                tracing::error!(error = %other, "webhook rate limit check failed");
                 plain(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
             }
         };
@@ -210,10 +244,10 @@ async fn receive(State(app): State<App>, Path((raw_id, secret)): Path<(String, S
     }
     let mut mentions = markup::mentions(text);
 
-    match post_under_lock(&app, lookup.workspace_id, webhook_id, &provided_hash, text, &mut mentions).await {
+    match post_under_lock(app, lookup.workspace_id, webhook_id, &provided_hash, text, &mut mentions).await {
         Ok(response) => response,
         Err(error) => {
-            tracing::error!(%error, %webhook_id, "webhook message delivery failed");
+            tracing::error!(%error, "webhook message delivery failed");
             plain(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
         }
     }

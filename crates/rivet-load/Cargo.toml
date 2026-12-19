@@ -1,0 +1,38 @@
+# Load generator for measuring Rivet gateway fan-out and delivery latency.
+[package]
+name = "rivet-load"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Load tool that opens many Rivet gateway connections and measures delivery latency."
+publish = false
+
+[lints]
+workspace = true
+
+# Runtime dependencies shared with the workspace lockfile so no extra external crates are needed.
+[dependencies]
+# Typed API client for signing up, booting workspaces, and posting messages.
+rivet-client.workspace = true
+# Shared API request types, gateway frame types, and typed IDs.
+rivet-core.workspace = true
+# Top-level error reporting with context for the CLI.
+anyhow.workspace = true
+# Command-line argument and environment variable parsing.
+clap.workspace = true
+# SinkExt and StreamExt traits for driving WebSocket streams.
+futures-util.workspace = true
+# Serialization for structured JSON load test reports.
+serde.workspace = true
+# Formatting JSON reports and encoding/decoding gateway WebSocket frames.
+serde_json.workspace = true
+# Async runtime for thousands of concurrent gateway connections and paced posting.
+tokio.workspace = true
+# Lightweight WebSocket client for opening up to 10,000 concurrent gateway sockets.
+tokio-tungstenite.workspace = true
+# URL parsing and loopback host checking.
+url.workspace = true
+# Unique nonces and run prefixes to match posted messages to delivered events.
+uuid.workspace = true

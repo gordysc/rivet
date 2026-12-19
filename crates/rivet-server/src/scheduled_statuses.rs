@@ -30,7 +30,8 @@ use sqlx::PgConnection;
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::members::{self, MemberRow, member_columns};
-use crate::reminders::{DUE_BATCH, DUE_WORKSPACES, WorkspaceBackoff, WorkspaceOutcome, pg_timestamp};
+use crate::metrics::Worker;
+use crate::reminders::{DUE_BATCH, DUE_WORKSPACES, DuePassOutcome, WorkspaceBackoff, WorkspaceOutcome, due_age, pg_timestamp};
 use crate::rpc::Rpc;
 use crate::{App, Result};
 
@@ -380,17 +381,17 @@ async fn cancel(app: App, actor: Actor, req: CancelScheduledStatus) -> Result<Em
 }
 
 /// Processes up to one batch of due scheduled-status starts and ends per workspace, isolating
-/// per-workspace errors and returning `true` when more backlog likely remains to drain immediately.
+/// per-workspace errors and reporting whether more backlog likely remains or any workspace failed.
 ///
 /// # Errors
 ///
 /// When the database pool is closed or the workspace discovery query fails.
-pub(crate) async fn process_due_pass(app: &App, backoff: &mut WorkspaceBackoff) -> Result<bool> {
+pub(crate) async fn process_due_pass(app: &App, backoff: &mut WorkspaceBackoff) -> Result<DuePassOutcome> {
     let now = pg_timestamp(app.now())?;
     let now_sql = jiff_sqlx::Timestamp::from(now);
     let skipped = backoff.skipped(now);
-    let workspaces: Vec<WorkspaceId> = sqlx::query_scalar(
-        "select workspace_id
+    let workspaces: Vec<(WorkspaceId, jiff_sqlx::Timestamp)> = sqlx::query_as(
+        "select workspace_id, min(due_at)
            from (
                select workspace_id, min(starts_at) as due_at
                  from scheduled_statuses
@@ -411,13 +412,32 @@ pub(crate) async fn process_due_pass(app: &App, backoff: &mut WorkspaceBackoff) 
     .bind(&skipped)
     .fetch_all(&app.db)
     .await?;
+    let oldest_timestamp = if skipped.is_empty() {
+        workspaces.first().map(|(_, due)| *due)
+    } else {
+        // Measure without the retry-backoff filter using `scheduled_statuses_due_start` and
+        // `scheduled_statuses_due_end` so stuck workspaces never hide overdue status transitions.
+        sqlx::query_scalar(
+            "select least(
+                 (select min(starts_at) from scheduled_statuses where state = 'pending' and starts_at <= $1),
+                 (select min(ends_at) from scheduled_statuses where state = 'active' and ends_at <= $1)
+             )",
+        )
+        .bind(now_sql)
+        .fetch_one(&app.db)
+        .await?
+    };
+    app.metrics.set_worker_oldest_due_age(Worker::ScheduledStatuses, due_age(now, oldest_timestamp));
     if workspaces.is_empty() {
-        return Ok(false);
+        return Ok(DuePassOutcome { more: false, had_failure: false });
     }
 
     let hit_ws_limit = workspaces.len() >= DUE_WORKSPACES as usize;
     let (mut processed, mut full_batch, mut backed_off) = (0usize, false, 0usize);
-    for workspace in workspaces {
+    for (workspace, _) in workspaces {
+        if app.drain.is_stopping() {
+            return Ok(DuePassOutcome { more: false, had_failure: backed_off > 0 });
+        }
         match process_due_workspace(app, workspace, now, now_sql).await {
             Ok(WorkspaceOutcome::Busy) => {}
             Ok(WorkspaceOutcome::Empty) => backoff.record_success(workspace),
@@ -431,13 +451,16 @@ pub(crate) async fn process_due_pass(app: &App, backoff: &mut WorkspaceBackoff) 
                     return Err(error);
                 }
                 // `%error` uses `Display` and never logs status text.
-                tracing::warn!(%workspace, %error, "couldn't process due scheduled statuses for workspace");
+                tracing::warn!(%error, "couldn't process due scheduled statuses for workspace");
                 backoff.record_failure(workspace, app.now());
                 backed_off += 1;
             }
         }
     }
-    Ok((processed > 0 && (full_batch || hit_ws_limit)) || (backed_off > 0 && hit_ws_limit))
+    Ok(DuePassOutcome {
+        more: (processed > 0 && (full_batch || hit_ws_limit)) || (backed_off > 0 && hit_ws_limit),
+        had_failure: backed_off > 0,
+    })
 }
 
 /// Runs one workspace's due scheduled-status batch in a transaction, rolling back cleanly before

@@ -23,6 +23,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message as Frame;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 
@@ -47,6 +48,7 @@ pub async fn serve_with(db: PgPool, bus: Bus, options: AppOptions) -> String {
     let address = listener.local_addr().unwrap().to_string();
     let shutdown_db = db.clone();
     let app = App::with_options(db, bus, options);
+    let drain = std::sync::Arc::clone(&app.drain);
     tokio::spawn(async move {
         // Stop accepting connections once `sqlx::test` closes the test pool so `App` drops and
         // returns its permits to sqlx's shared master pool.
@@ -55,6 +57,7 @@ pub async fn serve_with(db: PgPool, bus: Bus, options: AppOptions) -> String {
                 while !shutdown_db.is_closed() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
+                drain.begin_stop();
             })
             .await;
     });
@@ -384,6 +387,19 @@ impl Gateway {
             let frame = timeout(PATIENCE, self.socket.next()).await.expect("a frame should have come");
             if let Frame::Text(text) = frame.expect("the gateway closed").unwrap() {
                 return serde_json::from_str(&text).unwrap();
+            }
+        }
+    }
+
+    /// Waits for the server to send a WebSocket close frame and returns its optional payload.
+    pub async fn next_close(&mut self) -> Option<CloseFrame> {
+        loop {
+            let frame = timeout(PATIENCE, self.socket.next()).await.expect("the gateway should have closed");
+            match frame {
+                Some(Ok(Frame::Close(close))) => return close,
+                Some(Ok(_)) => {}
+                Some(Err(error)) => panic!("gateway error while waiting for close: {error}"),
+                None => panic!("gateway stream ended without a close frame"),
             }
         }
     }
