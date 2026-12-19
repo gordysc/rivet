@@ -537,7 +537,7 @@ async fn files_metadata_only_vs_bundled_and_no_secrets_in_archive(db: PgPool) {
     let (address, app, _dir, _storage) = serve_exports(db.clone(), clock, manual_export_options()).await;
     let owner = Person::founder(&address, "Ada").await;
     let general = owner.channel("general").await;
-    let random = owner.call(CreateChannel { name: "random".into(), purpose: String::new(), private: false }).await.unwrap().channel.id;
+    let random = owner.channel("random").await;
 
     // Create bot token and webhook secret to verify none leak into exports.
     let created_app =
