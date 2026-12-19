@@ -461,7 +461,6 @@ mod tests {
 
     use axum::middleware;
     use axum::routing::post;
-    use tracing::instrument::WithSubscriber as _;
 
     use super::*;
 
@@ -496,6 +495,10 @@ mod tests {
         let hook_id = "019ae000-0000-7000-8000-000000000001";
         let buffer = LogBuffer::default();
         let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(buffer.clone()).finish();
+        // `axum::serve` answers each connection in a task of its own, which doesn't inherit a
+        // subscriber from the task that started it. This test's runtime has one thread, so a
+        // default for the thread reaches all of them. It lasts until the guard drops.
+        let _logs = tracing::subscriber::set_default(subscriber);
 
         let router = Router::new()
             .route(
@@ -509,16 +512,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let server = tokio::spawn(
-            async move {
-                let _ = axum::serve(listener, router)
-                    .with_graceful_shutdown(async move {
-                        let _ = stop_rx.await;
-                    })
-                    .await;
-            }
-            .with_subscriber(subscriber),
-        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.await;
+                })
+                .await;
+        });
 
         let client = reqwest::Client::new();
         let matched = client.post(format!("http://{addr}/hooks/{hook_id}/{secret}?token=leak")).send().await.unwrap();
