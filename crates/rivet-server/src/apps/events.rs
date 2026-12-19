@@ -16,6 +16,20 @@
 //! Before every delivery attempt, the worker re-checks the live app, scopes, bot status, channel
 //! membership, and live entity rows inside a read snapshot, then sends the signed HTTPS `POST`
 //! using `links::fetch::post_json` with no database transaction or lock held.
+//!
+//! # Lock order
+//!
+//! Every transaction touching outgoing app-event tables follows the global lock order documented
+//! on [`crate::sso::domain_lock_key`]:
+//!
+//! `workspaces` (Tier 5, via [`Change`]) -> `app_event_subscriptions` -> `app_event_deliveries`
+//! -> `app_event_secrets`.
+//!
+//! Background worker transactions that do not lock `workspaces` still acquire rows in the same
+//! strictly ascending table order (`app_event_subscriptions` before `app_event_deliveries` before
+//! `app_event_secrets`), while `claim_deliveries`, `delete_fenced`, and `release_lease` touch only
+//! `app_event_deliveries`. That prevents deadlocks between `finish_delivery` and `apps.removeEvents`
+//! (whose delete cascades from `app_event_subscriptions` to `app_event_deliveries`).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -39,8 +53,9 @@ use rivet_core::message::MessageKind;
 use rivet_core::workspace::Role;
 use rivet_core::{ApiError, AppEventId, BotAppId, ChannelId, Empty, Event, EventSeq, MemberId, MessageId, WorkspaceId};
 use serde_json::json;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use subtle::ConstantTimeEq as _;
+use tokio::sync::futures::Notified;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio_rustls::TlsConnector;
 use tracing::Instrument as _;
@@ -265,6 +280,51 @@ impl AppEventsRuntime {
     #[must_use]
     pub fn max_delivery_age(&self) -> Duration {
         self.options.max_delivery_age
+    }
+
+    /// Finds the earliest future timestamp in `(now, cap)` when a head-of-line delivery can
+    /// actually be claimed by this server under its current concurrency limits.
+    ///
+    /// Uses the same active-subscription, concurrency-capacity, and per-`(app_id, order_key)`
+    /// head-of-line rules as `claim_deliveries`, so unclaimable rows (later events waiting behind
+    /// a retrying head row, or rows belonging to a full workspace, app, or server) never cause the
+    /// worker to spin.
+    ///
+    /// # Errors
+    ///
+    /// When Postgres fails.
+    pub async fn next_pending_deadline(&self, db: &PgPool, now: Timestamp, cap: Timestamp) -> sqlx::Result<Option<Timestamp>> {
+        if self.limiter.free() == 0 {
+            return Ok(None);
+        }
+        let full_workspaces = self.limiter.full_workspaces();
+        let full_apps = self.limiter.full_apps();
+        let next: Option<jiff_sqlx::Timestamp> = sqlx::query_scalar(
+            "select min(greatest(d.next_attempt_at, coalesce(d.lease_until, d.next_attempt_at)))
+               from app_event_deliveries d
+               join app_event_subscriptions s on s.app_id = d.app_id
+               join apps a on a.id = s.app_id
+              where s.paused_at is null
+                and a.disabled_at is null
+                and d.workspace_id <> all($3)
+                and d.app_id <> all($4)
+                and not exists (
+                    select 1
+                      from app_event_deliveries earlier
+                     where earlier.app_id = d.app_id
+                       and earlier.order_key = d.order_key
+                       and (earlier.event_seq, earlier.event_type) < (d.event_seq, d.event_type)
+                )
+                and greatest(d.next_attempt_at, coalesce(d.lease_until, d.next_attempt_at)) > $1
+                and greatest(d.next_attempt_at, coalesce(d.lease_until, d.next_attempt_at)) < $2",
+        )
+        .bind(jiff_sqlx::Timestamp::from(now))
+        .bind(jiff_sqlx::Timestamp::from(cap))
+        .bind(&full_workspaces)
+        .bind(&full_apps)
+        .fetch_one(db)
+        .await?;
+        Ok(next.map(|t| t.to_jiff()))
     }
 
     /// Builds a [`PostConfig`] snapshot from this runtime's options.
@@ -664,6 +724,52 @@ async fn set_events(app: App, actor: Actor, req: SetEvents) -> Result<SetEventsO
     require_can_manage_app(&actor, &target)?;
     check_app_ready_for_events(&target, &events)?;
 
+    // Global lock order: `workspaces` (via `Change`) -> `app_event_subscriptions` ->
+    // `app_event_deliveries` -> `app_event_secrets`.
+    let existing_url: Option<String> =
+        sqlx::query_scalar("select url from app_event_subscriptions where app_id = $1 and workspace_id = $2 for update")
+            .bind(target.id)
+            .bind(actor.workspace)
+            .fetch_optional(change.db())
+            .await?;
+    if !need_challenge && existing_url.as_deref() != Some(url.as_str()) {
+        return Err(ApiError::conflict("This app's event URL changed while updating the subscription. Try again.").into());
+    }
+    let url_changed = existing_url.as_deref().is_some_and(|old| old != url.as_str());
+
+    let cursor_seq = change.position();
+    let row: SubscriptionRow = sqlx::query_as(
+        "insert into app_event_subscriptions (
+             app_id, workspace_id, url, version, events, cursor_seq, verified_at, created_at, updated_at
+         )
+         values ($1, $2, $3, 1, $4, $5, $6, $6, $6)
+         on conflict (app_id) do update
+            set url = excluded.url,
+                version = case when app_event_subscriptions.url <> excluded.url then app_event_subscriptions.version + 1 else app_event_subscriptions.version end,
+                events = excluded.events,
+                verified_at = case when app_event_subscriptions.url <> excluded.url then excluded.verified_at else app_event_subscriptions.verified_at end,
+                consecutive_failures = case when app_event_subscriptions.url <> excluded.url then 0 else app_event_subscriptions.consecutive_failures end,
+                updated_at = excluded.updated_at
+         returning app_id, url, events, consecutive_failures, paused_at, pause_reason, verified_at, created_at, updated_at",
+    )
+    .bind(target.id)
+    .bind(actor.workspace)
+    .bind(&url)
+    .bind(&event_names)
+    .bind(cursor_seq)
+    .bind(now_sql)
+    .fetch_one(change.db())
+    .await?;
+
+    if url_changed {
+        // Release active leases for the previous URL so pending deliveries move to the new URL
+        // immediately, while bumping `version` above fences any late response for the old URL.
+        sqlx::query("update app_event_deliveries set lease_until = null, lease_token = null where app_id = $1 and lease_until is not null")
+            .bind(target.id)
+            .execute(change.db())
+            .await?;
+    }
+
     let has_secret: bool =
         sqlx::query_scalar("select exists(select from app_event_secrets where app_id = $1)").bind(target.id).fetch_one(change.db()).await?;
     if let Some(ref fresh) = generated_secret {
@@ -685,29 +791,6 @@ async fn set_events(app: App, actor: Actor, req: SetEvents) -> Result<SetEventsO
     } else if !has_secret {
         return Err(ApiError::conflict("This app's signing secret changed while verifying the URL. Try again.").into());
     }
-
-    let cursor_seq = change.position();
-    let row: SubscriptionRow = sqlx::query_as(
-        "insert into app_event_subscriptions (
-             app_id, workspace_id, url, events, cursor_seq, verified_at, created_at, updated_at
-         )
-         values ($1, $2, $3, $4, $5, $6, $6, $6)
-         on conflict (app_id) do update
-            set url = excluded.url,
-                events = excluded.events,
-                verified_at = case when app_event_subscriptions.url <> excluded.url then excluded.verified_at else app_event_subscriptions.verified_at end,
-                consecutive_failures = case when app_event_subscriptions.url <> excluded.url then 0 else app_event_subscriptions.consecutive_failures end,
-                updated_at = excluded.updated_at
-         returning app_id, url, events, consecutive_failures, paused_at, pause_reason, verified_at, created_at, updated_at",
-    )
-    .bind(target.id)
-    .bind(actor.workspace)
-    .bind(&url)
-    .bind(&event_names)
-    .bind(cursor_seq)
-    .bind(now_sql)
-    .fetch_one(change.db())
-    .await?;
 
     // Never write the receiver URL or signing secret into the audit log.
     record_audit(
@@ -1072,6 +1155,12 @@ pub(crate) async fn run_worker(app: App) {
         if app.db.is_closed() || app.drain.is_stopping() {
             return;
         }
+        // Enable the wake future before checking capacity, claiming, or computing the next
+        // deadline so a worker task dropping its permit mid-pass can never cause a lost wake-up.
+        let woken = app.app_events.wake.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+
         let now = app.now();
 
         let ingest_more = match ingest_subscriptions(&app, now).await {
@@ -1100,7 +1189,7 @@ pub(crate) async fn run_worker(app: App) {
                 app.metrics.record_worker_run(Worker::AppEvents, false);
                 tracing::warn!(%error, "app events worker failed to claim deliveries");
                 let retry_at = add_duration(app.now(), app.app_events.options.poll_interval);
-                wait_for_next_cycle(&app, &mut bus_notices, retry_at).await;
+                wait_for_next_cycle(&app, &mut bus_notices, woken, retry_at).await;
                 continue;
             }
         };
@@ -1139,22 +1228,28 @@ pub(crate) async fn run_worker(app: App) {
             continue;
         }
 
-        let default_next = add_duration(app.now(), app.app_events.options.poll_interval);
-        let next_wake = match next_pending_deadline(&app, default_next).await {
+        let default_next = add_duration(now, app.app_events.options.poll_interval);
+        let next_wake = match app.app_events.next_pending_deadline(&app.db, now, default_next).await {
             Ok(Some(earlier)) if earlier < default_next => earlier,
             _ => default_next,
         };
-        wait_for_next_cycle(&app, &mut bus_notices, next_wake).await;
+        wait_for_next_cycle(&app, &mut bus_notices, woken, next_wake).await;
     }
 }
 
-/// Waits until shutdown, an explicit wake signal, a `Notice::Grew` bus notice, or `deadline`.
-async fn wait_for_next_cycle(app: &App, bus_notices: &mut broadcast::Receiver<Notice>, deadline: Timestamp) {
+/// Waits until shutdown, an explicit wake signal (`woken`, already enabled before the pass), a
+/// `Notice::Grew` bus notice, or `deadline`.
+async fn wait_for_next_cycle(
+    app: &App,
+    bus_notices: &mut broadcast::Receiver<Notice>,
+    mut woken: std::pin::Pin<&mut Notified<'_>>,
+    deadline: Timestamp,
+) {
     loop {
         tokio::select! {
             biased;
             () = app.drain.wait_stopping() => return,
-            () = app.app_events.wake.notified() => return,
+            () = &mut woken => return,
             notice = bus_notices.recv() => {
                 match notice {
                     Ok(Notice::Grew { .. }) | Err(broadcast::error::RecvError::Lagged(_)) => return,
@@ -1163,7 +1258,7 @@ async fn wait_for_next_cycle(app: &App, bus_notices: &mut broadcast::Receiver<No
                         tokio::select! {
                             biased;
                             () = app.drain.wait_stopping() => return,
-                            () = app.app_events.wake.notified() => return,
+                            () = &mut woken => return,
                             () = app.clock.sleep_until(deadline) => return,
                         }
                     }
@@ -1266,32 +1361,40 @@ async fn ingest_one_subscription(app: &App, app_id: BotAppId, workspace_id: Work
         return Ok(false);
     };
 
+    // Read the workspace's committed upper bound BEFORE scanning `events`. Because `Change` updates
+    // `workspaces.event_seq` atomically with `events`, every row with `seq <= upper_bound` is
+    // already committed (or trimmed), and any concurrent writer committing afterwards gets
+    // `seq > upper_bound`. Advancing `cursor_seq` to `upper_bound` on an empty scan can therefore
+    // never skip an event that committed between two reads.
+    let upper_bound: EventSeq =
+        sqlx::query_scalar("select event_seq from workspaces where id = $1").bind(workspace_id).fetch_one(&mut *tx).await?;
+    if upper_bound <= sub.cursor_seq {
+        tx.commit().await?;
+        return Ok(false);
+    }
+
     let subscribed: HashSet<AppEventType> = sub.events.iter().filter_map(|s| s.parse::<AppEventType>().ok()).collect();
     let rows: Vec<LogEventRow> = sqlx::query_as(
         "select seq, created_at, audience, audience_id, app_event_kind, payload::text as payload
            from events
-          where workspace_id = $1 and seq > $2
+          where workspace_id = $1 and seq > $2 and seq <= $3
           order by seq asc
-          limit $3",
+          limit $4",
     )
     .bind(workspace_id)
     .bind(sub.cursor_seq)
+    .bind(upper_bound)
     .bind(INGEST_EVENTS_BATCH)
     .fetch_all(&mut *tx)
     .await?;
 
     if rows.is_empty() {
-        // Jump cursor forward if old events ahead of `cursor_seq` were trimmed while the subscription
-        // was inactive or behind.
-        let latest_seq: EventSeq =
-            sqlx::query_scalar("select event_seq from workspaces where id = $1").bind(workspace_id).fetch_one(&mut *tx).await?;
-        if latest_seq > sub.cursor_seq {
-            sqlx::query("update app_event_subscriptions set cursor_seq = $2 where app_id = $1")
-                .bind(app_id)
-                .bind(latest_seq)
-                .execute(&mut *tx)
-                .await?;
-        }
+        // Every event in `(sub.cursor_seq, upper_bound]` was already trimmed before our scan.
+        sqlx::query("update app_event_subscriptions set cursor_seq = $2 where app_id = $1")
+            .bind(app_id)
+            .bind(upper_bound)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         return Ok(false);
     }
@@ -1457,24 +1560,6 @@ async fn oldest_due_delivery_age(app: &App, now: Timestamp) -> sqlx::Result<Dura
     Ok(due_age(now, oldest))
 }
 
-/// Finds the earliest upcoming retry or lease expiry timestamp before `cap` so `Clock::advance`
-/// and scheduled retries wake the worker promptly.
-async fn next_pending_deadline(app: &App, cap: Timestamp) -> sqlx::Result<Option<Timestamp>> {
-    let next: Option<jiff_sqlx::Timestamp> = sqlx::query_scalar(
-        "select min(coalesce(d.lease_until, d.next_attempt_at))
-           from app_event_deliveries d
-           join app_event_subscriptions s on s.app_id = d.app_id
-           join apps a on a.id = s.app_id
-          where s.paused_at is null
-            and a.disabled_at is null
-            and coalesce(d.lease_until, d.next_attempt_at) < $1",
-    )
-    .bind(jiff_sqlx::Timestamp::from(cap))
-    .fetch_one(&app.db)
-    .await?;
-    Ok(next.map(|t| t.to_jiff()))
-}
-
 /// One claimed delivery row leased to this server.
 #[derive(Debug, sqlx::FromRow)]
 struct ClaimedDelivery {
@@ -1553,8 +1638,10 @@ async fn claim_deliveries(app: &App, now: Timestamp, limit: usize) -> Result<Vec
 
 /// Prepared signed HTTP delivery ready to send after live authorization and entity loading.
 enum DeliveryPlan {
-    /// Ready to send to `url` signed with `secrets`.
+    /// Ready to send to `url` signed with `secrets` for subscription version `sub_version`.
     Send {
+        /// Subscription `version` read at prepare time; checked on completion to fence stale URLs.
+        sub_version: i64,
         /// Destination URL.
         url: String,
         /// Active signing secret(s).
@@ -1586,8 +1673,8 @@ async fn process_delivery(app: &App, delivery: ClaimedDelivery) -> Result<()> {
     };
 
     let plan = prepare_delivery(app, &delivery, event_type, now).await?;
-    let (url, secrets, body) = match plan {
-        DeliveryPlan::Send { url, secrets, body } => (url, secrets, body),
+    let (sub_version, url, secrets, body) = match plan {
+        DeliveryPlan::Send { sub_version, url, secrets, body } => (sub_version, url, secrets, body),
         DeliveryPlan::Drop => {
             delete_fenced(app, delivery.id, delivery.lease_token).await?;
             return Ok(());
@@ -1605,7 +1692,7 @@ async fn process_delivery(app: &App, delivery: ClaimedDelivery) -> Result<()> {
     let response = post_json(&url, body, &headers, &app.app_events.tls, &config).await;
     let duration_ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
 
-    finish_delivery(app, &delivery, response, duration_ms).await
+    finish_delivery(app, &delivery, sub_version, response, duration_ms).await
 }
 
 /// Live app, bot, and subscription metadata loaded inside one repeatable-read snapshot before
@@ -1622,6 +1709,8 @@ struct LiveSubContext {
     bot_active: bool,
     /// Current subscription URL.
     url: String,
+    /// Subscription URL generation, bumped whenever `url` changes.
+    version: i64,
     /// Currently subscribed event types.
     events: Vec<String>,
     /// Whether the subscription is currently paused.
@@ -1703,6 +1792,7 @@ async fn prepare_delivery(app: &App, delivery: &ClaimedDelivery, event_type: App
                 a.disabled_at is null as app_enabled,
                 m.deactivated_at is null as bot_active,
                 s.url,
+                s.version,
                 s.events,
                 s.paused_at is not null as paused
            from app_event_subscriptions s
@@ -1772,7 +1862,7 @@ async fn prepare_delivery(app: &App, delivery: &ClaimedDelivery, event_type: App
         event: payload,
     };
     let body = Bytes::from(serde_json::to_vec(&envelope).map_err(|_| anyhow::anyhow!("couldn't encode app event JSON"))?);
-    Ok(DeliveryPlan::Send { url: ctx.url, secrets, body })
+    Ok(DeliveryPlan::Send { sub_version: ctx.version, url: ctx.url, secrets, body })
 }
 
 /// Checks live database tables (never `preserved_messages`) and constructs the public
@@ -2057,11 +2147,17 @@ async fn bot_is_in_channel(db: &mut PgConnection, workspace_id: WorkspaceId, cha
 // Recording delivery outcomes, retries, 410 removal, auto-pause, and manager notifications
 // -------------------------------------------------------------------------------------------------
 
-/// Records the outcome of one delivery attempt, fenced by `delivery.lease_token` so a slow server
-/// can never overwrite another server's takeover.
+/// Records the outcome of one delivery attempt, fenced by both `sub_version` (so a late response
+/// from a previous URL can never affect a reconfigured subscription) and `delivery.lease_token`
+/// (so a slow server can never overwrite another server's takeover).
+///
+/// Locks `app_event_subscriptions` before `app_event_deliveries` and `app_event_secrets`, matching
+/// the global lock order in [`crate::sso::domain_lock_key`] so `finish_delivery` can never
+/// deadlock with `apps.removeEvents` or `apps.setEvents`.
 async fn finish_delivery(
     app: &App,
     delivery: &ClaimedDelivery,
+    sub_version: i64,
     response: std::result::Result<crate::links::fetch::PostResponse, FetchFailure>,
     duration_ms: u32,
 ) -> Result<()> {
@@ -2077,7 +2173,20 @@ async fn finish_delivery(
     };
 
     let mut tx = app.begin_db().await?;
-    // Confirm this server still owns the lease before changing any subscription or outbox state.
+    // Lock `app_event_subscriptions` FIRST (before `app_event_deliveries`) to follow the global
+    // lock order and confirm the subscription's URL version still matches what we sent to.
+    let current_version: Option<i64> =
+        sqlx::query_scalar("select version from app_event_subscriptions where app_id = $1 and workspace_id = $2 for update")
+            .bind(delivery.app_id)
+            .bind(delivery.workspace_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if current_version != Some(sub_version) {
+        tx.rollback().await?;
+        return Ok(());
+    }
+
+    // Confirm this server still owns the delivery lease before recording or mutating state.
     let still_owner: bool =
         sqlx::query_scalar("select exists(select from app_event_deliveries where id = $1 and lease_token = $2 for update)")
             .bind(delivery.id)
@@ -2110,8 +2219,9 @@ async fn finish_delivery(
             .bind(delivery.lease_token)
             .execute(&mut *tx)
             .await?;
-        sqlx::query("update app_event_subscriptions set consecutive_failures = 0 where app_id = $1")
+        sqlx::query("update app_event_subscriptions set consecutive_failures = 0 where app_id = $1 and version = $2")
             .bind(delivery.app_id)
+            .bind(sub_version)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
@@ -2119,7 +2229,11 @@ async fn finish_delivery(
     }
 
     if is_gone {
-        sqlx::query("delete from app_event_subscriptions where app_id = $1").bind(delivery.app_id).execute(&mut *tx).await?;
+        sqlx::query("delete from app_event_subscriptions where app_id = $1 and version = $2")
+            .bind(delivery.app_id)
+            .bind(sub_version)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("delete from app_event_secrets where app_id = $1").bind(delivery.app_id).execute(&mut *tx).await?;
         tx.commit().await?;
         let reason = "The receiver answered HTTP 410 Gone.";
@@ -2131,10 +2245,11 @@ async fn finish_delivery(
     let failures: Option<i32> = sqlx::query_scalar(
         "update app_event_subscriptions
             set consecutive_failures = consecutive_failures + 1
-          where app_id = $1
+          where app_id = $1 and version = $2
          returning consecutive_failures",
     )
     .bind(delivery.app_id)
+    .bind(sub_version)
     .fetch_optional(&mut *tx)
     .await?;
     let failures = failures.and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
@@ -2154,11 +2269,12 @@ async fn finish_delivery(
                     pause_reason = $3,
                     paused_by = null,
                     updated_at = $2
-              where app_id = $1 and paused_at is null",
+              where app_id = $1 and version = $4 and paused_at is null",
         )
         .bind(delivery.app_id)
         .bind(now_sql)
         .bind(&reason)
+        .bind(sub_version)
         .execute(&mut *tx)
         .await?;
         (paused.rows_affected() > 0).then_some(reason)
@@ -2407,10 +2523,12 @@ mod tests {
     /// Confirms `Retry-After` parses both delay-seconds and HTTP-date values, and caps at `max_retry_after`.
     #[test]
     fn retry_after_parses_seconds_and_http_date_and_respects_cap() {
-        let now = Timestamp::from_second(1_766_185_472).unwrap();
+        // Sat, 19 Dec 2026 23:04:32 GMT.
+        let now = Timestamp::from_second(1_797_721_472).unwrap();
         assert_eq!(parse_retry_after("45", now), Some(Duration::from_secs(45)));
         assert_eq!(parse_retry_after(" 0 ", now), Some(Duration::ZERO));
         assert_eq!(parse_retry_after("Sat, 19 Dec 2026 23:05:32 GMT", now), Some(Duration::from_secs(60)));
+        assert_eq!(parse_retry_after("Sat, 19 Dec 2026 23:03:32 GMT", now), Some(Duration::ZERO));
         assert_eq!(parse_retry_after("not-a-date", now), None);
 
         let options = AppEventsOptions {

@@ -552,9 +552,9 @@ async fn all_workspace_event_types_deliver_signed_public_payloads(db: PgPool) {
         })
         .await
         .unwrap();
-    // 4. Add and remove reaction -> `reaction.added` and `reaction.removed`.
-    owner.call(React { message: reply.id, emoji: "tada".into(), on: true }).await.unwrap();
-    owner.call(React { message: reply.id, emoji: "tada".into(), on: false }).await.unwrap();
+    // 4. Add and remove reaction on `posted` (which stays live) -> `reaction.added` and `reaction.removed`.
+    owner.call(React { message: posted.id, emoji: "tada".into(), on: true }).await.unwrap();
+    owner.call(React { message: posted.id, emoji: "tada".into(), on: false }).await.unwrap();
     // 5. Delete reply -> `message.deleted`.
     owner.call(DeleteMessage { message: reply.id }).await.unwrap();
     // 6. Create, join, leave, rename, archive a public channel.
@@ -1220,4 +1220,210 @@ async fn refused_addresses_redirects_trim_protection_and_metrics(db: PgPool) {
     assert!(rendered.contains(r#"rivet_worker_oldest_due_age_seconds{worker="app_events"} "#), "{rendered}");
 
     secret_task.abort();
+}
+
+/// Verifies that changing a subscription's URL fences late `410 Gone` responses from the old URL
+/// via subscription versioning, and that removing a subscription while a delivery is completing
+/// finishes cleanly without deadlocking.
+#[sqlx::test]
+async fn url_change_fences_late_410_and_concurrent_remove_completes_cleanly(db: PgPool) {
+    let old_receiver = LocalReceiver::start(None).await;
+    let new_receiver = LocalReceiver::start(None).await;
+    let options = AppOptions {
+        app_events: AppEventsOptions {
+            total_timeout: Duration::from_secs(20),
+            lease_ttl: Duration::from_secs(30),
+            ..test_event_options(vec![old_receiver.addr, new_receiver.addr])
+        },
+        limit_prefix: format!("rivet:limit:test:{}", Uuid::now_v7().simple()),
+        ..AppOptions::default()
+    };
+    let address = serve_with(db, Bus::local(), options).await;
+    let owner = Person::founder(&address, "Ada").await;
+    let general = owner.channel("general").await;
+
+    let app = owner
+        .call(CreateApp { name: "Versioned Bot".into(), description: String::new(), scopes: vec![BotScope::MessagesRead] })
+        .await
+        .unwrap();
+    owner.call(InviteToChannel { channel: general, members: vec![app.bot_member] }).await.unwrap();
+
+    owner.call(SetEvents { app: app.id, url: old_receiver.url("/events"), events: vec![AppEventType::MessagePosted] }).await.unwrap();
+
+    // Hold a delivery in flight to `old_receiver` that will answer `410 Gone` once released.
+    let arrived_old = Arc::new(Notify::new());
+    let release_old = Arc::new(Notify::new());
+    old_receiver.push_response(ScriptedResponse::Hold {
+        arrived: Arc::clone(&arrived_old),
+        release: Arc::clone(&release_old),
+        status: StatusCode::GONE,
+    });
+    owner.post(general, "switched url event").await;
+    tokio::time::timeout(PATIENCE, arrived_old.notified()).await.expect("old receiver should receive in-flight request");
+
+    // Switch the subscription to `new_receiver` while the old request is still in flight.
+    owner.call(SetEvents { app: app.id, url: new_receiver.url("/events"), events: vec![AppEventType::MessagePosted] }).await.unwrap();
+
+    // Release the old receiver's late `410 Gone`: it must NOT delete or fail the new subscription.
+    release_old.notify_one();
+    let delivered = new_receiver
+        .wait_events_until(|events| {
+            events.iter().any(|r| {
+                matches!(&r.parsed, Some(AppEventRequest::Event { event: AppEventPayload::MessagePosted { message, .. }, .. }) if message.text == "switched url event")
+            })
+        })
+        .await;
+    assert!(!delivered.is_empty());
+
+    let state = owner.call(GetEvents { app: app.id, delivery_limit: Some(10) }).await.unwrap();
+    let sub = state.subscription.expect("late 410 for old URL must never delete the new subscription");
+    assert_eq!(sub.url, new_receiver.url("/events"));
+    assert!(!sub.paused);
+    assert_eq!(sub.consecutive_failures, 0);
+    assert!(state.has_signing_secret);
+
+    // Concurrent `removeEvents` while a delivery is completing must not deadlock.
+    let arrived_rm = Arc::new(Notify::new());
+    let release_rm = Arc::new(Notify::new());
+    new_receiver.push_response(ScriptedResponse::Hold {
+        arrived: Arc::clone(&arrived_rm),
+        release: Arc::clone(&release_rm),
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+    });
+    owner.post(general, "remove while in flight").await;
+    tokio::time::timeout(PATIENCE, arrived_rm.notified()).await.expect("new receiver should receive in-flight request");
+
+    let remove_owner = owner.clone();
+    let app_id = app.id;
+    let remove_task = tokio::spawn(async move { remove_owner.call(RemoveEvents { app: app_id }).await.unwrap() });
+    release_rm.notify_one();
+    tokio::time::timeout(PATIENCE, remove_task).await.expect("removeEvents must not deadlock").unwrap();
+
+    let gone = owner.call(GetEvents { app: app.id, delivery_limit: None }).await.unwrap();
+    assert!(gone.subscription.is_none());
+    assert!(!gone.has_signing_secret);
+}
+
+/// Verifies `next_pending_deadline` ignores blocked followers and full-capacity rows without
+/// losing wake-ups, and that empty-batch ingest advances cleanly over trimmed events without
+/// skipping subsequent commits.
+#[sqlx::test]
+async fn deadline_skips_unclaimable_rows_wakes_on_freed_capacity_and_empty_ingest_keeps_new_events(db: PgPool) {
+    let receiver = LocalReceiver::start(None).await;
+    let clock = Clock::default();
+    let options = AppOptions {
+        clock: clock.clone(),
+        compliance: ComplianceOptions { event_log_ttl: Duration::from_secs(60), ..ComplianceOptions::default() },
+        app_events: AppEventsOptions {
+            // Long poll interval proves freeing a concurrency slot wakes the worker immediately
+            // rather than waiting for the next poll tick.
+            poll_interval: Duration::from_secs(60),
+            max_app_deliveries: 1,
+            retry_base_delay: Duration::from_secs(20 * 60),
+            retry_max_delay: Duration::from_secs(20 * 60),
+            max_delivery_age: Duration::from_secs(30 * 60),
+            total_timeout: Duration::from_secs(20),
+            lease_ttl: Duration::from_secs(30),
+            allowed_loopback_targets: vec![receiver.addr],
+            ..AppEventsOptions::default()
+        },
+        limit_prefix: format!("rivet:limit:test:{}", Uuid::now_v7().simple()),
+        ..AppOptions::default()
+    };
+    let (addr, app_handle) = serve_app(db.clone(), Bus::local(), options).await;
+    let owner = Person::founder(&addr, "Ada").await;
+    let general = owner.channel("general").await;
+    let ops = owner.call(CreateChannel { name: "ops".into(), purpose: String::new(), private: false }).await.unwrap().channel.id;
+
+    let app = owner
+        .call(CreateApp { name: "Capacity Bot".into(), description: String::new(), scopes: vec![BotScope::MessagesRead] })
+        .await
+        .unwrap();
+    owner.call(InviteToChannel { channel: general, members: vec![app.bot_member] }).await.unwrap();
+    owner.call(InviteToChannel { channel: ops, members: vec![app.bot_member] }).await.unwrap();
+    owner.call(SetEvents { app: app.id, url: receiver.url("/events"), events: vec![AppEventType::MessagePosted] }).await.unwrap();
+
+    // 1. Hold channel #general at full per-app capacity (`max_app_deliveries = 1`) while #ops has a
+    //    due delivery waiting. Releasing #general must wake the worker immediately (well under 60s).
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    receiver.push_response(ScriptedResponse::Hold { arrived: Arc::clone(&arrived), release: Arc::clone(&release), status: StatusCode::OK });
+    owner.post(general, "cap-1").await;
+    tokio::time::timeout(PATIENCE, arrived.notified()).await.expect("cap-1 should occupy the sole app slot");
+
+    owner.post(ops, "cap-2").await;
+    // Wait until `cap-2` is ingested into `app_event_deliveries`, then confirm `next_pending_deadline`
+    // returns `None` while the app is at capacity (never spinning on `cap-2`).
+    let ingest_deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let queued: i64 =
+            sqlx::query_scalar("select count(*) from app_event_deliveries where app_id = $1").bind(app.id).fetch_one(&db).await.unwrap();
+        if queued >= 2 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < ingest_deadline, "cap-2 should be ingested into deliveries");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let now = app_handle.now();
+    let cap = now.checked_add(jiff::SignedDuration::from_secs(3600)).unwrap();
+    assert_eq!(
+        app_handle.app_events.next_pending_deadline(&db, now, cap).await.unwrap(),
+        None,
+        "full-capacity app must not return an immediate deadline"
+    );
+
+    // Release `cap-1`; `cap-2` must arrive promptly via wake without waiting for the 60s poll interval.
+    release.notify_one();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        receiver.wait_events_until(|events| {
+            events.iter().any(|r| {
+                matches!(&r.parsed, Some(AppEventRequest::Event { event: AppEventPayload::MessagePosted { message, .. }, .. }) if message.text == "cap-2")
+            })
+        }),
+    )
+    .await
+    .expect("freed capacity must wake the worker promptly without a lost wake-up");
+
+    // 2. Head-of-line retry in #general blocks a due follower in #general: `next_pending_deadline`
+    //    must return E1's future retry time (`> now`), never E2's past `next_attempt_at`.
+    receiver.push_response(ScriptedResponse::Status(StatusCode::INTERNAL_SERVER_ERROR));
+    owner.post(general, "head-retry").await;
+    wait_history_len(&owner, app.id, 3).await;
+    owner.post(general, "blocked-follower").await;
+
+    let follower_deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let queued: i64 =
+            sqlx::query_scalar("select count(*) from app_event_deliveries where app_id = $1").bind(app.id).fetch_one(&db).await.unwrap();
+        if queued >= 2 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < follower_deadline, "blocked-follower should be ingested");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let check_now = app_handle.now();
+    let check_cap = check_now.checked_add(jiff::SignedDuration::from_secs(3600)).unwrap();
+    let deadline = app_handle.app_events.next_pending_deadline(&db, check_now, check_cap).await.unwrap();
+    assert!(
+        deadline.is_some_and(|ts| ts > check_now),
+        "deadline must point to the head row's future retry, not the due follower: {deadline:?} vs {check_now:?}"
+    );
+
+    // 3. Pause, post and trim old events so `events` is empty past `cursor_seq`, resume, and verify
+    //    the empty-batch cursor advance never skips a subsequent event.
+    owner.call(SetEventsPaused { app: app.id, paused: true }).await.unwrap();
+    owner.post(ops, "trimmed-while-paused").await;
+    clock.advance(Duration::from_secs(35 * 60));
+    let _ = trim_events_once(&app_handle).await.unwrap();
+
+    owner.call(SetEventsPaused { app: app.id, paused: false }).await.unwrap();
+    owner.post(ops, "after-empty-ingest").await;
+    receiver
+        .wait_events_until(|events| {
+            events.iter().any(|r| {
+                matches!(&r.parsed, Some(AppEventRequest::Event { event: AppEventPayload::MessagePosted { message, .. }, .. }) if message.text == "after-empty-ingest")
+            })
+        })
+        .await;
 }
