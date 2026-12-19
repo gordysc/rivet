@@ -121,7 +121,7 @@ jobs:
       - env:
           RIVET_VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: scripts/package-linux.sh
-      - run: (cd target/package && sha256sum rivet-* Rivet-* > SHA256SUMS-linux.txt)
+      - run: (cd target/package && sha256sum rivet-* rivet_*.deb Rivet-* > SHA256SUMS-linux.txt)
       - uses: actions/upload-artifact@v7
         with:
           name: rivet-linux

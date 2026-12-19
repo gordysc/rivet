@@ -214,7 +214,10 @@ try:
             data = bytes(b ^ frame_mask[i % 4] for i, b in enumerate(data))
         if opcode == 1:
             msg = json.loads(data.decode("utf-8"))
-            assert msg.get("type") == "ready", f"unexpected gateway frame: {msg}"
+            # Position 0 asks for everything since the workspace began, so its events come first.
+            if msg.get("type") == "event":
+                continue
+            assert msg.get("type") == "ready", f"unexpected gateway frame: {msg.get('type')}"
             break
 finally:
     tls_sock.close()
