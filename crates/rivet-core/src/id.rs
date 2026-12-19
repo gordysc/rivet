@@ -88,6 +88,12 @@ ids! {
     ScheduledStatusId,
     /// An organisation's OpenID Connect identity provider.
     SsoProviderId,
+    /// A legal hold preserving content for a member or channel.
+    LegalHoldId,
+    /// One preserved message snapshot held under a legal hold.
+    PreservedMessageId,
+    /// One preserved file record held under a legal hold.
+    PreservedFileId,
 }
 
 /// A position in a workspace's event log.

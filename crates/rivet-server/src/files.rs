@@ -39,7 +39,7 @@ use crate::metrics::{Metrics, Worker};
 use crate::ops::Drain;
 use crate::rpc::Rpc;
 use crate::storage::Storage;
-use crate::{App, Error, Result, messages, reminders, scheduled};
+use crate::{App, Error, Result, compliance, messages, reminders, scheduled};
 
 /// Files returned on one page of `files.list`.
 const PAGE: usize = 50;
@@ -752,6 +752,10 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     }
     refuse_if_archived(change.db(), &file).await?;
     let affected_scheduled = scheduled::ids_using_file(change.db(), actor.workspace, file.id).await?;
+    // Preserve the file in the hold vault before deleting its row when an active hold covers it,
+    // so `files_queue_deletions` keeps the stored bytes intact.
+    compliance::preserve_file_on_delete(&mut change, actor.workspace, file.id, app.now()).await?;
+
     // Collect forwarded messages before deleting `file` cascades their `forwarded_files` rows.
     let forwarded_msgs: Vec<MessageId> =
         sqlx::query_scalar("select distinct message_id from forwarded_files where file_id = $1 order by message_id")
@@ -766,6 +770,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     if let Some(thumb) = thumbnail_key {
         keys.push(thumb);
     }
+    let keys = compliance::unheld_storage_keys(change.db(), keys).await?;
 
     notify_file_messages(&mut change, file.message_id, &forwarded_msgs).await?;
     if !affected_scheduled.is_empty() {
@@ -872,30 +877,62 @@ async fn sweep_once_inner(
         if drain.is_some_and(Drain::is_stopping) {
             return Ok(report);
         }
-        // The `files_queue_deletions` trigger queues each deleted row's storage and thumbnail keys.
-        let removed: i64 = sqlx::query_scalar(
-            "with expired as (
-                 select id
-                   from files
-                  where message_id is null
-                    and not exists (select from scheduled_message_files smf where smf.file_id = files.id)
-                    and not exists (select from forwarded_files ff where ff.file_id = files.id)
-                    and created_at <= now() - make_interval(secs => $1)
-                    and not exists (select from workspaces w where w.icon_file_id = files.id)
-                  order by created_at
-                  limit $2
-                  for update skip locked
-             ),
-             removed as (
-                 delete from files where id in (select id from expired)
-                 returning 1
-             )
-             select count(*) from removed",
+        // Run preservation and deletion in one transaction across two statements so the
+        // `files_queue_deletions` trigger sees any newly inserted `preserved_files` rows.
+        let mut tx = db.begin().await?;
+        let expired: Vec<FileId> = sqlx::query_scalar(
+            "select id
+               from files
+              where message_id is null
+                and not exists (select from scheduled_message_files smf where smf.file_id = files.id)
+                and not exists (select from forwarded_files ff where ff.file_id = files.id)
+                and created_at <= now() - make_interval(secs => $1)
+                and not exists (select from workspaces w where w.icon_file_id = files.id)
+              order by created_at
+              limit $2
+              for update skip locked",
         )
         .bind(age_secs)
         .bind(SWEEP_BATCH)
-        .fetch_one(db)
+        .fetch_all(&mut *tx)
         .await?;
+        if expired.is_empty() {
+            tx.rollback().await?;
+            break;
+        }
+        // Generate UUIDv7 snapshot IDs in Rust so `preserved_files` stays time-ordered for paging.
+        let snapshot_ids: Vec<rivet_core::PreservedFileId> = (0..expired.len()).map(|_| rivet_core::PreservedFileId::new()).collect();
+        sqlx::query(
+            "insert into preserved_files (
+                 id, workspace_id, file_id, message_id, channel_id, author_id, uploaded_by,
+                 name, size, media_type, kind, width, height,
+                 storage_key, thumbnail_key, thumbnail_media_type, thumbnail_size,
+                 file_created_at, reason, captured_at
+             )
+             select batch.snapshot_id, f.workspace_id, f.id, null, null, f.uploaded_by, f.uploaded_by,
+                    f.name, f.size, f.media_type, f.kind, f.width, f.height,
+                    f.storage_key, f.thumbnail_key, f.thumbnail_media_type, f.thumbnail_size,
+                    f.created_at, 'expired', now()
+               from unnest($1::uuid[], $2::uuid[]) as batch(file_id, snapshot_id)
+               join files f on f.id = batch.file_id
+              where exists (
+                    select 1 from legal_holds h
+                     where h.workspace_id = f.workspace_id
+                       and h.released_at is null
+                       and h.target_kind = 'member'
+                       and h.target_id = f.uploaded_by
+                )",
+        )
+        .bind(&expired)
+        .bind(&snapshot_ids)
+        .execute(&mut *tx)
+        .await?;
+        let removed: i64 =
+            sqlx::query_scalar("with removed as (delete from files where id = any($1) returning 1) select count(*) from removed")
+                .bind(&expired)
+                .fetch_one(&mut *tx)
+                .await?;
+        tx.commit().await?;
         report.expired_files += u64::try_from(removed).unwrap_or_default();
         if removed < SWEEP_BATCH {
             break;
@@ -911,9 +948,17 @@ async fn sweep_once_inner(
                 set retry_after = now() + interval '5 minutes'
               where storage_key in (
                   select storage_key
-                    from storage_deletions
-                   where retry_after <= now()
-                   order by created_at
+                    from storage_deletions sd
+                   where sd.retry_after <= now()
+                     and not exists (
+                         select 1 from files f
+                          where f.storage_key = sd.storage_key or f.thumbnail_key = sd.storage_key
+                     )
+                     and not exists (
+                         select 1 from preserved_files pf
+                          where pf.storage_key = sd.storage_key or pf.thumbnail_key = sd.storage_key
+                     )
+                   order by sd.created_at
                    limit $1
                    for update skip locked
               )
@@ -1013,7 +1058,7 @@ fn classify_mime(mime: &str) -> FileKind {
 }
 
 /// Whether `media_type` is safe to show inline in a browser. Never SVG or HTML.
-fn is_inline_safe(media_type: &str) -> bool {
+pub(crate) fn is_inline_safe(media_type: &str) -> bool {
     matches!(media_type, "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/avif" | "application/pdf")
         || media_type.starts_with("video/")
         || media_type.starts_with("audio/")
@@ -1069,7 +1114,7 @@ fn is_rfc5987_attr_char(byte: u8) -> bool {
 
 /// A quoted ETag derived from the file's ID and display name, so renaming busts caches while
 /// keeping internal storage keys out of responses.
-fn file_etag(id: FileId, name: &str, thumb: bool) -> String {
+pub(crate) fn file_etag(id: FileId, name: &str, thumb: bool) -> String {
     let mut hasher = Sha256::new();
     hasher.update(id.0.as_bytes());
     hasher.update([u8::from(thumb)]);

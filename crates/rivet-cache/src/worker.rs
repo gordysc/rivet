@@ -470,6 +470,7 @@ fn compact_batch(ops: Vec<CacheOp>) -> Vec<CacheOp> {
                     | CacheOp::ApplyReaction { .. }
                     | CacheOp::ApplyLinkPreviews { .. }
                     | CacheOp::RemoveMessage { .. }
+                    | CacheOp::PurgeMessages { .. }
             )
         {
             continue;

@@ -17,6 +17,7 @@
 use std::sync::Arc;
 
 use anyhow::Context as _;
+use jiff::Timestamp;
 use rivet_core::{ApiError, ChannelId, Event, EventSeq, MemberId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, Postgres, Transaction};
@@ -85,6 +86,8 @@ pub struct Change {
     initial_seq: EventSeq,
     /// The position of the last event in the log, counting those logged here.
     seq: EventSeq,
+    /// Timestamp from `app.now()` stamped on events logged by this change.
+    now: Timestamp,
 }
 
 impl Change {
@@ -125,7 +128,8 @@ impl Change {
             .bind(workspace)
             .fetch_optional(&mut *tx)
             .await?;
-        Ok(seq.map(|seq| Self { tx, bus: app.bus.clone(), metrics: Arc::clone(&app.metrics), workspace, initial_seq: seq, seq }))
+        let now = app.now();
+        Ok(seq.map(|seq| Self { tx, bus: app.bus.clone(), metrics: Arc::clone(&app.metrics), workspace, initial_seq: seq, seq, now }))
     }
 
     /// Goes on from a transaction that has done something else first, such as adding the workspace.
@@ -141,7 +145,7 @@ impl Change {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| ApiError::not_found("That workspace doesn't exist."))?;
-        Ok(Self { tx, bus: app.bus.clone(), metrics: Arc::clone(&app.metrics), workspace, initial_seq: seq, seq })
+        Ok(Self { tx, bus: app.bus.clone(), metrics: Arc::clone(&app.metrics), workspace, initial_seq: seq, seq, now: app.now() })
     }
 
     /// The transaction, to read and write rows with.
@@ -159,6 +163,12 @@ impl Change {
     #[must_use]
     pub fn position(&self) -> EventSeq {
         self.seq
+    }
+
+    /// The server clock timestamp captured when this change started.
+    #[must_use]
+    pub fn now(&self) -> Timestamp {
+        self.now
     }
 
     /// Takes the next position, for a row that must hold the position of its own event. Log that
@@ -186,14 +196,19 @@ impl Change {
     pub async fn log_at(&mut self, seq: EventSeq, audience: Audience, event: &Event) -> Result<()> {
         let payload = serde_json::to_string(event).context("couldn't write an event as JSON")?;
         let (kind, id) = audience.columns();
-        sqlx::query("insert into events (workspace_id, seq, audience, audience_id, payload) values ($1, $2, $3, $4, $5::json)")
-            .bind(self.workspace)
-            .bind(seq)
-            .bind(kind)
-            .bind(id)
-            .bind(payload)
-            .execute(&mut *self.tx)
-            .await?;
+        sqlx::query(
+            "insert into events (workspace_id, seq, audience, audience_id, payload, created_at, message_id)
+             values ($1, $2, $3, $4, $5::json, $6, $7)",
+        )
+        .bind(self.workspace)
+        .bind(seq)
+        .bind(kind)
+        .bind(id)
+        .bind(payload)
+        .bind(jiff_sqlx::Timestamp::from(self.now))
+        .bind(event.message_id())
+        .execute(&mut *self.tx)
+        .await?;
         Ok(())
     }
 

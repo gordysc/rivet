@@ -553,6 +553,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     let name = req.name.as_deref().map(check_workspace_name).transpose()?;
     let edit_window = req.message_edit_window.map(check_edit_window).transpose()?;
     let allowed_domains = req.allowed_domains.as_deref().map(check_allowed_domains).transpose()?;
+    let message_retention = req.message_retention.map(rivet_core::compliance::RetentionPolicy::validate).transpose()?;
 
     let (mut change, actor) = Change::begin(&app, actor).await?;
     actor.require(Role::Admin, "change workspace settings")?;
@@ -576,6 +577,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     let next_edit_window = edit_window.unwrap_or(before.settings.message_edit_window);
     let next_domains = allowed_domains.unwrap_or_else(|| before.settings.allowed_domains.clone());
     let next_link_previews = req.link_previews.unwrap_or(before.settings.link_previews);
+    let next_retention = message_retention.unwrap_or(before.settings.message_retention);
 
     // Prevent admins from lowering an owner-only restriction or locking themselves out with one.
     let touches_owner_policy = [
@@ -626,6 +628,9 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     if next_link_previews != before.settings.link_previews {
         details.insert("link_previews".into(), json!({ "from": before.settings.link_previews, "to": next_link_previews }));
     }
+    if next_retention != before.settings.message_retention {
+        details.insert("message_retention".into(), json!({ "from": before.settings.message_retention, "to": next_retention }));
+    }
     if details.is_empty() {
         return Ok(before);
     }
@@ -642,7 +647,8 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
                 who_can_manage_apps = $9,
                 message_edit_window_secs = $10,
                 allowed_domains = $11,
-                link_previews = $12
+                link_previews = $12,
+                message_retention_days = $13
           where id = $1",
     )
     .bind(actor.workspace)
@@ -657,6 +663,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     .bind(next_edit_window.to_db_secs())
     .bind(&next_domains)
     .bind(next_link_previews)
+    .bind(next_retention.to_workspace_db())
     .execute(change.db())
     .await?;
 

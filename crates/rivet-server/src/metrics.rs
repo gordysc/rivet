@@ -109,11 +109,19 @@ pub enum Worker {
     PresenceSweep = 9,
     /// Starts and ends due scheduled statuses.
     ScheduledStatuses = 10,
+    /// Removes messages older than workspace or channel retention policies.
+    MessageRetention = 11,
+    /// Removes preserved messages and files once their last covering legal hold is released.
+    ReleasedHolds = 12,
+    /// Trims gateway events older than the configured event log window.
+    EventLogTrim = 13,
+    /// Removes expired single sign-on attempts and one-time sign-in codes.
+    SsoSweep = 14,
 }
 
 impl Worker {
     /// Every background worker in fixed display order.
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 15] = [
         Self::FilesSweep,
         Self::Thumbnails,
         Self::StatusExpiry,
@@ -125,6 +133,10 @@ impl Worker {
         Self::PresenceRefresh,
         Self::PresenceSweep,
         Self::ScheduledStatuses,
+        Self::MessageRetention,
+        Self::ReleasedHolds,
+        Self::EventLogTrim,
+        Self::SsoSweep,
     ];
 
     /// Stable lowercase Prometheus label value for this worker.
@@ -142,6 +154,10 @@ impl Worker {
             Self::PresenceRefresh => "presence_refresh",
             Self::PresenceSweep => "presence_sweep",
             Self::ScheduledStatuses => "scheduled_statuses",
+            Self::MessageRetention => "message_retention",
+            Self::ReleasedHolds => "released_holds",
+            Self::EventLogTrim => "event_log_trim",
+            Self::SsoSweep => "sso_sweep",
         }
     }
 
@@ -157,6 +173,7 @@ impl Worker {
                 | Self::LinkPreviews
                 | Self::PresenceSweep
                 | Self::ScheduledStatuses
+                | Self::EventLogTrim
         )
     }
 }

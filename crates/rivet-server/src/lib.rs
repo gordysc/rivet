@@ -18,6 +18,7 @@ pub mod bookmarks;
 pub mod bus;
 pub mod change;
 pub mod channels;
+pub mod compliance;
 pub mod config;
 pub mod drafts;
 pub mod emoji;
