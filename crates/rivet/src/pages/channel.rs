@@ -7,14 +7,15 @@ use rune_kit::shell::toolbar_height;
 use crate::app::{App, Home};
 use crate::pages::{composer, details, profile, search, transcript};
 use crate::shortcuts::{self, ShortcutId};
-use crate::ui::{Ui, attach, avatar, composer as ui_composer, widgets};
+use crate::ui::{Ui, attach, avatar, composer as ui_composer, emoji, widgets};
 use crate::{cache, icons};
 
 /// The channel's name and topic, for the toolbar. Clicking the name opens channel details.
-pub fn title(home: &Home, ui: &Ui<'_>) -> El {
+pub fn title(app: &App, home: &Home, ui: &Ui<'_>) -> El {
     let k = ui.k;
     let Some(channel) = home.channel() else { return row() };
     let channel_title = home.channel_title(channel);
+    let other = home.other_person(channel);
     let details_hint = shortcuts::hint(ShortcutId::ChannelDetails);
     let mut name_btn = row()
         .key("channel-header-title")
@@ -32,7 +33,7 @@ pub fn title(home: &Home, ui: &Ui<'_>) -> El {
         .help(format!("Channel details ({details_hint})"))
         .focusable(true)
         .on_press(|s: &mut App| s.open_channel_details(details::Tab::About))
-        .child(match home.other_person(channel) {
+        .child(match other {
             Some(member) => avatar::member(k, member, k.text_size(22.0).min(30.0)),
             None => icon(widgets::channel_icon(channel.kind), k.text_size(17.0).min(24.0)).color(k.c.icon_base).a11y_hidden(),
         })
@@ -45,8 +46,13 @@ pub fn title(home: &Home, ui: &Ui<'_>) -> El {
                 .truncate()
                 .shrink()
                 .min_w(0.0),
-        )
-        .child(icon(&icons::CHEVRON_DOWN, k.text_size(13.0).min(18.0)).color(k.c.icon_muted).a11y_hidden());
+        );
+    if let Some(status) = other.and_then(|member| member.active_status(app.now))
+        && let Some(badge) = emoji::status_badge(k, home, status, 15.0)
+    {
+        name_btn = name_btn.child(badge.key("page-status"));
+    }
+    name_btn = name_btn.child(icon(&icons::CHEVRON_DOWN, k.text_size(13.0).min(18.0)).color(k.c.icon_muted).a11y_hidden());
     if channel.archived {
         name_btn = name_btn.child(text("Archived").font(k.ty.small_medium).color(k.c.text_muted));
     }
@@ -128,7 +134,7 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
     if home.is_previewing() {
         page = page.child(preview_bar(home, ui));
     } else if let Some(place) = home.transcript.place() {
-        ui_composer::edit_overlay(home, place, ui);
+        ui_composer::edit_overlay(app, home, place, ui);
         page = page
             .child(composer::view(app, home, place, ui))
             .on_drop_files(move |s: &mut App, paths, _| s.attach_paths(place, paths))
@@ -207,7 +213,7 @@ pub fn thread(app: &App, home: &Home, ui: &mut Ui<'_>) -> Option<El> {
     }
     head = head.child(widgets::icon_button(k, &icons::CLOSE, "Close thread", |s: &mut App| s.close_thread()).key("close-thread"));
     let list = transcript::view(home, thread, ui, "thread").grow(1.0).min_h(0.0);
-    ui_composer::edit_overlay(home, place, ui);
+    ui_composer::edit_overlay(app, home, place, ui);
     let compose = composer::view(app, home, place, ui);
     let mut pane = col()
         .key("thread-pane")

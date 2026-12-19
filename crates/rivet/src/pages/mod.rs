@@ -6,6 +6,7 @@ pub mod channel;
 pub mod composer;
 pub mod details;
 pub mod directory;
+pub mod emoji_manager;
 pub mod forward;
 pub mod groups;
 pub mod later;

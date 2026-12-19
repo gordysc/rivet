@@ -68,6 +68,9 @@ pub struct SavedDraft {
     pub text: String,
 }
 
+/// Maximum recently used emoji short names remembered per account.
+pub const MAX_RECENT_EMOJI: usize = 32;
+
 /// One account on a server, and where the person left off.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedAccount {
@@ -95,6 +98,11 @@ pub struct SavedAccount {
     /// starting.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "deserialize_recent_searches")]
     pub recent_searches: BTreeMap<WorkspaceId, Vec<String>>,
+    /// Recently used emoji short names (newest first), kept per account across workspaces.
+    ///
+    /// Malformed or overlong entries are skipped so a damaged file never stops startup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "deserialize_recent_emoji")]
+    pub recent_emoji: Vec<String>,
 }
 
 /// Reads saved recent searches leniently, skipping malformed workspace keys or entries.
@@ -127,6 +135,33 @@ where
         if !kept.is_empty() {
             out.insert(workspace, kept);
         }
+    }
+    Ok(out)
+}
+
+/// Reads saved recent emoji short names leniently, deduplicating and capping to
+/// [`MAX_RECENT_EMOJI`] so malformed data never blocks startup.
+fn deserialize_recent_emoji<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Ok(value) = serde_json::Value::deserialize(deserializer) else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len().min(MAX_RECENT_EMOJI));
+    for item in items {
+        if out.len() >= MAX_RECENT_EMOJI {
+            break;
+        }
+        let Some(raw) = item.as_str() else { continue };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > 140 || out.iter().any(|existing| existing == trimmed) {
+            continue;
+        }
+        out.push(trimmed.to_owned());
     }
     Ok(out)
 }
@@ -197,6 +232,7 @@ mod tests {
                         ],
                     )]),
                     recent_searches: BTreeMap::from([(workspace, vec!["thermal results".into(), "from:me has:link".into()])]),
+                    recent_emoji: vec!["tada".into(), "party_parrot".into()],
                 }],
                 last_account: Some(account),
             }],
