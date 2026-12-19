@@ -197,8 +197,13 @@ fn thread_reply_waits_for_thread_updated_then_notifies_or_silences() {
     });
     f.fake.inspect(|log| assert!(log.posted.is_empty(), "must wait for ThreadUpdated"));
 
+    // The server updates the root's reply count before it sends the follow state.
+    let root = Message { id: root_followed, channel: f.alerts, seq: EventSeq(4), author: f.me, ..samples::message("Root") };
+    f.app.apply(Update::Event { seq: EventSeq(21), event: Event::MessageUpdated { message: root } });
+    f.fake.inspect(|log| assert!(log.posted.is_empty(), "must still wait after the root's update"));
+
     f.app.apply(Update::Event {
-        seq: EventSeq(21),
+        seq: EventSeq(22),
         event: Event::ThreadUpdated {
             channel: f.alerts,
             thread: root_followed,
@@ -215,13 +220,13 @@ fn thread_reply_waits_for_thread_updated_then_notifies_or_silences() {
     let reply2 = Message {
         id: MessageId(Uuid::from_u128(312)),
         channel: f.alerts,
-        seq: EventSeq(22),
+        seq: EventSeq(23),
         author: f.bob,
         thread: Some(root_unfollowed),
         ..samples::message("Reply in unfollowed thread")
     };
     f.app.apply(Update::Event {
-        seq: EventSeq(22),
+        seq: EventSeq(23),
         event: Event::MessagePosted { message: reply2, mentions: Mentions::default(), nonce: None },
     });
     f.app.tick(now().saturating_add(SignedDuration::from_secs(3)).expect("valid time"));
@@ -334,6 +339,49 @@ fn reconnect_catch_up_shows_one_summary_instead_of_a_flood() {
         assert!(!log.posted[0].allow_reply);
         assert!(log.posted[0].body.contains("3 new messages"));
     });
+}
+
+/// Checks that a message missed while offline stays silent when it was deleted, or when its
+/// notifications were turned off on another device, before catch-up ended. An edit shows the new text.
+#[test]
+fn reconnect_catch_up_decides_again_with_the_final_state() {
+    let mut f = fixture();
+    let mention_me = Mentions { members: vec![f.me], groups: Vec::new(), everyone: false };
+    let alert = |id_num: u128, seq: i64, text: &str, deleted: bool| Message {
+        id: MessageId(Uuid::from_u128(id_num)),
+        channel: f.alerts,
+        seq: EventSeq(seq),
+        author: f.bob,
+        deleted,
+        ..samples::message(text)
+    };
+    let (edited, deleted) = (alert(52, 52, "Corrected alert", false), alert(50, 50, "", true));
+    let online = || Update::Online { active: Vec::new() };
+
+    // Deleted before catch-up ended.
+    f.app.apply(Update::Connecting);
+    f.app.apply(posted_event(50, f.alerts, f.bob, 50, "Missed alert", mention_me.clone()));
+    f.app.apply(Update::Event { seq: EventSeq(51), event: Event::MessageUpdated { message: deleted } });
+    f.app.apply(online());
+    f.fake.inspect(|log| assert!(log.posted.is_empty(), "a deleted message must not notify"));
+
+    // Edited before catch-up ended.
+    f.app.apply(Update::Connecting);
+    f.app.apply(posted_event(52, f.alerts, f.bob, 52, "Missed alert", mention_me.clone()));
+    f.app.apply(Update::Event { seq: EventSeq(53), event: Event::MessageUpdated { message: edited } });
+    f.app.apply(online());
+    f.fake.inspect(|log| {
+        assert_eq!(log.posted.len(), 1);
+        assert_eq!(log.posted[0].body, "Corrected alert");
+    });
+
+    // Notifications turned off on another device before catch-up ended.
+    f.app.apply(Update::Connecting);
+    f.app.apply(posted_event(54, f.alerts, f.bob, 54, "Second alert", mention_me));
+    let preferences = NotifyPreferences { level: Level::Nothing, ..NotifyPreferences::default() };
+    f.app.apply(Update::Event { seq: EventSeq(55), event: Event::NotificationsUpdated { preferences } });
+    f.app.apply(online());
+    f.fake.inspect(|log| assert_eq!(log.posted.len(), 1, "turned-off notifications must stay silent"));
 }
 
 /// Checks optimistic updates and rollback on refusal for workspace preferences, keywords, channel
