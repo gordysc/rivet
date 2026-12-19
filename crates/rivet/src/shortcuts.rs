@@ -41,8 +41,14 @@ impl Group {
 /// Identifies each shortcut in [`SHORTCUTS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ShortcutId {
-    /// Opens the "Find a channel" switcher.
-    FindChannel,
+    /// Opens the quick switcher (`Ctrl+K` / `Cmd+K`).
+    QuickSwitcher,
+    /// Searches messages in the current conversation (`Ctrl+F` / `Cmd+F`).
+    SearchConversation,
+    /// Opens the channel browser (`Ctrl+Shift+L` / `Cmd+Shift+L`).
+    ChannelBrowser,
+    /// Opens the people directory (`Ctrl+Shift+E` / `Cmd+Shift+E`).
+    PeopleDirectory,
     /// Moves to the previous channel in sidebar order.
     PreviousChannel,
     /// Moves to the next channel in sidebar order.
@@ -65,8 +71,12 @@ pub enum ShortcutId {
     MoveSidebarItemUp,
     /// Moves the focused conversation or custom section down in the sidebar.
     MoveSidebarItemDown,
-    /// Closes the topmost open menu, dialog, editor, or thread.
+    /// Opens channel details for the active channel.
+    ChannelDetails,
+    /// Closes the topmost open menu, dialog, editor, or pane.
     CloseTop,
+    /// Opens the status dialog to set or clear the current member's status.
+    SetStatus,
     /// Sends the current draft in a focused composer.
     SendMessage,
     /// Inserts a newline in a focused composer without sending.
@@ -223,6 +233,7 @@ impl ChordSpec {
             KeySpec::Char('b') => "B",
             KeySpec::Char('c') => "C",
             KeySpec::Char('e') => "E",
+            KeySpec::Char('f') => "F",
             KeySpec::Char('i') => "I",
             KeySpec::Char('k') => "K",
             KeySpec::Char('l') => "L",
@@ -231,6 +242,7 @@ impl ChordSpec {
             KeySpec::Char('t') => "T",
             KeySpec::Char('u') => "U",
             KeySpec::Char('x') => "X",
+            KeySpec::Char('y') => "Y",
             KeySpec::Char('7') => "7",
             KeySpec::Char('8') => "8",
             KeySpec::Char('9') => "9",
@@ -312,10 +324,31 @@ pub struct Shortcut {
 /// Single canonical table of every keyboard shortcut in Rivet.
 pub const SHORTCUTS: &[Shortcut] = &[
     Shortcut {
-        id: ShortcutId::FindChannel,
+        id: ShortcutId::QuickSwitcher,
         group: Group::Navigation,
-        label: "Find a channel",
+        label: "Quick switcher",
         chord: ChordSpec { command: true, shift: false, alt: false, key: KeySpec::Char('k') },
+        handler: Handler::Workspace,
+    },
+    Shortcut {
+        id: ShortcutId::SearchConversation,
+        group: Group::Navigation,
+        label: "Search in conversation",
+        chord: ChordSpec { command: true, shift: false, alt: false, key: KeySpec::Char('f') },
+        handler: Handler::Workspace,
+    },
+    Shortcut {
+        id: ShortcutId::ChannelBrowser,
+        group: Group::Navigation,
+        label: "Browse channels",
+        chord: ChordSpec { command: true, shift: true, alt: false, key: KeySpec::Char('l') },
+        handler: Handler::Workspace,
+    },
+    Shortcut {
+        id: ShortcutId::PeopleDirectory,
+        group: Group::Navigation,
+        label: "People directory",
+        chord: ChordSpec { command: true, shift: true, alt: false, key: KeySpec::Char('e') },
         handler: Handler::Workspace,
     },
     Shortcut {
@@ -396,10 +429,24 @@ pub const SHORTCUTS: &[Shortcut] = &[
         handler: Handler::Sidebar,
     },
     Shortcut {
+        id: ShortcutId::ChannelDetails,
+        group: Group::Navigation,
+        label: "Open channel details",
+        chord: ChordSpec { command: true, shift: true, alt: false, key: KeySpec::Char('i') },
+        handler: Handler::Workspace,
+    },
+    Shortcut {
         id: ShortcutId::CloseTop,
         group: Group::Conversation,
-        label: "Close top menu, dialog or thread",
+        label: "Close top menu, dialog, thread or profile",
         chord: ChordSpec { command: false, shift: false, alt: false, key: KeySpec::Escape },
+        handler: Handler::Workspace,
+    },
+    Shortcut {
+        id: ShortcutId::SetStatus,
+        group: Group::Conversation,
+        label: "Set a status",
+        chord: ChordSpec { command: true, shift: true, alt: false, key: KeySpec::Char('y') },
         handler: Handler::Workspace,
     },
     Shortcut {

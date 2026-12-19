@@ -275,6 +275,12 @@ impl SsoRuntime {
         }
     }
 
+    /// Returns the server's configured public base URL without a trailing slash, if set.
+    #[must_use]
+    pub fn public_url(&self) -> Option<&str> {
+        self.options.public_url.as_deref()
+    }
+
     /// Returns the server's fixed HTTPS callback URL when `RIVET_PUBLIC_URL` is configured.
     #[must_use]
     pub fn callback_url(&self) -> Option<String> {
@@ -430,17 +436,21 @@ pub(crate) enum PasswordAction {
 ///
 /// # Global lock order
 ///
-/// Every transaction that touches SSO policy, password sessions, accounts, and workspaces must
-/// acquire locks strictly in this ascending order so no two transactions can deadlock:
+/// Every transaction that touches SSO policy, SCIM provisioning, password sessions, accounts, and
+/// workspaces must acquire locks strictly in this ascending order so no two transactions can
+/// deadlock:
 ///
-/// 1. **Domain advisory lock** (`pg_advisory_xact_lock_shared` in password/account paths;
-///    `pg_advisory_xact_lock` in `sso.setProvider` / `sso.deleteProvider`, taken in ascending
-///    sorted domain order when locking more than one domain).
-/// 2. **Organisation row** (`organizations ... for update`).
+/// 1. **Domain advisory lock** (`pg_advisory_xact_lock_shared` in password, account, and SCIM user
+///    paths; `pg_advisory_xact_lock` in `sso.setProvider` / `sso.deleteProvider`, taken in
+///    ascending sorted domain order when locking more than one domain).
+/// 2. **Organisation row** (`organizations ... for update`, taken in `sso.setProvider`,
+///    `sso.deleteProvider`, `scim.createToken`, and `scim.revokeToken`).
 /// 3. **Account row(s)** (`accounts ... for update`, ordered by `id` when locking more than one).
-/// 4. **Account / SSO child rows** (`two_factor_challenges`, `account_codes`, `sso_providers`,
-///    `sso_domains`, `sso_identities`, `sessions`).
-/// 5. **Workspace row(s)** (`workspaces ... for no key update`, ordered by `id` via [`Change`]).
+/// 4. **Account / SSO / SCIM child rows** (`two_factor_challenges`, `account_codes`,
+///    `sso_providers`, `sso_domains`, `sso_identities`, `sessions`, `scim_tokens`, `scim_users`).
+/// 5. **Workspace row(s)** (`workspaces ... for no key update`, ordered strictly by ascending `id`
+///    via [`Change`] and [`Change::advance_workspace`]), which serialize workspace-scoped tables
+///    (`members`, `user_groups`, `scim_groups`, `group_members`, `invites`, `events`, `audit_logs`).
 #[must_use]
 pub(crate) fn domain_lock_key(domain: &str) -> i64 {
     let mut hasher = Sha256::new();
@@ -465,6 +475,23 @@ pub(crate) async fn lock_domain_shared(tx: &mut PgConnection, email: &str) -> Re
         return Ok(());
     };
     sqlx::query("select pg_advisory_xact_lock_shared($1)").bind(domain_lock_key(&domain)).execute(tx).await?;
+    Ok(())
+}
+
+/// Takes shared transaction-scoped advisory locks on `domains` in deterministic sorted order.
+///
+/// Must be called before acquiring any `organizations`, `accounts`, or `workspaces` locks.
+///
+/// # Errors
+///
+/// When Postgres fails.
+pub(crate) async fn lock_domains_shared(tx: &mut PgConnection, domains: &[String]) -> Result<()> {
+    let mut sorted: Vec<&str> = domains.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    for domain in sorted {
+        sqlx::query("select pg_advisory_xact_lock_shared($1)").bind(domain_lock_key(domain)).execute(&mut *tx).await?;
+    }
     Ok(())
 }
 
@@ -699,7 +726,11 @@ impl ProviderRow {
 }
 
 /// Ensures `account` is an admin or owner of `org_id` and returns the organisation's slug.
-async fn require_org_admin(db: &mut PgConnection, org_id: OrgId, account: AccountId) -> Result<String> {
+///
+/// # Errors
+///
+/// Returns [`ErrorCode::Forbidden`] when `account` is not an admin or owner of `org_id`.
+pub(crate) async fn require_org_admin(db: &mut PgConnection, org_id: OrgId, account: AccountId) -> Result<String> {
     let row: Option<(String,)> = sqlx::query_as(
         "select o.slug
            from organizations o
@@ -724,22 +755,27 @@ async fn fetch_provider_domains(db: &mut PgConnection, provider_id: SsoProviderI
 
 /// Locks every workspace in `org_id` where `account` is a member (in ascending `workspace_id`
 /// order, matching Tier 5 of the global lock order), writes an audit row to each through a
-/// [`Change`] using [`record_audit`], and commits `tx` atomically so the SSO action and its audit
-/// entries succeed or fail together.
+/// [`Change`] using [`record_audit`], and commits `tx` atomically so the organisation action and
+/// its audit entries succeed or fail together.
+///
+/// # Errors
+///
+/// When Postgres fails.
 #[expect(clippy::too_many_arguments, reason = "forwards the audit fields alongside the open transaction")]
-async fn commit_with_org_audit(
+pub(crate) async fn commit_with_org_audit(
     app: &App,
     mut tx: Transaction<'static, Postgres>,
     org_id: OrgId,
     account: AccountId,
     action: &str,
-    provider_id: SsoProviderId,
+    target_kind: &str,
+    target_id: Option<Uuid>,
     details: Value,
     now: Timestamp,
 ) -> Result<()> {
     // Lock all target workspace rows in deterministic order with `for no key update`, matching
     // `Change::within`, before handing `tx` to `Change` so every workspace write stays serialized
-    // with live traffic and commits in the exact same transaction as the SSO change.
+    // with live traffic and commits in the exact same transaction as the organisation change.
     let memberships: Vec<(WorkspaceId, MemberId)> = sqlx::query_as(
         "select m.workspace_id, m.id
            from members m
@@ -758,7 +794,7 @@ async fn commit_with_org_audit(
     };
     let mut change = Change::within(app, tx, first_workspace).await?;
     for (workspace_id, member_id) in memberships {
-        record_audit(&mut change, workspace_id, member_id, action, "sso_provider", Some(provider_id.0), details.clone(), now).await?;
+        record_audit(&mut change, workspace_id, member_id, action, target_kind, target_id, details.clone(), now).await?;
     }
     change.commit().await?;
     Ok(())
@@ -1023,7 +1059,7 @@ async fn set_provider(app: App, caller: SignedIn, req: SetProvider) -> Result<Ss
         "default_workspace_id": req.default_workspace_id,
         "required": req.required,
     });
-    commit_with_org_audit(&app, tx, req.org_id, caller.account, action, provider_id, details, now).await?;
+    commit_with_org_audit(&app, tx, req.org_id, caller.account, action, "sso_provider", Some(provider_id.0), details, now).await?;
 
     if !ended_sessions.is_empty() {
         app.bus.publish(Notice::SessionsEnded { sessions: ended_sessions }).await;
@@ -1060,7 +1096,18 @@ async fn delete_provider(app: App, caller: SignedIn, req: DeleteProvider) -> Res
     let Some(provider_id) = removed else {
         return Err(ApiError::not_found("Single sign-on isn't set up for this organisation.").into());
     };
-    commit_with_org_audit(&app, tx, req.org_id, caller.account, "sso.provider_deleted", provider_id, json!({}), now).await?;
+    commit_with_org_audit(
+        &app,
+        tx,
+        req.org_id,
+        caller.account,
+        "sso.provider_deleted",
+        "sso_provider",
+        Some(provider_id.0),
+        json!({}),
+        now,
+    )
+    .await?;
     Ok(Empty {})
 }
 
@@ -1617,7 +1664,12 @@ async fn complete_sso_identity(
 /// keep a working password on the account that the real person now signs in to. The person can set a
 /// new password with a reset code. An owner of the organisation keeps their password, because it is
 /// the way in when the identity provider is down.
-async fn remove_unconfirmed_access(db: &mut PgConnection, org_id: OrgId, account_id: AccountId, now: Timestamp) -> Result<Vec<SessionId>> {
+pub(crate) async fn remove_unconfirmed_access(
+    db: &mut PgConnection,
+    org_id: OrgId,
+    account_id: AccountId,
+    now: Timestamp,
+) -> Result<Vec<SessionId>> {
     let is_owner: bool =
         sqlx::query_scalar("select exists(select from org_members where org_id = $1 and account_id = $2 and role = 'owner')")
             .bind(org_id)
@@ -1765,14 +1817,14 @@ fn pkce_s256(verifier: &str) -> String {
 }
 
 /// Extracts the lowercase domain part of an email address.
-fn email_domain(email: &str) -> Option<String> {
+pub(crate) fn email_domain(email: &str) -> Option<String> {
     let (_, domain) = email.rsplit_once('@')?;
     let trimmed = domain.trim().to_ascii_lowercase();
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-/// Derives a valid non-empty account display name (1 to 100 chars) from OIDC claims or the email local part.
-fn derive_account_name(display_name: Option<&str>, email: &str) -> String {
+/// Derives a valid non-empty account display name (1 to 100 chars) from OIDC or SCIM claims or the email local part.
+pub(crate) fn derive_account_name(display_name: Option<&str>, email: &str) -> String {
     let candidate =
         display_name.map(str::trim).filter(|s| !s.is_empty()).or_else(|| email.split_once('@').map(|(local, _)| local)).unwrap_or("User");
     let cleaned: String = candidate.chars().filter(|c| !c.is_control()).take(100).collect();

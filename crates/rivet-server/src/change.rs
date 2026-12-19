@@ -88,6 +88,9 @@ pub struct Change {
     seq: EventSeq,
     /// Timestamp from `app.now()` stamped on events logged by this change.
     now: Timestamp,
+    /// Earlier workspaces flushed in strictly ascending ID order before [`Self::advance_workspace`],
+    /// paired with the number of events they logged. Empty for single-workspace changes.
+    completed: Vec<(WorkspaceId, u64)>,
 }
 
 impl Change {
@@ -129,7 +132,16 @@ impl Change {
             .fetch_optional(&mut *tx)
             .await?;
         let now = app.now();
-        Ok(seq.map(|seq| Self { tx, bus: app.bus.clone(), metrics: Arc::clone(&app.metrics), workspace, initial_seq: seq, seq, now }))
+        Ok(seq.map(|seq| Self {
+            tx,
+            bus: app.bus.clone(),
+            metrics: Arc::clone(&app.metrics),
+            workspace,
+            initial_seq: seq,
+            seq,
+            completed: Vec::new(),
+            now,
+        }))
     }
 
     /// Goes on from a transaction that has done something else first, such as adding the workspace.
@@ -145,7 +157,47 @@ impl Change {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| ApiError::not_found("That workspace doesn't exist."))?;
-        Ok(Self { tx, bus: app.bus.clone(), metrics: Arc::clone(&app.metrics), workspace, initial_seq: seq, seq, now: app.now() })
+        Ok(Self {
+            tx,
+            bus: app.bus.clone(),
+            metrics: Arc::clone(&app.metrics),
+            workspace,
+            initial_seq: seq,
+            seq,
+            completed: Vec::new(),
+            now: app.now(),
+        })
+    }
+
+    /// Flushes the current workspace's `event_seq` and locks `next_workspace` inside the same
+    /// transaction so multi-workspace writes (such as SCIM deactivation across an organisation)
+    /// stay atomic and strictly follow ascending [`WorkspaceId`] order (Tier 5 of the global lock
+    /// order documented on [`crate::sso::domain_lock_key`]).
+    ///
+    /// # Errors
+    ///
+    /// When `next_workspace` is not strictly greater than the current workspace ID, when
+    /// `next_workspace` does not exist, or when Postgres fails.
+    pub(crate) async fn advance_workspace(&mut self, next_workspace: WorkspaceId) -> Result<()> {
+        if next_workspace <= self.workspace {
+            return Err(anyhow::anyhow!("workspaces in one transaction must be locked in strictly ascending ID order").into());
+        }
+        sqlx::query("update workspaces set event_seq = $2 where id = $1")
+            .bind(self.workspace)
+            .bind(self.seq)
+            .execute(&mut *self.tx)
+            .await?;
+        let published = u64::try_from(self.seq.0.saturating_sub(self.initial_seq.0)).unwrap_or(0);
+        self.completed.push((self.workspace, published));
+        let seq = sqlx::query_scalar("select event_seq from workspaces where id = $1 for no key update")
+            .bind(next_workspace)
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .ok_or_else(|| ApiError::not_found("That workspace doesn't exist."))?;
+        self.workspace = next_workspace;
+        self.initial_seq = seq;
+        self.seq = seq;
+        Ok(())
     }
 
     /// The transaction, to read and write rows with.
@@ -245,8 +297,13 @@ impl Change {
             .execute(&mut *self.tx)
             .await?;
         self.tx.commit().await?;
-        let published = u64::try_from(self.seq.0.saturating_sub(self.initial_seq.0)).unwrap_or(0);
-        self.metrics.record_events_published(published);
+        let current_published = u64::try_from(self.seq.0.saturating_sub(self.initial_seq.0)).unwrap_or(0);
+        let mut total_published = current_published;
+        for (workspace, published) in self.completed {
+            total_published = total_published.saturating_add(published);
+            self.bus.publish(Notice::Grew { workspace }).await;
+        }
+        self.metrics.record_events_published(total_published);
         self.bus.publish(Notice::Grew { workspace: self.workspace }).await;
         Ok(())
     }

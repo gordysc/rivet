@@ -7,13 +7,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use jiff::{SignedDuration, Timestamp};
 use rivet_core::bookmarks::{self, Bookmark};
-use rivet_core::channel::{ChannelEntry, ChannelKind, Membership};
+use rivet_core::channel::{Channel, ChannelEntry, ChannelKind, Membership};
 use rivet_core::drafts::{self, Draft};
 use rivet_core::emoji::{CustomEmoji, EmojiSource, MAX_ALIAS_DEPTH, is_builtin_name};
 use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::group::Group;
 use rivet_core::links::{LinkPreview, MessageExpansion, message_links};
-use rivet_core::member::{self, Member, ScheduledStatus};
+use rivet_core::member::{self, DndSchedule, Member, ScheduledStatus, Status};
 use rivet_core::message::{Anchor, Forwarded, History, HistoryOutput, Message, MessageKind, Post, Reaction};
 use rivet_core::notify;
 use rivet_core::pins::{self, Pin};
@@ -196,8 +196,32 @@ enum PendingTarget {
     ChannelStarred(ChannelId),
     /// Muted preference of `channel`.
     ChannelMuted(ChannelId),
+    /// Channel name metadata.
+    ChannelName(ChannelId),
+    /// Channel topic metadata.
+    ChannelTopic(ChannelId),
+    /// Channel purpose metadata.
+    ChannelPurpose(ChannelId),
+    /// Channel visibility kind.
+    ChannelKind(ChannelId),
+    /// Channel archived state.
+    ChannelArchived(ChannelId),
+    /// Channel member count.
+    ChannelMemberCount(ChannelId),
+    /// Member profile fields (display name, full name, title, pronouns, phone, time zone).
+    MemberProfile(MemberId),
+    /// Member active status.
+    MemberStatus(MemberId),
+    /// Member DND pause or schedule.
+    MemberDnd(MemberId),
+    /// Current member's manual away flag.
+    Away,
     /// Deletion state of `message`.
     Delete(MessageId),
+    /// Disabled state of user group `group`.
+    GroupDisabled(GroupId),
+    /// Removal of one preview URL (or all previews when `None`) on `message`.
+    RemovePreview(MessageId, Option<String>),
 }
 
 /// Typed optimistic operation on a single target, layered on top of confirmed server state.
@@ -258,12 +282,57 @@ enum PendingOp {
         /// Optimistic muted flag.
         muted: bool,
     },
+    /// Update one or more metadata fields of `channel` (`channels.update`, `archive`, `unarchive`, `makePrivate`).
+    ChannelPatch {
+        /// Target channel.
+        channel: ChannelId,
+        /// Field-level patch applied on top of confirmed channel state.
+        patch: ChannelPatch,
+    },
+    /// Adjust `channel`'s `member_count` by signed `delta` (`channels.invite` or `channels.remove`).
+    ChannelMemberCount {
+        /// Target channel.
+        channel: ChannelId,
+        /// Signed delta applied on top of confirmed `member_count`.
+        delta: i64,
+    },
+    /// Update one or more profile, status, or DND fields of `member`.
+    MemberPatch {
+        /// Target member.
+        member: MemberId,
+        /// Field-level patch applied on top of confirmed member state.
+        patch: MemberPatch,
+    },
+    /// Toggle the current member's manual `away` flag via `presence.set`.
+    Away {
+        /// Requested manual `away` flag.
+        away: bool,
+        /// Presence generation when the request began, so a fresh `Signal::Presence` overrides the
+        /// optimistic active dot.
+        presence_gen: u64,
+    },
     /// Delete `message` in `channel`.
     Delete {
         /// Channel containing the message.
         channel: ChannelId,
         /// Target message ID.
         message: MessageId,
+    },
+    /// Disable or enable user group `group` via `groups.disable` / `groups.enable`.
+    GroupDisabled {
+        /// Target user group.
+        group: GroupId,
+        /// Optimistic disabled state (`true` for disable, `false` for enable).
+        disabled: bool,
+    },
+    /// Remove one link preview (or all previews when `url` is `None`) from `message` in `channel`.
+    RemovePreview {
+        /// Channel containing the message.
+        channel: ChannelId,
+        /// Target message ID.
+        message: MessageId,
+        /// Specific preview URL to remove, or `None` to remove every preview on the message.
+        url: Option<String>,
     },
 }
 
@@ -277,7 +346,13 @@ impl PendingOp {
             Self::Unread { channel, .. } | Self::MarkRead { channel, .. } => PendingTarget::Unread(*channel),
             Self::ChannelStarred { channel, .. } => PendingTarget::ChannelStarred(*channel),
             Self::ChannelMuted { channel, .. } => PendingTarget::ChannelMuted(*channel),
+            Self::ChannelPatch { channel, patch } => patch.target_for(*channel),
+            Self::ChannelMemberCount { channel, .. } => PendingTarget::ChannelMemberCount(*channel),
+            Self::MemberPatch { member, patch } => patch.target_for(*member),
+            Self::Away { .. } => PendingTarget::Away,
             Self::Delete { message, .. } => PendingTarget::Delete(*message),
+            Self::GroupDisabled { group, .. } => PendingTarget::GroupDisabled(*group),
+            Self::RemovePreview { message, url, .. } => PendingTarget::RemovePreview(*message, url.clone()),
         }
     }
 }
@@ -310,6 +385,181 @@ struct ConfirmedMessage {
     in_channel: bool,
     /// Thread root timeline containing this confirmed message, if loaded and present.
     in_thread: Option<MessageId>,
+}
+
+/// Subset of [`Channel`] metadata fields changed by one optimistic channel write.
+///
+/// Any field left as `None` is untouched by both the optimistic write and its rollback or answer
+/// application, so concurrent changes to other fields survive.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChannelPatch {
+    /// New channel name, if renamed.
+    pub name: Option<String>,
+    /// New channel topic, if changed.
+    pub topic: Option<String>,
+    /// New channel purpose, if changed.
+    pub purpose: Option<String>,
+    /// New channel visibility kind, if made private.
+    pub kind: Option<ChannelKind>,
+    /// New archived flag, if archived or unarchived.
+    pub archived: Option<bool>,
+}
+
+impl ChannelPatch {
+    /// Identifies the primary field target modified by `self` on `channel`.
+    fn target_for(&self, channel: ChannelId) -> PendingTarget {
+        if self.name.is_some() {
+            PendingTarget::ChannelName(channel)
+        } else if self.topic.is_some() {
+            PendingTarget::ChannelTopic(channel)
+        } else if self.purpose.is_some() {
+            PendingTarget::ChannelPurpose(channel)
+        } else if self.kind.is_some() {
+            PendingTarget::ChannelKind(channel)
+        } else {
+            PendingTarget::ChannelArchived(channel)
+        }
+    }
+
+    /// Copies only the fields present in `self` onto `channel`.
+    fn apply_to(&self, channel: &mut Channel) {
+        if let Some(name) = &self.name {
+            channel.name.clone_from(name);
+        }
+        if let Some(topic) = &self.topic {
+            channel.topic.clone_from(topic);
+        }
+        if let Some(purpose) = &self.purpose {
+            channel.purpose.clone_from(purpose);
+        }
+        if let Some(kind) = self.kind {
+            channel.kind = kind;
+        }
+        if let Some(archived) = self.archived {
+            channel.archived = archived;
+        }
+    }
+
+    /// Copies only the fields touched by `self` from `server` onto `target`.
+    fn copy_touched_from(&self, server: &Channel, target: &mut Channel) {
+        if self.name.is_some() {
+            target.name.clone_from(&server.name);
+        }
+        if self.topic.is_some() {
+            target.topic.clone_from(&server.topic);
+        }
+        if self.purpose.is_some() {
+            target.purpose.clone_from(&server.purpose);
+        }
+        if self.kind.is_some() {
+            target.kind = server.kind;
+        }
+        if self.archived.is_some() {
+            target.archived = server.archived;
+        }
+    }
+}
+
+/// Subset of [`Member`] fields changed by one optimistic profile, status, or DND write.
+///
+/// An outer `Option` of `None` leaves the field untouched; `Some(value)` updates it (with an
+/// inner `Option` for nullable fields such as `time_zone`, `status`, `paused_until`, and
+/// `dnd_schedule`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MemberPatch {
+    /// Display name, if changed.
+    pub display_name: Option<String>,
+    /// Full name, if changed.
+    pub full_name: Option<String>,
+    /// Job title, if changed.
+    pub title: Option<String>,
+    /// Pronouns, if changed.
+    pub pronouns: Option<String>,
+    /// Phone number, if changed.
+    pub phone: Option<String>,
+    /// IANA time zone name, if changed (`Some(None)` clears it).
+    pub time_zone: Option<Option<String>>,
+    /// Active status, if changed (`Some(None)` clears it).
+    pub status: Option<Option<Status>>,
+    /// Ad-hoc notification pause timestamp, if changed (`Some(None)` clears it).
+    pub paused_until: Option<Option<Timestamp>>,
+    /// Daily DND schedule, if changed (`Some(None)` clears it).
+    pub dnd_schedule: Option<Option<DndSchedule>>,
+}
+
+impl MemberPatch {
+    /// Identifies the primary field group modified by `self` on `member`.
+    fn target_for(&self, member: MemberId) -> PendingTarget {
+        if self.status.is_some() {
+            PendingTarget::MemberStatus(member)
+        } else if self.paused_until.is_some() || self.dnd_schedule.is_some() {
+            PendingTarget::MemberDnd(member)
+        } else {
+            PendingTarget::MemberProfile(member)
+        }
+    }
+
+    /// Copies only the fields present in `self` onto `member`.
+    fn apply_to(&self, member: &mut Member) {
+        if let Some(display_name) = &self.display_name {
+            member.display_name.clone_from(display_name);
+        }
+        if let Some(full_name) = &self.full_name {
+            member.full_name.clone_from(full_name);
+        }
+        if let Some(title) = &self.title {
+            member.title.clone_from(title);
+        }
+        if let Some(pronouns) = &self.pronouns {
+            member.pronouns.clone_from(pronouns);
+        }
+        if let Some(phone) = &self.phone {
+            member.phone.clone_from(phone);
+        }
+        if let Some(time_zone) = &self.time_zone {
+            member.time_zone.clone_from(time_zone);
+        }
+        if let Some(status) = &self.status {
+            member.status.clone_from(status);
+        }
+        if let Some(paused_until) = self.paused_until {
+            member.paused_until = paused_until;
+        }
+        if let Some(dnd_schedule) = &self.dnd_schedule {
+            member.dnd_schedule.clone_from(dnd_schedule);
+        }
+    }
+
+    /// Copies only the fields touched by `self` from `server` onto `target`.
+    fn copy_touched_from(&self, server: &Member, target: &mut Member) {
+        if self.display_name.is_some() {
+            target.display_name.clone_from(&server.display_name);
+        }
+        if self.full_name.is_some() {
+            target.full_name.clone_from(&server.full_name);
+        }
+        if self.title.is_some() {
+            target.title.clone_from(&server.title);
+        }
+        if self.pronouns.is_some() {
+            target.pronouns.clone_from(&server.pronouns);
+        }
+        if self.phone.is_some() {
+            target.phone.clone_from(&server.phone);
+        }
+        if self.time_zone.is_some() {
+            target.time_zone.clone_from(&server.time_zone);
+        }
+        if self.status.is_some() {
+            target.status.clone_from(&server.status);
+        }
+        if self.paused_until.is_some() {
+            target.paused_until = server.paused_until;
+        }
+        if self.dnd_schedule.is_some() {
+            target.dnd_schedule.clone_from(&server.dnd_schedule);
+        }
+    }
 }
 
 /// One entry in a [`Timeline`]: either a message from the server or one still being sent.
@@ -774,10 +1024,25 @@ pub struct Store {
     groups: HashMap<GroupId, Group>,
     /// Lowercase group handle mapped to its [`GroupId`] for O(1) lookup by handle.
     groups_by_handle: HashMap<String, GroupId>,
+    /// Highest event sequence at which [`Event::ChannelUpdated`] or [`Event::ChannelJoined`]
+    /// updated each channel.
+    channel_seq: HashMap<ChannelId, EventSeq>,
     /// Highest event sequence at which [`Event::MembershipUpdated`] updated each channel.
     membership_seq: HashMap<ChannelId, EventSeq>,
     /// Highest event sequence that moved a channel's read cursor (including own posted messages).
     read_event_seq: HashMap<ChannelId, EventSeq>,
+    /// Highest event sequence at which [`Event::MemberUpdated`] or [`Event::MemberRemoved`]
+    /// updated each member.
+    member_seq: HashMap<MemberId, EventSeq>,
+    /// Highest event sequence at which [`Event::AwayUpdated`] updated `self.away`.
+    away_seq: EventSeq,
+    /// Confirmed manual `away` state, updated only by boot, [`Event::AwayUpdated`], and settled
+    /// `presence.set` answers.
+    confirmed_away: bool,
+    /// Confirmed live active presence of `self.me`, updated by `set_active` and `Signal::Presence`.
+    confirmed_self_active: bool,
+    /// Monotonic counter incremented whenever `set_active` or a [`Signal::Presence`] for `me` runs.
+    self_presence_gen: u64,
     /// Members currently reported as active by presence updates.
     active: HashSet<MemberId>,
     /// Active typing entries keyed by `(channel, thread)`, storing `(member, last_seen)`.
@@ -820,14 +1085,24 @@ pub struct Store {
     next_pending_change: u64,
     /// Confirmed message snapshots held while pending reaction or delete changes exist for them.
     confirmed_messages: HashMap<MessageId, ConfirmedMessage>,
+    /// Confirmed channel snapshots held while pending channel metadata or member-count changes exist.
+    confirmed_channels: HashMap<ChannelId, Channel>,
+    /// Confirmed member snapshots held while pending member profile, status, or DND changes exist.
+    confirmed_members: HashMap<MemberId, Member>,
     /// Confirmed channel memberships held while pending mark-unread changes exist for them.
     confirmed_memberships: HashMap<ChannelId, Membership>,
+    /// Confirmed user groups held while pending disable/enable changes exist for them.
+    confirmed_groups: HashMap<GroupId, Group>,
     /// Highest [`PendingId`] whose successful HTTP answer updated confirmed state for each target.
     settled_pending: HashMap<PendingTarget, PendingId>,
     /// Highest `MessageUpdated` event position observed per message ID.
     message_event_seq: HashMap<MessageId, EventSeq>,
     /// Highest `ReactionUpdated` (for `self.me`) or reaction-changing `MessageUpdated` event position.
     reaction_event_seq: HashMap<(MessageId, String), EventSeq>,
+    /// Highest `GroupUpdated` event position observed per group ID.
+    group_event_seq: HashMap<GroupId, EventSeq>,
+    /// Highest `LinkPreviewsUpdated` event position observed per message ID.
+    previews_event_seq: HashMap<MessageId, EventSeq>,
     /// The current member's personal reminders, keyed by ID.
     reminders: HashMap<ReminderId, Reminder>,
     /// Highest event position reflected by each reminder's state.
@@ -874,9 +1149,20 @@ pub struct Store {
     recent_floor: EventSeq,
     /// Per-reader same-workspace message link expansions, keyed by the referencing message's ID.
     expansions: HashMap<MessageId, Vec<MessageExpansion>>,
+    /// Confirmed expansion snapshots held while pending preview-removal changes exist for a message.
+    confirmed_expansions: HashMap<MessageId, Vec<MessageExpansion>>,
+    /// Monotonic counter bumped whenever visible [`Self::expansions`] changes.
+    expansions_version: u64,
     /// Links to messages that someone removed the expansion of, for each referencing message. They
     /// never expand again, so an answer that is older than the removal can't bring one back.
     dismissed_links: HashMap<MessageId, HashSet<String>>,
+    /// Event position at which the reader lost read access to a channel (left/removed from a
+    /// private channel, deleted channel, or channel made private), blocking late `links.expand`
+    /// and history answers from reviving private quotes.
+    expansion_access_revoked_at: HashMap<ChannelId, EventSeq>,
+    /// Event position at which the current member was downgraded to [`Role::Guest`], blocking
+    /// late expansion answers for unjoined channels.
+    guest_downgrade_at: Option<EventSeq>,
     /// Followed threads and the unread-threads badge count.
     followed: ThreadStore,
     /// Custom emoji and aliases in this workspace, keyed by short name.
@@ -921,8 +1207,14 @@ impl Store {
             sections,
             groups,
             groups_by_handle,
+            channel_seq: HashMap::new(),
             membership_seq: HashMap::new(),
             read_event_seq: HashMap::new(),
+            member_seq: HashMap::new(),
+            away_seq: EventSeq::ZERO,
+            confirmed_away: boot.away,
+            confirmed_self_active: false,
+            self_presence_gen: 0,
             active: HashSet::new(),
             typing: HashMap::new(),
             timelines: HashMap::new(),
@@ -944,10 +1236,15 @@ impl Store {
             pending_changes: Vec::new(),
             next_pending_change: 0,
             confirmed_messages: HashMap::new(),
+            confirmed_channels: HashMap::new(),
+            confirmed_members: HashMap::new(),
             confirmed_memberships: HashMap::new(),
+            confirmed_groups: HashMap::new(),
             settled_pending: HashMap::new(),
             message_event_seq: HashMap::new(),
             reaction_event_seq: HashMap::new(),
+            group_event_seq: HashMap::new(),
+            previews_event_seq: HashMap::new(),
             reminders: HashMap::new(),
             reminders_known_at: HashMap::new(),
             reminders_removed_at: HashMap::new(),
@@ -970,7 +1267,11 @@ impl Store {
             recent_events: VecDeque::new(),
             recent_floor: boot.seq,
             expansions: HashMap::new(),
+            confirmed_expansions: HashMap::new(),
+            expansions_version: 0,
             dismissed_links: HashMap::new(),
+            expansion_access_revoked_at: HashMap::new(),
+            guest_downgrade_at: None,
             followed,
             emoji,
         })
@@ -1111,27 +1412,104 @@ impl Store {
         self.expansions.get(&message).map_or(&[], Vec::as_slice)
     }
 
+    /// Monotonic version counter bumped whenever visible [`Self::expansions`] changes.
+    #[must_use]
+    pub fn expansions_version(&self) -> u64 {
+        self.expansions_version
+    }
+
     /// Stores expanded same-workspace message links returned by `links.expand`, replacing any
     /// previous expansions for each source message included in `expansions`.
     pub fn add_expansions(&mut self, expansions: Vec<MessageExpansion>) {
+        self.add_expansions_since(self.seq, expansions);
+    }
+
+    /// Stores expanded same-workspace message links from a request started at workspace position
+    /// `since`, rejecting quotes for channels whose access was revoked after `since`.
+    pub fn add_expansions_since(&mut self, since: EventSeq, expansions: Vec<MessageExpansion>) {
         let mut grouped: HashMap<MessageId, Vec<MessageExpansion>> = HashMap::new();
         for item in expansions {
             grouped.entry(item.source).or_default().push(item);
         }
         for (source, list) in grouped {
-            self.set_expansions(source, list);
+            self.set_expansions_since(source, since, list);
         }
     }
 
     /// Replaces the stored same-workspace message expansions for `message`.
-    pub fn set_expansions(&mut self, message: MessageId, mut expansions: Vec<MessageExpansion>) {
+    pub fn set_expansions(&mut self, message: MessageId, expansions: Vec<MessageExpansion>) {
+        self.set_expansions_since(message, self.seq, expansions);
+    }
+
+    /// Replaces the stored same-workspace message expansions for `message` using a response whose
+    /// request began at workspace position `since`.
+    ///
+    /// Drops dismissed URLs and any quote targeting a channel the reader can no longer access (for
+    /// example after leaving or being removed from a private channel, channel deletion, a channel
+    /// becoming private, or a downgrade to [`Role::Guest`]), while preserving quotes for public
+    /// channels the reader never joined.
+    pub fn set_expansions_since(&mut self, message: MessageId, since: EventSeq, mut expansions: Vec<MessageExpansion>) {
         if let Some(dismissed) = self.dismissed_links.get(&message) {
             expansions.retain(|expansion| !dismissed.contains(&expansion.url));
         }
+        expansions.retain(|expansion| self.expansion_allowed(expansion.channel, since));
+        if let Some(confirmed) = self.confirmed_expansions.get_mut(&message) {
+            *confirmed = expansions;
+            self.reconcile_expansions(message);
+            return;
+        }
+        let changed = self.expansions.get(&message).map_or(!expansions.is_empty(), |cur| *cur != expansions);
         if expansions.is_empty() {
             self.expansions.remove(&message);
         } else {
             self.expansions.insert(message, expansions);
+        }
+        if changed {
+            self.expansions_version = self.expansions_version.wrapping_add(1);
+        }
+    }
+
+    /// Returns `true` when a message expansion referencing `channel` from a request started at
+    /// `since` is still allowed under the reader's current channel access.
+    fn expansion_allowed(&self, channel: ChannelId, since: EventSeq) -> bool {
+        let in_channel = self.channels.contains_key(&channel);
+        // Guests may only read channels they currently belong to.
+        if self.me.role == Role::Guest && !in_channel {
+            return false;
+        }
+        // A downgrade to guest after `since` invalidates unjoined-channel expansions from earlier.
+        if self.guest_downgrade_at.is_some_and(|at| at > since) && !in_channel {
+            return false;
+        }
+        // Any channel whose access was revoked (removed member, deleted channel, or made private)
+        // stays blocked for requests older than the revocation and until the reader rejoins.
+        if let Some(&revoked_at) = self.expansion_access_revoked_at.get(&channel)
+            && (revoked_at > since || !in_channel)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Records that read access to `channel` ended at `at` and drops any cached expansions
+    /// referencing messages in `channel`.
+    fn record_expansion_access_revoked(&mut self, channel: ChannelId, at: EventSeq) {
+        self.expansion_access_revoked_at.entry(channel).and_modify(|prev| *prev = (*prev).max(at)).or_insert(at);
+        let mut changed = false;
+        self.confirmed_expansions.retain(|_, list| {
+            let before = list.len();
+            list.retain(|exp| exp.channel != channel);
+            changed |= list.len() != before;
+            !list.is_empty()
+        });
+        self.expansions.retain(|_, list| {
+            let before = list.len();
+            list.retain(|exp| exp.channel != channel);
+            changed |= list.len() != before;
+            !list.is_empty()
+        });
+        if changed {
+            self.expansions_version = self.expansions_version.wrapping_add(1);
         }
     }
 
@@ -1227,6 +1605,15 @@ impl Store {
         self.channels.get(&id)
     }
 
+    /// Server-confirmed member count for `id`, ignoring any pending optimistic count delta.
+    #[must_use]
+    pub fn confirmed_member_count(&self, id: ChannelId) -> Option<i64> {
+        self.confirmed_channels
+            .get(&id)
+            .map(|channel| channel.member_count)
+            .or_else(|| self.channels.get(&id).map(|entry| entry.channel.member_count))
+    }
+
     /// Every channel the current member is in.
     pub fn channels(&self) -> impl ExactSizeIterator<Item = &ChannelEntry> {
         self.channels.values()
@@ -1282,6 +1669,25 @@ impl Store {
         self.groups.values()
     }
 
+    /// Applies a confirmed [`Group`] returned by an HTTP request (`groups.create`, `groups.update`,
+    /// or `groups.setMembers`) started at workspace sequence `since`.
+    ///
+    /// Ignores the answer when a gateway `GroupUpdated` event strictly newer than `since` already
+    /// delivered a fresher version of the same group, keeping handle lookups and any pending
+    /// disable/enable state in step.
+    pub fn upsert_group(&mut self, group: Group, since: EventSeq) {
+        let id = group.id;
+        if self.group_event_seq.get(&id).copied().unwrap_or(EventSeq::ZERO) > since {
+            return;
+        }
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = self.confirmed_groups.entry(id) {
+            entry.insert(group);
+            self.reconcile_group(id);
+        } else {
+            self.store_visible_group(group);
+        }
+    }
+
     /// Name of a forwarded message's source channel when the current member knows it, or `None`
     /// for direct messages and channels the member cannot see.
     #[must_use]
@@ -1298,6 +1704,8 @@ impl Store {
     /// Replaces the set of active members, typically from [`Update::Online`](crate::Update::Online).
     pub fn set_active(&mut self, active: Vec<MemberId>) {
         self.active = active.into_iter().collect();
+        self.confirmed_self_active = self.active.contains(&self.me.id);
+        self.self_presence_gen = self.self_presence_gen.wrapping_add(1);
     }
 
     /// Applies a transient gateway signal at `now`.
@@ -1312,14 +1720,20 @@ impl Store {
                 list.retain(|&(m, at)| m != member && now.duration_since(at) < TYPING_TTL);
                 list.push((member, now));
             }
-            Signal::Presence { member, presence } => match presence {
-                Presence::Active => {
-                    self.active.insert(member);
+            Signal::Presence { member, presence } => {
+                if member == self.me.id {
+                    self.confirmed_self_active = presence == Presence::Active;
+                    self.self_presence_gen = self.self_presence_gen.wrapping_add(1);
                 }
-                Presence::Away => {
-                    self.active.remove(&member);
+                match presence {
+                    Presence::Active => {
+                        self.active.insert(member);
+                    }
+                    Presence::Away => {
+                        self.active.remove(&member);
+                    }
                 }
-            },
+            }
             Signal::Unknown => {}
         }
     }
@@ -1917,10 +2331,16 @@ impl Store {
                         if self.followed.on_became_guest(seq, &self.channels) {
                             applied.threads = true;
                         }
+                        self.guest_downgrade_at = Some(self.guest_downgrade_at.map_or(seq, |prev| prev.max(seq)));
+                        self.confirmed_expansions.retain(|_, list| {
+                            list.retain(|exp| self.channels.contains_key(&exp.channel));
+                            !list.is_empty()
+                        });
                         self.expansions.retain(|_, list| {
                             list.retain(|exp| self.channels.contains_key(&exp.channel));
                             !list.is_empty()
                         });
+                        self.expansions_version = self.expansions_version.wrapping_add(1);
                     }
                 }
                 if member.deactivated {
@@ -1930,7 +2350,16 @@ impl Store {
                     }
                 }
                 self.removed_names.remove(&id);
-                self.members.insert(id, member);
+                self.member_seq.insert(id, seq);
+                if let Some(confirmed) = self.confirmed_members.get_mut(&id) {
+                    *confirmed = member;
+                    self.reconcile_member(id);
+                } else {
+                    if id == self.me.id {
+                        self.me = member.clone();
+                    }
+                    self.members.insert(id, member);
+                }
                 applied.member = Some(id);
             }
             Event::MemberRemoved { member } => {
@@ -1940,6 +2369,9 @@ impl Store {
                     if let Some(previous) = self.members.remove(&member) {
                         self.removed_names.insert(member, previous.display_name);
                     }
+                    self.member_seq.insert(member, seq);
+                    self.confirmed_members.remove(&member);
+                    self.pending_changes.retain(|c| !matches!(&c.op, PendingOp::MemberPatch { member: m, .. } if *m == member));
                     self.active.remove(&member);
                     for typers in self.typing.values_mut() {
                         typers.retain(|&(id, _)| id != member);
@@ -1951,10 +2383,20 @@ impl Store {
                 if self.followed.on_channel_updated(seq, &channel) {
                     applied.threads = true;
                 }
-                if let Some(entry) = self.channels.get_mut(&channel.id) {
-                    let id = channel.id;
-                    entry.channel = channel;
+                let id = channel.id;
+                if self.channels.contains_key(&id) {
+                    self.channel_seq.insert(id, seq);
+                    if let Some(confirmed) = self.confirmed_channels.get_mut(&id) {
+                        *confirmed = channel;
+                        self.reconcile_channel(id);
+                    } else if let Some(entry) = self.channels.get_mut(&id) {
+                        entry.channel = channel;
+                    }
                     applied.channel = Some(id);
+                } else if channel.kind == ChannelKind::Private {
+                    // A public channel the reader wasn't in became private: drop any cached quotes
+                    // into it and block late `links.expand` responses from reviving them.
+                    self.record_expansion_access_revoked(id, seq);
                 }
             }
             Event::ChannelJoined { entry } => {
@@ -1962,7 +2404,9 @@ impl Store {
                 if self.followed.on_channel_updated(seq, &entry.channel) {
                     applied.threads = true;
                 }
+                self.confirmed_channels.remove(&id);
                 self.channels.insert(id, entry);
+                self.channel_seq.insert(id, seq);
                 // Drop any cached message text on saved items from before joining, because edits or
                 // deletes could have happened while channel events were not being delivered.
                 let mut stale_saved = Vec::new();
@@ -2012,7 +2456,9 @@ impl Store {
                 }
             }
             Event::AwayUpdated { away } => {
-                self.away = away;
+                self.away_seq = seq;
+                self.confirmed_away = away;
+                self.reconcile_away();
                 applied.member = Some(self.me.id);
             }
             Event::NotificationsUpdated { preferences } => {
@@ -2041,7 +2487,12 @@ impl Store {
                 self.apply_link_previews_updated(seq, channel, message, &previews, &mut applied);
                 if !dismissed.is_empty() {
                     self.dismissed_links.entry(message).or_default().extend(dismissed);
-                    if let Some(list) = self.expansions.remove(&message) {
+                    if let Some(confirmed) = self.confirmed_expansions.get_mut(&message) {
+                        if let Some(set) = self.dismissed_links.get(&message) {
+                            confirmed.retain(|expansion| !set.contains(&expansion.url));
+                        }
+                        self.reconcile_expansions(message);
+                    } else if let Some(list) = self.expansions.remove(&message) {
                         self.set_expansions(message, list);
                     }
                     applied.channel = Some(channel);
@@ -2119,14 +2570,13 @@ impl Store {
             }
             Event::GroupUpdated { group } => {
                 let id = group.id;
-                if let Some(previous) = self.groups.get(&id)
-                    && previous.handle != group.handle
-                    && self.groups_by_handle.get(&previous.handle) == Some(&id)
-                {
-                    self.groups_by_handle.remove(&previous.handle);
+                self.group_event_seq.insert(id, seq);
+                if let std::collections::hash_map::Entry::Occupied(mut entry) = self.confirmed_groups.entry(id) {
+                    entry.insert(group);
+                    self.reconcile_group(id);
+                } else {
+                    self.store_visible_group(group);
                 }
-                self.groups_by_handle.insert(group.handle.clone(), id);
-                self.groups.insert(id, group);
                 applied.group = Some(id);
             }
             Event::SavedItemDue { item } => {
@@ -2369,12 +2819,12 @@ impl Store {
         }
         for msg in final_tl.confirmed_messages() {
             if msg.deleted {
-                self.expansions.remove(&msg.id);
+                self.set_expansions_since(msg.id, output.seq, Vec::new());
             } else if let Some(mut list) = page_expansions.remove(&msg.id) {
                 retain_linked(&mut list, &msg.text);
-                self.set_expansions(msg.id, list);
+                self.set_expansions_since(msg.id, output.seq, list);
             } else if final_tl.known_at.get(&msg.id).is_some_and(|&known| known <= output.seq) {
-                self.expansions.remove(&msg.id);
+                self.set_expansions_since(msg.id, output.seq, Vec::new());
             }
         }
 
@@ -2700,6 +3150,7 @@ impl Store {
                 cm.message.text.clear();
                 cm.message.reactions.clear();
                 cm.message.files.clear();
+                cm.message.previews.clear();
                 cm.message.deleted = true;
                 let keep_in_channel = cm.message.replies.as_ref().is_some_and(|r| r.count > 0);
                 if !keep_in_channel {
@@ -2719,6 +3170,68 @@ impl Store {
                 apply_pin_removed_to(list, message);
             }
             self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_message(message);
+    }
+
+    /// Queues an optimistic removal of one preview (`url = Some(...)`) or every preview
+    /// (`url = None`) on `message` in `channel`, projecting immediately onto loaded timelines,
+    /// pins, saved items, and same-workspace message expansions.
+    ///
+    /// Returns `None` if `message` is not currently loaded. Pass the returned [`PendingId`] to
+    /// [`Self::finish_remove_preview`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_remove_preview(&mut self, channel: ChannelId, message: MessageId, url: Option<String>) -> Option<PendingId> {
+        if !self.ensure_confirmed_message(channel, message) {
+            return None;
+        }
+        if !self.confirmed_expansions.contains_key(&message) {
+            let current = self.expansions.get(&message).cloned().unwrap_or_default();
+            self.confirmed_expansions.insert(message, current);
+        }
+        let id = self.push_pending_change(PendingOp::RemovePreview { channel, message, url });
+        self.reconcile_message(message);
+        Some(id)
+    }
+
+    /// Settles a successful `links.remove` call identified by `id`.
+    ///
+    /// Removes only `id` from pending changes, updates confirmed previews and expansions if no
+    /// newer `LinkPreviewsUpdated` event or newer settled request already superseded it, and
+    /// projects any remaining pending changes on top.
+    pub fn finish_remove_preview(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::RemovePreview { channel, message, ref url } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            let target_deleted = self.confirmed_messages.get(&message).is_some_and(|cm| cm.message.deleted);
+            if !target_deleted {
+                if let Some(cm) = self.confirmed_messages.get_mut(&message) {
+                    apply_preview_removal(&mut cm.message.previews, url.as_deref());
+                }
+                if let Some(list) = self.confirmed_pins.get_mut(&channel) {
+                    apply_pin_preview_removal(list, message, url.as_deref());
+                }
+                if let Some(record) = self.confirmed_saved.get_mut(&message)
+                    && let Some(msg) = &mut record.message
+                {
+                    apply_preview_removal(&mut msg.previews, url.as_deref());
+                }
+                if let Some(list) = self.confirmed_expansions.get_mut(&message) {
+                    if let Some(target_url) = url {
+                        self.dismissed_links.entry(message).or_default().insert(target_url.clone());
+                    } else {
+                        self.dismissed_links.entry(message).or_default().extend(list.iter().map(|exp| exp.url.clone()));
+                    }
+                    apply_expansion_removal(list, url.as_deref());
+                } else if let Some(target_url) = url {
+                    self.dismissed_links.entry(message).or_default().insert(target_url.clone());
+                }
+                self.settled_pending.insert(change.op.target(), change.id);
+            }
         }
         self.reconcile_message(message);
     }
@@ -2764,6 +3277,16 @@ impl Store {
         }
         if let Some(record) = self.confirmed_saved.get_mut(&id) {
             record.message = Some(message.clone());
+        }
+        if let Some(confirmed) = self.confirmed_expansions.get_mut(&id) {
+            retain_linked(confirmed, &message.text);
+            self.reconcile_expansions(id);
+        } else if let Some(list) = self.expansions.get_mut(&id) {
+            retain_linked(list, &message.text);
+            if list.is_empty() {
+                self.expansions.remove(&id);
+            }
+            self.expansions_version = self.expansions_version.wrapping_add(1);
         }
         if let Some(cm) = self.confirmed_messages.get_mut(&id) {
             cm.message = message;
@@ -3053,6 +3576,197 @@ impl Store {
         self.reconcile_membership(channel);
     }
 
+    /// Queues an optimistic field-level update to `channel` (`channels.update`, `archive`,
+    /// `unarchive`, `makePrivate`).
+    ///
+    /// Returns `None` when the current member is not in `channel`. Pass the returned [`PendingId`]
+    /// to [`Self::finish_channel_update`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_channel_update(&mut self, channel: ChannelId, patch: ChannelPatch) -> Option<PendingId> {
+        if !self.ensure_confirmed_channel(channel) {
+            return None;
+        }
+        let id = self.push_pending_change(PendingOp::ChannelPatch { channel, patch });
+        self.reconcile_channel(channel);
+        Some(id)
+    }
+
+    /// Settles a successful channel metadata mutation identified by `id`, copying only the fields
+    /// touched by the pending patch from `server` into confirmed state unless a newer channel
+    /// event or newer settled answer superseded it.
+    pub fn finish_channel_update(&mut self, id: PendingId, server: Channel) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::ChannelPatch { channel, ref patch } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            if let Some(confirmed) = self.confirmed_channels.get_mut(&channel) {
+                patch.copy_touched_from(&server, confirmed);
+                confirmed.last_seq = confirmed.last_seq.max(server.last_seq);
+            } else if let Some(entry) = self.channels.get_mut(&channel) {
+                patch.copy_touched_from(&server, &mut entry.channel);
+                entry.channel.last_seq = entry.channel.last_seq.max(server.last_seq);
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_channel(channel);
+    }
+
+    /// Queues an optimistic signed `delta` on `channel`'s `member_count` (`channels.invite` or
+    /// `channels.remove`).
+    ///
+    /// Returns `None` when the current member is not in `channel`. Pass the returned [`PendingId`]
+    /// to [`Self::finish_channel_member_count`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_channel_member_count(&mut self, channel: ChannelId, delta: i64) -> Option<PendingId> {
+        if !self.ensure_confirmed_channel(channel) {
+            return None;
+        }
+        let id = self.push_pending_change(PendingOp::ChannelMemberCount { channel, delta });
+        self.reconcile_channel(channel);
+        Some(id)
+    }
+
+    /// Settles a successful `channels.invite` or `channels.remove` member-count adjustment.
+    ///
+    /// When `server_count` is `Some(count)` (for example from a `channels.browse` reconciliation
+    /// after an invite that produced no gateway event), confirmed `member_count` is set to `count`;
+    /// otherwise confirmed `member_count` shifts by the pending `delta` unless a newer channel
+    /// event already delivered an authoritative count.
+    pub fn finish_channel_member_count(&mut self, id: PendingId, server_count: Option<i64>) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::ChannelMemberCount { channel, delta } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            let apply = |target: &mut Channel| {
+                target.member_count = match server_count {
+                    Some(count) => count.max(0),
+                    None => target.member_count.saturating_add(delta).max(0),
+                };
+            };
+            if let Some(confirmed) = self.confirmed_channels.get_mut(&channel) {
+                apply(confirmed);
+            } else if let Some(entry) = self.channels.get_mut(&channel) {
+                apply(&mut entry.channel);
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_channel(channel);
+    }
+
+    /// Queues an optimistic field-level update to `member` (`members.updateProfile`,
+    /// `members.setStatus`, or `members.setDnd`).
+    ///
+    /// Returns `None` when `member` is not in the store. Pass the returned [`PendingId`] to
+    /// [`Self::finish_member_update`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_member_update(&mut self, member: MemberId, patch: MemberPatch) -> Option<PendingId> {
+        if !self.ensure_confirmed_member(member) {
+            return None;
+        }
+        let id = self.push_pending_change(PendingOp::MemberPatch { member, patch });
+        self.reconcile_member(member);
+        Some(id)
+    }
+
+    /// Settles a successful member mutation identified by `id`, copying only the fields touched by
+    /// the pending patch from `server` into confirmed state unless a newer member event or newer
+    /// settled answer superseded it.
+    pub fn finish_member_update(&mut self, id: PendingId, server: Member) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::MemberPatch { member, ref patch } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            if let Some(confirmed) = self.confirmed_members.get_mut(&member) {
+                patch.copy_touched_from(&server, confirmed);
+            } else {
+                if let Some(existing) = self.members.get_mut(&member) {
+                    patch.copy_touched_from(&server, existing);
+                }
+                if member == self.me.id {
+                    patch.copy_touched_from(&server, &mut self.me);
+                }
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_member(member);
+    }
+
+    /// Queues an optimistic toggle of the current member's manual `away` flag via `presence.set`.
+    ///
+    /// Pass the returned [`PendingId`] to [`Self::finish_away`] on success or
+    /// [`Self::fail_pending`] on failure.
+    pub fn begin_away(&mut self, away: bool) -> PendingId {
+        let id = self.push_pending_change(PendingOp::Away { away, presence_gen: self.self_presence_gen });
+        self.reconcile_away();
+        id
+    }
+
+    /// Settles a successful `presence.set` toggle identified by `id`.
+    pub fn finish_away(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::Away { away, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            self.confirmed_away = away;
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_away();
+    }
+
+    /// Queues an optimistic change to `group`'s `disabled` flag (`groups.disable` / `groups.enable`).
+    ///
+    /// Returns `None` if `group` is not in the store. Pass the returned [`PendingId`] to
+    /// [`Self::finish_group_disabled`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_group_disabled(&mut self, group: GroupId, disabled: bool) -> Option<PendingId> {
+        if !self.confirmed_groups.contains_key(&group) {
+            let current = self.groups.get(&group)?.clone();
+            self.confirmed_groups.insert(group, current);
+        }
+        let id = self.push_pending_change(PendingOp::GroupDisabled { group, disabled });
+        self.reconcile_group(group);
+        Some(id)
+    }
+
+    /// Settles a successful `groups.disable` or `groups.enable` call identified by `id`.
+    pub fn finish_group_disabled(&mut self, id: PendingId, group: Group) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::GroupDisabled { group: group_id, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            if let std::collections::hash_map::Entry::Occupied(mut entry) = self.confirmed_groups.entry(group_id) {
+                entry.insert(group);
+            } else {
+                self.store_visible_group(group);
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_group(group_id);
+    }
+
+    /// Reports whether the still-pending change `id` has already been superseded by a newer event
+    /// or settled answer for its target (or is no longer pending).
+    #[must_use]
+    pub fn is_pending_superseded(&self, id: PendingId) -> bool {
+        self.pending_changes.iter().find(|change| change.id == id).is_none_or(|change| !self.can_commit_answer(change))
+    }
+
     /// Removes a single failed pending change `id` and recomputes its target's visible state from
     /// the confirmed state plus any remaining pending changes.
     pub fn fail_pending(&mut self, id: PendingId) {
@@ -3096,7 +3810,19 @@ impl Store {
             PendingTarget::ChannelStarred(channel) | PendingTarget::ChannelMuted(channel) => {
                 self.membership_seq.get(channel).copied().unwrap_or(EventSeq::ZERO)
             }
+            PendingTarget::ChannelName(channel)
+            | PendingTarget::ChannelTopic(channel)
+            | PendingTarget::ChannelPurpose(channel)
+            | PendingTarget::ChannelKind(channel)
+            | PendingTarget::ChannelArchived(channel)
+            | PendingTarget::ChannelMemberCount(channel) => self.channel_seq.get(channel).copied().unwrap_or(EventSeq::ZERO),
+            PendingTarget::MemberProfile(member) | PendingTarget::MemberStatus(member) | PendingTarget::MemberDnd(member) => {
+                self.member_seq.get(member).copied().unwrap_or(EventSeq::ZERO)
+            }
+            PendingTarget::Away => self.away_seq,
             PendingTarget::Delete(message) => self.message_event_seq.get(message).copied().unwrap_or(EventSeq::ZERO),
+            PendingTarget::GroupDisabled(group) => self.group_event_seq.get(group).copied().unwrap_or(EventSeq::ZERO),
+            PendingTarget::RemovePreview(message, _) => self.previews_event_seq.get(message).copied().unwrap_or(EventSeq::ZERO),
         }
     }
 
@@ -3119,13 +3845,177 @@ impl Store {
     /// Dispatches visible-state reconciliation for whatever target `op` touched.
     fn reconcile_op(&mut self, op: &PendingOp) {
         match op {
-            PendingOp::Reaction { message, .. } | PendingOp::Delete { message, .. } => self.reconcile_message(*message),
+            PendingOp::Reaction { message, .. } | PendingOp::Delete { message, .. } | PendingOp::RemovePreview { message, .. } => {
+                self.reconcile_message(*message);
+            }
             PendingOp::Pin { channel, .. } => self.reconcile_channel_pins(*channel),
             PendingOp::Saved { message, .. } => self.reconcile_saved(*message),
             PendingOp::Unread { channel, .. }
             | PendingOp::MarkRead { channel, .. }
             | PendingOp::ChannelStarred { channel, .. }
             | PendingOp::ChannelMuted { channel, .. } => self.reconcile_membership(*channel),
+            PendingOp::ChannelPatch { channel, .. } | PendingOp::ChannelMemberCount { channel, .. } => {
+                self.reconcile_channel(*channel);
+            }
+            PendingOp::MemberPatch { member, .. } => self.reconcile_member(*member),
+            PendingOp::Away { .. } => self.reconcile_away(),
+            PendingOp::GroupDisabled { group, .. } => self.reconcile_group(*group),
+        }
+    }
+
+    /// Captures the confirmed [`Channel`] of `channel` before the first pending channel or
+    /// member-count change layers on top of it. Returns `false` if the member is not in `channel`.
+    fn ensure_confirmed_channel(&mut self, channel: ChannelId) -> bool {
+        if self.confirmed_channels.contains_key(&channel) {
+            return true;
+        }
+        let Some(entry) = self.channels.get(&channel) else {
+            return false;
+        };
+        self.confirmed_channels.insert(channel, entry.channel.clone());
+        true
+    }
+
+    /// Captures the confirmed [`Member`] of `member` before the first pending member change layers
+    /// on top of it. Returns `false` if `member` is not in the store.
+    fn ensure_confirmed_member(&mut self, member: MemberId) -> bool {
+        if self.confirmed_members.contains_key(&member) {
+            return true;
+        }
+        let Some(existing) = self.members.get(&member) else {
+            return false;
+        };
+        self.confirmed_members.insert(member, existing.clone());
+        true
+    }
+
+    /// Recomputes `channels[channel].channel` from confirmed state plus active, non-superseded
+    /// pending channel metadata and member-count changes, freeing the snapshot once none remain.
+    fn reconcile_channel(&mut self, channel: ChannelId) {
+        let Some(confirmed) = self.confirmed_channels.get(&channel).cloned() else {
+            return;
+        };
+        let channel_event_seq = self.channel_seq.get(&channel).copied().unwrap_or(EventSeq::ZERO);
+        let mut visible = confirmed;
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) || channel_event_seq > change.since {
+                continue;
+            }
+            match &change.op {
+                PendingOp::ChannelPatch { channel: ch, patch } if *ch == channel => {
+                    patch.apply_to(&mut visible);
+                }
+                PendingOp::ChannelMemberCount { channel: ch, delta } if *ch == channel => {
+                    visible.member_count = visible.member_count.saturating_add(*delta).max(0);
+                }
+                _ => {}
+            }
+        }
+        if let Some(entry) = self.channels.get_mut(&channel) {
+            entry.channel = visible;
+        }
+        let still_pending = self.pending_changes.iter().any(|c| {
+            matches!(
+                c.op,
+                PendingOp::ChannelPatch { channel: ch, .. } | PendingOp::ChannelMemberCount { channel: ch, .. } if ch == channel
+            )
+        });
+        if !still_pending {
+            self.confirmed_channels.remove(&channel);
+        }
+    }
+
+    /// Recomputes `members[member]` (and `self.me` when `member == self.me.id`) from confirmed
+    /// state plus active, non-superseded pending member patches, freeing the snapshot once none
+    /// remain.
+    fn reconcile_member(&mut self, member: MemberId) {
+        let Some(confirmed) = self.confirmed_members.get(&member).cloned() else {
+            return;
+        };
+        let member_event_seq = self.member_seq.get(&member).copied().unwrap_or(EventSeq::ZERO);
+        let mut visible = confirmed;
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) || member_event_seq > change.since {
+                continue;
+            }
+            if let PendingOp::MemberPatch { member: m, patch } = &change.op
+                && *m == member
+            {
+                patch.apply_to(&mut visible);
+            }
+        }
+        if member == self.me.id {
+            self.me = visible.clone();
+        }
+        if let Some(slot) = self.members.get_mut(&member) {
+            *slot = visible;
+        }
+        let still_pending = self.pending_changes.iter().any(|c| matches!(c.op, PendingOp::MemberPatch { member: m, .. } if m == member));
+        if !still_pending {
+            self.confirmed_members.remove(&member);
+        }
+    }
+
+    /// Recomputes `self.away` (and `self.me`'s live active dot when no newer presence signal has
+    /// arrived) from confirmed state plus active, non-superseded pending `Away` toggles.
+    fn reconcile_away(&mut self) {
+        let mut visible_away = self.confirmed_away;
+        let mut visible_active = self.confirmed_self_active;
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) || self.away_seq > change.since {
+                continue;
+            }
+            if let PendingOp::Away { away, presence_gen } = change.op {
+                visible_away = away;
+                if self.self_presence_gen == presence_gen {
+                    visible_active = !away;
+                }
+            }
+        }
+        self.away = visible_away;
+        if visible_active {
+            self.active.insert(self.me.id);
+        } else {
+            self.active.remove(&self.me.id);
+        }
+    }
+
+    /// Inserts `group` into `self.groups` and keeps `self.groups_by_handle` in sync on renames.
+    fn store_visible_group(&mut self, group: Group) {
+        let id = group.id;
+        if let Some(previous) = self.groups.get(&id)
+            && previous.handle != group.handle
+            && self.groups_by_handle.get(&previous.handle) == Some(&id)
+        {
+            self.groups_by_handle.remove(&previous.handle);
+        }
+        self.groups_by_handle.insert(group.handle.clone(), id);
+        self.groups.insert(id, group);
+    }
+
+    /// Recomputes visible `self.groups[group_id]` from `self.confirmed_groups` plus active,
+    /// non-superseded pending disable/enable changes, releasing the confirmed copy once none
+    /// remain.
+    fn reconcile_group(&mut self, group_id: GroupId) {
+        let Some(mut projected) = self.confirmed_groups.get(&group_id).cloned() else {
+            return;
+        };
+        let group_event_seq = self.group_event_seq.get(&group_id).copied().unwrap_or(EventSeq::ZERO);
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) || group_event_seq > change.since {
+                continue;
+            }
+            if let PendingOp::GroupDisabled { group, disabled } = change.op
+                && group == group_id
+            {
+                projected.disabled = disabled;
+            }
+        }
+        self.store_visible_group(projected);
+        let still_pending =
+            self.pending_changes.iter().any(|c| matches!(c.op, PendingOp::GroupDisabled { group, .. } if group == group_id));
+        if !still_pending {
+            self.confirmed_groups.remove(&group_id);
         }
     }
 
@@ -3177,7 +4067,11 @@ impl Store {
                     projected.text.clear();
                     projected.reactions.clear();
                     projected.files.clear();
+                    projected.previews.clear();
                     projected.deleted = true;
+                }
+                PendingOp::RemovePreview { message, url, .. } if *message == id && !projected.deleted => {
+                    apply_preview_removal(&mut projected.previews, url.as_deref());
                 }
                 _ => {}
             }
@@ -3218,16 +4112,57 @@ impl Store {
             }
         }
 
-        let still_pending = self
-            .pending_changes
-            .iter()
-            .any(|c| matches!(c.op, PendingOp::Reaction { message: m, .. } | PendingOp::Delete { message: m, .. } if m == message));
+        let still_pending = self.pending_changes.iter().any(|c| {
+            matches!(
+                c.op,
+                PendingOp::Reaction { message: m, .. } | PendingOp::Delete { message: m, .. } | PendingOp::RemovePreview { message: m, .. }
+                    if m == message
+            )
+        });
         if !still_pending {
             self.confirmed_messages.remove(&message);
         }
 
+        self.reconcile_expansions(message);
         self.reconcile_channel_pins(channel);
         self.reconcile_saved(message);
+    }
+
+    /// Recomputes visible `self.expansions[message]` from `self.confirmed_expansions[message]`
+    /// plus active pending preview-removal and delete changes, freeing the snapshot once none
+    /// remain.
+    fn reconcile_expansions(&mut self, message: MessageId) {
+        let Some(mut projected) = self.confirmed_expansions.get(&message).cloned() else {
+            return;
+        };
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) {
+                continue;
+            }
+            match &change.op {
+                PendingOp::Delete { message: m, .. } if *m == message => projected.clear(),
+                PendingOp::RemovePreview { message: m, url, .. } if *m == message => {
+                    apply_expansion_removal(&mut projected, url.as_deref());
+                }
+                _ => {}
+            }
+        }
+        let changed = self.expansions.get(&message).map_or(!projected.is_empty(), |cur| *cur != projected);
+        if projected.is_empty() {
+            self.expansions.remove(&message);
+        } else {
+            self.expansions.insert(message, projected);
+        }
+        if changed {
+            self.expansions_version = self.expansions_version.wrapping_add(1);
+        }
+        let still_pending = self
+            .pending_changes
+            .iter()
+            .any(|c| matches!(c.op, PendingOp::RemovePreview { message: m, .. } | PendingOp::Delete { message: m, .. } if m == message));
+        if !still_pending {
+            self.confirmed_expansions.remove(&message);
+        }
     }
 
     /// Recomputes visible `self.pins[channel]` from `self.confirmed_pins[channel]` plus active
@@ -3260,6 +4195,11 @@ impl Store {
                     if let Some(target) = &mut list {
                         let reaction = ReactionChange { channel, message: *message, emoji: emoji.clone(), member: me, on: *on };
                         apply_pin_reaction(target, &reaction);
+                    }
+                }
+                PendingOp::RemovePreview { channel: ch, message, url } if *ch == channel => {
+                    if let Some(target) = &mut list {
+                        apply_pin_preview_removal(target, *message, url.as_deref());
                     }
                 }
                 _ => {}
@@ -3401,9 +4341,15 @@ impl Store {
             let channel_kind = entry.channel.kind;
             // Read this before the new message raises it, or our own broadcast reply would count as
             // something we hadn't read yet.
-            let previous_last_seq = entry.channel.last_seq;
+            let previous_last_seq = self.confirmed_channels.get(&channel).map_or(entry.channel.last_seq, |c| c.last_seq);
             if in_channel && message.seq > entry.channel.last_seq {
                 entry.channel.last_seq = message.seq;
+            }
+            if in_channel
+                && let Some(confirmed) = self.confirmed_channels.get_mut(&channel)
+                && message.seq > confirmed.last_seq
+            {
+                confirmed.last_seq = message.seq;
             }
             let has_pending_unread = self.confirmed_memberships.contains_key(&channel);
             let membership = self.confirmed_memberships.get_mut(&channel).unwrap_or(&mut entry.membership);
@@ -3458,6 +4404,8 @@ impl Store {
         if self.sections.remove_channel_at(at, channel) {
             applied.sections = true;
         }
+        self.channel_seq.remove(&channel);
+        self.confirmed_channels.remove(&channel);
         self.membership_seq.remove(&channel);
         self.read_event_seq.remove(&channel);
         self.confirmed_memberships.remove(&channel);
@@ -3479,9 +4427,17 @@ impl Store {
             | PendingOp::MarkRead { channel: ch, .. }
             | PendingOp::ChannelStarred { channel: ch, .. }
             | PendingOp::ChannelMuted { channel: ch, .. }
-            | PendingOp::Delete { channel: ch, .. } => *ch != channel,
+            | PendingOp::ChannelPatch { channel: ch, .. }
+            | PendingOp::ChannelMemberCount { channel: ch, .. }
+            | PendingOp::Delete { channel: ch, .. }
+            | PendingOp::RemovePreview { channel: ch, .. } => *ch != channel,
             PendingOp::Saved { record: Some(record), .. } if drop_saved => record.entry.channel != channel,
-            PendingOp::Saved { .. } => true,
+            PendingOp::Saved { .. } | PendingOp::MemberPatch { .. } | PendingOp::Away { .. } | PendingOp::GroupDisabled { .. } => true,
+        });
+        self.confirmed_expansions.retain(|msg_id, _| {
+            self.pending_changes
+                .iter()
+                .any(|c| matches!(c.op, PendingOp::RemovePreview { message, .. } | PendingOp::Delete { message, .. } if message == *msg_id))
         });
         // Collect thread roots first because we cannot remove from `self.threads` while iterating it.
         let removed_threads: Vec<MessageId> =
@@ -3493,10 +4449,7 @@ impl Store {
         }
         if drop_saved {
             self.saved_access_revoked_at.insert(channel, at);
-            self.expansions.retain(|_, list| {
-                list.retain(|exp| exp.channel != channel);
-                !list.is_empty()
-            });
+            self.record_expansion_access_revoked(channel, at);
             let dropped: Vec<MessageId> =
                 self.confirmed_saved.iter().filter(|(_, record)| record.entry.channel == channel).map(|(&id, _)| id).collect();
             let visible_dropped: Vec<MessageId> =
@@ -3673,13 +4626,17 @@ impl Store {
             return;
         }
         let purged: HashSet<MessageId> = messages.iter().copied().collect();
-        self.expansions.retain(|source, list| {
-            if purged.contains(source) {
-                return false;
-            }
-            list.retain(|exp| !purged.contains(&exp.message));
-            !list.is_empty()
-        });
+        // Purge the confirmed copies too, or undoing a preview removal would bring a message back.
+        for expansions in [&mut self.expansions, &mut self.confirmed_expansions] {
+            expansions.retain(|source, list| {
+                if purged.contains(source) {
+                    return false;
+                }
+                list.retain(|exp| !purged.contains(&exp.message));
+                !list.is_empty()
+            });
+        }
+        self.expansions_version = self.expansions_version.wrapping_add(1);
         for &id in messages {
             self.dismissed_links.remove(&id);
             self.message_event_seq.insert(id, seq);
@@ -3689,11 +4646,17 @@ impl Store {
                 PendingOp::Reaction { message, .. }
                 | PendingOp::Pin { message, .. }
                 | PendingOp::Saved { message, .. }
+                | PendingOp::RemovePreview { message, .. }
                 | PendingOp::Delete { message, .. } => *message != id,
                 PendingOp::Unread { .. }
                 | PendingOp::MarkRead { .. }
                 | PendingOp::ChannelStarred { .. }
-                | PendingOp::ChannelMuted { .. } => true,
+                | PendingOp::ChannelMuted { .. }
+                | PendingOp::ChannelPatch { .. }
+                | PendingOp::ChannelMemberCount { .. }
+                | PendingOp::MemberPatch { .. }
+                | PendingOp::Away { .. }
+                | PendingOp::GroupDisabled { .. } => true,
             });
             if self.threads.remove(&id).is_some() {
                 applied.thread = Some(id);
@@ -3730,17 +4693,27 @@ impl Store {
     /// updating confirmed state even while local reaction or delete changes are pending.
     fn apply_message_updated(&mut self, seq: EventSeq, message: Message, applied: &mut Applied) {
         if message.deleted {
+            self.confirmed_expansions.remove(&message.id);
             self.expansions.remove(&message.id);
             // Also drop any expansion in another message that pointed to this now-deleted message.
+            self.confirmed_expansions.retain(|_, list| {
+                list.retain(|exp| exp.message != message.id);
+                !list.is_empty()
+            });
             self.expansions.retain(|_, list| {
                 list.retain(|exp| exp.message != message.id);
                 !list.is_empty()
             });
+            self.expansions_version = self.expansions_version.wrapping_add(1);
+        } else if let Some(confirmed) = self.confirmed_expansions.get_mut(&message.id) {
+            retain_linked(confirmed, &message.text);
+            self.reconcile_expansions(message.id);
         } else if let Some(list) = self.expansions.get_mut(&message.id) {
             retain_linked(list, &message.text);
             if list.is_empty() {
                 self.expansions.remove(&message.id);
             }
+            self.expansions_version = self.expansions_version.wrapping_add(1);
         }
         let keep_in_channel = !message.deleted || message.replies.as_ref().is_some_and(|r| r.count > 0);
         let channel = message.channel;
@@ -3972,6 +4945,7 @@ impl Store {
         previews: &[LinkPreview],
         applied: &mut Applied,
     ) {
+        self.previews_event_seq.insert(message, seq);
         // A list that was loaded after this event already shows it, or something newer.
         if let Some(list) = self.confirmed_pins.get_mut(&channel)
             && self.pins_seq.get(&channel).is_none_or(|&known| known < seq)
@@ -4000,12 +4974,33 @@ impl Store {
             .chain(thread_root.and_then(|root| self.threads.get(&root)))
             .filter_map(|tl| tl.known_at.get(&message).copied())
             .max();
-        // While a reaction or a delete waits for its answer, the confirmed copy is kept apart. It
-        // must learn the previews too, or the old ones come back when the change finishes or fails.
-        if known.is_none_or(|known| known < seq)
-            && let Some(cm) = self.confirmed_messages.get_mut(&message)
-        {
-            cm.message.previews = previews.to_vec();
+        // While a reaction, delete, or preview removal waits for its answer, the confirmed copy is
+        // kept apart. Update it and re-project active pending changes on top so local removals
+        // stay visible until settled.
+        if let Some(cm) = self.confirmed_messages.get_mut(&message) {
+            if known.is_none_or(|known| known < seq) && cm.message.previews != previews {
+                cm.message.previews = previews.to_vec();
+                applied.channel = Some(channel);
+                if let Some(root) = cm.in_thread.or(thread_root) {
+                    applied.thread = Some(root);
+                }
+            }
+            if let Some(tl) = self.timelines.get_mut(&channel) {
+                tl.known_at.insert(message, seq);
+                if !tl.more_after {
+                    tl.tail_seq = tl.tail_seq.max(seq);
+                }
+            }
+            if let Some(root) = cm.in_thread.or(thread_root)
+                && let Some(tl) = self.threads.get_mut(&root)
+            {
+                tl.known_at.insert(message, seq);
+                if !tl.more_after {
+                    tl.tail_seq = tl.tail_seq.max(seq);
+                }
+            }
+            self.reconcile_message(message);
+            return;
         }
 
         if let Some(tl) = self.timelines.get_mut(&channel) {
@@ -4406,6 +5401,29 @@ fn apply_pin_previews(list: &mut [Pin], message: MessageId, previews: &[LinkPrev
         return true;
     }
     false
+}
+
+/// Removes one preview matching `url`, or all previews when `url` is `None`.
+fn apply_preview_removal(previews: &mut Vec<LinkPreview>, url: Option<&str>) {
+    match url {
+        Some(target) => previews.retain(|preview| preview.url != target),
+        None => previews.clear(),
+    }
+}
+
+/// Removes one expansion matching `url`, or all expansions when `url` is `None`.
+fn apply_expansion_removal(expansions: &mut Vec<MessageExpansion>, url: Option<&str>) {
+    match url {
+        Some(target) => expansions.retain(|expansion| expansion.url != target),
+        None => expansions.clear(),
+    }
+}
+
+/// Removes matching link previews on a pinned message matching `message`.
+fn apply_pin_preview_removal(list: &mut [Pin], message: MessageId, url: Option<&str>) {
+    if let Some(pin) = list.iter_mut().find(|pin| pin.message.id == message) {
+        apply_preview_removal(&mut pin.message.previews, url);
+    }
 }
 
 /// Adds or replaces `bookmark` in `list` while keeping position order.
@@ -6454,6 +7472,71 @@ mod tests {
         assert!(store.expansions(m6.id).is_empty());
     }
 
+    /// Late `links.expand` responses started before losing channel access cannot resurrect private
+    /// quotes (removed member, deleted channel, channel made private, or guest downgrade), while
+    /// legitimate quotes from an unjoined public channel still show.
+    #[test]
+    fn stale_expansions_blocked_after_access_loss_while_unjoined_public_still_shows() {
+        let (mut store, me, bob, general, dm) = fixture();
+        let source = msg(general, me.id, 6, "links").id;
+        let make_exp = |ch: ChannelId, url: &str, text: &str| MessageExpansion {
+            source,
+            url: url.into(),
+            message: MessageId::new(),
+            channel: ch,
+            channel_name: "target".into(),
+            author: bob.id,
+            created_at: ts(4),
+            text: text.into(),
+        };
+
+        // 1. Legitimate quote from a public channel the regular member never joined still shows.
+        let unjoined_public = ChannelId::new();
+        let before = store.seq();
+        store.set_expansions_since(source, before, vec![make_exp(unjoined_public, "rivet://pub", "public quote")]);
+        assert_eq!(store.expansions(source).len(), 1);
+
+        // 2. Removed member / left private channel (DM): late answer from before `ChannelLeft` is rejected.
+        let started_before_left = store.seq();
+        store.apply(EventSeq(10), Event::ChannelLeft { channel: dm });
+        store.set_expansions_since(source, started_before_left, vec![make_exp(dm, "rivet://dm", "private dm quote")]);
+        assert!(store.expansions(source).is_empty(), "late answer must not revive quote after ChannelLeft");
+
+        // 3. Deleted channel: late answer from before `ChannelDeleted` is rejected.
+        let deleted_ch = ChannelId::new();
+        let started_before_delete = store.seq();
+        store.apply(EventSeq(11), Event::ChannelDeleted { channel: deleted_ch });
+        store.set_expansions_since(source, started_before_delete, vec![make_exp(deleted_ch, "rivet://del", "deleted quote")]);
+        assert!(store.expansions(source).is_empty(), "late answer must not revive quote after ChannelDeleted");
+
+        // 4. Unjoined public channel that becomes private: existing quote drops and late answer is rejected.
+        let became_private = ChannelId::new();
+        let started_before_private = store.seq();
+        store.set_expansions_since(source, started_before_private, vec![make_exp(became_private, "rivet://priv", "was public")]);
+        assert_eq!(store.expansions(source).len(), 1);
+        let mut priv_channel = samples::channel();
+        priv_channel.id = became_private;
+        priv_channel.kind = ChannelKind::Private;
+        store.apply(EventSeq(12), Event::ChannelUpdated { channel: priv_channel });
+        assert!(store.expansions(source).is_empty(), "channel becoming private drops existing quote");
+        store.set_expansions_since(source, started_before_private, vec![make_exp(became_private, "rivet://priv", "now private")]);
+        assert!(store.expansions(source).is_empty(), "late answer must not revive quote after channel became private");
+
+        // 5. Public channel the reader still never joined keeps working even after other revocations.
+        let another_public = ChannelId::new();
+        store.set_expansions_since(source, store.seq(), vec![make_exp(another_public, "rivet://pub2", "still public")]);
+        assert_eq!(store.expansions(source).len(), 1);
+
+        // 6. Downgrading to Guest drops unjoined public quotes and blocks late answers for them.
+        let started_before_guest = store.seq();
+        let mut guest_me = me;
+        guest_me.role = Role::Guest;
+        store.apply(EventSeq(13), Event::MemberUpdated { member: guest_me });
+        assert!(store.expansions(source).is_empty());
+        store.set_expansions_since(source, started_before_guest, vec![make_exp(another_public, "rivet://pub2", "guest blocked")]);
+        assert!(store.expansions(source).is_empty());
+    }
+
     /// Checks pending reaction toggles update immediately, fail cleanly, and yield to newer
     /// gateway events.
     #[test]
@@ -7425,6 +8508,274 @@ mod tests {
         store.fail_pending(mute_id);
         assert_eq!(store.channel_notifications(general), Some(override_all));
         assert!(!store.channel(general).unwrap().membership.muted);
+    }
+
+    /// Checks pending-change channel updates, member counts, member profiles/statuses, and away
+    /// toggles across:
+    /// (a) refused change with an unrelated event in between is undone,
+    /// (b) refused change with a newer event for the same object keeps the event's data,
+    /// (c) refused change of one field keeps another field that an event or concurrent op changed,
+    /// plus success-path answer application and member-count reconciliation.
+    #[test]
+    fn pending_channel_member_and_away_guard_per_object_and_per_field() {
+        let (mut store, me, mut bob, general, dm) = fixture();
+
+        // (a) Channel: refused topic change with an unrelated event in between is still undone.
+        let undo_topic = store
+            .begin_channel_update(general, ChannelPatch { topic: Some("Optimistic topic".into()), ..ChannelPatch::default() })
+            .expect("general exists");
+        assert_eq!(store.channel(general).unwrap().channel.topic, "Optimistic topic");
+        store.apply(
+            EventSeq(6),
+            Event::MessagePosted { message: msg(dm, bob.id, 6, "unrelated"), mentions: Mentions::default(), nonce: None },
+        );
+        store.fail_pending(undo_topic);
+        assert_eq!(store.channel(general).unwrap().channel.topic, "");
+
+        // (b) Channel: refused topic change after a newer `ChannelUpdated` for the same channel
+        // keeps the event's data.
+        let undo_topic_b = store
+            .begin_channel_update(general, ChannelPatch { topic: Some("Stale optimistic".into()), ..ChannelPatch::default() })
+            .expect("general exists");
+        let mut server_ch = store.channel(general).unwrap().channel.clone();
+        server_ch.topic = "Authoritative topic".into();
+        store.apply(EventSeq(7), Event::ChannelUpdated { channel: server_ch });
+        store.fail_pending(undo_topic_b);
+        assert_eq!(store.channel(general).unwrap().channel.topic, "Authoritative topic");
+
+        // (c) Channel: refused change of one field (`topic`) preserves another field changed by an
+        // event in between (`last_seq` from `MessagePosted` on the same channel, and `purpose`
+        // from `ChannelUpdated`).
+        let undo_topic_c = store
+            .begin_channel_update(general, ChannelPatch { topic: Some("Temp topic".into()), ..ChannelPatch::default() })
+            .expect("general exists");
+        store.apply(
+            EventSeq(8),
+            Event::MessagePosted { message: msg(general, bob.id, 8, "new msg in general"), mentions: Mentions::default(), nonce: None },
+        );
+        store.fail_pending(undo_topic_c);
+        assert_eq!(store.channel(general).unwrap().channel.topic, "Authoritative topic");
+        assert_eq!(store.channel(general).unwrap().channel.last_seq, EventSeq(8));
+
+        let undo_topic_c2 = store
+            .begin_channel_update(general, ChannelPatch { topic: Some("Refused topic".into()), ..ChannelPatch::default() })
+            .expect("general exists");
+        let mut purpose_event_ch = store.channel(general).unwrap().channel.clone();
+        purpose_event_ch.topic = "Authoritative topic".into();
+        purpose_event_ch.purpose = "Event purpose".into();
+        store.apply(EventSeq(9), Event::ChannelUpdated { channel: purpose_event_ch });
+        store.fail_pending(undo_topic_c2);
+        assert_eq!(store.channel(general).unwrap().channel.topic, "Authoritative topic");
+        assert_eq!(store.channel(general).unwrap().channel.purpose, "Event purpose");
+
+        // Success path: unrelated event does not block `finish_channel_update`, while a newer
+        // `ChannelUpdated` for the same channel is never overwritten by an older HTTP answer.
+        let tok_ok = store
+            .begin_channel_update(general, ChannelPatch { name: Some("renamed".into()), ..ChannelPatch::default() })
+            .expect("general exists");
+        bob.title = "Unrelated update".into();
+        store.apply(EventSeq(10), Event::MemberUpdated { member: bob.clone() });
+        let mut confirmed_ch = store.channel(general).unwrap().channel.clone();
+        confirmed_ch.name = "renamed-canonical".into();
+        confirmed_ch.purpose = "Stale purpose from HTTP".into();
+        store.finish_channel_update(tok_ok, confirmed_ch);
+        assert_eq!(store.channel(general).unwrap().channel.name, "renamed-canonical");
+        assert_eq!(store.channel(general).unwrap().channel.purpose, "Event purpose", "untouched field stays intact");
+
+        let tok_superseded =
+            store.begin_channel_update(general, ChannelPatch { archived: Some(true), ..ChannelPatch::default() }).expect("general exists");
+        let mut newer_ch = store.channel(general).unwrap().channel.clone();
+        newer_ch.archived = false;
+        store.apply(EventSeq(11), Event::ChannelUpdated { channel: newer_ch });
+        let mut stale_answer = store.channel(general).unwrap().channel.clone();
+        stale_answer.archived = true;
+        store.finish_channel_update(tok_superseded, stale_answer);
+        assert!(!store.channel(general).unwrap().channel.archived, "older HTTP answer must not overwrite newer event");
+
+        // Member count: unrelated event allows rollback; newer `ChannelUpdated` prevents double or stale count.
+        let base_count = store.channel(general).unwrap().channel.member_count;
+        let undo_cnt_a = store.begin_channel_member_count(general, 2).expect("general exists");
+        assert_eq!(store.channel(general).unwrap().channel.member_count, base_count + 2);
+        bob.title = "Another unrelated member update".into();
+        store.apply(EventSeq(12), Event::MemberUpdated { member: bob.clone() });
+        assert!(!store.is_pending_superseded(undo_cnt_a));
+        store.fail_pending(undo_cnt_a);
+        assert_eq!(store.channel(general).unwrap().channel.member_count, base_count);
+
+        let undo_cnt_b = store.begin_channel_member_count(general, 2).expect("general exists");
+        let mut joined_ch = store.channel(general).unwrap().channel.clone();
+        joined_ch.member_count = base_count + 1;
+        store.apply(EventSeq(13), Event::ChannelUpdated { channel: joined_ch });
+        assert_eq!(store.channel(general).unwrap().channel.member_count, base_count + 1, "no double count while pending");
+        assert!(store.is_pending_superseded(undo_cnt_b));
+        store.fail_pending(undo_cnt_b);
+        assert_eq!(store.channel(general).unwrap().channel.member_count, base_count + 1);
+
+        // (a, b, c) Member profile/status: unrelated event allows rollback, newer MemberUpdated
+        // preserves event data, and refused change to one field preserves another field changed by
+        // an event or concurrent pending edit.
+        let undo_title_a =
+            store.begin_member_update(me.id, MemberPatch { title: Some("Lead".into()), ..MemberPatch::default() }).expect("me exists");
+        assert_eq!(store.me().title, "Lead");
+        bob.title = "Still unrelated".into();
+        store.apply(EventSeq(14), Event::MemberUpdated { member: bob.clone() });
+        store.fail_pending(undo_title_a);
+        assert_eq!(store.me().title, "");
+
+        let undo_title_b = store
+            .begin_member_update(me.id, MemberPatch { title: Some("Optimistic title".into()), ..MemberPatch::default() })
+            .expect("me exists");
+        let mut me_event = store.me().clone();
+        me_event.title = "Server title".into();
+        store.apply(EventSeq(15), Event::MemberUpdated { member: me_event });
+        store.fail_pending(undo_title_b);
+        assert_eq!(store.me().title, "Server title");
+
+        // (c) Refused title change keeps an AwayUpdated event and a concurrent pending status change.
+        let undo_title_c = store
+            .begin_member_update(me.id, MemberPatch { title: Some("Refused title".into()), ..MemberPatch::default() })
+            .expect("me exists");
+        let status = Status { emoji: "coffee".into(), text: "Break".into(), until: None, pause_notifications: false };
+        let tok_status = store
+            .begin_member_update(me.id, MemberPatch { status: Some(Some(status.clone())), ..MemberPatch::default() })
+            .expect("me exists");
+        store.apply(EventSeq(16), Event::AwayUpdated { away: true });
+        store.fail_pending(undo_title_c);
+        assert_eq!(store.me().title, "Server title");
+        assert_eq!(store.me().status, Some(status.clone()));
+        assert!(store.away());
+        let mut status_server = store.me().clone();
+        status_server.status = Some(status);
+        store.finish_member_update(tok_status, status_server);
+
+        // Member answer: applies after unrelated event, yields to newer MemberUpdated.
+        let tok_me_ok = store
+            .begin_member_update(me.id, MemberPatch { pronouns: Some("she/her".into()), ..MemberPatch::default() })
+            .expect("me exists");
+        bob.pronouns = "he/him".into();
+        store.apply(EventSeq(17), Event::MemberUpdated { member: bob });
+        let mut server_me = store.me().clone();
+        server_me.pronouns = "she/her".into();
+        server_me.title = "Stale title from HTTP".into();
+        store.finish_member_update(tok_me_ok, server_me);
+        assert_eq!(store.me().pronouns, "she/her");
+        assert_eq!(store.me().title, "Server title", "untouched field stays intact");
+
+        let tok_me_superseded = store
+            .begin_member_update(me.id, MemberPatch { pronouns: Some("they/them".into()), ..MemberPatch::default() })
+            .expect("me exists");
+        let mut newer_me = store.me().clone();
+        newer_me.pronouns = "from-event".into();
+        store.apply(EventSeq(18), Event::MemberUpdated { member: newer_me });
+        let mut stale_me_answer = store.me().clone();
+        stale_me_answer.pronouns = "they/them".into();
+        store.finish_member_update(tok_me_superseded, stale_me_answer);
+        assert_eq!(store.me().pronouns, "from-event", "older HTTP answer must not overwrite newer event");
+
+        // Away: unrelated event allows rollback; newer AwayUpdated preserves event state; fresh
+        // Signal::Presence preserves live active dot while rolling back `away`.
+        store.apply(EventSeq(19), Event::AwayUpdated { away: false });
+        store.set_active(vec![me.id]);
+        let undo_away_a = store.begin_away(true);
+        assert!(store.away() && !store.is_active(me.id));
+        store.apply(EventSeq(20), Event::MessagePosted { message: msg(dm, me.id, 20, "ping"), mentions: Mentions::default(), nonce: None });
+        store.fail_pending(undo_away_a);
+        assert!(!store.away() && store.is_active(me.id));
+
+        let undo_away_b = store.begin_away(true);
+        store.apply(EventSeq(21), Event::AwayUpdated { away: true });
+        store.fail_pending(undo_away_b);
+        assert!(store.away(), "newer AwayUpdated wins over late rollback");
+
+        store.apply(EventSeq(22), Event::AwayUpdated { away: false });
+        store.set_active(vec![me.id]);
+        let undo_away_c = store.begin_away(true);
+        store.signal(Signal::Presence { member: me.id, presence: Presence::Away }, ts(100));
+        store.fail_pending(undo_away_c);
+        assert!(!store.away(), "away rolls back when AwayUpdated did not arrive");
+        assert!(!store.is_active(me.id), "fresh presence signal survives away rollback");
+
+        // Member count answer reconciliation: applies when no newer ChannelUpdated arrived (e.g.
+        // already-added no-op invite), and yields when a newer ChannelUpdated superseded it.
+        let count_before = store.channel(general).unwrap().channel.member_count;
+        let tok_reconcile = store.begin_channel_member_count(general, 1).expect("general exists");
+        assert_eq!(store.channel(general).unwrap().channel.member_count, count_before + 1);
+        assert!(!store.is_pending_superseded(tok_reconcile));
+        store.finish_channel_member_count(tok_reconcile, Some(count_before));
+        assert_eq!(store.channel(general).unwrap().channel.member_count, count_before);
+
+        let tok_stale = store.begin_channel_member_count(general, 1).expect("general exists");
+        let mut newer_count_ch = store.channel(general).unwrap().channel.clone();
+        newer_count_ch.member_count = count_before + 4;
+        store.apply(EventSeq(23), Event::ChannelUpdated { channel: newer_count_ch });
+        assert!(store.is_pending_superseded(tok_stale));
+        store.finish_channel_member_count(tok_stale, Some(count_before));
+        assert_eq!(store.channel(general).unwrap().channel.member_count, count_before + 4);
+    }
+
+    /// Confirms optimistic group disable/enable transitions through `begin_group_disabled`,
+    /// rolls back cleanly on `fail_pending`, yields to newer `GroupUpdated` events, settles on
+    /// `finish_group_disabled`, and guards `upsert_group` against late HTTP answers.
+    #[test]
+    fn pending_group_disabled_updates_optimistically_and_rolls_back_on_failure() {
+        let (mut store, me, _, general, _) = fixture();
+        let group = Group {
+            id: GroupId::new(),
+            description: "Design team".into(),
+            default_channels: vec![general],
+            member_count: 2,
+            created_by: Some(me.id),
+            created_at: ts(1),
+            updated_at: ts(1),
+            ..samples::group()
+        };
+        let boot_seq = store.seq();
+        store.upsert_group(group.clone(), boot_seq);
+        assert!(!store.group(group.id).unwrap().disabled);
+
+        // Optimistic disable flips immediately, then rolls back on failure.
+        let pending_fail = store.begin_group_disabled(group.id, true).expect("known group");
+        assert!(store.group(group.id).unwrap().disabled);
+        store.fail_pending(pending_fail);
+        assert!(!store.group(group.id).unwrap().disabled);
+
+        // Newer `GroupUpdated` event supersedes a still-pending disable toggle.
+        let pending_superseded = store.begin_group_disabled(group.id, true).expect("known group");
+        let mut server_event = group.clone();
+        server_event.disabled = false;
+        server_event.name = "Product Design".into();
+        store.apply(EventSeq(11), Event::GroupUpdated { group: server_event });
+        assert!(!store.group(group.id).unwrap().disabled);
+        assert!(store.is_pending_superseded(pending_superseded));
+        store.fail_pending(pending_superseded);
+        assert_eq!(store.group(group.id).unwrap().name, "Product Design");
+
+        // Late HTTP answer from before `EventSeq(11)` must not overwrite the newer `GroupUpdated`.
+        let mut stale_http = group.clone();
+        stale_http.name = "Stale Design".into();
+        store.upsert_group(stale_http, EventSeq(10));
+        assert_eq!(store.group(group.id).unwrap().name, "Product Design");
+
+        // Fresh HTTP answer started at `EventSeq(11)` (no newer `GroupUpdated` since) applies.
+        let mut fresh_http = group.clone();
+        fresh_http.name = "Brand Design".into();
+        store.upsert_group(fresh_http, EventSeq(11));
+        assert_eq!(store.group(group.id).unwrap().name, "Brand Design");
+
+        // Optimistic disable that succeeds commits the server's returned group.
+        let pending_ok = store.begin_group_disabled(group.id, true).expect("known group");
+        assert!(store.group(group.id).unwrap().disabled);
+        let mut confirmed = group;
+        confirmed.disabled = true;
+        confirmed.updated_at = ts(8);
+        store.finish_group_disabled(pending_ok, confirmed);
+        assert!(store.group(confirmed_id(&store, "design")).unwrap().disabled);
+        assert_eq!(store.group(confirmed_id(&store, "design")).unwrap().updated_at, ts(8));
+    }
+
+    /// Helper returning the group ID for `handle` in `store`.
+    fn confirmed_id(store: &Store, handle: &str) -> GroupId {
+        store.group_by_handle(handle).expect("group exists").id
     }
 
     /// Confirms scheduled status snapshots, live events, stale rejection, and status-driven
