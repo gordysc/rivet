@@ -44,6 +44,7 @@ changing how the parts fit.
   at two sizes in both themes. Look at it in light and dark: `make app/snap SCENE=thread THEME=light`.
   `make app/sheet` puts many scenes in one picture.
 - **Add a `.key()`** to each element that comes and goes, and to each element that a test presses.
+- **A new button needs an action.** Add every new desktop capability to `actions/` (`actions::ACTIONS`), and share that one path between the UI and the action.
 
 ## The server
 

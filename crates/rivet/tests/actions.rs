@@ -1,0 +1,1156 @@
+//! Integration tests for the canonical desktop action registry (`rivet::actions`) against
+//! [`Backend::Null`].
+//!
+//! Verifies that every registered action calls the expected API method(s), that names are unique
+//! and locked by a saved list of `(name, effect)` pairs, that server errors, workspace switches,
+//! sign-outs, and window close always reach waiting callers, that background actions leave focus,
+//! drafts, and open dialogs untouched, and that no input or answer type can carry a secret.
+
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+use jiff::SignedDuration;
+use jiff::civil::Time;
+use rivet::actions::apps::*;
+use rivet::actions::channels::*;
+use rivet::actions::emoji::*;
+use rivet::actions::files::*;
+use rivet::actions::groups::*;
+use rivet::actions::later::*;
+use rivet::actions::messages::*;
+use rivet::actions::preferences::*;
+use rivet::actions::profile::*;
+use rivet::actions::search::*;
+use rivet::actions::sections::*;
+use rivet::actions::threads::*;
+use rivet::actions::window::*;
+use rivet::actions::workspaces::*;
+use rivet::actions::{ACTIONS, Action, ActionError, ActionErrorCode, Effect, find, run, run_json};
+use rivet::app::{App, Place};
+use rivet::backend::Backend;
+use rivet::demo;
+use rivet::pages::details;
+use rivet::preferences::{Appearance, Density, EmojiSkinTone, Section as PrefSection, ThemeId};
+use rivet_client::gateway::Update as GatewayUpdate;
+use rivet_client::session::SavedState as AppSavedState;
+use rivet_core::apps::{BotScope, ListOutput as AppsListOutput, TokenList, WebhookList};
+use rivet_core::channel::{BrowseFilter, BrowseOutput, MembersOutput as ChannelMembersOutput};
+use rivet_core::drafts::{ClearOutput, ListOutput as DraftsListOutput, SetOutput};
+use rivet_core::emoji::{CustomEmoji, EmojiSource, ListOutput as EmojiListOutput};
+use rivet_core::file::ListOutput as FilesListOutput;
+use rivet_core::group::{ListOutput as GroupsListOutput, MembersOutput as GroupMembersOutput};
+use rivet_core::member::{DndSchedule, ScheduledStatus, ScheduledStatusesOutput, Update, Weekday};
+use rivet_core::message::{Anchor, HistoryOutput};
+use rivet_core::notify::{ChannelLevel, Level, Preferences as NotifyPreferences};
+use rivet_core::pins::{ListOutput as PinsListOutput, Pin};
+use rivet_core::reminders::{ListOutput as RemindersListOutput, Reminder};
+use rivet_core::saved::{DueChange, ListOutput as SavedListOutput, SavedItem, SavedState};
+use rivet_core::scheduled::{ListOutput as ScheduledListOutput, ScheduledMessage, ScheduledStatus as ScheduledMsgStatus};
+use rivet_core::search::{FilesOutput, MessagesOutput, QuickOutput, Sort};
+use rivet_core::sections::{
+    BuiltInGroup, BuiltInSection, BuiltInSectionOutput, MoveChannelOutput, ReorderOutput, Section as CoreSection, SectionOutput,
+    SectionSort,
+};
+use rivet_core::thread::{GetOutput as ThreadGetOutput, ListOutput as ThreadsListOutput, ThreadState};
+use rivet_core::workspace::{Role, WorkspaceEntry};
+use rivet_core::{
+    ApiError, BotAppId, BotTokenId, ChannelId, EmojiId, Empty, ErrorCode, EventSeq, FileId, GroupId, MessageId, ReminderId,
+    ScheduledMessageId, ScheduledStatusId, SectionId, WebhookId, WorkspaceId, samples,
+};
+use rune::TextEdit;
+
+/// Shared slot capturing an action's completion result in tests.
+type Slot<T> = Arc<Mutex<Option<Result<T, ActionError>>>>;
+
+/// Starts action `input` on `app` and returns the slot that receives its completion.
+fn start<A: Action>(app: &mut App, input: A) -> Slot<A::Output> {
+    let slot: Slot<A::Output> = Arc::new(Mutex::new(None));
+    let capture = Arc::clone(&slot);
+    run(app, input, move |answer| {
+        *capture.lock().expect("slot lock") = Some(answer);
+    });
+    slot
+}
+
+/// Takes the recorded result from `slot`, panicking if the completion has not run yet.
+fn take_result<T>(slot: &Slot<T>) -> Result<T, ActionError> {
+    slot.lock().expect("slot lock").take().expect("action completion should have run")
+}
+
+/// Saved canonical snapshot of every action name and its [`Effect`].
+///
+/// Any rename, removal, addition, or effect change fails [`saved_action_list_and_unique_names`].
+const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
+    // Workspaces and members
+    ("workspaces.list", Effect::Read),
+    ("workspaces.current", Effect::Read),
+    ("workspaces.create", Effect::Write),
+    ("workspaces.open", Effect::Window),
+    ("workspaces.leave_view", Effect::Window),
+    ("members.list", Effect::Read),
+    ("members.get", Effect::Read),
+    // Channels and channel members
+    ("channels.list", Effect::Read),
+    ("channels.browse", Effect::Read),
+    ("channels.create", Effect::Write),
+    ("channels.join", Effect::Write),
+    ("channels.leave", Effect::Write),
+    ("channels.open_direct", Effect::Write),
+    ("channels.update", Effect::Write),
+    ("channels.archive", Effect::Write),
+    ("channels.unarchive", Effect::Write),
+    ("channels.make_private", Effect::Destroy),
+    ("channels.delete", Effect::Destroy),
+    ("channels.members", Effect::Read),
+    ("channels.invite", Effect::Write),
+    ("channels.remove_member", Effect::Write),
+    ("channels.mark_read", Effect::Write),
+    ("channels.set_preferences", Effect::Write),
+    // Messages, pins, saved items, and link previews
+    ("messages.history", Effect::Read),
+    ("messages.send", Effect::Send),
+    ("messages.edit", Effect::Send),
+    ("messages.delete", Effect::Destroy),
+    ("messages.react", Effect::Write),
+    ("messages.forward", Effect::Send),
+    ("messages.link", Effect::Read),
+    ("messages.mark_unread", Effect::Write),
+    ("pins.list", Effect::Read),
+    ("pins.add", Effect::Write),
+    ("pins.remove", Effect::Write),
+    ("saved.list", Effect::Read),
+    ("saved.save", Effect::Write),
+    ("saved.update", Effect::Write),
+    ("saved.remove", Effect::Write),
+    ("links.remove_preview", Effect::Write),
+    // Threads
+    ("threads.list", Effect::Read),
+    ("threads.get", Effect::Read),
+    ("threads.messages", Effect::Read),
+    ("threads.follow", Effect::Write),
+    ("threads.unfollow", Effect::Write),
+    ("threads.mark_read", Effect::Write),
+    // Files
+    ("files.list", Effect::Read),
+    ("files.upload", Effect::Write),
+    ("files.download", Effect::Write),
+    ("files.rename", Effect::Write),
+    ("files.delete", Effect::Destroy),
+    // Reminders, scheduled messages, and drafts
+    ("reminders.list", Effect::Read),
+    ("reminders.create", Effect::Write),
+    ("reminders.complete", Effect::Write),
+    ("reminders.delete", Effect::Destroy),
+    ("scheduled.list", Effect::Read),
+    ("scheduled.create", Effect::Write),
+    ("scheduled.edit", Effect::Write),
+    ("scheduled.send_now", Effect::Send),
+    ("scheduled.cancel", Effect::Destroy),
+    ("drafts.list", Effect::Read),
+    ("drafts.set", Effect::Write),
+    ("drafts.clear", Effect::Write),
+    // Search
+    ("search.messages", Effect::Read),
+    ("search.files", Effect::Read),
+    ("search.quick", Effect::Read),
+    // Sidebar sections
+    ("sections.list", Effect::Read),
+    ("sections.create", Effect::Write),
+    ("sections.update", Effect::Write),
+    ("sections.update_built_in", Effect::Write),
+    ("sections.delete", Effect::Destroy),
+    ("sections.reorder", Effect::Write),
+    ("sections.move_channel", Effect::Write),
+    // User groups
+    ("groups.list", Effect::Read),
+    ("groups.members", Effect::Read),
+    ("groups.create", Effect::Write),
+    ("groups.update", Effect::Write),
+    ("groups.set_members", Effect::Write),
+    ("groups.disable", Effect::Write),
+    ("groups.enable", Effect::Write),
+    // Custom emoji
+    ("emoji.list", Effect::Read),
+    ("emoji.add", Effect::Write),
+    ("emoji.alias", Effect::Write),
+    ("emoji.rename", Effect::Write),
+    ("emoji.remove", Effect::Destroy),
+    // Profile, presence, status, scheduled status, and do not disturb
+    ("profile.get", Effect::Read),
+    ("profile.update", Effect::Write),
+    ("presence.set", Effect::Write),
+    ("status.set", Effect::Write),
+    ("status.clear", Effect::Write),
+    ("status.list_scheduled", Effect::Read),
+    ("status.schedule", Effect::Write),
+    ("status.edit_scheduled", Effect::Write),
+    ("status.cancel_scheduled", Effect::Destroy),
+    ("dnd.set", Effect::Write),
+    // Notification and local preferences
+    ("notifications.get", Effect::Read),
+    ("notifications.set", Effect::Write),
+    ("notifications.set_channel", Effect::Write),
+    ("preferences.get", Effect::Read),
+    ("preferences.set", Effect::Window),
+    // Workspace apps, bot tokens, and incoming webhooks
+    ("apps.list", Effect::Read),
+    ("apps.create", Effect::Write),
+    ("apps.update", Effect::Write),
+    ("apps.set_enabled", Effect::Write),
+    ("apps.list_tokens", Effect::Read),
+    ("apps.revoke_token", Effect::Destroy),
+    ("apps.list_webhooks", Effect::Read),
+    ("apps.revoke_webhook", Effect::Destroy),
+    // Window navigation
+    ("window.open_channel", Effect::Window),
+    ("window.open_thread", Effect::Window),
+    ("window.close_thread", Effect::Window),
+    ("window.open_profile", Effect::Window),
+    ("window.close_profile", Effect::Window),
+    ("window.open_page", Effect::Window),
+    ("window.open_channel_details", Effect::Window),
+    ("window.open_preferences", Effect::Window),
+    ("window.toggle_sidebar", Effect::Window),
+    ("window.step_channel", Effect::Window),
+    ("window.toggle_unread_only", Effect::Window),
+    ("window.open_message_link", Effect::Window),
+];
+
+/// Verifies every registered action has a unique dotted name and description, matches the saved
+/// `(name, effect)` snapshot exactly, and supports lookup via `find`.
+#[test]
+fn saved_action_list_and_unique_names() {
+    let mut seen = HashSet::new();
+    for entry in ACTIONS {
+        assert!(seen.insert(entry.name), "duplicate action name: {}", entry.name);
+        assert!(entry.name.contains('.'), "action name must be area.verb: {}", entry.name);
+        assert!(!entry.description.trim().is_empty(), "blank description on {}", entry.name);
+        assert!(find(entry.name).is_some(), "find({}) must return Some", entry.name);
+    }
+    assert!(find("unknown.action").is_none());
+
+    let actual: Vec<(&str, Effect)> = ACTIONS.iter().map(|entry| (entry.name, entry.effect)).collect();
+    assert_eq!(actual.as_slice(), EXPECTED_ACTIONS, "action list or effect classification changed");
+}
+
+/// Verifies that no registered action's input or output type can carry a secret and that
+/// secret-bearing endpoints remain excluded from [`ACTIONS`].
+#[test]
+fn no_action_input_or_output_can_carry_a_secret() {
+    let forbidden_type_tokens = [
+        "Secret",
+        "CreatedBotToken",
+        "CreatedWebhook",
+        "Session",
+        "SignIn",
+        "SignUp",
+        "TwoFactor",
+        "RecoveryCodes",
+        "Password",
+        "AcceptInvite",
+        "CreateInvite",
+        "workspace::Invite",
+    ];
+    let forbidden_names = [
+        "accounts.sign_in",
+        "accounts.signIn",
+        "accounts.sign_up",
+        "accounts.signUp",
+        "accounts.verify_two_factor",
+        "accounts.change_password",
+        "accounts.reset_password",
+        "invites.create",
+        "invites.accept",
+        "apps.create_token",
+        "apps.createToken",
+        "apps.create_webhook",
+        "apps.createWebhook",
+        "apps.rotate_webhook",
+        "apps.rotateWebhook",
+        "writing.save_key",
+    ];
+    for entry in ACTIONS {
+        assert!(!forbidden_names.contains(&entry.name), "secret-bearing action {} must not be registered", entry.name);
+        for token in forbidden_type_tokens {
+            assert!(
+                !entry.input_type().contains(token),
+                "action {} input type {} must not reference {}",
+                entry.name,
+                entry.input_type(),
+                token,
+            );
+            assert!(
+                !entry.output_type().contains(token),
+                "action {} output type {} must not reference {}",
+                entry.name,
+                entry.output_type(),
+                token,
+            );
+        }
+    }
+}
+
+/// Verifies every workspace, channel, message, pin, saved, and thread action calls the API methods
+/// it should and delivers typed answers to its completion callback.
+#[test]
+fn workspaces_channels_messages_and_threads_call_expected_apis() {
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+
+    let (ch_id, me_id, other_member) = {
+        let home = app.home.as_ref().expect("demo workspace open");
+        let me = home.store.me().id;
+        let ch = home.channel().expect("open channel").id;
+        let other = home.store.members().find(|m| m.id != me && !m.bot).expect("teammate").id;
+        (ch, me, other)
+    };
+
+    // Workspaces and members (sync reads + async writes).
+    let list_ws = take_result(&start(&mut app, ListWorkspaces {})).expect("workspaces.list");
+    assert!(list_ws.current.is_some());
+    assert!(!list_ws.workspaces.is_empty());
+
+    let cur_ws = take_result(&start(&mut app, CurrentWorkspace {})).expect("workspaces.current");
+    assert_eq!(cur_ws.me.id, me_id);
+
+    let list_mem = take_result(&start(&mut app, ListMembers::default())).expect("members.list");
+    assert!(!list_mem.members.is_empty());
+
+    let one_mem = take_result(&start(&mut app, GetMember { member: other_member })).expect("members.get");
+    assert_eq!(one_mem.member.id, other_member);
+
+    let ws_slot = start(&mut app, CreateWorkspace { name: "Labs".into(), org_id: None });
+    let call = app.backend.take_call("workspaces.create").expect("workspaces.create");
+    let created_ws = WorkspaceEntry { workspace: samples::workspace(), org_name: "Northwind".into(), member_id: me_id, role: Role::Owner };
+    call.deliver(&mut app, Ok(created_ws.clone()));
+    assert_eq!(take_result(&ws_slot).expect("workspaces.create ok").workspace.id, created_ws.workspace.id);
+
+    // Channels list (read) + API-backed channel actions.
+    let list_ch = take_result(&start(&mut app, ListChannels::default())).expect("channels.list");
+    assert!(!list_ch.channels.is_empty());
+
+    let slot = start(&mut app, BrowseChannels { query: "eng".into(), after: None, include_archived: false, filter: BrowseFilter::All });
+    app.backend.take_call("channels.browse").expect("channels.browse").deliver(&mut app, Ok(BrowseOutput { channels: vec![], next: None }));
+    assert!(take_result(&slot).is_ok());
+
+    let new_ch_entry = samples::channel_entry(samples::channel());
+    let slot = start(&mut app, CreateChannel { name: "Release Prep".into(), purpose: "Releases".into(), private: false });
+    let call = app.backend.take_call("channels.create").expect("channels.create");
+    assert_eq!(call.request["name"], "release-prep");
+    call.deliver(&mut app, Ok(new_ch_entry.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, JoinChannel { channel: new_ch_entry.channel.id });
+    app.backend.take_call("channels.join").expect("channels.join").deliver(&mut app, Ok(new_ch_entry.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, LeaveChannel { channel: new_ch_entry.channel.id });
+    app.backend.take_call("channels.leave").expect("channels.leave").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, OpenDirectChannel { members: vec![other_member] });
+    app.backend.take_call("channels.openDirect").expect("channels.openDirect").deliver(&mut app, Ok(new_ch_entry.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, UpdateChannel { channel: ch_id, name: None, topic: Some("Ship day".into()), purpose: None });
+    app.backend.take_call("channels.update").expect("channels.update").deliver(&mut app, Ok(samples::channel()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, ArchiveChannel { channel: ch_id });
+    app.backend.take_call("channels.archive").expect("channels.archive").deliver(&mut app, Ok(samples::channel()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, UnarchiveChannel { channel: ch_id });
+    app.backend.take_call("channels.unarchive").expect("channels.unarchive").deliver(&mut app, Ok(samples::channel()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, MakeChannelPrivate { channel: ch_id });
+    app.backend.take_call("channels.makePrivate").expect("channels.makePrivate").deliver(&mut app, Ok(samples::channel()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, DeleteChannel { channel: new_ch_entry.channel.id });
+    app.backend.take_call("channels.delete").expect("channels.delete").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, ListChannelMembers { channel: ch_id, query: String::new(), after: None });
+    app.backend
+        .take_call("channels.members")
+        .expect("channels.members")
+        .deliver(&mut app, Ok(ChannelMembersOutput { members: vec![me_id], next: None }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, InviteToChannel { channel: ch_id, members: vec![other_member] });
+    app.backend.take_call("channels.invite").expect("channels.invite").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, RemoveChannelMember { channel: ch_id, member: other_member });
+    app.backend.take_call("channels.remove").expect("channels.remove").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, MarkChannelRead { channel: ch_id, seq: Some(EventSeq(50)) });
+    app.backend.take_call("channels.markRead").expect("channels.markRead").deliver(&mut app, Ok(new_ch_entry.membership.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, SetChannelPreferences { channel: ch_id, muted: Some(true), starred: Some(false) });
+    app.backend
+        .take_call("channels.setPreferences")
+        .expect("channels.setPreferences")
+        .deliver(&mut app, Ok(new_ch_entry.membership.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    // Messages, pins, saved items, and link previews.
+    let mut msg = samples::message("Hello team");
+    msg.channel = ch_id;
+    let msg_id = msg.id;
+
+    let slot = start(&mut app, GetMessageHistory { channel: ch_id, thread: None, from: Anchor::Latest, limit: Some(20) });
+    app.backend.take_call("messages.history").expect("messages.history").deliver(
+        &mut app,
+        Ok(HistoryOutput { messages: vec![msg.clone()], more_before: false, more_after: false, seq: EventSeq(100), expansions: vec![] }),
+    );
+    assert_eq!(take_result(&slot).expect("history ok").messages.len(), 1);
+
+    let slot =
+        start(&mut app, SendMessage { channel: ch_id, text: "Ping".into(), thread: None, broadcast: false, files: vec![], nonce: None });
+    app.backend.take_call("messages.post").expect("messages.post").deliver(&mut app, Ok(msg.clone()));
+    assert_eq!(take_result(&slot).expect("send ok").id, msg_id);
+
+    let slot = start(&mut app, EditMessage { message: msg_id, text: "Updated".into() });
+    app.backend.take_call("messages.edit").expect("messages.edit").deliver(&mut app, Ok(msg.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, ReactToMessage { message: msg_id, emoji: "thumbsup".into(), on: true, channel: Some(ch_id) });
+    app.backend.take_call("messages.react").expect("messages.react").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(
+        &mut app,
+        ForwardMessage { message: msg_id, channel: ch_id, thread: None, broadcast: false, text: "FYI".into(), nonce: None },
+    );
+    app.backend.take_call("messages.forward").expect("messages.forward").deliver(&mut app, Ok(msg.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let link = take_result(&start(&mut app, GetMessageLink { channel: ch_id, message: msg_id, thread: None, seq: Some(EventSeq(10)) }))
+        .expect("messages.link");
+    assert!(link.url.starts_with("rivet://workspaces/"));
+
+    let slot = start(&mut app, MarkUnreadFromMessage { message: msg_id });
+    app.backend.take_call("channels.markUnread").expect("channels.markUnread").deliver(&mut app, Ok(new_ch_entry.membership.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, ListPins { channel: ch_id });
+    app.backend.take_call("pins.list").expect("pins.list").deliver(&mut app, Ok(PinsListOutput { pins: vec![], seq: EventSeq(100) }));
+    assert!(take_result(&slot).is_ok());
+
+    let pin = Pin { channel: ch_id, message: msg.clone(), pinned_by: me_id, pinned_at: app.now };
+    let slot = start(&mut app, AddPin { message: msg_id });
+    app.backend.take_call("pins.add").expect("pins.add").deliver(&mut app, Ok(pin));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, RemovePin { message: msg_id, channel: Some(ch_id) });
+    app.backend.take_call("pins.remove").expect("pins.remove").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    let saved_item =
+        SavedItem { message: msg.clone(), state: SavedState::InProgress, due_at: None, saved_at: app.now, updated_at: app.now };
+    let slot = start(&mut app, ListSaved::default());
+    app.backend
+        .take_call("saved.list")
+        .expect("saved.list")
+        .deliver(&mut app, Ok(SavedListOutput { items: vec![], next: None, seq: EventSeq(100) }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, SaveMessage { message: msg_id, due_at: None });
+    app.backend.take_call("saved.save").expect("saved.save").deliver(&mut app, Ok(saved_item.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, UpdateSaved { message: msg_id, state: Some(SavedState::Completed), due: DueChange::Keep });
+    app.backend.take_call("saved.update").expect("saved.update").deliver(&mut app, Ok(saved_item));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, RemoveSaved { message: msg_id });
+    app.backend.take_call("saved.remove").expect("saved.remove").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, RemoveLinkPreview { message: msg_id, url: None, channel: Some(ch_id) });
+    app.backend.take_call("links.remove").expect("links.remove").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, DeleteMessage { message: msg_id });
+    app.backend.take_call("messages.delete").expect("messages.delete").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    // Threads.
+    let thread_state = ThreadState { following: true, last_read: EventSeq(10), unread: 0, has_mention: false };
+    let slot = start(&mut app, ListThreads::default());
+    app.backend
+        .take_call("threads.list")
+        .expect("threads.list")
+        .deliver(&mut app, Ok(ThreadsListOutput { threads: vec![], next: None, unread_threads: 0, seq: EventSeq(100) }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, GetThread { channel: ch_id, thread: msg_id });
+    app.backend
+        .take_call("threads.get")
+        .expect("threads.get")
+        .deliver(&mut app, Ok(ThreadGetOutput { thread: None, unread_threads: 0, seq: EventSeq(100) }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, GetThreadMessages { channel: ch_id, thread: msg_id, from: Anchor::Latest, limit: Some(20) });
+    let call = app.backend.take_call("messages.history").expect("threads.messages -> messages.history");
+    assert_eq!(call.request["thread"], serde_json::json!(msg_id));
+    call.deliver(
+        &mut app,
+        Ok(HistoryOutput { messages: vec![], more_before: false, more_after: false, seq: EventSeq(100), expansions: vec![] }),
+    );
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, FollowThread { channel: ch_id, thread: msg_id });
+    app.backend.take_call("threads.follow").expect("threads.follow").deliver(&mut app, Ok(thread_state));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, UnfollowThread { channel: ch_id, thread: msg_id });
+    app.backend.take_call("threads.unfollow").expect("threads.unfollow").deliver(&mut app, Ok(thread_state));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, MarkThreadRead { channel: ch_id, thread: msg_id, seq: EventSeq(15) });
+    app.backend.take_call("threads.markRead").expect("threads.markRead").deliver(&mut app, Ok(thread_state));
+    assert!(take_result(&slot).is_ok());
+}
+
+/// Verifies every file, later (reminders, scheduled, drafts), search, section, group, emoji,
+/// profile, status, DND, preference, notification, app, and window action calls the expected API
+/// or updates local window state.
+#[test]
+fn files_later_search_sections_groups_emoji_profile_prefs_apps_and_window_actions() {
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+
+    let (ch_id, me_id, future) = {
+        let home = app.home.as_ref().expect("demo workspace open");
+        let ch = home.channel().expect("open channel").id;
+        let me = home.store.me().id;
+        let future = app.now.checked_add(SignedDuration::from_hours(2)).expect("future timestamp");
+        (ch, me, future)
+    };
+    let sample_file = samples::file();
+    let sample_member = samples::member();
+    let sample_group = samples::group();
+    let sample_app = samples::bot_app();
+
+    // Files: list, upload from a real temp path, download, rename, delete.
+    let slot = start(&mut app, ListFiles::default());
+    app.backend.take_call("files.list").expect("files.list").deliver(&mut app, Ok(FilesListOutput::default()));
+    assert!(take_result(&slot).is_ok());
+
+    let temp_file = tempfile::NamedTempFile::new().expect("temp file");
+    std::fs::write(temp_file.path(), b"hello rivet").expect("write temp file");
+    let slot = start(&mut app, UploadFile { path: temp_file.path().to_string_lossy().into_owned(), name: Some("notes.txt".into()) });
+    let bg = app.backend.take_background().expect("upload inspection job");
+    bg(&mut app);
+    let pending_upload = app.backend.take_upload().expect("streaming upload started");
+    assert_eq!(pending_upload.name, "notes.txt");
+    pending_upload.finish(&mut app, Ok(sample_file.clone()));
+    assert_eq!(take_result(&slot).expect("upload ok").id, sample_file.id);
+
+    let dest_dir = tempfile::tempdir().expect("temp dir");
+    let saved_path = dest_dir.path().join("report.pdf");
+    let slot = start(
+        &mut app,
+        DownloadFile {
+            file: sample_file.id,
+            name: Some("report.pdf".into()),
+            dest_dir: Some(dest_dir.path().to_string_lossy().into_owned()),
+            expected_size: Some(128),
+        },
+    );
+    let pending_dl = app.backend.take_download_for(sample_file.id).expect("streaming download started");
+    pending_dl.finish(&mut app, Ok(saved_path.clone()), None);
+    assert_eq!(take_result(&slot).expect("download ok").path, saved_path.to_string_lossy());
+
+    let slot = start(&mut app, RenameFile { file: sample_file.id, name: "renamed.pdf".into() });
+    app.backend.take_call("files.rename").expect("files.rename").deliver(&mut app, Ok(sample_file.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, DeleteFile { file: sample_file.id });
+    app.backend.take_call("files.delete").expect("files.delete").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    // Reminders, scheduled messages, and drafts.
+    let reminder = Reminder {
+        id: ReminderId::new(),
+        text: "Follow up".into(),
+        channel: None,
+        message: None,
+        due_at: future,
+        fired_at: None,
+        completed_at: None,
+        created_at: app.now,
+        updated_at: app.now,
+    };
+    let slot = start(&mut app, ListReminders { include_completed: false });
+    app.backend
+        .take_call("reminders.list")
+        .expect("reminders.list")
+        .deliver(&mut app, Ok(RemindersListOutput { reminders: vec![], seq: EventSeq(100) }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, CreateReminder { text: "Follow up".into(), due_at: future, message: None });
+    app.backend.take_call("reminders.create").expect("reminders.create").deliver(&mut app, Ok(reminder.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, CompleteReminder { reminder: reminder.id });
+    app.backend.take_call("reminders.complete").expect("reminders.complete").deliver(&mut app, Ok(reminder.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, DeleteReminder { reminder: reminder.id });
+    app.backend.take_call("reminders.delete").expect("reminders.delete").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    let scheduled = ScheduledMessage {
+        id: ScheduledMessageId::new(),
+        channel: ch_id,
+        thread: None,
+        broadcast: false,
+        text: "Good morning".into(),
+        files: vec![],
+        send_at: future,
+        status: ScheduledMsgStatus::Pending,
+        failure_reason: None,
+        message: None,
+        created_at: app.now,
+        updated_at: app.now,
+    };
+    let slot = start(&mut app, ListScheduled { channel: None });
+    app.backend
+        .take_call("scheduled.list")
+        .expect("scheduled.list")
+        .deliver(&mut app, Ok(ScheduledListOutput { messages: vec![], seq: EventSeq(100) }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(
+        &mut app,
+        CreateScheduled { channel: ch_id, text: "Good morning".into(), thread: None, broadcast: false, files: vec![], send_at: future },
+    );
+    app.backend.take_call("scheduled.create").expect("scheduled.create").deliver(&mut app, Ok(scheduled.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(
+        &mut app,
+        EditScheduled { scheduled: scheduled.id, text: Some("Updated".into()), send_at: None, broadcast: None, files: None },
+    );
+    app.backend.take_call("scheduled.edit").expect("scheduled.edit").deliver(&mut app, Ok(scheduled.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, SendScheduledNow { scheduled: scheduled.id });
+    app.backend.take_call("scheduled.sendNow").expect("scheduled.sendNow").deliver(&mut app, Ok(samples::message("Good morning")));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, CancelScheduled { scheduled: scheduled.id });
+    app.backend.take_call("scheduled.cancel").expect("scheduled.cancel").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, ListDrafts {});
+    app.backend
+        .take_call("drafts.list")
+        .expect("drafts.list")
+        .deliver(&mut app, Ok(DraftsListOutput { drafts: vec![], seq: EventSeq(100) }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, SetDraft { channel: ch_id, thread: None, text: "Draft text".into(), base_version: None });
+    app.backend.take_call("drafts.set").expect("drafts.set").deliver(&mut app, Ok(SetOutput { draft: None, version: EventSeq(101) }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, ClearDraft { channel: ch_id, thread: None });
+    app.backend.take_call("drafts.clear").expect("drafts.clear").deliver(&mut app, Ok(ClearOutput { version: EventSeq(102) }));
+    assert!(take_result(&slot).is_ok());
+
+    // Search.
+    let slot = start(&mut app, SearchMessages { query: "thermal".into(), zone: None, sort: Sort::Relevance, after: None, limit: Some(10) });
+    app.backend.take_call("search.messages").expect("search.messages").deliver(&mut app, Ok(MessagesOutput { hits: vec![], next: None }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, SearchFiles { query: "report".into(), zone: None, sort: Sort::Newest, after: None, limit: Some(10) });
+    app.backend.take_call("search.files").expect("search.files").deliver(&mut app, Ok(FilesOutput { hits: vec![], next: None }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, QuickSearch { text: "eng".into(), limit: Some(5) });
+    app.backend.take_call("search.quick").expect("search.quick").deliver(&mut app, Ok(QuickOutput { channels: vec![], members: vec![] }));
+    assert!(take_result(&slot).is_ok());
+
+    // Sidebar sections.
+    assert!(take_result(&start(&mut app, ListSections {})).is_ok());
+    let sec = CoreSection {
+        id: SectionId::new(),
+        name: "Projects".into(),
+        emoji: None,
+        position: 0,
+        collapsed: false,
+        sort: SectionSort::Alphabetical,
+        channels: vec![],
+    };
+    let slot = start(&mut app, CreateSection { name: "Projects".into(), emoji: None, sort: SectionSort::Alphabetical });
+    app.backend
+        .take_call("sections.create")
+        .expect("sections.create")
+        .deliver(&mut app, Ok(SectionOutput { section: sec.clone(), seq: EventSeq(110) }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot =
+        start(&mut app, UpdateSection { section: sec.id, name: Some("Core".into()), emoji: None, collapsed: Some(true), sort: None });
+    app.backend
+        .take_call("sections.update")
+        .expect("sections.update")
+        .deliver(&mut app, Ok(SectionOutput { section: sec.clone(), seq: EventSeq(111) }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, UpdateBuiltInSection { group: BuiltInGroup::Channels, collapsed: Some(true), sort: None });
+    app.backend.take_call("sections.updateBuiltIn").expect("sections.updateBuiltIn").deliver(
+        &mut app,
+        Ok(BuiltInSectionOutput {
+            section: BuiltInSection { group: BuiltInGroup::Channels, collapsed: true, sort: SectionSort::Alphabetical },
+            seq: EventSeq(112),
+        }),
+    );
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, ReorderSections { order: vec![sec.id] });
+    app.backend
+        .take_call("sections.reorder")
+        .expect("sections.reorder")
+        .deliver(&mut app, Ok(ReorderOutput { order: vec![sec.id], seq: EventSeq(113) }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, MoveChannelToSection { channel: ch_id, section: Some(sec.id), position: None });
+    app.backend
+        .take_call("sections.moveChannel")
+        .expect("sections.moveChannel")
+        .deliver(&mut app, Ok(MoveChannelOutput { section: Some(sec.id), order: vec![ch_id], seq: EventSeq(114) }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, DeleteSection { section: sec.id });
+    app.backend.take_call("sections.delete").expect("sections.delete").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    // User groups.
+    let slot = start(&mut app, ListGroups { include_disabled: true });
+    app.backend.take_call("groups.list").expect("groups.list").deliver(&mut app, Ok(GroupsListOutput { groups: vec![] }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, ListGroupMembers { group: GroupId::new(), query: String::new(), after: None });
+    app.backend
+        .take_call("groups.members")
+        .expect("groups.members")
+        .deliver(&mut app, Ok(GroupMembersOutput { members: vec![], next: None }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(
+        &mut app,
+        CreateGroup {
+            name: "On-call".into(),
+            handle: "oncall".into(),
+            description: String::new(),
+            default_channels: vec![],
+            members: vec![],
+        },
+    );
+    app.backend.take_call("groups.create").expect("groups.create").deliver(&mut app, Ok(sample_group.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(
+        &mut app,
+        UpdateGroup { group: sample_group.id, name: Some("SRE".into()), handle: None, description: None, default_channels: None },
+    );
+    app.backend.take_call("groups.update").expect("groups.update").deliver(&mut app, Ok(sample_group.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, SetGroupMembers { group: sample_group.id, members: vec![me_id] });
+    app.backend.take_call("groups.setMembers").expect("groups.setMembers").deliver(&mut app, Ok(sample_group.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, DisableGroup { group: sample_group.id });
+    app.backend.take_call("groups.disable").expect("groups.disable").deliver(&mut app, Ok(sample_group.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, EnableGroup { group: sample_group.id });
+    app.backend.take_call("groups.enable").expect("groups.enable").deliver(&mut app, Ok(sample_group));
+    assert!(take_result(&slot).is_ok());
+
+    // Custom emoji.
+    let custom_emoji = CustomEmoji {
+        id: EmojiId::new(),
+        name: "shipit".into(),
+        source: EmojiSource::Alias { target: "rocket".into() },
+        created_by: me_id,
+        created_at: app.now,
+    };
+    let slot = start(&mut app, ListEmoji {});
+    app.backend.take_call("emoji.list").expect("emoji.list").deliver(&mut app, Ok(EmojiListOutput { emoji: vec![], seq: EventSeq(120) }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, AddEmoji { name: "shipit".into(), file: FileId::new() });
+    app.backend.take_call("emoji.add").expect("emoji.add").deliver(&mut app, Ok(custom_emoji.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, AddEmojiAlias { name: "launch".into(), target: "rocket".into() });
+    app.backend.take_call("emoji.alias").expect("emoji.alias").deliver(&mut app, Ok(custom_emoji.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, RenameEmoji { emoji: custom_emoji.id, name: "ship_it".into() });
+    app.backend.take_call("emoji.rename").expect("emoji.rename").deliver(&mut app, Ok(custom_emoji.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, RemoveEmoji { emoji: custom_emoji.id });
+    app.backend.take_call("emoji.remove").expect("emoji.remove").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    // Profile, presence, status, scheduled status, and DND.
+    assert!(take_result(&start(&mut app, GetProfile {})).is_ok());
+
+    let slot = start(&mut app, UpdateProfile { title: Some("Staff Engineer".into()), ..UpdateProfile::default() });
+    app.backend.take_call("members.updateProfile").expect("members.updateProfile").deliver(&mut app, Ok(sample_member.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, SetPresence { away: true });
+    app.backend.take_call("presence.set").expect("presence.set").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, SetStatus { emoji: "coffee".into(), text: "Break".into(), until: Some(future), pause_notifications: false });
+    app.backend.take_call("members.setStatus").expect("members.setStatus").deliver(&mut app, Ok(sample_member.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, ClearStatus {});
+    let call = app.backend.take_call("members.setStatus").expect("status.clear -> members.setStatus");
+    assert!(call.request["status"].is_null());
+    call.deliver(&mut app, Ok(sample_member.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let sched_status = ScheduledStatus {
+        id: ScheduledStatusId::new(),
+        emoji: "palm_tree".into(),
+        text: "Holiday".into(),
+        starts_at: future,
+        ends_at: None,
+        pause_notifications: true,
+        created_at: app.now,
+        updated_at: app.now,
+    };
+    let slot = start(&mut app, ListScheduledStatuses {});
+    app.backend
+        .take_call("members.listScheduledStatuses")
+        .expect("members.listScheduledStatuses")
+        .deliver(&mut app, Ok(ScheduledStatusesOutput { statuses: vec![], seq: EventSeq(130) }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(
+        &mut app,
+        ScheduleStatus { emoji: "palm_tree".into(), text: "Holiday".into(), starts_at: future, ends_at: None, pause_notifications: true },
+    );
+    app.backend.take_call("members.scheduleStatus").expect("members.scheduleStatus").deliver(&mut app, Ok(sched_status.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(
+        &mut app,
+        EditScheduledStatus {
+            scheduled: sched_status.id,
+            emoji: None,
+            text: Some("PTO".into()),
+            starts_at: None,
+            ends_at: Update::Keep,
+            pause_notifications: None,
+        },
+    );
+    app.backend.take_call("members.editScheduledStatus").expect("members.editScheduledStatus").deliver(&mut app, Ok(sched_status.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, CancelScheduledStatus { scheduled: sched_status.id });
+    app.backend.take_call("members.cancelScheduledStatus").expect("members.cancelScheduledStatus").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    let schedule = DndSchedule {
+        start: Time::new(22, 0, 0, 0).expect("time"),
+        end: Time::new(8, 0, 0, 0).expect("time"),
+        days: vec![Weekday::Mon, Weekday::Tue],
+    };
+    let slot = start(&mut app, SetDnd { pause_until: Update::Set(future), schedule: Update::Set(schedule) });
+    app.backend.take_call("members.setDnd").expect("members.setDnd").deliver(&mut app, Ok(sample_member));
+    assert!(take_result(&slot).is_ok());
+
+    // Notifications and local preferences.
+    let slot = start(&mut app, GetNotifications {});
+    app.backend.take_call("notifications.get").expect("notifications.get").deliver(&mut app, Ok(NotifyPreferences::default()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, SetNotifications { level: Some(Level::All), sound: Some(false), ..SetNotifications::default() });
+    app.backend.take_call("notifications.set").expect("notifications.set").deliver(&mut app, Ok(NotifyPreferences::default()));
+    assert!(take_result(&slot).is_ok());
+
+    let membership = samples::channel_entry(samples::channel()).membership;
+    let slot =
+        start(&mut app, SetChannelNotifications { channel: ch_id, level: Some(ChannelLevel::Mentions), mention_everyone: Some(false) });
+    app.backend.take_call("channels.setNotifications").expect("channels.setNotifications").deliver(&mut app, Ok(membership));
+    assert!(take_result(&slot).is_ok());
+
+    let prefs = take_result(&start(&mut app, GetPreferences {})).expect("preferences.get");
+    assert_eq!(prefs.theme, ThemeId::Copper);
+    let updated_prefs = take_result(&start(
+        &mut app,
+        SetPreferences {
+            appearance: Some(Appearance::Dark),
+            theme: Some(ThemeId::Forest),
+            density: Some(Density::Compact),
+            text_size: Some(120),
+            emoji_skin_tone: Some(EmojiSkinTone::Medium),
+            ..SetPreferences::default()
+        },
+    ))
+    .expect("preferences.set");
+    assert_eq!(updated_prefs.theme, ThemeId::Forest);
+    assert_eq!(updated_prefs.text_size, 120);
+
+    // Apps, bot tokens, and incoming webhooks.
+    let slot = start(&mut app, ListApps { include_disabled: true });
+    app.backend.take_call("apps.list").expect("apps.list").deliver(&mut app, Ok(AppsListOutput { apps: vec![] }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot =
+        start(&mut app, CreateApp { name: "Deploy Bot".into(), description: "Deploys".into(), scopes: vec![BotScope::MessagesWrite] });
+    app.backend.take_call("apps.create").expect("apps.create").deliver(&mut app, Ok(sample_app.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, UpdateApp { app: sample_app.id, name: Some("CI Bot".into()), description: None, scopes: None });
+    app.backend.take_call("apps.update").expect("apps.update").deliver(&mut app, Ok(sample_app.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, SetAppEnabled { app: sample_app.id, enabled: false });
+    app.backend.take_call("apps.setEnabled").expect("apps.setEnabled").deliver(&mut app, Ok(sample_app.clone()));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, ListAppTokens { app: BotAppId::new(), include_revoked: false });
+    app.backend.take_call("apps.listTokens").expect("apps.listTokens").deliver(&mut app, Ok(TokenList { tokens: vec![] }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, RevokeAppToken { token: BotTokenId::new() });
+    app.backend.take_call("apps.revokeToken").expect("apps.revokeToken").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, ListAppWebhooks { app: BotAppId::new(), include_revoked: false });
+    app.backend.take_call("apps.listWebhooks").expect("apps.listWebhooks").deliver(&mut app, Ok(WebhookList { webhooks: vec![] }));
+    assert!(take_result(&slot).is_ok());
+
+    let slot = start(&mut app, RevokeAppWebhook { webhook: WebhookId::new() });
+    app.backend.take_call("apps.revokeWebhook").expect("apps.revokeWebhook").deliver(&mut app, Ok(Empty {}));
+    assert!(take_result(&slot).is_ok());
+
+    // Window navigation actions.
+    assert!(take_result(&start(&mut app, OpenChannel { channel: ch_id })).is_ok());
+    assert!(take_result(&start(&mut app, OpenThread { channel: ch_id, thread: MessageId::new() })).is_ok());
+    assert!(app.home.as_ref().expect("home").thread.is_some());
+    assert!(take_result(&start(&mut app, CloseThread {})).is_ok());
+    assert!(app.home.as_ref().expect("home").thread.is_none());
+
+    assert!(take_result(&start(&mut app, OpenProfile { member: me_id })).is_ok());
+    assert_eq!(app.profile.open, Some(me_id));
+    assert!(take_result(&start(&mut app, CloseProfile {})).is_ok());
+    assert!(app.profile.open.is_none());
+
+    assert!(take_result(&start(&mut app, OpenPage { page: WorkspacePage::PeopleDirectory })).is_ok());
+    assert!(app.directory.open);
+    assert!(take_result(&start(&mut app, OpenChannelDetails { channel: ch_id, tab: ChannelDetailsTab::Members })).is_ok());
+    assert!(app.details.is_open());
+    assert!(take_result(&start(&mut app, OpenPreferences { section: Some(PrefSection::Appearance) })).is_ok());
+    assert_eq!(app.preferences_open, Some(PrefSection::Appearance));
+    assert!(take_result(&start(&mut app, OpenPreferences { section: None })).is_ok());
+    assert!(app.preferences_open.is_none());
+
+    assert!(take_result(&start(&mut app, ToggleSidebar { open: Some(false) })).is_ok());
+    assert!(!app.sidebar.is_open());
+    assert!(take_result(&start(&mut app, StepChannel { forward: true, unread_only: false })).is_ok());
+    assert!(take_result(&start(&mut app, ToggleUnreadOnly { unread_only: Some(true) })).is_ok());
+    assert!(app.home.as_ref().expect("home").sidebar.unread_only);
+    assert!(take_result(&start(&mut app, OpenMessageLink { channel: ch_id, message: MessageId::new(), thread: None, seq: None })).is_ok());
+
+    // Dynamic JSON dispatch (`run_json`) for both valid and invalid inputs.
+    let json_slot: Slot<serde_json::Value> = Arc::new(Mutex::new(None));
+    let cap = Arc::clone(&json_slot);
+    run_json(&mut app, "preferences.get", serde_json::json!({}), move |res| {
+        *cap.lock().expect("lock") = Some(res);
+    });
+    assert!(take_result(&json_slot).is_ok());
+
+    let bad_slot: Slot<serde_json::Value> = Arc::new(Mutex::new(None));
+    let cap = Arc::clone(&bad_slot);
+    run_json(&mut app, "channels.join", serde_json::json!({"channel": "not-a-uuid"}), move |res| {
+        *cap.lock().expect("lock") = Some(res);
+    });
+    let err = take_result(&bad_slot).expect_err("invalid JSON input fails");
+    assert_eq!(err.code, ActionErrorCode::InvalidInput);
+    assert!(!err.message.contains("not-a-uuid"), "raw invalid input must not echo into error");
+
+    // Leave workspace view last.
+    assert!(take_result(&start(&mut app, LeaveWorkspaceView {})).is_ok());
+    assert!(app.home.is_none());
+}
+
+/// Verifies server errors, workspace switches, leaving a workspace, sign-out, and dropping the
+/// window all deliver an error to waiting callers and never apply old-workspace answers to the new
+/// workspace.
+#[test]
+fn errors_workspace_switch_sign_out_and_window_close_reach_caller() {
+    // 1. Server API error reaches the caller.
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+    let ch_id = app.home.as_ref().expect("home").channel().expect("channel").id;
+
+    let slot = start(&mut app, DeleteChannel { channel: ch_id });
+    app.backend
+        .take_call("channels.delete")
+        .expect("channels.delete")
+        .deliver_err(&mut app, ApiError::forbidden("Only admins can delete channels."));
+    let err = take_result(&slot).expect_err("forbidden error reaches caller");
+    assert_eq!(err.code, ActionErrorCode::Api(ErrorCode::Forbidden));
+    assert_eq!(err.message, "Only admins can delete channels.");
+
+    // 2. Switching workspaces fails in-flight work from the old workspace and prevents late answers
+    //    from landing in the new workspace.
+    let in_flight = start(
+        &mut app,
+        SendMessage { channel: ch_id, text: "Old workspace message".into(), thread: None, broadcast: false, files: vec![], nonce: None },
+    );
+    let old_post = app.backend.take_call("messages.post").expect("messages.post queued in workspace 1");
+
+    let mut ws2_boot = samples::boot();
+    ws2_boot.workspace.id = WorkspaceId::new();
+    ws2_boot.channels[0].channel.id = ChannelId::new();
+    let ws2_id = ws2_boot.workspace.id;
+    let open_slot = start(&mut app, OpenWorkspace { workspace: ws2_id });
+    let boot_call = app.backend.take_call("workspaces.boot").expect("workspaces.boot for ws2");
+    assert_eq!(boot_call.workspace, Some(ws2_id));
+    boot_call.deliver(&mut app, Ok(ws2_boot));
+    assert_eq!(take_result(&open_slot).expect("ws2 opened").workspace.id, ws2_id);
+
+    // Caller in workspace 1 received WorkspaceChanged immediately on switch.
+    let err = take_result(&in_flight).expect_err("workspace switch fails old action");
+    assert_eq!(err.code, ActionErrorCode::WorkspaceChanged);
+
+    // Delivering the stale workspace-1 response after switching must not land in workspace 2.
+    let mut stale_msg = samples::message("Stale from ws1");
+    stale_msg.channel = ch_id;
+    old_post.deliver(&mut app, Ok(stale_msg));
+    let ws2_home = app.home.as_ref().expect("ws2 open");
+    assert_eq!(ws2_home.store.workspace().id, ws2_id);
+    assert!(ws2_home.store.channel(ch_id).is_none(), "old workspace channel must not appear in ws2");
+
+    // 3. Leaving workspace fails in-flight workspace actions.
+    let ws2_ch = ws2_home.channel().expect("ws2 channel").id;
+    let leave_inflight = start(&mut app, ListPins { channel: ws2_ch });
+    let _pins_call = app.backend.take_call("pins.list").expect("pins.list");
+    app.leave_workspace();
+    assert_eq!(take_result(&leave_inflight).expect_err("leave fails action").code, ActionErrorCode::WorkspaceChanged);
+
+    // 4. Sign-out fails in-flight actions (both workspace and account scoped).
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+    let ch_id = app.home.as_ref().expect("home").channel().expect("channel").id;
+    let ws_action = start(&mut app, ListPins { channel: ch_id });
+    let acct_action = start(&mut app, CreateWorkspace { name: "New Team".into(), org_id: None });
+    app.apply(GatewayUpdate::SignedOut(ApiError::new(ErrorCode::Unauthenticated, "Session ended.")));
+    assert_eq!(take_result(&ws_action).expect_err("sign out fails workspace action").code, ActionErrorCode::SignedOut);
+    assert_eq!(take_result(&acct_action).expect_err("sign out fails account action").code, ActionErrorCode::SignedOut);
+
+    // 5. Window close (dropping App) delivers WindowClosed so no caller ever waits forever.
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+    let ch_id = app.home.as_ref().expect("home").channel().expect("channel").id;
+    let drop_action = start(&mut app, ListPins { channel: ch_id });
+    drop(app);
+    assert_eq!(take_result(&drop_action).expect_err("drop delivers WindowClosed").code, ActionErrorCode::WindowClosed);
+}
+
+/// Verifies that running background actions never moves the person's focus, closes their open
+/// dialog, navigates away from their open channel, or touches their composer draft.
+#[test]
+fn background_actions_leave_focus_draft_and_dialog_untouched() {
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+
+    let (open_ch, other_ch) = {
+        let home = app.home.as_ref().expect("home");
+        let open = home.channel().expect("open channel").id;
+        let other = home.store.channels().map(|e| e.channel.id).find(|&id| id != open).expect("second channel in demo workspace");
+        (open, other)
+    };
+    let open_place = Place { channel: open_ch, thread: None };
+
+    // Set up an active draft with focus, an open Channel details dialog, and open Preferences.
+    {
+        let home = app.home.as_mut().expect("home");
+        let draft = home.draft(open_place);
+        *draft = TextEdit::new("unsent draft text");
+        draft.focused = true;
+    }
+    app.open_channel_details_for(open_ch, details::Tab::About);
+    app.open_preferences(PrefSection::Appearance);
+    app.backend.clear_pending();
+
+    // Run background send, channel create, channel join, channel update, status set, and search.
+    let send_slot = start(
+        &mut app,
+        SendMessage { channel: other_ch, text: "Background notice".into(), thread: None, broadcast: false, files: vec![], nonce: None },
+    );
+    let mut posted = samples::message("Background notice");
+    posted.channel = other_ch;
+    app.backend.take_call("messages.post").expect("messages.post").deliver(&mut app, Ok(posted));
+    assert!(take_result(&send_slot).is_ok());
+
+    let create_slot = start(&mut app, CreateChannel { name: "bg-channel".into(), purpose: String::new(), private: false });
+    let created_entry = samples::channel_entry(samples::channel());
+    app.backend.take_call("channels.create").expect("channels.create").deliver(&mut app, Ok(created_entry.clone()));
+    assert!(take_result(&create_slot).is_ok());
+
+    let join_slot = start(&mut app, JoinChannel { channel: created_entry.channel.id });
+    app.backend.take_call("channels.join").expect("channels.join").deliver(&mut app, Ok(created_entry));
+    assert!(take_result(&join_slot).is_ok());
+
+    let status_slot =
+        start(&mut app, SetStatus { emoji: "rocket".into(), text: "Shipping".into(), until: None, pause_notifications: false });
+    app.backend.take_call("members.setStatus").expect("members.setStatus").deliver(&mut app, Ok(samples::member()));
+    assert!(take_result(&status_slot).is_ok());
+
+    let search_slot =
+        start(&mut app, SearchMessages { query: "status".into(), zone: None, sort: Sort::Relevance, after: None, limit: Some(5) });
+    app.backend.take_call("search.messages").expect("search.messages").deliver(&mut app, Ok(MessagesOutput { hits: vec![], next: None }));
+    assert!(take_result(&search_slot).is_ok());
+
+    // Open channel, draft text, composer focus, and open dialogs must remain completely untouched.
+    let home = app.home.as_ref().expect("home still open");
+    assert_eq!(home.channel().map(|c| c.id), Some(open_ch), "open channel must not change");
+    let draft = home.drafts.get(&open_place).expect("draft still present");
+    assert_eq!(draft.text, "unsent draft text", "background actions must not touch the draft");
+    assert!(draft.focused, "background actions must not steal focus");
+    assert!(app.details.is_open(), "background actions must not close Channel details");
+    assert_eq!(app.preferences_open, Some(PrefSection::Appearance), "background actions must not close Preferences");
+    assert!(!app.search.is_open(), "background search must not open the Search page");
+}
+
+/// Verifies workspace-scoped actions refuse cleanly when no workspace or account is open.
+#[test]
+fn signed_out_and_no_workspace_preconditions_return_errors() {
+    let reference = demo::app(Backend::null());
+    let mut signed_out = App::new(Backend::null(), AppSavedState::default(), reference.now, reference.zone);
+    let res = take_result(&start(&mut signed_out, ListWorkspaces {}));
+    assert_eq!(res.expect_err("signed out").code, ActionErrorCode::SignedOut);
+
+    let res = take_result(&start(&mut signed_out, ListChannels::default()));
+    assert_eq!(res.expect_err("signed out").code, ActionErrorCode::SignedOut);
+
+    // Local preferences still work while signed out.
+    assert!(take_result(&start(&mut signed_out, GetPreferences {})).is_ok());
+
+    // Signed in, but at the workspace chooser (no workspace open).
+    let mut choosing = demo::app(Backend::null());
+    choosing.leave_workspace();
+    assert!(take_result(&start(&mut choosing, ListWorkspaces {})).is_ok());
+    let err = take_result(&start(&mut choosing, ListChannels::default())).expect_err("no workspace");
+    assert_eq!(err.code, ActionErrorCode::NoWorkspace);
+}

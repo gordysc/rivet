@@ -847,18 +847,17 @@ impl App {
             }
             home.later.saved_state_retry.entry(state).or_insert_with(LaterRetry::in_flight).next_at = None;
         }
-        self.backend.call(saved::List { state, after, limit: saved::MAX_PAGE }, move |app, answer| {
+        crate::actions::messages::dispatch_saved_list(self, saved::List { state, after, limit: saved::MAX_PAGE }, move |app, answer| {
             let now = app.now;
             match answer {
-                Ok(output) => {
-                    let next = output.next.clone();
-                    let stored = app.home.as_mut().is_some_and(|home| home.store.add_saved_page(output));
+                Ok((output, stored)) => {
                     if !stored {
                         if let Some(home) = &mut app.home {
                             home.later.saved_state_retry.entry(state).or_insert_with(LaterRetry::in_flight).failed(now);
                         }
                         return;
                     }
+                    let next = output.next.clone();
                     if next.is_some() {
                         app.load_saved_state(state, next);
                     } else if let Some(home) = &mut app.home {

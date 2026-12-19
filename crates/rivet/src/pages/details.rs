@@ -5,15 +5,14 @@
 //! Mutations update the local [`Store`](rivet_client::store::Store) immediately and roll back with
 //! an error notice if the server refuses them.
 
-use rivet_client::store::{ChannelPatch, PendingId};
+use rivet_client::store::ChannelPatch;
 use rivet_core::channel::{
-    Archive, Browse, Channel, ChannelKind, Delete, Invite, MAX_NAME, MAX_PURPOSE, MAX_TOPIC, MakePrivate, Members, MembersOutput,
-    Permissions, Remove, Unarchive, Update, normalize_name,
+    Browse, Channel, ChannelKind, MAX_NAME, MAX_PURPOSE, MAX_TOPIC, Members, MembersOutput, Permissions, Update, normalize_name,
 };
 use rivet_core::file::{self, File};
 use rivet_core::message::Forwarded;
 use rivet_core::pins::Pin;
-use rivet_core::{ApiError, ChannelId, FileId, MemberId, MessageId, WorkspaceId};
+use rivet_core::{ApiError, ChannelId, FileId, MemberId, MessageId};
 use rune::{El, FocusGroupAxis, Icon, Orientation, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Kit, SegmentedControl, TextInput};
 
@@ -478,12 +477,14 @@ impl App {
             return;
         }
         let workspace = home.store.workspace().id;
-        let Some(pending_id) = home.store.begin_channel_update(channel_id, patch) else { return };
         self.details.editing = None;
-        self.backend.call(request, move |app, answer| {
-            apply_channel_answer(app, workspace, pending_id, answer);
+        crate::actions::channels::dispatch_update(self, request, patch, move |app, answer| {
+            if let Err(error) = answer
+                && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+            {
+                app.toast_error(error.message);
+            }
         });
-        self.changed();
     }
 
     /// Loads the first page of `channels.members` for `channel` using the current search query.
@@ -498,7 +499,7 @@ impl App {
         self.details.members.more_error = None;
         let asked = self.details.members.asked;
         let query = self.details.members.query.text.clone();
-        self.backend.call(Members { channel, query, after: None }, move |app, answer| {
+        crate::actions::channels::dispatch_members(self, Members { channel, query, after: None }, move |app, answer| {
             app.channel_members_loaded(channel, asked, false, false, answer);
         });
     }
@@ -512,7 +513,7 @@ impl App {
         self.details.members.more_error = None;
         let asked = self.details.members.asked;
         let query = self.details.members.query.text.clone();
-        self.backend.call(Members { channel, query, after: None }, move |app, answer| {
+        crate::actions::channels::dispatch_members(self, Members { channel, query, after: None }, move |app, answer| {
             app.channel_members_loaded(channel, asked, false, true, answer);
         });
     }
@@ -545,7 +546,7 @@ impl App {
         self.details.members.more_error = None;
         let asked = self.details.members.asked;
         let query = self.details.members.query.text.clone();
-        self.backend.call(Members { channel, query, after: Some(after) }, move |app, answer| {
+        crate::actions::channels::dispatch_members(self, Members { channel, query, after: Some(after) }, move |app, answer| {
             app.channel_members_loaded(channel, asked, true, false, answer);
         });
     }
@@ -625,7 +626,7 @@ impl App {
         let edit_id = self.details.members.begin_pending(true, chosen.clone());
         self.details.adding_members = None;
 
-        self.backend.call(Invite { channel, members: chosen }, move |app, answer| {
+        crate::actions::channels::dispatch_invite(self, channel, chosen, move |app, answer| {
             if app.home.as_ref().map(|h| h.store.workspace().id) != workspace {
                 return;
             }
@@ -692,7 +693,7 @@ impl App {
         let workspace = self.home.as_ref().map(|h| h.store.workspace().id);
         let pending_id = self.home.as_mut().and_then(|h| h.store.begin_channel_member_count(channel, -1));
         let edit_id = self.details.members.begin_pending(false, vec![member]);
-        self.backend.call(Remove { channel, member }, move |app, answer| {
+        crate::actions::channels::dispatch_remove_member(self, channel, member, move |app, answer| {
             if app.home.as_ref().map(|h| h.store.workspace().id) != workspace {
                 return;
             }
@@ -749,7 +750,7 @@ impl App {
         let asked = self.details.files.asked;
         let after = if append { self.details.files.next } else { None };
         let request = file::List { channel: Some(channel), from: None, kind: None, query: None, after };
-        self.backend.call(request, move |app, answer| {
+        crate::actions::files::dispatch_list(self, request, move |app, answer| {
             if app.details.channel != Some(channel) || app.details.files.asked != asked {
                 return;
             }
@@ -817,17 +818,14 @@ impl App {
 
     /// Optimistically converts `channel` to private via `channels.makePrivate`, undoing on refusal.
     fn make_channel_private(&mut self, channel: ChannelId) {
-        let Some(home) = &mut self.home else { return };
-        let workspace = home.store.workspace().id;
-        let Some(pending_id) =
-            home.store.begin_channel_update(channel, ChannelPatch { kind: Some(ChannelKind::Private), ..ChannelPatch::default() })
-        else {
-            return;
-        };
-        self.backend.call(MakePrivate { channel }, move |app, answer| {
-            apply_channel_answer(app, workspace, pending_id, answer);
+        let Some(workspace) = self.home.as_ref().map(|home| home.store.workspace().id) else { return };
+        crate::actions::channels::dispatch_make_private(self, channel, move |app, answer| {
+            if let Err(error) = answer
+                && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+            {
+                app.toast_error(error.message);
+            }
         });
-        self.changed();
     }
 
     /// Asks confirmation before archiving `channel`, then applies it optimistically.
@@ -854,23 +852,14 @@ impl App {
 
     /// Optimistically archives or unarchives `channel`, undoing with an error notice on refusal.
     fn set_channel_archived(&mut self, channel: ChannelId, archived: bool) {
-        let Some(home) = &mut self.home else { return };
-        let workspace = home.store.workspace().id;
-        let Some(pending_id) =
-            home.store.begin_channel_update(channel, ChannelPatch { archived: Some(archived), ..ChannelPatch::default() })
-        else {
-            return;
-        };
-        if archived {
-            self.backend.call(Archive { channel }, move |app, answer| {
-                apply_channel_answer(app, workspace, pending_id, answer);
-            });
-        } else {
-            self.backend.call(Unarchive { channel }, move |app, answer| {
-                apply_channel_answer(app, workspace, pending_id, answer);
-            });
-        }
-        self.changed();
+        let Some(workspace) = self.home.as_ref().map(|home| home.store.workspace().id) else { return };
+        crate::actions::channels::dispatch_set_archived(self, channel, archived, move |app, answer| {
+            if let Err(error) = answer
+                && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+            {
+                app.toast_error(error.message);
+            }
+        });
     }
 
     /// Asks confirmation before permanently deleting `channel` via `channels.delete`.
@@ -884,34 +873,13 @@ impl App {
             "Delete channel",
             move |app| {
                 app.details.close();
-                app.backend.call(Delete { channel }, move |app, answer| {
+                crate::actions::channels::dispatch_delete(app, channel, move |app, answer| {
                     if app.home.as_ref().is_some_and(|h| h.store.workspace().id == workspace) {
                         app.report(answer);
                     }
                 });
             },
         ));
-    }
-}
-
-/// Settles an optimistic channel mutation via [`rivet_client::store::Store::finish_channel_update`]
-/// on success or [`rivet_client::store::Store::fail_pending`] with an error notice on refusal.
-fn apply_channel_answer(app: &mut App, workspace: WorkspaceId, pending_id: PendingId, answer: Result<Channel, ApiError>) {
-    if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
-        return;
-    }
-    match answer {
-        Ok(channel) => {
-            if let Some(home) = &mut app.home {
-                home.store.finish_channel_update(pending_id, channel);
-            }
-        }
-        Err(error) => {
-            if let Some(home) = &mut app.home {
-                home.store.fail_pending(pending_id);
-            }
-            app.toast_error(error.message);
-        }
     }
 }
 

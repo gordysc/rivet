@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use jiff::{SignedDuration, Timestamp};
-use rivet_core::drafts::{Clear, ClearOutput, List, Set, SetOutput};
+use rivet_core::drafts::{ClearOutput, Set, SetOutput};
 use rivet_core::message::MAX_TEXT;
 use rivet_core::{ApiError, EventSeq};
 use rune::TextEdit;
@@ -125,23 +125,15 @@ impl App {
             return;
         }
         home.later.drafts_retry.get_or_insert_with(LaterRetry::in_flight).next_at = None;
-        self.backend.call(List {}, |app, answer| {
+        crate::actions::later::dispatch_list_drafts(self, |app, answer| {
             let now = app.now;
-            let stored = match answer {
-                Ok(output) => app.home.as_mut().is_some_and(|home| home.store.set_drafts(output)),
-                Err(_) => false,
-            };
-            if stored {
+            if answer.is_ok() && app.home.as_ref().is_some_and(|home| home.store.drafts_loaded()) {
                 if let Some(home) = &mut app.home {
                     home.later.drafts_retry = None;
                 }
                 app.reconcile_remote_drafts();
             } else if let Some(home) = &mut app.home {
-                if home.store.drafts_loaded() {
-                    home.later.drafts_retry = None;
-                } else {
-                    home.later.drafts_retry.get_or_insert_with(LaterRetry::in_flight).failed(now);
-                }
+                home.later.drafts_retry.get_or_insert_with(LaterRetry::in_flight).failed(now);
             }
         });
     }
@@ -228,7 +220,7 @@ impl App {
         home.later.draft_sync.in_flight.insert(place, InFlight { request_id });
 
         let request = Set { channel: place.channel, thread: place.thread, text: text.clone(), base_version };
-        self.backend.call(request, move |app, answer| {
+        crate::actions::later::dispatch_set_draft(self, request, move |app, answer| {
             app.draft_set_finished(place, request_id, text, base_version, conflict_retries, answer);
         });
     }
@@ -242,7 +234,7 @@ impl App {
         sent_text: String,
         _base_version: Option<EventSeq>,
         conflict_retries: u8,
-        answer: Result<SetOutput, ApiError>,
+        answer: Result<(SetOutput, bool), ApiError>,
     ) {
         let Some(home) = &mut self.home else { return };
         let is_current = home.later.draft_sync.in_flight.get(&place).is_some_and(|f| f.request_id == request_id);
@@ -251,9 +243,8 @@ impl App {
         }
 
         match answer {
-            Ok(output) => {
+            Ok((output, applied)) => {
                 let saved_version = output.version;
-                let applied = home.store.apply_draft_set(place.channel, place.thread, output);
                 if !is_current {
                     return;
                 }
@@ -320,7 +311,7 @@ impl App {
         let Some(home) = &mut self.home else { return };
         let request_id = home.later.draft_sync.next_id();
         home.later.draft_sync.in_flight.insert(place, InFlight { request_id });
-        self.backend.call(Clear { channel: place.channel, thread: place.thread }, move |app, answer| {
+        crate::actions::later::dispatch_clear_draft(self, place.channel, place.thread, move |app, answer| {
             app.draft_clear_finished(place, request_id, answer);
         });
     }
@@ -434,27 +425,22 @@ impl App {
         if server_has_draft {
             let request_id = home.later.draft_sync.next_id();
             home.later.draft_sync.in_flight.insert(place, InFlight { request_id });
-            self.backend.call(Clear { channel: place.channel, thread: place.thread }, move |app, answer| {
+            crate::actions::later::dispatch_clear_draft(self, place.channel, place.thread, move |app, answer| {
                 let Some(home) = &mut app.home else { return };
                 let is_current = home.later.draft_sync.in_flight.get(&place).is_some_and(|f| f.request_id == request_id);
                 if is_current {
                     home.later.draft_sync.in_flight.remove(&place);
                 }
-                match answer {
-                    Ok(output) => {
-                        home.store.apply_draft_clear(place.channel, place.thread, output);
+                if let Err(error) = answer {
+                    if is_current
+                        && home.drafts.get(&place).is_none_or(|e| e.text.trim().is_empty())
+                        && let Some(prev) = previous_text
+                    {
+                        let edit = compose::from_markup(&prev, home);
+                        home.drafts.insert(place, edit);
+                        home.drafts_dirty = true;
                     }
-                    Err(error) => {
-                        if is_current
-                            && home.drafts.get(&place).is_none_or(|e| e.text.trim().is_empty())
-                            && let Some(prev) = previous_text
-                        {
-                            let edit = compose::from_markup(&prev, home);
-                            home.drafts.insert(place, edit);
-                            home.drafts_dirty = true;
-                        }
-                        app.toast_error(error.message);
-                    }
+                    app.toast_error(error.message);
                 }
             });
         }

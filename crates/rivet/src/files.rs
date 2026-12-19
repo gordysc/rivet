@@ -2222,7 +2222,7 @@ impl App {
             self.file_browser.more_error = None;
         }
 
-        self.backend.call(request, move |app, answer| {
+        crate::actions::files::dispatch_list(self, request, move |app, answer| {
             if !app.file_browser.open || app.file_browser.request_gen != generation {
                 return;
             }

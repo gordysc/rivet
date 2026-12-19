@@ -105,7 +105,7 @@ impl App {
         self.quick_switcher.error = None;
 
         let zone = self.zone.iana_name().map(str::to_owned);
-        self.backend.call(Quick { text: query.clone(), limit: Some(QUICK_LIMIT) }, move |app, answer| {
+        crate::actions::search::dispatch_quick(self, Quick { text: query.clone(), limit: Some(QUICK_LIMIT) }, move |app, answer| {
             if !app.quick_switcher.open || app.quick_switcher.request_gen != generation {
                 return;
             }
@@ -127,19 +127,23 @@ impl App {
             }
         });
 
-        self.backend.call(Files { query, zone, sort: Sort::Relevance, after: None, limit: Some(QUICK_FILE_LIMIT) }, move |app, answer| {
-            if !app.quick_switcher.open || app.quick_switcher.request_gen != generation {
-                return;
-            }
-            app.quick_switcher.loading_files = false;
-            if let Ok(output) = answer {
-                app.quick_switcher.server_files = output.hits;
-                if let Some(home) = &app.home {
-                    let items = quick_items(&app.quick_switcher, home);
-                    app.quick_switcher.selected = effective_quick_selection(&items, app.quick_switcher.selected);
+        crate::actions::search::dispatch_files(
+            self,
+            Files { query, zone, sort: Sort::Relevance, after: None, limit: Some(QUICK_FILE_LIMIT) },
+            move |app, answer| {
+                if !app.quick_switcher.open || app.quick_switcher.request_gen != generation {
+                    return;
                 }
-            }
-        });
+                app.quick_switcher.loading_files = false;
+                if let Ok(output) = answer {
+                    app.quick_switcher.server_files = output.hits;
+                    if let Some(home) = &app.home {
+                        let items = quick_items(&app.quick_switcher, home);
+                        app.quick_switcher.selected = effective_quick_selection(&items, app.quick_switcher.selected);
+                    }
+                }
+            },
+        );
     }
 
     /// Moves the quick switcher selection by `delta` and scrolls the selected option into view.

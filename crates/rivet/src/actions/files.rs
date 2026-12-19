@@ -1,0 +1,402 @@
+//! Actions for listing, uploading, downloading, renaming, and deleting workspace files.
+
+use std::path::PathBuf;
+
+use rivet_client::upload::UploadSource;
+use rivet_core::file::{Delete, File, FileKind, List, ListOutput, Rename, clean_name};
+use rivet_core::{ApiError, ChannelId, Empty, FileId, MemberId};
+use serde::{Deserialize, Serialize};
+
+use crate::actions::no_secret::impl_no_secret;
+use crate::actions::{Action, ActionError, Effect, require_workspace};
+use crate::app::{App, Home};
+use crate::attach::format_bytes;
+use crate::files::{FileOrigin, downloads_dir};
+
+/// Lists files shared in readable workspace channels via `files.list`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListFiles {
+    /// Restrict to files shared in this channel.
+    #[serde(default)]
+    pub channel: Option<ChannelId>,
+    /// Restrict to files uploaded by this member.
+    #[serde(default)]
+    pub from: Option<MemberId>,
+    /// Restrict to one [`FileKind`].
+    #[serde(default)]
+    pub kind: Option<FileKind>,
+    /// Case-insensitive substring filter on the file display name.
+    #[serde(default)]
+    pub query: Option<String>,
+    /// Pagination cursor from a previous [`ListOutput::next`].
+    #[serde(default)]
+    pub after: Option<FileId>,
+}
+impl_no_secret!(ListFiles { channel, from, kind, query, after });
+
+impl Action for ListFiles {
+    const NAME: &'static str = "files.list";
+    const DESCRIPTION: &'static str = "List shared files in readable channels, with optional filters.";
+    const EFFECT: Effect = Effect::Read;
+    type Output = ListOutput;
+
+    fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        let workspace = match require_workspace(app) {
+            Ok(id) => id,
+            Err(error) => {
+                done(Err(error));
+                return;
+            }
+        };
+        let query = self.query.map(|q| q.trim().to_owned()).filter(|q| !q.is_empty());
+        let req = List { channel: self.channel, from: self.from, kind: self.kind, query, after: self.after };
+        let (id, completion) = app.actions.register(Some(workspace), done);
+        dispatch_list(app, req, move |app, answer| {
+            app.actions.finish(id);
+            completion.resolve(answer.map_err(ActionError::from));
+        });
+    }
+}
+
+/// Uploads a local file from a filesystem path to the open workspace without touching any draft.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadFile {
+    /// Path to a readable file on this computer.
+    pub path: String,
+    /// Optional display filename sent to the server; defaults to the file name from `path`.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+impl_no_secret!(UploadFile { path, name });
+
+/// Result of inspecting a local file path off the UI thread before uploading.
+enum InspectedUpload {
+    /// File exists, is not a directory, and has `size` bytes.
+    Ready {
+        /// Original filesystem path.
+        path: PathBuf,
+        /// Sanitized display name.
+        name: String,
+        /// Exact byte size read from filesystem metadata.
+        size: u64,
+    },
+    /// The path points to a directory.
+    Folder,
+    /// The path could not be read or had an invalid name.
+    Error(ActionError),
+}
+
+impl Action for UploadFile {
+    const NAME: &'static str = "files.upload";
+    const DESCRIPTION: &'static str = "Upload a file from a local path to the open workspace.";
+    const EFFECT: Effect = Effect::Write;
+    type Output = File;
+
+    fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        let workspace = match require_workspace(app) {
+            Ok(id) => id,
+            Err(error) => {
+                done(Err(error));
+                return;
+            }
+        };
+        let trimmed = self.path.trim();
+        if trimmed.is_empty() {
+            done(Err(ActionError::invalid("Provide a path to the file to upload.")));
+            return;
+        }
+        let path = PathBuf::from(trimmed);
+        let chosen_name = match self.name {
+            Some(raw) => match clean_name(&raw) {
+                Ok(clean) => Some(clean),
+                Err(error) => {
+                    done(Err(ActionError::from(error)));
+                    return;
+                }
+            },
+            None => None,
+        };
+        let limit = app.home.as_ref().and_then(|home| home.store.max_file_bytes());
+        let (id, completion) = app.actions.register(Some(workspace), done);
+
+        // Inspect filesystem metadata off the UI thread so slow disks never stall the window.
+        app.backend.background(
+            move || inspect_upload_path(path, chosen_name),
+            move |app, inspected| {
+                if completion.is_resolved() || app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
+                    app.actions.finish(id);
+                    completion.resolve(Err(ActionError::workspace_changed()));
+                    return;
+                }
+                let (path, name, size) = match inspected {
+                    InspectedUpload::Ready { path, name, size } => (path, name, size),
+                    InspectedUpload::Folder => {
+                        app.actions.finish(id);
+                        completion.resolve(Err(ActionError::invalid("Folders can't be uploaded. Choose a file instead.")));
+                        return;
+                    }
+                    InspectedUpload::Error(error) => {
+                        app.actions.finish(id);
+                        completion.resolve(Err(error));
+                        return;
+                    }
+                };
+                if let Some(max_bytes) = limit
+                    && size > max_bytes
+                {
+                    app.actions.finish(id);
+                    completion.resolve(Err(ActionError::invalid(format!(
+                        "That file is larger than the {} workspace limit.",
+                        format_bytes(max_bytes),
+                    ))));
+                    return;
+                }
+                let transfer_id = app.actions.next_transfer_id();
+                app.backend.upload(
+                    transfer_id,
+                    name,
+                    size,
+                    UploadSource::Path(path),
+                    |_, _| {},
+                    move |app, answer| {
+                        app.actions.finish(id);
+                        completion.resolve(answer.map_err(ActionError::from));
+                    },
+                );
+            },
+        );
+    }
+}
+
+/// Inspects `path` on a background thread and resolves its display name and byte size.
+fn inspect_upload_path(path: PathBuf, chosen_name: Option<String>) -> InspectedUpload {
+    let meta = match std::fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(_) => {
+            return InspectedUpload::Error(ActionError::io("Couldn't read that file. Check that it exists and is readable."));
+        }
+    };
+    if meta.is_dir() {
+        return InspectedUpload::Folder;
+    }
+    let name = match chosen_name {
+        Some(name) => name,
+        None => {
+            let raw = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".to_owned());
+            match clean_name(&raw) {
+                Ok(clean) => clean,
+                Err(error) => return InspectedUpload::Error(ActionError::from(error)),
+            }
+        }
+    };
+    InspectedUpload::Ready { path, name, size: meta.len() }
+}
+
+/// Downloads a workspace file to disk without opening it in an external application.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadFile {
+    /// File ID to download.
+    pub file: FileId,
+    /// Optional filename to save as; looked up from local state or defaulted to the file ID.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional destination directory; defaults to the user's Downloads folder.
+    #[serde(default)]
+    pub dest_dir: Option<String>,
+    /// Optional expected byte size; looked up from local state when omitted.
+    #[serde(default)]
+    pub expected_size: Option<u64>,
+}
+impl_no_secret!(DownloadFile { file, name, dest_dir, expected_size });
+
+/// Saved location returned by [`DownloadFile`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadFileOutput {
+    /// Downloaded file ID.
+    pub file: FileId,
+    /// Full path where the downloaded file was saved on this computer.
+    pub path: String,
+}
+impl_no_secret!(DownloadFileOutput { file, path });
+
+impl Action for DownloadFile {
+    const NAME: &'static str = "files.download";
+    const DESCRIPTION: &'static str = "Download a workspace file to a folder on this computer.";
+    const EFFECT: Effect = Effect::Write;
+    type Output = DownloadFileOutput;
+
+    fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        let workspace = match require_workspace(app) {
+            Ok(id) => id,
+            Err(error) => {
+                done(Err(error));
+                return;
+            }
+        };
+        let known = app.home.as_ref().and_then(|home| find_known_file(home, app, self.file));
+        let raw_name = self.name.or_else(|| known.as_ref().map(|f| f.name.clone())).unwrap_or_else(|| self.file.to_string());
+        let name = match clean_name(&raw_name) {
+            Ok(clean) => clean,
+            Err(error) => {
+                done(Err(ActionError::from(error)));
+                return;
+            }
+        };
+        let dest_dir = self.dest_dir.as_deref().map(str::trim).filter(|dir| !dir.is_empty()).map_or_else(downloads_dir, PathBuf::from);
+        let expected_size = self.expected_size.or_else(|| known.as_ref().and_then(|f| u64::try_from(f.size).ok()));
+
+        let file_id = self.file;
+        let transfer_id = app.actions.next_transfer_id();
+        let (id, completion) = app.actions.register(Some(workspace), done);
+        app.backend.download_file(
+            transfer_id,
+            file_id,
+            dest_dir,
+            name,
+            expected_size,
+            |_, _| {},
+            move |app, answer, _| {
+                app.actions.finish(id);
+                let mapped = answer
+                    .map(|path| DownloadFileOutput { file: file_id, path: path.to_string_lossy().into_owned() })
+                    .map_err(ActionError::from);
+                completion.resolve(mapped);
+            },
+        );
+    }
+}
+
+/// Renames a workspace file via `files.rename`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameFile {
+    /// File ID to rename.
+    pub file: FileId,
+    /// New display filename, sanitized via [`clean_name`].
+    pub name: String,
+}
+impl_no_secret!(RenameFile { file, name });
+
+impl Action for RenameFile {
+    const NAME: &'static str = "files.rename";
+    const DESCRIPTION: &'static str = "Rename an uploaded workspace file.";
+    const EFFECT: Effect = Effect::Write;
+    type Output = File;
+
+    fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        let workspace = match require_workspace(app) {
+            Ok(id) => id,
+            Err(error) => {
+                done(Err(error));
+                return;
+            }
+        };
+        let name = match clean_name(&self.name) {
+            Ok(clean) => clean,
+            Err(error) => {
+                done(Err(ActionError::from(error)));
+                return;
+            }
+        };
+        let (id, completion) = app.actions.register(Some(workspace), done);
+        dispatch_rename(app, self.file, name, move |app, answer| {
+            app.actions.finish(id);
+            completion.resolve(answer.map_err(ActionError::from));
+        });
+    }
+}
+
+/// Permanently deletes a workspace file via `files.delete`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteFile {
+    /// File ID to delete permanently.
+    pub file: FileId,
+}
+impl_no_secret!(DeleteFile { file });
+
+impl Action for DeleteFile {
+    const NAME: &'static str = "files.delete";
+    const DESCRIPTION: &'static str = "Permanently delete a workspace file.";
+    const EFFECT: Effect = Effect::Destroy;
+    type Output = Empty;
+
+    fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        let workspace = match require_workspace(app) {
+            Ok(id) => id,
+            Err(error) => {
+                done(Err(error));
+                return;
+            }
+        };
+        let file = self.file;
+        let (id, completion) = app.actions.register(Some(workspace), done);
+        dispatch_delete(app, file, move |app, answer| {
+            app.actions.finish(id);
+            completion.resolve(answer.map_err(ActionError::from));
+        });
+    }
+}
+
+/// Searches already-loaded timelines, pins, file browser items, and channel details for `file_id`.
+fn find_known_file(home: &Home, app: &App, file_id: FileId) -> Option<File> {
+    if let Some(found) = app.file_browser.items.iter().find(|item| item.file.id == file_id) {
+        return Some(found.file.clone());
+    }
+    if let Some(found) = app.details.files.files.iter().find(|f| f.id == file_id) {
+        return Some(found.clone());
+    }
+    for entry in home.store.channels() {
+        if let Some(timeline) = home.store.timeline(entry.channel.id) {
+            for item in timeline.items() {
+                if let rivet_client::store::Item::Message(msg) = item
+                    && let Some(file) = msg.files.iter().find(|f| f.id == file_id)
+                {
+                    return Some(file.clone());
+                }
+            }
+        }
+        if let Some(pins) = home.store.pins(entry.channel.id) {
+            for pin in pins {
+                if let Some(file) = pin.message.files.iter().find(|f| f.id == file_id) {
+                    return Some(file.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+// Shared dispatch helpers called by both actions and existing `App` UI methods.
+
+/// Shared path for `files.list`, recording returned share origins in [`crate::files::FilesState`].
+pub(crate) fn dispatch_list(app: &mut App, request: List, on_done: impl FnOnce(&mut App, Result<ListOutput, ApiError>) + Send + 'static) {
+    app.backend.call(request, move |app, answer| {
+        if let Ok(page) = &answer
+            && let Some(home) = &mut app.home
+        {
+            for share in &page.shares {
+                home.files.record_origin(share.file, FileOrigin::from_share(share));
+            }
+        }
+        on_done(app, answer);
+    });
+}
+
+/// Shared path for `files.rename`.
+pub(crate) fn dispatch_rename(
+    app: &mut App,
+    file: FileId,
+    name: String,
+    on_done: impl FnOnce(&mut App, Result<File, ApiError>) + Send + 'static,
+) {
+    app.backend.call(Rename { file, name }, on_done);
+}
+
+/// Shared path for `files.delete`, evicting the deleted file from local caches on success.
+pub(crate) fn dispatch_delete(app: &mut App, file: FileId, on_done: impl FnOnce(&mut App, Result<Empty, ApiError>) + Send + 'static) {
+    app.backend.call(Delete { file }, move |app, answer| {
+        if answer.is_ok() {
+            app.evict_lost_file(file, true);
+        }
+        on_done(app, answer);
+    });
+}

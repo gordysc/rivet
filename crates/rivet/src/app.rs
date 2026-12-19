@@ -13,11 +13,10 @@ use rivet_client::gateway::Update;
 use rivet_client::session::{SavedAccount, SavedDraft, SavedState};
 use rivet_client::store::{Applied, Item, PendingId, ReminderNotice, Store};
 use rivet_core::account::{Account, SignOut};
-use rivet_core::channel::{Channel, ChannelKind, Join, Leave, MarkRead, OpenDirect};
+use rivet_core::channel::{Channel, ChannelKind, MarkRead};
 use rivet_core::event::ClientFrame;
 use rivet_core::member::Member;
-use rivet_core::message::{Anchor, Edit, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post};
-use rivet_core::pins as core_pins;
+use rivet_core::message::{Anchor, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post};
 use rivet_core::saved as core_saved;
 use rivet_core::workspace::{Boot, CreateInvite, Role, WorkspaceEntry};
 use rivet_core::{ApiError, ChannelId, EventSeq, MemberId, MessageId, WorkspaceId};
@@ -26,6 +25,7 @@ use rune_kit::shell::PaneState;
 use rune_kit::{ImageZoom, SortableState};
 use uuid::Uuid;
 
+use crate::actions::{ActionError, ActionTracker};
 use crate::attach::{AttachState, UploadState};
 use crate::backend::Backend;
 use crate::compose::{self, ComposerState, Editing};
@@ -548,6 +548,8 @@ pub struct App {
     pub(crate) next_refine: u64,
     /// Monotonic counter assigning a unique ID to each opened emoji picker.
     next_emoji_picker: u64,
+    /// Tracks in-flight action completions so workspace switches, sign-outs, and window close fail them cleanly.
+    pub(crate) actions: ActionTracker,
 }
 
 impl App {
@@ -597,6 +599,7 @@ impl App {
             next_edit_session: 0,
             next_refine: 0,
             next_emoji_picker: 0,
+            actions: ActionTracker::default(),
         }
     }
 
@@ -800,44 +803,50 @@ impl App {
 
     /// Shows a workspace, loading it first without disrupting any open workspace until it succeeds.
     pub fn open_workspace(&mut self, id: WorkspaceId) {
+        crate::actions::workspaces::dispatch_open(self, id, true, |_, _| {});
+    }
+
+    /// Starts a tracked workspace switch attempt and returns its generation ID.
+    pub(crate) fn begin_workspace_switch(&mut self, ui_feedback: bool) -> u64 {
         self.switch_id += 1;
         let attempt = self.switch_id;
         self.switching = Some(attempt);
-        if self.home.is_none() {
+        if ui_feedback && self.home.is_none() {
             self.sign_in.busy = true;
             self.sign_in.error = None;
         }
-        self.backend.call_in(id, Boot {}, move |app, answer| {
-            if app.switching != Some(attempt) {
-                return;
-            }
-            app.switching = None;
-            app.sign_in.busy = false;
-            match answer.and_then(Store::new) {
-                Ok(store) => {
-                    app.flush_all_drafts();
-                    app.backend.set_workspace(Some(id));
-                    if let Some(account) = app.saved_account_mut() {
-                        account.last_workspace = Some(id);
-                    }
-                    app.save();
-                    app.browser.close();
-                    app.details.close();
-                    app.profile.reset();
-                    app.quick_switcher.close();
-                    app.search.close();
-                    app.directory.close();
-                    app.file_browser.close();
-                    app.inspector_over_utility = false;
-                    let seq = store.seq();
-                    app.show(store);
-                    app.backend.follow(seq);
-                }
-                // The notice would be gone before anyone who's signing in had read it.
-                Err(error) if app.home.is_none() => app.sign_in.error = Some(error.message),
-                Err(error) => app.toast_error(error.message),
-            }
-        });
+        attempt
+    }
+
+    /// Completes `attempt` when it is still the active switch, returning `false` if superseded.
+    pub(crate) fn finish_workspace_switch_attempt(&mut self, attempt: u64) -> bool {
+        if self.switching != Some(attempt) {
+            return false;
+        }
+        self.switching = None;
+        self.sign_in.busy = false;
+        true
+    }
+
+    /// Activates a freshly booted `store` for workspace `id`, switching backend headers and gateway.
+    pub(crate) fn activate_booted_workspace(&mut self, id: WorkspaceId, store: Store) {
+        self.flush_all_drafts();
+        self.backend.set_workspace(Some(id));
+        if let Some(account) = self.saved_account_mut() {
+            account.last_workspace = Some(id);
+        }
+        self.save();
+        self.browser.close();
+        self.details.close();
+        self.profile.reset();
+        self.quick_switcher.close();
+        self.search.close();
+        self.directory.close();
+        self.file_browser.close();
+        self.inspector_over_utility = false;
+        let seq = store.seq();
+        self.show(store);
+        self.backend.follow(seq);
     }
 
     /// Reloads the open workspace after [`Update::Reload`], retrying with backoff on failure.
@@ -923,6 +932,7 @@ impl App {
             }
         }
         if switching_workspace {
+            self.actions.fail_workspace_actions(ActionError::workspace_changed());
             self.close_invite();
             self.browser.close();
             self.details.close();
@@ -1077,6 +1087,7 @@ impl App {
         self.sign_in.busy = false;
         self.backend.unfollow();
         self.backend.set_workspace(None);
+        self.actions.fail_workspace_actions(ActionError::workspace_changed());
         if let Some(home) = &mut self.home {
             home.apps.clear_secrets();
         }
@@ -1174,6 +1185,7 @@ impl App {
         self.save();
         self.backend.unfollow();
         self.backend.set_api(None);
+        self.actions.fail_all(ActionError::signed_out());
         self.workspaces.clear();
         // `mem::take` moves the typed server field out and leaves a default `TextEdit` in place.
         let server = std::mem::take(&mut self.sign_in.server);
@@ -1296,7 +1308,7 @@ impl App {
         }
         let Some(home) = &mut self.home else { return };
         let Some(entry) = home.store.channel(channel) else {
-            self.backend.call(Join { channel }, |app, answer| app.entered(answer.map(|entry| entry.channel.id)));
+            crate::actions::channels::dispatch_join(self, channel, |app, answer| app.entered(answer.map(|entry| entry.channel.id)));
             return;
         };
         let last_read = entry.membership.last_read;
@@ -1501,7 +1513,7 @@ impl App {
     /// Opens the direct message with these people, closing any open profile pane once the DM opens.
     pub fn open_direct(&mut self, members: Vec<MemberId>) {
         let workspace = self.home.as_ref().map(|home| home.store.workspace().id);
-        self.backend.call(OpenDirect { members }, move |app, answer| {
+        crate::actions::channels::dispatch_open_direct(self, members, move |app, answer| {
             if app.home.as_ref().map(|home| home.store.workspace().id) != workspace {
                 return;
             }
@@ -1540,7 +1552,7 @@ impl App {
 
     /// Leaves a channel.
     pub fn leave_channel(&mut self, channel: ChannelId) {
-        self.backend.call(Leave { channel }, |app, answer| app.report(answer));
+        crate::actions::channels::dispatch_leave(self, channel, |app, answer| app.report(answer));
     }
 
     /// Opens a message's thread beside the conversation.
@@ -1638,14 +1650,11 @@ impl App {
             return;
         }
         home.pins_retry.entry(channel).or_insert_with(Retry::in_flight).next_at = None;
-        self.backend.call(core_pins::List { channel }, move |app, answer| {
+        crate::actions::messages::dispatch_pins_list(self, channel, move |app, answer| {
             let now = app.now;
             let Some(home) = &mut app.home else { return };
-            let stored = match answer {
-                Ok(output) => home.store.set_pins(channel, output),
-                Err(_) => false,
-            };
-            if stored || home.store.pins_loaded(channel) || home.store.channel(channel).is_none() {
+            let stored = answer.is_ok() && home.store.pins_loaded(channel);
+            if stored || home.store.channel(channel).is_none() {
                 home.pins_retry.remove(&channel);
             } else {
                 home.pins_retry.entry(channel).or_insert_with(Retry::in_flight).failed(now);
@@ -1682,22 +1691,21 @@ impl App {
             }
             home.saved_retry.get_or_insert_with(Retry::in_flight).next_at = None;
         }
-        self.backend.call(
+        crate::actions::messages::dispatch_saved_list(
+            self,
             core_saved::List { state: core_saved::SavedState::InProgress, after, limit: core_saved::MAX_PAGE },
             |app, answer| {
                 let now = app.now;
                 match answer {
-                    Ok(output) => {
-                        let next = output.next.clone();
-                        let stored = app.home.as_mut().is_some_and(|home| home.store.add_saved_page(output));
+                    Ok((output, stored)) => {
                         if !stored {
                             if let Some(home) = &mut app.home {
                                 home.saved_retry.get_or_insert_with(Retry::in_flight).failed(now);
                             }
                             return;
                         }
-                        if next.is_some() {
-                            app.load_saved(next);
+                        if output.next.is_some() {
+                            app.load_saved(output.next);
                         } else if let Some(home) = &mut app.home {
                             home.saved_loaded = true;
                             home.saved_retry = None;
@@ -1722,7 +1730,8 @@ impl App {
             return false;
         }
         let request = History { channel: place.channel, thread: place.thread, from, limit: PAGE };
-        self.backend.call(request.clone(), move |app, answer| app.loaded(place, &request, answer));
+        let req_copy = request.clone();
+        crate::actions::messages::dispatch_history(self, request, move |app, answer| app.loaded(place, &req_copy, answer));
         true
     }
 
@@ -1730,11 +1739,11 @@ impl App {
     ///
     /// The store refuses a page that's too old to bring up to date. This then asks for it again,
     /// unless a queued `rivet://` message jump is waiting to load around a specific message.
-    fn loaded(&mut self, place: Place, request: &History, answer: Result<HistoryOutput, ApiError>) {
+    fn loaded(&mut self, place: Place, request: &History, answer: Result<(HistoryOutput, bool), ApiError>) {
         let Some(home) = &mut self.home else { return };
         let failed = answer.as_ref().err().map(|error| error.message.clone());
         let had_error = failed.is_some();
-        let refused = answer.is_ok_and(|page| !home.store.add_page(request.clone(), page));
+        let refused = matches!(answer, Ok((_, false)));
         if let Some(transcript) = home.transcript_at(place) {
             transcript.finish_loading(failed);
         }
@@ -1844,17 +1853,7 @@ impl App {
 
     /// Sends `post` to the server and settles or fails its pending entry on completion.
     fn post(&mut self, post: Post) {
-        let nonce = post.nonce;
-        self.backend.call(post, move |app, answer| {
-            let Some(home) = &mut app.home else { return };
-            match answer {
-                Ok(message) => {
-                    home.attach.finish_pending(nonce);
-                    home.store.post_finished(nonce, message);
-                }
-                Err(error) => home.store.post_failed(nonce, error),
-            }
-        });
+        crate::actions::messages::dispatch_post(self, post, |_, _| {});
     }
 
     /// Sends a message again after it failed. It can't be posted twice, as its nonce stays the same.
@@ -1988,26 +1987,18 @@ impl App {
         // Record the event sequence before sending so a stale edit reply cannot overwrite a newer
         // gateway update that arrives first.
         let since = home.store.seq();
-        self.backend.call(Edit { message, text }, move |app, answer| {
-            app.edit_finished(session, since, submitted_raw, submitted_trimmed, answer);
+        crate::actions::messages::dispatch_edit(self, message, text, since, move |app, answer| {
+            app.edit_finished(session, submitted_raw, submitted_trimmed, answer);
         });
     }
 
     /// Handles the server's answer to an inline edit, closing the editor only when the reply
     /// belongs to the open edit session and the text has not changed since Save was pressed.
-    pub fn edit_finished(
-        &mut self,
-        session: u64,
-        since: EventSeq,
-        submitted_raw: String,
-        submitted_trimmed: String,
-        answer: Result<Message, ApiError>,
-    ) {
+    pub fn edit_finished(&mut self, session: u64, submitted_raw: String, submitted_trimmed: String, answer: Result<Message, ApiError>) {
         let Some(home) = &mut self.home else { return };
         let matches_session = home.editing.as_ref().is_some_and(|e| e.session == session);
         match answer {
-            Ok(updated) => {
-                let applied = home.store.apply_local_message_update(updated.clone(), since);
+            Ok(_) => {
                 if matches_session {
                     let unchanged_since_save = home.editing.as_ref().is_some_and(|e| compose::to_markup(&e.edit) == submitted_raw);
                     if unchanged_since_save {
@@ -2021,9 +2012,6 @@ impl App {
                         editing.submitted = None;
                         editing.original_markup = submitted_trimmed;
                     }
-                }
-                if applied {
-                    self.request_expansions_for(&updated);
                 }
             }
             Err(error) => {
