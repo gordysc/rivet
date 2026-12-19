@@ -92,6 +92,38 @@ pub struct Config {
     /// Transport security for SMTP: `starttls`, `tls` (implicit TLS), or `none`.
     #[arg(long, env = "RIVET_SMTP_TLS", value_enum, default_value_t = SmtpTls::Starttls)]
     pub smtp_tls: SmtpTls,
+
+    /// Local folder for uploaded files, used when no S3 bucket is set.
+    #[arg(long, env = "RIVET_FILES", default_value = "./data/files")]
+    pub files: PathBuf,
+
+    /// The largest file upload allowed, in megabytes.
+    #[arg(long, env = "RIVET_MAX_FILE_MB", default_value_t = 1024)]
+    pub max_file_mb: u64,
+
+    /// S3 bucket for uploaded files. When set, files live in S3 instead of [`Self::files`].
+    #[arg(long, env = "RIVET_S3_BUCKET")]
+    pub s3_bucket: Option<String>,
+
+    /// Region for the S3 bucket.
+    #[arg(long, env = "RIVET_S3_REGION")]
+    pub s3_region: Option<String>,
+
+    /// Custom endpoint URL for S3-compatible services such as MinIO or R2.
+    #[arg(long, env = "RIVET_S3_ENDPOINT")]
+    pub s3_endpoint: Option<String>,
+
+    /// Access key ID for S3.
+    #[arg(long, env = "RIVET_S3_ACCESS_KEY", value_parser = secret, hide_env_values = true)]
+    pub s3_access_key: Option<Secret>,
+
+    /// Secret access key for S3.
+    #[arg(long, env = "RIVET_S3_SECRET_KEY", value_parser = secret, hide_env_values = true)]
+    pub s3_secret_key: Option<Secret>,
+
+    /// Use path-style S3 URLs instead of virtual-hosted bucket subdomains.
+    #[arg(long, env = "RIVET_S3_PATH_STYLE")]
+    pub s3_path_style: bool,
 }
 
 /// Wraps a raw command-line or environment string in [`Secret`] so clap never prints it.

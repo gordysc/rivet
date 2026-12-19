@@ -88,7 +88,7 @@ impl Run {
     /// Queues Ada's successful answers and discards failed sends after marking them failed.
     async fn post(&mut self, who: usize, (channel, thread): View, broadcast: bool, mention: bool) -> Result<Message, ErrorCode> {
         let nonce = Uuid::from_u128(self.rng.random());
-        let request = Post { channel, thread, broadcast, text: self.text(mention), nonce };
+        let request = Post { channel, thread, broadcast, text: self.text(mention), nonce, files: Vec::new() };
         if who == 0 {
             self.live.post_started(&request, Timestamp::UNIX_EPOCH);
         }

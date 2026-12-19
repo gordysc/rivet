@@ -13,7 +13,7 @@ use crate::harness::{Person, serve};
 
 /// Builds a `Post` request replying to `thread` in `channel`.
 fn reply(channel: ChannelId, thread: MessageId, text: &str, broadcast: bool) -> Post {
-    Post { channel, text: text.into(), thread: Some(thread), broadcast, nonce: Uuid::new_v4() }
+    Post { channel, text: text.into(), thread: Some(thread), broadcast, nonce: Uuid::new_v4(), files: vec![] }
 }
 
 /// Fetches the latest page of messages from `channel` (or `thread`).
@@ -31,7 +31,7 @@ async fn sending_the_same_message_again_posts_it_once(db: PgPool) {
     let address = serve(db, Bus::local()).await;
     let ada = Person::founder(&address, "Ada").await;
     let general = ada.channel("general").await;
-    let post = Post { channel: general, text: "once".into(), thread: None, broadcast: false, nonce: Uuid::new_v4() };
+    let post = Post { channel: general, text: "once".into(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: vec![] };
     // All at once, as a client that gave up waiting and tried again would.
     let sends = (0..5).map(|_| ada.call(post.clone()));
     let sent = futures_util::future::join_all(sends).await;
@@ -44,7 +44,7 @@ async fn sending_again_after_leaving_a_private_channel_shows_nothing(db: PgPool)
     let address = serve(db, Bus::local()).await;
     let ada = Person::founder(&address, "Ada").await;
     let secret = ada.call(CreateChannel { name: "secret".into(), purpose: String::new(), private: true }).await.unwrap().channel.id;
-    let post = Post { channel: secret, text: "once".into(), thread: None, broadcast: false, nonce: Uuid::new_v4() };
+    let post = Post { channel: secret, text: "once".into(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: vec![] };
     ada.call(post.clone()).await.unwrap();
     ada.call(Leave { channel: secret }).await.unwrap();
     assert_eq!(ada.refused(post).await, ErrorCode::NotFound);

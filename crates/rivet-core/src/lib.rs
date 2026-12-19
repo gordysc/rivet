@@ -12,6 +12,7 @@ pub mod bookmarks;
 pub mod channel;
 pub mod error;
 pub mod event;
+pub mod file;
 pub mod id;
 pub mod markup;
 pub mod member;
@@ -24,5 +25,5 @@ pub mod workspace;
 
 pub use error::{ApiError, ErrorCode};
 pub use event::Event;
-pub use id::{AccountId, BookmarkId, ChannelId, EventSeq, InviteId, MemberId, MessageId, OrgId, SessionId, WorkspaceId};
+pub use id::{AccountId, BookmarkId, ChannelId, EventSeq, FileId, InviteId, MemberId, MessageId, OrgId, SessionId, WorkspaceId};
 pub use method::{Empty, Method};

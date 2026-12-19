@@ -1917,6 +1917,7 @@ mod tests {
             broadcast: false,
             replies: None,
             reactions: Vec::new(),
+            files: Vec::new(),
             created_at: ts(seq),
             edited_at: None,
             deleted: false,
@@ -2000,7 +2001,7 @@ mod tests {
 
         // Case 1: post_started -> HTTP post_finished -> gateway Event::MessagePosted.
         let nonce1 = Uuid::new_v4();
-        let post1 = Post { channel: general, text: "hello".into(), thread: None, broadcast: false, nonce: nonce1 };
+        let post1 = Post { channel: general, text: "hello".into(), thread: None, broadcast: false, nonce: nonce1, files: Vec::new() };
         store.post_started(&post1, ts(10));
         assert_eq!(texts(store.timeline(general).unwrap()), ["pending:hello"]);
 
@@ -2015,7 +2016,7 @@ mod tests {
 
         // Case 2: post_started -> gateway Event::MessagePosted -> HTTP post_finished (reverse order).
         let nonce2 = Uuid::new_v4();
-        let post2 = Post { channel: general, text: "world".into(), thread: None, broadcast: false, nonce: nonce2 };
+        let post2 = Post { channel: general, text: "world".into(), thread: None, broadcast: false, nonce: nonce2, files: Vec::new() };
         store.post_started(&post2, ts(11));
         assert_eq!(texts(store.timeline(general).unwrap()), ["hello", "pending:world"]);
 
@@ -2044,7 +2045,7 @@ mod tests {
         );
 
         let nonce = Uuid::new_v4();
-        let post = Post { channel: general, text: "retry me".into(), thread: None, broadcast: false, nonce };
+        let post = Post { channel: general, text: "retry me".into(), thread: None, broadcast: false, nonce, files: Vec::new() };
         store.post_started(&post, ts(10));
         assert_eq!(texts(store.timeline(general).unwrap()), ["pending:retry me"]);
 
@@ -2392,7 +2393,7 @@ mod tests {
 
         // Pending post started before page loads still appears once Latest page is added.
         let nonce = Uuid::new_v4();
-        let post = Post { channel: target_channel, text: "early".into(), thread: None, broadcast: false, nonce };
+        let post = Post { channel: target_channel, text: "early".into(), thread: None, broadcast: false, nonce, files: Vec::new() };
         store.post_started(&post, ts(11));
         store.add_page(
             History { channel: target_channel, thread: None, from: Anchor::Latest, limit: 20 },
@@ -2664,7 +2665,7 @@ mod tests {
         );
 
         let nonce = Uuid::new_v4();
-        let post = Post { channel: general, text: "ephemeral".into(), thread: None, broadcast: false, nonce };
+        let post = Post { channel: general, text: "ephemeral".into(), thread: None, broadcast: false, nonce, files: Vec::new() };
         store.post_started(&post, ts(6));
 
         // Confirmed over gateway at seq 6, then deleted at seq 7.

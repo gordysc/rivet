@@ -6,11 +6,12 @@ use std::collections::{HashMap, HashSet};
 
 use rivet_core::channel::Membership;
 use rivet_core::event::Mentions;
+use rivet_core::file::{File, MAX_PER_MESSAGE};
 use rivet_core::message::{
     Anchor, Delete, Edit, History, HistoryOutput, MAX_PAGE, MAX_TEXT, Message, MessageKind, Post, React, Reaction, ThreadSummary,
 };
 use rivet_core::workspace::Role;
-use rivet_core::{ApiError, ChannelId, Empty, Event, EventSeq, MemberId, MessageId, markup};
+use rivet_core::{ApiError, ChannelId, Empty, Event, EventSeq, FileId, MemberId, MessageId, markup};
 use sqlx::PgConnection;
 use sqlx::types::Json;
 use uuid::Uuid;
@@ -19,7 +20,7 @@ use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::channels::{access, writable};
 use crate::rpc::Rpc;
-use crate::{App, Result};
+use crate::{App, Result, files};
 
 /// The most different emoji one message can have.
 const MAX_REACTIONS: i64 = 50;
@@ -59,6 +60,8 @@ struct MessageRow {
     repliers: Vec<MemberId>,
     /// Grouped reactions decoded from the view's JSON aggregate.
     reactions: Json<Vec<Reaction>>,
+    /// Files attached to this message, ordered by position.
+    files: Json<Vec<File>>,
     /// When the message was posted.
     created_at: jiff_sqlx::Timestamp,
     /// When the message was last edited, if ever.
@@ -86,6 +89,7 @@ impl From<MessageRow> for Message {
             broadcast: row.broadcast,
             replies,
             reactions: row.reactions.0,
+            files: row.files.0,
             created_at: row.created_at.to_jiff(),
             edited_at: row.edited_at.map(|t| t.to_jiff()),
             deleted: row.deleted,
@@ -93,11 +97,11 @@ impl From<MessageRow> for Message {
     }
 }
 
-/// Fetches one message with its reactions and thread summary from `message_view`.
+/// Reads one message with its reactions, repliers and attached files from `message_view`.
 ///
 /// # Errors
 ///
-/// When the message doesn't exist or the database fails.
+/// When the message doesn't exist or Postgres fails.
 pub(crate) async fn fetch(db: &mut PgConnection, id: MessageId) -> Result<Message> {
     let row: MessageRow = sqlx::query_as("select * from message_view where id = $1").bind(id).fetch_one(db).await?;
     Ok(row.into())
@@ -133,10 +137,10 @@ pub async fn find(db: &mut PgConnection, actor: &Actor, id: MessageId) -> Result
     Ok(message)
 }
 
-/// Trims `text` and rejects empty or overlong bodies.
-fn check_text(text: &str) -> Result<&str> {
+/// Trims `text` and rejects overlong bodies. Only a message with files may be empty.
+fn check_text(text: &str, allow_empty: bool) -> Result<&str> {
     let text = text.trim();
-    if text.is_empty() {
+    if text.is_empty() && !allow_empty {
         return Err(ApiError::invalid("Write something first.").into());
     }
     if text.chars().count() > MAX_TEXT {
@@ -147,7 +151,14 @@ fn check_text(text: &str) -> Result<&str> {
 
 /// Handles `messages.post`, deduplicating retries by `(author, nonce)`.
 async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
-    let text = check_text(&req.text)?;
+    if req.files.len() > MAX_PER_MESSAGE {
+        return Err(ApiError::invalid(format!("A message can carry up to {MAX_PER_MESSAGE} files.")).into());
+    }
+    let unique: HashSet<FileId> = req.files.iter().copied().collect();
+    if unique.len() != req.files.len() {
+        return Err(ApiError::invalid("A file can only be attached once.").into());
+    }
+    let text = check_text(&req.text, !req.files.is_empty())?;
     let mut mentions = markup::mentions(text);
 
     let mut change = Change::begin(&app, actor.workspace).await?;
@@ -179,6 +190,7 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
             return Err(ApiError::not_found("The message you're replying to doesn't exist any more.").into());
         }
     }
+    check_files(change.db(), &actor, &req.files).await?;
     let new = New {
         kind: MessageKind::Text,
         text,
@@ -186,10 +198,31 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
         broadcast: req.thread.is_some() && req.broadcast,
         nonce: req.nonce,
         client_nonce: Some(req.nonce),
+        files: &req.files,
     };
     let message = insert(&mut change, &actor, req.channel, &new, &mut mentions).await?;
     change.commit().await?;
     Ok(message)
+}
+
+/// Verifies every file is in this workspace, uploaded by `actor`, and not yet shared.
+async fn check_files(db: &mut PgConnection, actor: &Actor, files: &[FileId]) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<(FileId, MemberId, Option<MessageId>)> =
+        sqlx::query_as("select id, uploaded_by, message_id from files where id = any($1) and workspace_id = $2 for update")
+            .bind(files)
+            .bind(actor.workspace)
+            .fetch_all(db)
+            .await?;
+    if rows.len() != files.len() || rows.iter().any(|(_, uploader, _)| *uploader != actor.member) {
+        return Err(ApiError::not_found("One of those files doesn't exist, or isn't yours.").into());
+    }
+    if rows.iter().any(|(_, _, message)| message.is_some()) {
+        return Err(ApiError::conflict("One of those files has already been shared.").into());
+    }
+    Ok(())
 }
 
 /// A message to insert.
@@ -206,6 +239,8 @@ struct New<'a> {
     nonce: Uuid,
     /// Present only when a client supplied `nonce`, so the author's devices can match the event.
     client_nonce: Option<Uuid>,
+    /// Files to attach to the new message, already checked with `check_files`.
+    files: &'a [FileId],
 }
 
 /// Records something that happened in a channel, as a message from whoever did it.
@@ -214,7 +249,7 @@ struct New<'a> {
 ///
 /// When the database does.
 pub async fn record(change: &mut Change, actor: &Actor, channel: ChannelId, kind: MessageKind, text: &str) -> Result<Message> {
-    let new = New { kind, text, thread: None, broadcast: false, nonce: Uuid::now_v7(), client_nonce: None };
+    let new = New { kind, text, thread: None, broadcast: false, nonce: Uuid::now_v7(), client_nonce: None, files: &[] };
     insert(change, actor, channel, &new, &mut Mentions::default()).await
 }
 
@@ -259,6 +294,16 @@ async fn insert(change: &mut Change, actor: &Actor, channel: ChannelId, new: &Ne
     .bind(new.nonce)
     .execute(change.db())
     .await?;
+    for (position, file_id) in new.files.iter().enumerate() {
+        let position = i16::try_from(position).unwrap_or(i16::MAX);
+        sqlx::query("update files set message_id = $2, channel_id = $3, position = $4 where id = $1")
+            .bind(file_id)
+            .bind(id)
+            .bind(channel)
+            .bind(position)
+            .execute(change.db())
+            .await?;
+    }
     if !mentions.members.is_empty() {
         mentions.members = insert_mentions(change.db(), actor, channel, seq, id, &mentions.members).await?;
     }
@@ -404,10 +449,10 @@ async fn notify_mention_changes(
 
 /// Handles `messages.edit`, refreshing mention counts for affected unread members.
 async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
-    let text = check_text(&req.text)?;
-    let mentions = markup::mentions(text);
     let mut change = Change::begin(&app, actor.workspace).await?;
     let before = find(change.db(), &actor, req.message).await?;
+    let text = check_text(&req.text, !before.files.is_empty())?;
+    let mentions = markup::mentions(text);
     if before.author != actor.member || before.kind != MessageKind::Text {
         return Err(ApiError::forbidden("You can only edit your own messages.").into());
     }
@@ -474,6 +519,18 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     let old_mentions: Vec<MemberId> =
         sqlx::query_scalar("select member_id from mentions where message_id = $1").bind(before.id).fetch_all(change.db()).await?;
 
+    let removed_files: Vec<(String, Option<String>)> =
+        sqlx::query_as("delete from files where message_id = $1 returning storage_key, thumbnail_key")
+            .bind(before.id)
+            .fetch_all(change.db())
+            .await?;
+    let mut keys = Vec::with_capacity(removed_files.len() * 2);
+    for (storage_key, thumb_key) in removed_files {
+        keys.push(storage_key);
+        if let Some(thumb) = thumb_key {
+            keys.push(thumb);
+        }
+    }
     // The row stays, emptied, because a thread may hang from it.
     sqlx::query("update messages set text = '', mentions_everyone = false, deleted_at = now() where id = $1")
         .bind(before.id)
@@ -497,6 +554,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
         notify_mention_changes(&mut change, before.channel, before.seq, before.author, false, &old_mentions).await?;
     }
     change.commit().await?;
+    files::purge_keys(&app, keys).await;
     Ok(Empty {})
 }
 

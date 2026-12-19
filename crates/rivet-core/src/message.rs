@@ -4,7 +4,8 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{ChannelId, Empty, EventSeq, MemberId, MessageId, method};
+use crate::file::File;
+use crate::{ChannelId, Empty, EventSeq, FileId, MemberId, MessageId, method};
 
 /// The longest message, in characters. Anything longer belongs in a file.
 pub const MAX_TEXT: usize = 12_000;
@@ -32,6 +33,9 @@ pub struct Message {
     pub replies: Option<ThreadSummary>,
     /// Emoji people added, in the order each was first used.
     pub reactions: Vec<Reaction>,
+    /// Files shared with this message, in the order they were attached.
+    #[serde(default)]
+    pub files: Vec<File>,
     /// When it was posted.
     pub created_at: Timestamp,
     /// When it was last edited, if it was.
@@ -92,6 +96,9 @@ pub struct Post {
     /// Made by the client for each message it sends. Sending the same one again, after a lost
     /// answer, returns the message that was already posted.
     pub nonce: Uuid,
+    /// Uploaded files to share with this message, at most [`MAX_PER_MESSAGE`](crate::file::MAX_PER_MESSAGE).
+    #[serde(default)]
+    pub files: Vec<FileId>,
 }
 method!(Post, "messages.post" => Message);
 

@@ -18,6 +18,7 @@ pub mod change;
 pub mod channels;
 pub mod config;
 pub mod error;
+pub mod files;
 pub mod gateway;
 pub mod invites;
 pub mod limits;
@@ -28,6 +29,7 @@ pub mod pins;
 pub mod presence;
 pub mod rpc;
 pub mod saved;
+pub mod storage;
 pub mod totp;
 pub mod workspaces;
 

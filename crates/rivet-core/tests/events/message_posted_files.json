@@ -1,0 +1,48 @@
+{
+  "type": "message_posted",
+  "message": {
+    "id": "019ae000-0000-7000-8000-000000000036",
+    "channel": "019ae000-0000-7000-8000-000000000021",
+    "seq": 18,
+    "author": "019ae000-0000-7000-8000-000000000012",
+    "text": "The first photo of the sprouts, and the plan.",
+    "kind": "text",
+    "thread": null,
+    "broadcast": false,
+    "replies": null,
+    "reactions": [],
+    "created_at": "2026-12-18T10:17:00.901Z",
+    "edited_at": null,
+    "deleted": false,
+    "files": [
+      {
+        "id": "019ae000-0000-7000-8000-000000000051",
+        "name": "sprouts.jpg",
+        "size": 2481152,
+        "media_type": "image/jpeg",
+        "kind": "image",
+        "width": 4032,
+        "height": 3024,
+        "has_thumbnail": true,
+        "uploaded_by": "019ae000-0000-7000-8000-000000000012",
+        "created_at": "2026-12-18T10:16:40.127Z"
+      },
+      {
+        "id": "019ae000-0000-7000-8000-000000000052",
+        "name": "plan.pdf",
+        "size": 80213,
+        "media_type": "application/pdf",
+        "kind": "pdf",
+        "width": null,
+        "height": null,
+        "has_thumbnail": false,
+        "uploaded_by": "019ae000-0000-7000-8000-000000000012",
+        "created_at": "2026-12-18T10:16:52.004Z"
+      }
+    ]
+  },
+  "mentions": {
+    "members": [],
+    "everyone": false
+  }
+}

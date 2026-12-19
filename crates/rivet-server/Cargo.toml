@@ -29,11 +29,17 @@ clap.workspace = true
 futures-util.workspace = true
 # Deriving encryption keys with domain separation.
 hkdf.workspace = true
+# Thumbnails for uploaded images (png, jpeg, gif and webp decoders/encoders only).
+image.workspace = true
+# Sniffs uploaded file types from their leading magic bytes.
+infer.workspace = true
 jiff.workspace = true
 # Timestamps in and out of Postgres.
 jiff-sqlx.workspace = true
 # Outgoing mail over SMTP with rustls.
 lettre.workspace = true
+# Unified object store for local folders (default `fs` feature) and S3 (`aws` feature).
+object_store.workspace = true
 # Tokens nobody can guess.
 rand.workspace = true
 # Tells other servers about new events, when there's more than one.
@@ -57,4 +63,6 @@ uuid.workspace = true
 [dev-dependencies]
 # The tests talk to a real server as a client would.
 reqwest.workspace = true
+# Isolated temporary folders for local-storage tests.
+tempfile.workspace = true
 tokio-tungstenite.workspace = true

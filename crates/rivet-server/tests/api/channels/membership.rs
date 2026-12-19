@@ -277,11 +277,25 @@ async fn mark_unread_moves_read_position_before_message_on_all_devices(db: PgPoo
     let m2 = ada.post(general, &format!("<@{}> second", bob.member())).await;
     let m3 = ada.post(general, &format!("<@{}> third", bob.member())).await;
     let plain_reply = ada
-        .call(Post { channel: general, text: "thread only".into(), thread: Some(m1.id), broadcast: false, nonce: Uuid::new_v4() })
+        .call(Post {
+            channel: general,
+            text: "thread only".into(),
+            thread: Some(m1.id),
+            broadcast: false,
+            nonce: Uuid::new_v4(),
+            files: Vec::new(),
+        })
         .await
         .unwrap();
     let broadcast = ada
-        .call(Post { channel: general, text: "thread broadcast".into(), thread: Some(m1.id), broadcast: true, nonce: Uuid::new_v4() })
+        .call(Post {
+            channel: general,
+            text: "thread broadcast".into(),
+            thread: Some(m1.id),
+            broadcast: true,
+            nonce: Uuid::new_v4(),
+            files: Vec::new(),
+        })
         .await
         .unwrap();
 
