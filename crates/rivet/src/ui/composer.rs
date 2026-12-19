@@ -27,7 +27,7 @@ struct Keys {
     box_anchor: &'static str,
     /// Multi-line text field.
     field: &'static str,
-    /// Formatting toolbar strip.
+    /// Formatting toolbar strip. Not `toolbar`: that is the key of the window's own bar.
     toolbar: &'static str,
     /// `Aa` toggle button for showing or hiding the toolbar.
     toggle_toolbar: &'static str,
@@ -57,7 +57,7 @@ const fn keys_for(target: ComposerTarget) -> Keys {
         ComposerTarget::Place(Place { thread: None, .. }) => Keys {
             box_anchor: "composer-box",
             field: "message-field",
-            toolbar: "toolbar",
+            toolbar: "format-toolbar",
             toggle_toolbar: "toggle-toolbar",
             insert_mention: "insert-mention",
             send: "send",

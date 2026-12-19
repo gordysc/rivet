@@ -661,11 +661,11 @@ fn key_mods(runtime: &mut Runtime<rivet::app::App>, key: Key, mods: Mods) {
 fn formatting_toolbar_hides_and_toggles_bold() {
     let mut runtime = window("channel", DEFAULT_SIZE);
     let place = runtime.state.home.as_ref().and_then(|home| home.transcript.place()).expect("channel open");
-    assert!(runtime.find("toolbar").is_some());
+    assert!(runtime.find("format-toolbar").is_some());
     press(&mut runtime, "toggle-toolbar");
-    assert!(runtime.find("toolbar").is_none());
+    assert!(runtime.find("format-toolbar").is_none());
     press(&mut runtime, "toggle-toolbar");
-    assert!(runtime.find("toolbar").is_some());
+    assert!(runtime.find("format-toolbar").is_some());
 
     runtime.update(|s, _| {
         let edit = s.draft(place);
