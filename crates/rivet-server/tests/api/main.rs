@@ -7,6 +7,7 @@
 mod accounts;
 mod bookmarks;
 mod channels;
+mod files;
 mod gateway;
 mod harness;
 mod limits;

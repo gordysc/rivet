@@ -208,7 +208,8 @@ async fn two_people_chat_with_threads_reactions_typing_and_unreads(db: PgPool) {
     let now = Timestamp::from_second(1_700_000_000).unwrap();
 
     // Ada posts optimistically: HTTP answer and gateway event must produce exactly one copy.
-    let post = Post { channel: general, text: "hello team".into(), thread: None, broadcast: false, nonce: Uuid::new_v4() };
+    let post =
+        Post { channel: general, text: "hello team".into(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: Vec::new() };
     ada_store.post_started(&post, now);
     assert_eq!(channel_texts(&ada_store, general), ["pending:hello team"]);
 
@@ -239,7 +240,14 @@ async fn two_people_chat_with_threads_reactions_typing_and_unreads(db: PgPool) {
     ada_store.add_page(thread_req.clone(), ada_api.call(thread_req).await.unwrap());
 
     let plain_reply = bob_api
-        .call(Post { channel: general, text: "plain reply".into(), thread: Some(sent.id), broadcast: false, nonce: Uuid::new_v4() })
+        .call(Post {
+            channel: general,
+            text: "plain reply".into(),
+            thread: Some(sent.id),
+            broadcast: false,
+            nonce: Uuid::new_v4(),
+            files: Vec::new(),
+        })
         .await
         .unwrap();
     let broadcast_reply = bob_api
@@ -249,6 +257,7 @@ async fn two_people_chat_with_threads_reactions_typing_and_unreads(db: PgPool) {
             thread: Some(sent.id),
             broadcast: true,
             nonce: Uuid::new_v4(),
+            files: Vec::new(),
         })
         .await
         .unwrap();
@@ -338,7 +347,14 @@ async fn cutting_the_connection_loses_and_doubles_nothing(db: PgPool) {
     // Send two messages before cutting.
     for i in 0..2 {
         ada_api
-            .call(Post { channel: general, text: format!("msg-{i}"), thread: None, broadcast: false, nonce: Uuid::new_v4() })
+            .call(Post {
+                channel: general,
+                text: format!("msg-{i}"),
+                thread: None,
+                broadcast: false,
+                nonce: Uuid::new_v4(),
+                files: Vec::new(),
+            })
             .await
             .unwrap();
     }
@@ -351,7 +367,14 @@ async fn cutting_the_connection_loses_and_doubles_nothing(db: PgPool) {
     // Ada posts 10 messages while Bob is disconnected.
     for i in 2..12 {
         ada_api
-            .call(Post { channel: general, text: format!("msg-{i}"), thread: None, broadcast: false, nonce: Uuid::new_v4() })
+            .call(Post {
+                channel: general,
+                text: format!("msg-{i}"),
+                thread: None,
+                broadcast: false,
+                nonce: Uuid::new_v4(),
+                files: Vec::new(),
+            })
             .await
             .unwrap();
     }
@@ -361,7 +384,10 @@ async fn cutting_the_connection_loses_and_doubles_nothing(db: PgPool) {
     drive_until(&mut bob_rx, &mut bob_store, now, |_, u| matches!(u, Update::Online { .. })).await;
 
     // One more live message after reconnect.
-    ada_api.call(Post { channel: general, text: "msg-12".into(), thread: None, broadcast: false, nonce: Uuid::new_v4() }).await.unwrap();
+    ada_api
+        .call(Post { channel: general, text: "msg-12".into(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: Vec::new() })
+        .await
+        .unwrap();
     drive_until(&mut bob_rx, &mut bob_store, now, |s, _| s.timeline(general).unwrap().items().len() == 13).await;
 
     let expected: Vec<String> = (0..13).map(|i| format!("msg-{i}")).collect();
@@ -382,8 +408,10 @@ async fn sign_out_and_pruned_log_stop_the_gateway(db: PgPool) {
     let general = boot.channels.iter().find(|c| c.channel.name == "general").unwrap().channel.id;
 
     // Pruning the event log triggers Reload and stops the gateway.
-    let posted =
-        api.call(Post { channel: general, text: "hello".into(), thread: None, broadcast: false, nonce: Uuid::new_v4() }).await.unwrap();
+    let posted = api
+        .call(Post { channel: general, text: "hello".into(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: Vec::new() })
+        .await
+        .unwrap();
     sqlx::query("delete from events where seq <= $1").bind(posted.seq).execute(&db).await.unwrap();
     let (_gw, mut rx) = gateway::connect(api.clone(), EventSeq::ZERO);
     assert_eq!(timeout(Duration::from_secs(5), rx.recv()).await.unwrap(), Some(Update::Connecting));
@@ -427,8 +455,10 @@ async fn history_arriving_after_live_events_replays_them(db: PgPool) {
     let (bob_gw, mut bob_rx) = gateway::connect(bob_api.clone(), bob_store.seq());
     drive_until(&mut bob_rx, &mut bob_store, now, |_, u| matches!(u, Update::Online { .. })).await;
 
-    let first =
-        ada_api.call(Post { channel: general, text: "first".into(), thread: None, broadcast: false, nonce: Uuid::new_v4() }).await.unwrap();
+    let first = ada_api
+        .call(Post { channel: general, text: "first".into(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: Vec::new() })
+        .await
+        .unwrap();
     drive_until(&mut bob_rx, &mut bob_store, now, |s, _| s.seq() >= first.seq).await;
 
     // Fetch history BEFORE the edit and second message happen, then delay delivering it to `bob_store`
@@ -439,7 +469,7 @@ async fn history_arriving_after_live_events_replays_them(db: PgPool) {
 
     ada_api.call(Edit { message: first.id, text: "first edited".into() }).await.unwrap();
     let second = ada_api
-        .call(Post { channel: general, text: "second".into(), thread: None, broadcast: false, nonce: Uuid::new_v4() })
+        .call(Post { channel: general, text: "second".into(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: Vec::new() })
         .await
         .unwrap();
     drive_until(&mut bob_rx, &mut bob_store, now, |s, _| s.seq() >= second.seq).await;

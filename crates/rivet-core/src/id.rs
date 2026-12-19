@@ -62,6 +62,8 @@ ids! {
     BookmarkId,
     /// A link that lets people join a workspace.
     InviteId,
+    /// An uploaded file.
+    FileId,
 }
 
 /// A position in a workspace's event log.

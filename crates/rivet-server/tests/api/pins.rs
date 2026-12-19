@@ -29,7 +29,14 @@ async fn pin_unpin_list_order_notice_and_events(db: PgPool) {
     let m2 = bob.post(general, "second").await;
     let m3 = ada.post(general, "third").await;
     let reply = bob
-        .call(Post { channel: general, text: "thread reply".into(), thread: Some(m1.id), broadcast: false, nonce: Uuid::new_v4() })
+        .call(Post {
+            channel: general,
+            text: "thread reply".into(),
+            thread: Some(m1.id),
+            broadcast: false,
+            nonce: Uuid::new_v4(),
+            files: Vec::new(),
+        })
         .await
         .unwrap();
 

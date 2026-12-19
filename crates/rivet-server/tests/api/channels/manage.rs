@@ -135,7 +135,8 @@ async fn archive_unarchive_default_and_dm_rules(db: PgPool) {
 
     // Archived channels refuse messages and channel changes, except unarchive, delete, reads and preferences.
     assert_eq!(
-        bob.refused(Post { channel: proj, text: "nope".into(), thread: None, broadcast: false, nonce: Uuid::new_v4() }).await,
+        bob.refused(Post { channel: proj, text: "nope".into(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: vec![] })
+            .await,
         ErrorCode::Forbidden
     );
     assert_eq!(bob.refused(Edit { message: msg.id, text: "edited".into() }).await, ErrorCode::Forbidden);

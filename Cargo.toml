@@ -23,12 +23,18 @@ clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 # HKDF-SHA256 key derivation from RIVET_SECRET_KEY with domain separation.
 hkdf = "0.13"
+# Image decoding and resizing for thumbnails; default features are off to compile only the four web formats.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# Magic-byte content-type sniffing for uploaded files.
+infer = "0.22"
 jiff = { version = "1.1", features = ["serde"] }
 jiff-sqlx = { version = "1", features = ["postgres"] }
 # Plain-text SMTP delivery without OpenSSL: `builder` formats messages, `hostname` supplies EHLO,
 # `pool` reuses connections, `smtp-transport` enables the SMTP client, and `tokio1-rustls-tls` runs
 # it asynchronously over Tokio using rustls with bundled webpki root certificates.
 lettre = { version = "0.11", default-features = false, features = ["builder", "hostname", "pool", "smtp-transport", "tokio1-rustls-tls"] }
+# Local folder (`fs`, enabled by default) and S3-compatible (`aws`) object storage.
+object_store = { version = "0.14", features = ["aws"] }
 rand = "0.10"
 redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
@@ -38,6 +44,8 @@ sha2 = "0.11"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "macros", "migrate", "json"] }
 # Constant-time equality for comparing code hashes without timing leaks.
 subtle = "2"
+# Temporary directories for file-storage tests.
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs", "io-util"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }

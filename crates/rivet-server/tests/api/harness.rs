@@ -8,14 +8,17 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use rivet_core::account::{Secret, Session, SignUp};
 use rivet_core::channel::{MarkRead, OpenDirect};
 use rivet_core::event::{ClientFrame, ServerFrame};
+use rivet_core::file::File;
 use rivet_core::message::{Message, Post};
 use rivet_core::method::WORKSPACE_HEADER;
 use rivet_core::workspace::{AcceptInvite, Boot, BootOutput, Create, CreateInvite, Role, WorkspaceEntry};
-use rivet_core::{ApiError, ChannelId, ErrorCode, Event, EventSeq, MemberId, Method};
+use rivet_core::{ApiError, ChannelId, ErrorCode, Event, EventSeq, FileId, MemberId, Method};
 use rivet_server::App;
 use rivet_server::app::AppOptions;
 use rivet_server::bus::Bus;
+use rivet_server::storage::Storage;
 use sqlx::PgPool;
+use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message as Frame;
@@ -32,7 +35,7 @@ pub const SECRET_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
 /// than usual, and a test that passes never waits this long.
 pub const PATIENCE: Duration = Duration::from_secs(30);
 
-/// Starts a server and returns its address, such as `127.0.0.1:4000`.
+/// Starts a server that keeps files in memory, and returns its address, such as `127.0.0.1:4000`.
 pub async fn serve(db: PgPool, bus: Bus) -> String {
     let options = AppOptions { limit_prefix: format!("rivet:limit:test:{}", Uuid::now_v7().simple()), ..AppOptions::default() };
     serve_with(db, bus, options).await
@@ -162,6 +165,16 @@ pub fn extract_code(email_text: &str) -> String {
         .to_owned()
 }
 
+/// Starts a server backed by a temporary local folder that the test can inspect.
+pub async fn serve_temp(db: PgPool, max_file_bytes: u64) -> (String, TempDir, Storage) {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = Storage::local(dir.path()).unwrap();
+    let limit_prefix = format!("rivet:limit:test:{}", Uuid::now_v7().simple());
+    let options = AppOptions { limit_prefix, storage: storage.clone(), max_file_bytes, ..AppOptions::default() };
+    let address = serve_with(db, Bus::local(), options).await;
+    (address, dir, storage)
+}
+
 /// Someone using the API. They can be signed in, and in a workspace.
 #[derive(Clone, Debug)]
 pub struct Person {
@@ -260,7 +273,43 @@ impl Person {
 
     /// Posts a plain text message in `channel`.
     pub async fn post(&self, channel: ChannelId, text: &str) -> Message {
-        self.call(Post { channel, text: text.into(), thread: None, broadcast: false, nonce: Uuid::new_v4() }).await.unwrap()
+        self.call(Post { channel, text: text.into(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: vec![] }).await.unwrap()
+    }
+
+    /// Uploads raw bytes via `POST /files?name=...`.
+    pub async fn upload_raw(&self, name: &str, bytes: impl Into<reqwest::Body>) -> reqwest::Response {
+        let url = reqwest::Url::parse_with_params(&format!("http://{}/files", self.address), &[("name", name)]).unwrap();
+        let mut req = self.http.post(url).body(bytes);
+        if let Some(token) = &self.token {
+            req = req.bearer_auth(token.expose());
+        }
+        if let Some(entry) = &self.workspace {
+            req = req.header(WORKSPACE_HEADER, entry.workspace.id.to_string());
+        }
+        req.send().await.unwrap()
+    }
+
+    /// Uploads bytes and returns the created [`File`].
+    pub async fn upload(&self, name: &str, bytes: Vec<u8>) -> File {
+        let response = self.upload_raw(name, bytes).await;
+        assert!(response.status().is_success(), "upload failed with {}", response.status());
+        response.json().await.unwrap()
+    }
+
+    /// Sends a `GET` request to `/files/{id}` (or `/files/{id}/thumbnail`) with optional extra headers.
+    pub async fn get_file(&self, id: FileId, thumbnail: bool, headers: &[(&str, &str)]) -> reqwest::Response {
+        let suffix = if thumbnail { "/thumbnail" } else { "" };
+        let mut req = self.http.get(format!("http://{}/files/{id}{suffix}", self.address));
+        if let Some(token) = &self.token {
+            req = req.bearer_auth(token.expose());
+        }
+        if let Some(entry) = &self.workspace {
+            req = req.header(WORKSPACE_HEADER, entry.workspace.id.to_string());
+        }
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        req.send().await.unwrap()
     }
 
     /// Opens the gateway without saying hello.
@@ -344,6 +393,9 @@ impl Gateway {
 
     /// Waits until this connection's feed has passed the current log position, failing if any
     /// unexpected frame arrives before then.
+    ///
+    /// Use this, and not a ping, to show that no event comes. The gateway answers a ping at once,
+    /// so an event that is still on its way can arrive after the pong.
     pub async fn assert_quiet(&mut self) {
         // Marking a self-DM read logs a member-only event strictly after everything already
         // committed, without sending anything to other connections in the workspace.

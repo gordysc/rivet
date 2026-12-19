@@ -39,9 +39,11 @@ changing how the parts fit.
   an event for whoever should know, `commit`. Inside one, never use `app.db` and never do anything
   slow. `change.rs` says why. Events in the log are kept, so a field added to anything inside one
   needs `#[serde(default)]`. When an event changes shape, add a sample in
-  `crates/rivet-core/tests/events/` and never edit old ones. Presence (`presence.rs`) is the one
-  partial exception: live connections, heartbeats and idle updates aren't in the event log and write
-  directly without locking the workspace, while `presence.set` (manual `away`) does use a `Change`.
+  `crates/rivet-core/tests/events/` and never edit old ones. There are two exceptions.
+  Presence (`presence.rs`) is a partial one: live connections, heartbeats and idle updates aren't in
+  the event log and write directly without locking the workspace, while `presence.set` (manual
+  `away`) does use a `Change`. The sweep in `files.rs`, which removes uploads that nobody shared, is
+  the other: no one sees it, and it locks each row.
 - **Every read and write is limited** to `actor.workspace`, and to channels that `channels::access` or
   `channels::writable` allows. Answer "not found" for what the caller may not know exists. A read that
   checks access and queries in separate statements uses `app.snapshot()` so both see one moment.

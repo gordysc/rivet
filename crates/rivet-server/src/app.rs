@@ -10,6 +10,7 @@ use axum::routing::get;
 use jiff::{SignedDuration, Timestamp};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Postgres, Transaction};
+use tokio::sync::Semaphore;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
@@ -21,8 +22,9 @@ use crate::limits::{LimitRules, Limiter};
 use crate::mail::Mailer;
 use crate::presence::{Presence, PresenceTimings};
 use crate::rpc::Rpc;
+use crate::storage::Storage;
 use crate::totp::SecretKey;
-use crate::{accounts, bookmarks, channels, invites, members, messages, pins, presence, saved, workspaces};
+use crate::{accounts, bookmarks, channels, files, invites, members, messages, pins, presence, saved, workspaces};
 
 /// The server's clock. Production uses wall time; tests can advance it without sleeping.
 #[derive(Clone, Debug, Default)]
@@ -98,6 +100,10 @@ pub struct AppOptions {
     pub timing: AuthTiming,
     /// Heartbeat, sweep, grace, and rate-limit intervals for presence.
     pub presence: PresenceTimings,
+    /// Where uploaded files and thumbnails live. In memory by default, so they go when the server stops.
+    pub storage: Storage,
+    /// Largest file upload accepted, in bytes.
+    pub max_file_bytes: u64,
 }
 
 impl Default for AppOptions {
@@ -111,6 +117,8 @@ impl Default for AppOptions {
             clock: Clock::default(),
             timing: AuthTiming::default(),
             presence: PresenceTimings::default(),
+            storage: Storage::memory(),
+            max_file_bytes: 1024 * 1024 * 1024,
         }
     }
 }
@@ -138,14 +146,22 @@ pub struct App {
     pub clock: Clock,
     /// Lifetimes and attempt limits for sign-in flows.
     pub timing: AuthTiming,
+    /// Where uploaded files and thumbnails live.
+    pub storage: Storage,
+    /// Largest file upload accepted, in bytes.
+    pub max_file_bytes: u64,
+    /// Limits how many image thumbnails decode at once.
+    pub thumbnail_slots: Arc<Semaphore>,
+    /// How long an upload waits for its thumbnail before answering without it.
+    pub thumbnail_wait: Duration,
 }
 
 impl App {
-    /// Connects to everything, brings the database up to date, and starts listening to the bus.
+    /// Connects to everything, brings the database up to date, and starts background tasks.
     ///
     /// # Errors
     ///
-    /// When Postgres or Redis can't be reached, a migration fails, or configuration is invalid.
+    /// When Postgres, Redis or file storage can't be reached, a migration fails, or configuration is invalid.
     pub async fn start(config: &Config) -> anyhow::Result<Self> {
         let secret_key = config.secret_key.as_ref().map(SecretKey::from_secret).transpose()?;
         let mailer = Mailer::from_config(config)?;
@@ -165,6 +181,8 @@ impl App {
             mailer,
             secret_key,
             trusted_proxies: config.trusted_proxies,
+            storage: Storage::from_config(config)?,
+            max_file_bytes: config.max_file_mb.saturating_mul(1024 * 1024),
             ..AppOptions::default()
         };
         Ok(Self::with_options(db, bus, options))
@@ -186,6 +204,7 @@ impl App {
         let presence = Arc::new(Presence::start(db.clone(), bus.clone(), options.presence));
         let limits = Limiter::with_prefix(bus.redis_connection(), options.limit_prefix, options.clock.clone(), options.limits);
         tokio::spawn(gateway::listen(bus.clone(), Arc::clone(&hub)));
+        tokio::spawn(files::run_sweep(db.clone(), options.storage.clone()));
         let app = Self {
             db,
             bus,
@@ -197,6 +216,10 @@ impl App {
             trusted_proxies: options.trusted_proxies,
             clock: options.clock,
             timing: options.timing,
+            storage: options.storage,
+            max_file_bytes: options.max_file_bytes,
+            thumbnail_slots: Arc::new(Semaphore::new(files::MAX_THUMBNAIL_JOBS)),
+            thumbnail_wait: files::THUMBNAIL_WAIT,
         };
         // Clone the cheap shared handles into the spawned task so the future is `Send + 'static`.
         tokio::spawn(members::expire_statuses(app.clone()));
@@ -234,11 +257,13 @@ impl App {
         let rpc = pins::routes(rpc);
         let rpc = bookmarks::routes(rpc);
         let rpc = saved::routes(rpc);
+        let rpc = files::routes(rpc);
         Router::new()
             .route("/health", get(health))
             .route("/gateway", get(gateway::connect))
-            .merge(rpc.into_router())
-            .layer(CompressionLayer::new())
+            // Keep gzip off `/files` so streamed downloads and byte ranges keep exact lengths.
+            .merge(rpc.into_router().layer(CompressionLayer::new()))
+            .merge(files::http_routes())
             .layer(CatchPanicLayer::new())
             .layer(TraceLayer::new_for_http())
             .with_state(self)
