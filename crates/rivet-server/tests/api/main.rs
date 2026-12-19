@@ -9,6 +9,7 @@ mod channels;
 mod gateway;
 mod harness;
 mod limits;
+mod members;
 mod messages;
 mod sessions;
 mod two_factor;

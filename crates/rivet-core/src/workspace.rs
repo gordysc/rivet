@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::account::Secret;
 use crate::channel::ChannelEntry;
+pub use crate::member::Member;
 use crate::{EventSeq, InviteId, MemberId, OrgId, WorkspaceId, method};
 
 /// A place people work together. Everything but accounts belongs to exactly one.
@@ -49,25 +50,6 @@ pub enum Role {
     Admin,
     /// Also manages admins, and can delete the workspace.
     Owner,
-}
-
-/// Someone in a workspace.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Member {
-    /// Their ID in this workspace.
-    pub id: MemberId,
-    /// What people call them, and what a mention shows.
-    pub display_name: String,
-    /// Their name in full.
-    pub full_name: String,
-    /// Their job, such as "Product designer".
-    pub title: String,
-    /// What they may do.
-    pub role: Role,
-    /// They left or were removed. Their messages stay.
-    pub deactivated: bool,
-    /// When they joined the workspace.
-    pub joined_at: Timestamp,
 }
 
 /// Makes a workspace, and an organisation to own it, with the caller as owner of both.

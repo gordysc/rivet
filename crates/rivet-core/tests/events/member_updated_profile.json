@@ -1,0 +1,32 @@
+{
+  "type": "member_updated",
+  "member": {
+    "id": "019ae000-0000-7000-8000-000000000011",
+    "display_name": "Pip",
+    "full_name": "Pip Parsnip",
+    "title": "Lunar gardener",
+    "pronouns": "they/them",
+    "phone": "+44 20 7946 0958",
+    "time_zone": "Europe/London",
+    "status": {
+      "emoji": "seedling",
+      "text": "Watering moon peas",
+      "until": "2026-12-18T12:00:00Z"
+    },
+    "paused_until": "2026-12-18T11:30:00Z",
+    "dnd_schedule": {
+      "start": "22:00:00",
+      "end": "08:00:00",
+      "days": [
+        "mon",
+        "tue",
+        "wed",
+        "thu",
+        "fri"
+      ]
+    },
+    "role": "admin",
+    "deactivated": false,
+    "joined_at": "2026-12-18T10:01:00.123456Z"
+  }
+}

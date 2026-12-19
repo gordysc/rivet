@@ -212,6 +212,13 @@ pub fn unescape(text: &str) -> String {
     text.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
+/// Whether `name` has the form of an emoji's short name, such as `thumbs_up` or `wave::skin-tone-3`.
+#[must_use]
+pub fn is_emoji_name(name: &str) -> bool {
+    let named = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-+':".contains(c);
+    !name.is_empty() && name.len() <= 100 && name.chars().all(named)
+}
+
 /// Everything inline in a block, in order.
 fn inlines(block: &Block) -> impl Iterator<Item = &Inline> {
     let (lines, items): (&[Inline], &[ListItem]) = match block {

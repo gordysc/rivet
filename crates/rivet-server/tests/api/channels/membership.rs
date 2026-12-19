@@ -45,7 +45,15 @@ async fn invite_adds_many_with_one_notice_and_refuses_bad_targets(db: PgPool) {
     let (mut guest_ws, mut gail_ws, mut eve_ws) = (guest.listen().await, outsider_guest.listen().await, eve.listen().await);
     admin.call(Invite { channel: open, members: vec![bob.member(), cleo.member(), guest.member(), guest.member()] }).await.unwrap();
 
-    let (_, joined) = guest_ws.event().await;
+    // The invited guest learns about unseen channel peers (`MemberUpdated`) before `ChannelJoined`.
+    let mut introduced = Vec::new();
+    let joined = loop {
+        match guest_ws.event().await.1 {
+            Event::MemberUpdated { member } => introduced.push(member.id),
+            event => break event,
+        }
+    };
+    assert!(introduced.contains(&bob.member()) && introduced.contains(&cleo.member()));
     assert!(matches!(joined, Event::ChannelJoined { entry } if entry.channel.id == open && entry.channel.member_count == 3));
     let notice = guest_ws.message().await;
     assert_eq!((notice.author, notice.kind), (admin.member(), MessageKind::Notice));

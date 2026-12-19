@@ -262,10 +262,12 @@ async fn delete_cascades_data_and_reaches_the_right_audience_live_and_on_reconne
 
     admin.call(Delete { channel: pub_id }).await.unwrap();
 
-    // Regulars (in or out) and guests who were in it get ChannelDeleted.
+    // Regulars (in or out) and guests who were in it get ChannelDeleted; Ginny also drops Bob,
+    // because this was the only channel they shared.
     for ws in [&mut bobs, &mut cleos, &mut ginny_ws] {
         assert_eq!(ws.event().await.1, Event::ChannelDeleted { channel: pub_id });
     }
+    assert_eq!(ginny_ws.event().await.1, Event::MemberRemoved { member: bob.member() });
 
     // Messages, mentions and reactions are all gone from Postgres.
     for query in [
@@ -281,12 +283,17 @@ async fn delete_cascades_data_and_reaches_the_right_audience_live_and_on_reconne
         sqlx::query_scalar("select count(*) from reactions where message_id = $1").bind(msg.id).fetch_one(&db).await.unwrap();
     assert_eq!(reactions, 0);
 
-    // Reconnecting across a public delete: regular in it & guest in it receive ChannelDeleted; guest outside gets none.
-    for person in [&bob, &cleo, &guest_in] {
+    // Reconnecting across a public delete: regular in it & guest in it receive ChannelDeleted
+    // (plus MemberRemoved for the guest); guest outside gets none.
+    for person in [&bob, &cleo] {
         let mut replay = person.connect(seq_before_pub_delete).await;
         assert_eq!(replay.event().await.1, Event::ChannelDeleted { channel: pub_id });
         assert!(matches!(replay.next().await, ServerFrame::Ready { .. }));
     }
+    let mut ginny_replay = guest_in.connect(seq_before_pub_delete).await;
+    assert_eq!(ginny_replay.event().await.1, Event::ChannelDeleted { channel: pub_id });
+    assert_eq!(ginny_replay.event().await.1, Event::MemberRemoved { member: bob.member() });
+    assert!(matches!(ginny_replay.next().await, ServerFrame::Ready { .. }));
     let mut gus_replay = guest_out.connect(seq_before_pub_delete).await;
     assert!(matches!(gus_replay.next().await, ServerFrame::Ready { .. }));
 

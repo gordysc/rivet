@@ -11,7 +11,7 @@ use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::channels::{Access, access, announce, check_purpose, fetch};
 use crate::error::is_duplicate;
-use crate::{App, Result, messages};
+use crate::{App, Result, members, messages};
 
 fn check_topic(input: &str) -> Result<&str> {
     let topic = input.trim();
@@ -211,6 +211,9 @@ pub(super) async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty>
         ChannelKind::Dm | ChannelKind::Group => Vec::new(),
     };
 
+    // Collect guests whose last shared channel with a colleague is this one before cascade deletes it.
+    let lost_peers = members::lost_peers_on_delete(change.db(), channel.id).await?;
+
     // Rows that hang off a channel go by cascade, so anything stored outside the database (such as
     // files) must be queued for deletion here before removing the row.
     sqlx::query("delete from channels where id = $1").bind(channel.id).execute(change.db()).await?;
@@ -221,6 +224,7 @@ pub(super) async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty>
     for member in individual {
         change.log(Audience::Member(member), &event).await?;
     }
+    members::announce_removed(&mut change, lost_peers).await?;
     change.commit().await?;
     Ok(Empty {})
 }

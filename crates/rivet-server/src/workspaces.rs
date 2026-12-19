@@ -2,15 +2,17 @@
 
 #![allow(clippy::missing_docs_in_private_items, reason = "not documented in full yet: #44")]
 
-use rivet_core::workspace::{Boot, BootOutput, Create, Member, Role, Workspace, WorkspaceEntry};
-use rivet_core::{AccountId, ApiError, ChannelId, Event, EventSeq, MemberId, OrgId, WorkspaceId};
+use jiff::Timestamp;
+use rivet_core::workspace::{Boot, BootOutput, Create, Role, Workspace, WorkspaceEntry};
+use rivet_core::{AccountId, ApiError, ChannelId, EventSeq, MemberId, OrgId, WorkspaceId};
 use sqlx::{PgConnection, PgPool};
 
 use crate::accounts::fetch_account;
 use crate::auth::{Actor, SignedIn};
-use crate::change::{Audience, Change};
+use crate::change::Change;
+use crate::members::{MemberRow, member_columns};
 use crate::rpc::Rpc;
-use crate::{App, Result, channels};
+use crate::{App, Result, channels, members};
 
 /// The channels every workspace starts with, and what they're for.
 const FIRST_CHANNELS: [(&str, &str); 2] =
@@ -35,32 +37,6 @@ struct WorkspaceRow {
 impl From<WorkspaceRow> for Workspace {
     fn from(row: WorkspaceRow) -> Self {
         Self { id: row.id, org_id: row.org_id, name: row.name, slug: row.slug, created_at: row.created_at.to_jiff() }
-    }
-}
-
-/// A member's row.
-#[derive(Debug, sqlx::FromRow)]
-struct MemberRow {
-    id: MemberId,
-    display_name: String,
-    full_name: String,
-    title: String,
-    role: Role,
-    deactivated_at: Option<jiff_sqlx::Timestamp>,
-    joined_at: jiff_sqlx::Timestamp,
-}
-
-impl From<MemberRow> for Member {
-    fn from(row: MemberRow) -> Self {
-        Self {
-            id: row.id,
-            display_name: row.display_name,
-            full_name: row.full_name,
-            title: row.title,
-            role: row.role,
-            deactivated: row.deactivated_at.is_some(),
-            joined_at: row.joined_at.to_jiff(),
-        }
     }
 }
 
@@ -144,12 +120,13 @@ async fn insert_with_slug(db: &mut PgConnection, id: WorkspaceId, org: OrgId, na
 pub async fn add_member(change: &mut Change, workspace: WorkspaceId, account: AccountId, role: Role) -> Result<MemberId> {
     let account = fetch_account(change.db(), account).await?;
     let first_name = account.name.split_whitespace().next().unwrap_or(&account.name);
-    let added: sqlx::Result<Option<MemberRow>> = sqlx::query_as(
+    let added: sqlx::Result<Option<MemberRow>> = sqlx::query_as(concat!(
         "insert into members (id, workspace_id, account_id, role, display_name, full_name) values ($1, $2, $3, $4, $5, $6)
          on conflict (workspace_id, account_id) do update set deactivated_at = null, role = excluded.role
           where members.deactivated_at is not null
-         returning id, display_name, full_name, title, role, deactivated_at, joined_at",
-    )
+         returning ",
+        member_columns!()
+    ))
     .bind(MemberId::new())
     .bind(workspace)
     .bind(account.id)
@@ -158,9 +135,9 @@ pub async fn add_member(change: &mut Change, workspace: WorkspaceId, account: Ac
     .bind(&account.name)
     .fetch_optional(change.db())
     .await;
-    let member: Member = added?.ok_or_else(|| ApiError::conflict("You're already in that workspace."))?.into();
+    let member = added?.ok_or_else(|| ApiError::conflict("You're already in that workspace."))?.into_member(Timestamp::now());
     let id = member.id;
-    change.log(Audience::Workspace, &Event::MemberUpdated { member }).await?;
+    members::announce(change, member).await?;
 
     // Guests are only in the channels they're added to.
     if role > Role::Guest {
@@ -185,15 +162,10 @@ async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
     let seq: EventSeq =
         sqlx::query_scalar("select event_seq from workspaces where id = $1").bind(actor.workspace).fetch_one(&mut *tx).await?;
     let workspace = fetch_workspace(&mut tx, actor.workspace).await?;
-    let members: Vec<MemberRow> = sqlx::query_as(
-        "select id, display_name, full_name, title, role, deactivated_at, joined_at from members where workspace_id = $1 order by joined_at, id",
-    )
-    .bind(actor.workspace)
-    .fetch_all(&mut *tx)
-    .await?;
+    let members = members::visible(&mut tx, &actor, app.now()).await?;
     let channels = channels::entries(&mut tx, actor.member).await?;
     tx.commit().await?;
-    Ok(BootOutput { workspace, me: actor.member, members: members.into_iter().map(Into::into).collect(), channels, seq })
+    Ok(BootOutput { workspace, me: actor.member, members, channels, seq })
 }
 
 async fn fetch_workspace(db: &mut PgConnection, id: WorkspaceId) -> Result<Workspace> {

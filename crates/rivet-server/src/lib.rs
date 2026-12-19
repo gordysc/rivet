@@ -20,6 +20,7 @@ pub mod gateway;
 pub mod invites;
 pub mod limits;
 pub mod mail;
+pub mod members;
 pub mod messages;
 pub mod rpc;
 pub mod totp;

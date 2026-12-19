@@ -21,7 +21,7 @@ use crate::limits::{LimitRules, Limiter};
 use crate::mail::Mailer;
 use crate::rpc::Rpc;
 use crate::totp::SecretKey;
-use crate::{accounts, channels, invites, messages, workspaces};
+use crate::{accounts, channels, invites, members, messages, workspaces};
 
 /// The server's clock. Production uses wall time; tests can advance it without sleeping.
 #[derive(Clone, Debug, Default)]
@@ -178,7 +178,7 @@ impl App {
         let hub = Arc::new(Hub::new(db.clone()));
         let limits = Limiter::with_prefix(bus.redis_connection(), options.limit_prefix, options.clock.clone(), options.limits);
         tokio::spawn(gateway::listen(bus.clone(), Arc::clone(&hub)));
-        Self {
+        let app = Self {
             db,
             bus,
             hub,
@@ -188,7 +188,10 @@ impl App {
             trusted_proxies: options.trusted_proxies,
             clock: options.clock,
             timing: options.timing,
-        }
+        };
+        // Clone the cheap shared handles into the spawned task so the future is `Send + 'static`.
+        tokio::spawn(members::expire_statuses(app.clone()));
+        app
     }
 
     /// The current time according to this server's clock.
@@ -215,6 +218,7 @@ impl App {
         let rpc = accounts::routes(rpc);
         let rpc = workspaces::routes(rpc);
         let rpc = invites::routes(rpc);
+        let rpc = members::routes(rpc);
         let rpc = channels::routes(rpc);
         let rpc = messages::routes(rpc);
         Router::new()
