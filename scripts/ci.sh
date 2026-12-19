@@ -134,5 +134,5 @@ case ${1:-} in
   *) fail 'Run `scripts/ci.sh status` or `scripts/ci.sh failures <pull request number | run ID | branch>`.' ;;
 esac | sed -E '
   s/(gh[pousr]_|github_pat_)[a-zA-Z0-9_]+/***/g
-  s/([Tt][Oo][Kk][Ee][Nn]|[Aa]uthorization)([[:space:]]*[=:] *).*/\1\2***/
+  s/([Tt][Oo][Kk][Ee][Nn]|[Aa]uthorization)(\\?"?[[:space:]]*[=:] *).*/\1\2***/
   s/([Bb]earer +|--token +).*/\1***/'
