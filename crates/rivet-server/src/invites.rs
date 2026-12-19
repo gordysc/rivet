@@ -377,6 +377,36 @@ pub(crate) async fn revoke_for_member(
     Ok(count)
 }
 
+/// Revokes all open invites created by `member` without writing an audit entry (used when a
+/// background or SCIM deactivation has no workspace member to attribute the audit entry to).
+///
+/// # Errors
+///
+/// When the database fails.
+pub(crate) async fn revoke_for_member_without_audit(
+    change: &mut Change,
+    workspace: WorkspaceId,
+    member: MemberId,
+    now: Timestamp,
+) -> Result<u64> {
+    let now_sql = jiff_sqlx::Timestamp::from(now);
+    Ok(sqlx::query(
+        "update invites
+            set revoked_at = $3
+          where workspace_id = $1
+            and created_by = $2
+            and revoked_at is null
+            and expires_at > $3
+            and (max_uses is null or uses < max_uses)",
+    )
+    .bind(workspace)
+    .bind(member)
+    .bind(now_sql)
+    .execute(change.db())
+    .await?
+    .rows_affected())
+}
+
 /// Stored fields of an invite locked while accepting it.
 #[derive(Debug, sqlx::FromRow)]
 struct AcceptRow {

@@ -29,6 +29,7 @@ mod reminders;
 mod saved;
 mod scheduled;
 mod scheduled_statuses;
+mod scim;
 mod search;
 mod sections;
 mod sessions;

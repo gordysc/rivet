@@ -31,7 +31,7 @@ use crate::storage::Storage;
 use crate::totp::SecretKey;
 use crate::{
     accounts, admin, apps, bookmarks, channels, compliance, drafts, emoji, files, groups, invites, links, members, messages, metrics,
-    notify, ops, pins, presence, reminders, saved, scheduled, search, sections, sso, threads, workspaces,
+    notify, ops, pins, presence, reminders, saved, scheduled, scim, search, sections, sso, threads, workspaces,
 };
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
@@ -388,6 +388,7 @@ impl App {
         let rpc = links::routes(rpc);
         let rpc = emoji::routes(rpc);
         let rpc = sso::routes(rpc);
+        let rpc = scim::routes(rpc);
         let rpc = threads::routes(rpc);
         let rpc = search::routes(rpc);
         compliance::routes(rpc)
@@ -413,6 +414,7 @@ impl App {
             .merge(emoji::http_routes())
             .merge(sso::http_routes())
             .merge(compliance::http_routes())
+            .merge(scim::http_routes())
             .layer(CatchPanicLayer::new())
             .layer(middleware::from_fn(ops::trace_request))
             .with_state(self)

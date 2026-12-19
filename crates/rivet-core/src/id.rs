@@ -94,6 +94,8 @@ ids! {
     PreservedMessageId,
     /// One preserved file record held under a legal hold.
     PreservedFileId,
+    /// One bearer token issued for an organisation's SCIM 2.0 provisioning client.
+    ScimTokenId,
 }
 
 /// A position in a workspace's event log.
