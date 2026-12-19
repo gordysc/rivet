@@ -1126,13 +1126,7 @@ impl App {
         let server = std::mem::take(&mut self.sign_in.server);
         self.sign_in = SignIn { server, ..SignIn::default() };
         self.close_invite();
-        self.browser.close();
-        self.details.close();
-        self.profile.reset();
-        self.quick_switcher.close();
-        self.search.close();
-        self.directory.close();
-        self.inspector_over_utility = false;
+        self.close_workspace_pages();
     }
 
     // What's kept

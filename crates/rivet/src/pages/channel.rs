@@ -7,7 +7,7 @@ use rune_kit::shell::toolbar_height;
 use crate::app::{App, Home};
 use crate::pages::{composer, details, profile, search, transcript};
 use crate::shortcuts::{self, ShortcutId};
-use crate::ui::{Ui, attach, avatar, composer as ui_composer, dialogs::Confirm, widgets};
+use crate::ui::{Ui, attach, avatar, composer as ui_composer, widgets};
 use crate::{cache, icons};
 
 /// The channel's name and topic, for the toolbar. Clicking the name opens channel details.
