@@ -142,3 +142,7 @@ Every API method is closed to bot tokens by default. A bot can call a method onl
 | `files:write` | `POST /files`, `files.rename` (own files), `files.delete` (own files). |
 
 Account methods, sessions, workspace administration, audit logs, app management, invites, custom emoji management, reminders, scheduled messages, drafts, saved items, sidebar sections, and personal preferences are never open to bot tokens. A bot never sees a private channel unless someone adds it to that channel.
+
+## Receive outgoing events
+
+Subscribe an app to signed HTTPS callbacks for messages, mentions, reactions, channels, and workspace joins. See [Receive outgoing app events](app-events.md).

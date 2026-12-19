@@ -299,7 +299,7 @@ pub(crate) async fn add_member_with_guest(
     .await;
     let member = added?.ok_or_else(|| ApiError::conflict("You're already in that workspace."))?.into_member(now);
     let id = member.id;
-    members::announce(change, member).await?;
+    members::announce_tagged(change, member, Some("member.joined_workspace")).await?;
 
     if role > Role::Guest {
         join_default_channels(change, workspace, id, now).await?;

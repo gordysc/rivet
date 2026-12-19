@@ -84,6 +84,8 @@ ids! {
     BotTokenId,
     /// One incoming webhook that posts into a fixed channel as an app's bot.
     WebhookId,
+    /// One outgoing app event delivery, stable across retries so receivers can drop repeats.
+    AppEventId,
     /// A member status scheduled to start later.
     ScheduledStatusId,
     /// An organisation's OpenID Connect identity provider.
