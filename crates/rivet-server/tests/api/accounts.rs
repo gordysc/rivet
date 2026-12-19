@@ -12,7 +12,7 @@ use rivet_server::bus::Bus;
 use rivet_server::mail::Mailer;
 use sqlx::PgPool;
 
-use crate::harness::{MailBox, PASSWORD, Person, extract_code, serve, serve_with, wait_for_xact_lock_waiter};
+use crate::harness::{MailBox, PASSWORD, PATIENCE, Person, extract_code, serve, serve_with, wait_for_xact_lock_waiter};
 
 /// Signs up, signs in across cases into separate sessions, signs out, and checks credential errors match.
 #[sqlx::test]
@@ -425,8 +425,8 @@ async fn verification_codes_asked_for_at_once_replace_each_other(db: PgPool) {
     // Hold the account until both requests wait on a lock, so that they overlap.
     let mut holder = db.begin().await.unwrap();
     sqlx::query("select id from accounts where id = $1 for update").bind(account).execute(&mut *holder).await.unwrap();
-    let release = async {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let both_waiting = async {
+        let deadline = tokio::time::Instant::now() + PATIENCE;
         loop {
             let waiting: i64 =
                 sqlx::query_scalar("select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'")
@@ -439,9 +439,19 @@ async fn verification_codes_asked_for_at_once_replace_each_other(db: PgPool) {
             assert!(tokio::time::Instant::now() < deadline, "expected both requests to wait, but {waiting} did");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        holder.commit().await.unwrap();
     };
-    let (first, second, ()) = tokio::join!(ada.call(RequestEmailVerification {}), ada.call(RequestEmailVerification {}), release);
+    let (first, second) = (ada.call(RequestEmailVerification {}), ada.call(RequestEmailVerification {}));
+    // Pinned so that `select!` can poll them by reference, and they can be awaited afterwards.
+    tokio::pin!(first, second);
+    // Each request is watched on its own, so one that doesn't wait fails the test at once with its answer.
+    tokio::select! {
+        answer = &mut first => panic!("the first request must wait for the account, but it answered {answer:?}"),
+        answer = &mut second => panic!("the second request must wait for the account, but it answered {answer:?}"),
+        () = both_waiting => {}
+    }
+    // The account is let go only after the race above, because the requests may answer from here on.
+    holder.commit().await.unwrap();
+    let (first, second) = tokio::join!(first, second);
     first.unwrap();
     second.unwrap();
 

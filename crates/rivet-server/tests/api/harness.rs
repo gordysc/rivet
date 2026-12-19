@@ -28,6 +28,10 @@ pub const PASSWORD: &str = "correct horse battery";
 /// Test `RIVET_SECRET_KEY` (at least 32 bytes) for encrypting two-factor secrets.
 pub const SECRET_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
 
+/// How long to wait for something that must happen. A shared CI runner can be several times slower
+/// than usual, and a test that passes never waits this long.
+pub const PATIENCE: Duration = Duration::from_secs(30);
+
 /// Starts a server and returns its address, such as `127.0.0.1:4000`.
 pub async fn serve(db: PgPool, bus: Bus) -> String {
     let options = AppOptions { limit_prefix: format!("rivet:limit:test:{}", Uuid::now_v7().simple()), ..AppOptions::default() };
@@ -47,7 +51,7 @@ pub async fn serve_with(db: PgPool, bus: Bus, options: AppOptions) -> String {
 
 /// Waits until Postgres reports another transaction blocked on the uncommitted update in `xid`.
 pub async fn wait_for_xact_lock_waiter(db: &PgPool, xid: &str) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + PATIENCE;
     loop {
         let waiting: bool = sqlx::query_scalar(
             "select exists(select from pg_locks where not granted and locktype = 'transactionid' and transactionid::text = $1)",
@@ -87,7 +91,7 @@ impl MailBox {
 
     /// Waits for the next `.eml` file written to this folder and returns its raw text.
     pub async fn next_email(&self) -> String {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + PATIENCE;
         loop {
             if let Some(found) = self.take_unseen() {
                 return found;
@@ -288,7 +292,7 @@ impl Gateway {
     /// The next frame, which must come soon.
     pub async fn next(&mut self) -> ServerFrame {
         loop {
-            let frame = timeout(Duration::from_secs(10), self.socket.next()).await.expect("a frame should have come");
+            let frame = timeout(PATIENCE, self.socket.next()).await.expect("a frame should have come");
             if let Frame::Text(text) = frame.expect("the gateway closed").unwrap() {
                 return serde_json::from_str(&text).unwrap();
             }
