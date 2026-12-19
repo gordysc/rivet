@@ -71,6 +71,12 @@ dev/help server/help worktree/help app/help package/help check/help: %/help:
 dev/run: dev/up
 	@scripts/dev-run.sh
 
+## dev/diagnostics: start a temporary client, server and Rune diagnostics proxy
+.PHONY: dev/diagnostics
+dev/diagnostics: dev/up
+	cargo build --locked -p rivet -p rivet-server
+	RIVET_DIAGNOSTICS_LAUNCH=1 cargo run --locked -p rivet-diagnostics
+
 ## dev/up: start the Postgres and Redis that the server and its tests use
 .PHONY: dev/up
 dev/up:

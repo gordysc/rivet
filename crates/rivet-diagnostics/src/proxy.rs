@@ -1,0 +1,339 @@
+//! A fixed-destination HTTP/1 reverse proxy. Bodies stay under Hyper's backpressure.
+
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use http_body::{Body as HttpBody, Frame, SizeHint};
+use hyper_util::client::legacy::{Client, connect::HttpConnector};
+use hyper_util::rt::TokioExecutor;
+
+use crate::capture::{Monitor, Record};
+use crate::gateway;
+use crate::labels::{METHODS, known};
+
+/// All connections use the same pool and the same loopback destination.
+#[derive(Clone)]
+struct Proxy {
+    /// No redirects or proxy discovery.
+    client: Client<HttpConnector, Body>,
+    /// Fixed by the developer before serving any traffic.
+    server: SocketAddr,
+    /// Shared measurements.
+    monitor: Monitor,
+}
+
+/// Builds a router for the validated loopback listener.
+pub fn router(server: SocketAddr, monitor: Monitor) -> Router {
+    let mut connector = HttpConnector::new();
+    connector.set_connect_timeout(Some(Duration::from_secs(5)));
+    connector.set_nodelay(true);
+    let client = Client::builder(TokioExecutor::new()).build(connector);
+    Router::new().fallback(forward).with_state(Proxy { client, server, monitor })
+}
+
+/// Reduces URLs to public protocol names. Query strings and IDs never reach the history.
+pub(crate) fn route(path: &str) -> &'static str {
+    match path {
+        "/health" => "health",
+        "/gateway" => "gateway",
+        "/files" => "files.upload",
+        p if p.starts_with("/files/") && p.ends_with("/thumbnail") => "files.thumbnail",
+        p if p.starts_with("/files/") => "files.download",
+        p => p.strip_prefix("/api/").and_then(|name| known(METHODS, name)).unwrap_or("Unknown route"),
+    }
+}
+
+/// Removes connection-specific headers, including any nominated by Connection.
+fn clean(headers: &mut HeaderMap, upgrade: bool) {
+    let named: Vec<_> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(|v| v.trim().to_owned())
+        .collect();
+    for name in named {
+        headers.remove(name);
+    }
+    for key in [
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "transfer-encoding",
+        "upgrade",
+        "te",
+        "trailer",
+        "proxy-authorization",
+        "proxy-authenticate",
+    ] {
+        headers.remove(key);
+    }
+    if upgrade {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+        headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    }
+}
+
+/// Relays successful and refused handshakes just like ordinary HTTP requests.
+async fn forward(State(proxy): State<Proxy>, mut req: Request) -> Response {
+    let id = {
+        let mut c = proxy.monitor.lock();
+        c.next += 1;
+        c.active += 1;
+        c.next
+    };
+    let kind = match *req.method() {
+        Method::GET => "GET",
+        Method::POST => "POST",
+        Method::HEAD => "HEAD",
+        _ => "Other",
+    };
+    let mut exchange = Exchange {
+        start: Instant::now(),
+        monitor: proxy.monitor.clone(),
+        sent: Arc::default(),
+        row: Record { connection: Some(id), kind, name: route(req.uri().path()), problem: true, ..Record::default() },
+    };
+    let Some(path) = req.uri().path_and_query().cloned().filter(|p| p.path().starts_with('/')) else {
+        return exchange.fail(StatusCode::BAD_REQUEST);
+    };
+    if req.method() == Method::CONNECT {
+        return exchange.fail(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    let Ok(uri) = Uri::builder().scheme("http").authority(proxy.server.to_string()).path_and_query(path).build() else {
+        return exchange.fail(StatusCode::BAD_REQUEST);
+    };
+    let upgrade = req.uri().path() == "/gateway"
+        && req.headers().get(header::UPGRADE).is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+    let client = upgrade.then(|| hyper::upgrade::on(&mut req));
+    *req.uri_mut() = uri;
+    clean(req.headers_mut(), upgrade);
+    req.headers_mut().remove(header::HOST);
+    req.headers_mut().remove("x-forwarded-for");
+    let request = req.map(|body| Body::new(Meter { body, monitor: proxy.monitor.clone(), sent: exchange.sent.clone(), response: None }));
+    let Ok(mut response) = proxy.client.request(request).await else {
+        return exchange.fail(StatusCode::BAD_GATEWAY);
+    };
+    exchange.row.headers_us = Some(exchange.start.elapsed().as_micros() as u64);
+    exchange.row.status = Some(response.status().as_u16());
+    let switching = response.status() == StatusCode::SWITCHING_PROTOCOLS;
+    if switching {
+        let Some(client) = client else { return exchange.fail(StatusCode::BAD_GATEWAY) };
+        tokio::spawn(gateway::tunnel(client, hyper::upgrade::on(&mut response), proxy.monitor.clone(), id));
+    }
+    clean(response.headers_mut(), switching);
+    exchange.row.problem = response.status().is_client_error() || response.status().is_server_error();
+    response.map(|body| {
+        Body::new(Meter { body: Body::new(body), monitor: proxy.monitor, sent: exchange.sent.clone(), response: Some(exchange) })
+    })
+}
+
+/// Moves from the handler into the response body so cancellation also finishes the trace.
+struct Exchange {
+    /// Time before contacting the server.
+    start: Instant,
+    /// Destination of the final row.
+    monitor: Monitor,
+    /// Hyper may poll the upload from another task.
+    sent: Arc<AtomicU64>,
+    /// Metadata filled in as headers and body arrive.
+    row: Record,
+}
+
+impl Exchange {
+    /// Returns an empty failure without leaking the underlying transport error.
+    fn fail(mut self, status: StatusCode) -> Response {
+        self.row.status = Some(status.as_u16());
+        status.into_response()
+    }
+}
+
+impl Drop for Exchange {
+    fn drop(&mut self) {
+        self.row.up = self.sent.load(Ordering::Relaxed);
+        self.row.elapsed_us = Some(self.start.elapsed().as_micros() as u64);
+        self.row.at_ms = self.monitor.now();
+        let mut c = self.monitor.lock();
+        c.active -= 1;
+        c.push(self.row);
+    }
+}
+
+/// Counts data frames without reading ahead, changing length hints or swallowing trailers.
+struct Meter {
+    /// Original body.
+    body: Body,
+    /// Running traffic counters.
+    monitor: Monitor,
+    /// Upload count shared with the response.
+    sent: Arc<AtomicU64>,
+    /// Only the download owns the final trace.
+    response: Option<Exchange>,
+}
+
+impl HttpBody for Meter {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(data))) = &frame
+            && let Some(bytes) = data.data_ref()
+        {
+            let n = bytes.len() as u64;
+            if let Some(exchange) = &mut self.response {
+                exchange.row.down += n;
+                self.monitor.lock().down += n;
+            } else {
+                self.sent.fetch_add(n, Ordering::Relaxed);
+                self.monitor.lock().up += n;
+            }
+        }
+        frame
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.size_hint()
+    }
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        if let Some(exchange) = &mut self.response
+            && !self.body.is_end_stream()
+        {
+            exchange.row.problem = true;
+            exchange.row.kind = "Partial";
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::extract::WebSocketUpgrade;
+    use axum::extract::ws::Message;
+    use axum::routing::{get, post};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+
+    use super::*;
+    use crate::capture::Source;
+
+    /// Gives each test a fresh real TCP listener.
+    async fn serve(app: Router) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn uploads_and_downloads_stream_without_exposing_dynamic_values() {
+        let monitor = Monitor::new();
+        let upstream = serve(Router::new().route(
+            "/files",
+            post(|req: Request| async move {
+                assert_eq!(req.uri().query(), Some("marker=private"));
+                assert_eq!(req.headers()["rivet-workspace"], "private");
+                assert!(!req.headers().contains_key("x-forwarded-for"));
+                (StatusCode::PARTIAL_CONTENT, [("x-response", "private")], req.into_body())
+            }),
+        ))
+        .await;
+        let proxy = serve(router(upstream, monitor.clone())).await;
+        let payload = vec![42; 3_000_000];
+        let response = reqwest::Client::new()
+            .post(format!("http://{proxy}/files?marker=private"))
+            .header("rivet-workspace", "private")
+            .header("x-forwarded-for", "private")
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(response.headers()["x-response"], "private");
+        assert!(response.bytes().await.unwrap() == payload);
+        let c = monitor.lock();
+        assert_eq!((c.active, c.up, c.down), (0, 3_000_000, 3_000_000));
+        let r = c.records[0];
+        assert_eq!((r.name, r.up, r.down), ("files.upload", c.up, c.down));
+        assert!(!r.problem);
+        assert!(r.elapsed_us >= r.headers_us);
+        assert!(!serde_json::to_string(&*c).unwrap().contains("private"));
+    }
+
+    #[tokio::test]
+    async fn refused_handshake_keeps_its_status_and_body() {
+        let monitor = Monitor::new();
+        let server = serve(Router::new().route("/gateway", get(|| async { (StatusCode::FORBIDDEN, "refused") }))).await;
+        let proxy = serve(router(server, monitor.clone())).await;
+        let result = tokio_tungstenite::connect_async(format!("ws://{proxy}/gateway")).await;
+        let Err(tungstenite::Error::Http(response)) = result else { panic!("expected an HTTP refusal") };
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.body().as_deref(), Some(b"refused".as_slice()));
+        assert!(monitor.lock().records[0].problem);
+    }
+
+    #[tokio::test]
+    async fn gateway_preserves_both_directions_and_correlates_the_handshake() {
+        let monitor = Monitor::new();
+        let upstream = serve(Router::new().route(
+            "/gateway",
+            get(|headers: HeaderMap, ws: WebSocketUpgrade| async move {
+                assert_eq!(headers["rivet-workspace"], "private");
+                ws.on_upgrade(|mut socket| async move {
+                    let Some(Ok(Message::Text(hello))) = socket.recv().await else { panic!("missing hello") };
+                    assert_eq!(hello.as_str(), r#"{"type":"hello","seq":4}"#);
+                    socket
+                        .send(Message::Text(r#"{"type":"event","seq":5,"event":{"type":"member_updated","extra":"private"}}"#.into()))
+                        .await
+                        .unwrap();
+                    socket.send(Message::Binary(vec![1, 2, 3].into())).await.unwrap();
+                })
+            }),
+        ))
+        .await;
+        let proxy = serve(router(upstream, monitor.clone())).await;
+        let mut req = format!("ws://{proxy}/gateway").into_client_request().unwrap();
+        req.headers_mut().insert("rivet-workspace", HeaderValue::from_static("private"));
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let hello = r#"{"type":"hello","seq":4}"#;
+        ws.send(tungstenite::Message::text(hello)).await.unwrap();
+        let event = ws.next().await.unwrap().unwrap();
+        assert!(event.to_text().unwrap().contains("private"));
+        assert_eq!(ws.next().await.unwrap().unwrap().into_data().as_ref(), &[1, 2, 3]);
+        let capture = monitor.lock();
+        assert_eq!((capture.up, capture.down), (hello.len() as u64, event.len() as u64 + 3));
+        assert!(capture.records.iter().any(|r| r.status == Some(101)));
+        assert!(capture.records.iter().any(|r| r.name == "hello" && r.seq == Some(4)));
+        assert!(capture.records.iter().any(|r| r.source == Source::Gateway && r.name == "member_updated" && r.seq == Some(5)));
+        assert!(capture.records.iter().all(|r| r.connection == Some(1)));
+        assert!(!serde_json::to_string(&*capture).unwrap().contains("private"));
+    }
+
+    #[tokio::test]
+    async fn unavailable_server_returns_a_sanitized_failure() {
+        let addr = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        let monitor = Monitor::new();
+        let proxy = serve(router(addr, monitor.clone())).await;
+        let response = reqwest::get(format!("http://{proxy}/api/private")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(response.bytes().await.unwrap().is_empty());
+        assert_eq!(monitor.lock().records[0].name, "Unknown route");
+    }
+}

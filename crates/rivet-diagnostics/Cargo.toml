@@ -1,0 +1,43 @@
+[package]
+name = "rivet-diagnostics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Local traffic and process monitor for Rivet developers."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# Reuse the desktop theme, icons and controls.
+rivet = { path = "../rivet" }
+# Native window and the kit's charts, inputs and buttons.
+rune.workspace = true
+rune-kit.workspace = true
+# Serve the local listener and stream HTTP bodies in both directions.
+axum.workspace = true
+http-body = "1"
+# Take over upgraded sockets and pool HTTP/1 connections to the local server.
+hyper = "1"
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+# Read WebSocket frame headers without terminating the gateway protocol.
+tokio-tungstenite.workspace = true
+# Background networking, timers and child process supervision.
+tokio = { workspace = true, features = ["process"] }
+# Sample only the selected processes, without device or network discovery.
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+# Derive the capture format and decode structured logs and gateway envelopes.
+serde.workspace = true
+serde_json.workspace = true
+# Report startup failures with instructions.
+anyhow.workspace = true
+
+[dev-dependencies]
+# Isolate the file chosen in the native export dialog test.
+tempfile.workspace = true
+# Exercise HTTP and the gateway through the real listener.
+reqwest.workspace = true
+futures-util.workspace = true

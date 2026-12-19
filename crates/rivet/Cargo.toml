@@ -1,4 +1,4 @@
-# The desktop app: state, pages and widgets, drawn with Rune. The only crate that has a window.
+# The desktop app: state, pages and widgets, drawn with Rune.
 [package]
 name = "rivet"
 version.workspace = true
