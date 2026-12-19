@@ -819,6 +819,9 @@ impl App {
             home.focus(place);
         }
         self.home = Some(home);
+        if !switching_workspace {
+            self.on_workspace_reloaded_status();
+        }
         self.on_workspace_shown_notifications();
         self.changed();
     }
@@ -876,6 +879,7 @@ impl App {
                     self.request_expansions_for(&message);
                 }
                 self.on_gateway_event_notify(&notify_event, &applied, during_catch_up);
+                self.on_gateway_event_status(seq, &notify_event);
             }
             Update::Reload => self.reload_workspace(),
             Update::SignedOut(error) => {
@@ -2096,7 +2100,7 @@ impl App {
     /// Closes the topmost open overlay in one consistent Escape order:
     /// 1. Confirmation dialog (`confirm`)
     /// 2. Workspace invite dialog (`invite`)
-    /// 3. Status dialog emoji picker (`profile` inner)
+    /// 3. Status dialog inner layer (`profile` inner: date picker popover, emoji picker, cancel confirmation, or scheduled-status edit view)
     /// 4. Status or edit-profile dialog (`profile` dialogs)
     /// 5. Custom notification pause input inside Preferences (`notifications.custom_pause_open`)
     /// 6. Preferences dialog (`preferences_open`)
