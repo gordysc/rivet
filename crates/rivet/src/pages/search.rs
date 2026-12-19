@@ -50,6 +50,10 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        if let Some(home) = &mut self.home {
+            home.later.open = false;
+            home.later.schedule_menu = None;
+        }
         if self.search.return_focus.is_none() {
             self.search.return_focus = self.default_return_focus();
         }
@@ -76,6 +80,10 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        if let Some(home) = &mut self.home {
+            home.later.open = false;
+            home.later.schedule_menu = None;
+        }
         if self.search.return_focus.is_none() {
             self.search.return_focus = self.default_return_focus();
         }
@@ -91,6 +99,10 @@ impl App {
     pub fn expand_search_page(&mut self, tx: &mut Tx) {
         if self.search.is_open() {
             self.inspector_over_utility = false;
+            if let Some(home) = &mut self.home {
+                home.later.open = false;
+                home.later.schedule_menu = None;
+            }
             self.search.mode = Some(SearchViewMode::Page);
             self.search.menu = None;
             tx.focus_when_shown(INPUT_KEY, false);
@@ -1337,13 +1349,15 @@ fn people_tab(app: &App, home: &Home, docked: bool, ui: &Ui<'_>) -> El {
         if !member.title.is_empty() {
             meta_parts.push(member.title.clone());
         }
-        if let Some(local) = format_member_local_time(member, app.now) {
+        if !member.bot
+            && let Some(local) = format_member_local_time(member, app.now)
+        {
             meta_parts.push(local);
         }
-        let status_line = member.active_status(app.now).map(|st| {
-            let icon_part = emoji::glyph(&st.emoji).unwrap_or("");
-            if icon_part.is_empty() { st.text.clone() } else { format!("{icon_part} {}", st.text) }
-        });
+        let status_el = (!member.bot)
+            .then(|| member.active_status(app.now))
+            .flatten()
+            .and_then(|st| emoji::status_row(k, home, st, 13.5, k.c.text_muted));
 
         let mut info = col().grow(1.0).min_w(0.0).gap(2.0).child(
             row()
@@ -1351,15 +1365,41 @@ fn people_tab(app: &App, home: &Home, docked: bool, ui: &Ui<'_>) -> El {
                 .center_y()
                 .flex_wrap()
                 .child(text(member.display_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+                .children(member.bot.then(|| widgets::app_badge(k)))
                 .children(profile::role_badge(k, member)),
         );
         if !meta_parts.is_empty() {
             info = info.child(text(meta_parts.join(" · ")).font(k.ty.text_small).color(k.c.text_muted).truncate());
         }
-        if let Some(st) = status_line.filter(|s| !s.trim().is_empty()) {
-            info = info.child(text(st).font(k.ty.text_small).color(k.c.text_muted).truncate());
+        if let Some(st) = status_el {
+            info = info.child(st);
         }
 
+        let card_label = if member.bot {
+            format!("{}, App", member.display_name)
+        } else {
+            format!("{}, {}", member.display_name, profile::role_label(member.role))
+        };
+        let avatar_box = row()
+            .size(avatar_size, avatar_size)
+            .center()
+            .child(profile::author_avatar(home, k, id, avatar_size, format!("search-person-avatar-{index}")))
+            .children((!member.bot).then(|| {
+                el().pin(None, None, Some(-2.0), Some(-2.0))
+                    .padding(1.5)
+                    .radius(6.0)
+                    .fill(k.c.bg_base)
+                    .child(avatar::presence(k, active))
+                    .a11y_hidden()
+            }));
+        let action_btn = if member.bot {
+            widgets::secondary(k, "Profile", move |s: &mut App| s.open_member_profile(id))
+        } else {
+            widgets::secondary(k, "Message", move |s: &mut App| {
+                s.search.close();
+                s.open_or_start_direct(id);
+            })
+        };
         let mut card = row()
             .key(result_row_key(SearchTab::People, index))
             .w_full()
@@ -1372,28 +1412,12 @@ fn people_tab(app: &App, home: &Home, docked: bool, ui: &Ui<'_>) -> El {
             .hover_fill(k.c.hover)
             .role("option")
             .a11y_selected(selected)
-            .label(format!("{}, {}", member.display_name, profile::role_label(member.role)))
+            .label(card_label)
             .focusable(true)
             .on_press(move |s: &mut App| s.open_member_profile(id))
-            .child(
-                row()
-                    .size(avatar_size, avatar_size)
-                    .center()
-                    .child(profile::author_avatar(home, k, id, avatar_size, format!("search-person-avatar-{index}")))
-                    .child(
-                        el().pin(None, None, Some(-2.0), Some(-2.0))
-                            .padding(1.5)
-                            .radius(6.0)
-                            .fill(k.c.bg_base)
-                            .child(avatar::presence(k, active))
-                            .a11y_hidden(),
-                    ),
-            )
+            .child(avatar_box)
             .child(info)
-            .child(widgets::secondary(k, "Message", move |s: &mut App| {
-                s.search.close();
-                s.open_or_start_direct(id);
-            }));
+            .child(action_btn);
         if selected {
             card = card.fill(k.c.layer_02);
         }
@@ -1529,6 +1553,8 @@ fn message_hit_card(app: &App, home: &Home, hit: &MessageHit, style: HitCardStyl
     let display_conv = if ch.kind.is_direct() { home.channel_title(ch) } else { ch.name.clone() };
     let spoken_conv = if ch.kind.is_direct() { display_conv.clone() } else { format!("#{display_conv}") };
     let author_name = home.member_name(hit.message.author).to_owned();
+    let author_is_bot = home.store.member(hit.message.author).is_some_and(|m| m.bot);
+    let spoken_author = if author_is_bot { format!("{author_name} (App)") } else { author_name };
     let when = format_hit_time(hit.message.created_at, app.now, &app.zone);
     let avatar_size = k.text_size(if compact { 20.0 } else { 24.0 }).min(32.0);
 
@@ -1555,14 +1581,19 @@ fn message_hit_card(app: &App, home: &Home, hit: &MessageHit, style: HitCardStyl
         header = header.child(Badge::new(label).variant(BadgeVariant::Neutral).icon(&icons::FILE).build(k));
     }
 
-    let author_row = row()
+    let mut author_row = row()
         .w_full()
         .gap(8.0)
         .center_y()
         .child(profile::author_avatar(home, k, hit.message.author, avatar_size, format!("search-hit-avatar-{index}")))
         .child(profile::author_name(home, k, hit.message.author, compact, format!("search-hit-author-{index}")));
+    if let Some(status) = home.store.member(hit.message.author).and_then(|member| member.active_status(app.now))
+        && let Some(badge) = emoji::status_badge(k, home, status, 13.0)
+    {
+        author_row = author_row.child(badge);
+    }
 
-    let excerpt_el = highlighted_excerpt(k, &hit.excerpt, k.ty.body);
+    let excerpt_el = emoji::attach_inline_images(highlighted_excerpt(k, &hit.excerpt, k.ty.body), k, home, &hit.excerpt.text, 16.0);
 
     let mut card = col()
         .key(result_row_key(SearchTab::Messages, index))
@@ -1575,12 +1606,17 @@ fn message_hit_card(app: &App, home: &Home, hit: &MessageHit, style: HitCardStyl
         .hover_fill(k.c.hover)
         .role("option")
         .a11y_selected(selected || active)
-        .label(format!("{author_name} in {spoken_conv}, {when}: {}", hit.excerpt.text))
+        .label(format!("{spoken_author} in {spoken_conv}, {when}: {}", hit.excerpt.text))
         .focusable(true)
         .on_press(move |s: &mut App, tx: &mut Tx| s.open_search_message(index, tx))
         .child(header)
-        .child(author_row)
-        .child(excerpt_el);
+        .child(author_row);
+    if !hit.excerpt.text.trim().is_empty() {
+        card = card.child(excerpt_el);
+    }
+    if let Some(forwarded) = &hit.message.forwarded {
+        card = card.child(crate::pages::forward::compact_card(app, home, k, forwarded, compact));
+    }
     if let Some(previews) =
         crate::ui::link_preview::compact_cards(app, home, k, &hit.message, &format!("search-hit-preview-{index}"), false)
     {

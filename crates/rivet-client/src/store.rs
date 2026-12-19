@@ -4,6 +4,7 @@
 //! few methods where time matters (typing indicators and optimistic sends).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 
 use jiff::{SignedDuration, Timestamp};
 use rivet_core::bookmarks::{self, Bookmark};
@@ -23,8 +24,8 @@ use rivet_core::scheduled::{self, ScheduledMessage};
 use rivet_core::thread::{GetOutput as ThreadGetOutput, List as ThreadList, ListOutput as ThreadListOutput, ThreadEntry, ThreadState};
 use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceSettings};
 use rivet_core::{
-    ApiError, BookmarkId, ChannelId, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, ReminderId, ScheduledMessageId,
-    ScheduledStatusId,
+    ApiError, BookmarkId, ChannelId, EmojiId, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, ReminderId,
+    ScheduledMessageId, ScheduledStatusId,
 };
 use uuid::Uuid;
 
@@ -166,6 +167,53 @@ pub struct SavedRecord {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PendingId(u64);
 
+/// Full snapshot of one pending or failed message send tracked by [`Store`], used to persist
+/// offline sends and flush them in creation order when the connection returns.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PendingSendRecord {
+    /// Client-generated nonce for idempotent delivery.
+    pub nonce: Uuid,
+    /// Channel the message is being sent to.
+    pub channel: ChannelId,
+    /// Thread root message if this send is a reply.
+    pub thread: Option<MessageId>,
+    /// Whether a thread reply is also posted to the main channel timeline.
+    pub broadcast: bool,
+    /// Raw markup text originally submitted.
+    pub text: String,
+    /// Uploaded file IDs attached to this send, in tile order.
+    pub files: Vec<FileId>,
+    /// `true` when one or more attached files never finished uploading, so this message must stay
+    /// failed and never be sent without those files.
+    pub missing_files: bool,
+    /// Local wall-clock time when sending started.
+    pub created_at: Timestamp,
+    /// Error from the last failed attempt, or `None` while waiting.
+    pub failed: Option<ApiError>,
+    /// Monotonic local creation order so queued sends go out strictly in order.
+    pub order: u64,
+    /// Store event cursor when sending started, for reload reconciliation.
+    pub started_seq: EventSeq,
+}
+
+// Custom `Debug` omits `text` so message content never appears in logs.
+impl fmt::Debug for PendingSendRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingSendRecord")
+            .field("nonce", &self.nonce)
+            .field("channel", &self.channel)
+            .field("thread", &self.thread)
+            .field("broadcast", &self.broadcast)
+            .field("files", &self.files.len())
+            .field("missing_files", &self.missing_files)
+            .field("created_at", &self.created_at)
+            .field("failed", &self.failed.is_some())
+            .field("order", &self.order)
+            .field("started_seq", &self.started_seq)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Metadata of an in-flight or failed message send tracked by [`Store`], used when retrying it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingSend {
@@ -208,6 +256,20 @@ enum PendingTarget {
     ChannelArchived(ChannelId),
     /// Channel member count.
     ChannelMemberCount(ChannelId),
+    /// Per-channel notification level override of `channel`.
+    ChannelNotificationLevel(ChannelId),
+    /// Per-channel `@channel`/`@here` override of `channel`.
+    ChannelMentionEveryone(ChannelId),
+    /// Workspace-wide default notification level.
+    NotificationsLevel,
+    /// Workspace-wide followed-thread reply notifications toggle.
+    NotificationsThreadReplies,
+    /// Workspace-wide notification keywords list.
+    NotificationsKeywords,
+    /// Workspace-wide notification message preview toggle.
+    NotificationsShowPreview,
+    /// Workspace-wide notification sound toggle.
+    NotificationsSound,
     /// Member profile fields (display name, full name, title, pronouns, phone, time zone).
     MemberProfile(MemberId),
     /// Member active status.
@@ -222,6 +284,12 @@ enum PendingTarget {
     GroupDisabled(GroupId),
     /// Removal of one preview URL (or all previews when `None`) on `message`.
     RemovePreview(MessageId, Option<String>),
+    /// Custom emoji metadata for `emoji`.
+    Emoji(EmojiId),
+    /// State of personal reminder `ReminderId`.
+    Reminder(ReminderId),
+    /// State of scheduled message `ScheduledMessageId`.
+    Scheduled(ScheduledMessageId),
 }
 
 /// Typed optimistic operation on a single target, layered on top of confirmed server state.
@@ -296,6 +364,45 @@ enum PendingOp {
         /// Signed delta applied on top of confirmed `member_count`.
         delta: i64,
     },
+    /// Change `channel`'s notification level override via `channels.setNotifications`.
+    ChannelNotificationLevel {
+        /// Target channel.
+        channel: ChannelId,
+        /// Optimistic per-channel level.
+        level: notify::ChannelLevel,
+    },
+    /// Change whether `@channel`/`@here` notify in `channel` via `channels.setNotifications`.
+    ChannelMentionEveryone {
+        /// Target channel.
+        channel: ChannelId,
+        /// Optimistic `@channel`/`@here` flag.
+        mention_everyone: bool,
+    },
+    /// Change workspace-wide notification level via `notifications.set`.
+    NotificationsLevel {
+        /// Optimistic workspace default level.
+        level: notify::Level,
+    },
+    /// Change followed-thread reply notifications via `notifications.set`.
+    NotificationsThreadReplies {
+        /// Optimistic thread-replies flag.
+        enabled: bool,
+    },
+    /// Replace workspace-wide notification keywords via `notifications.set`.
+    NotificationsKeywords {
+        /// Optimistic normalized keyword list.
+        keywords: Vec<String>,
+    },
+    /// Change whether desktop notifications show message previews via `notifications.set`.
+    NotificationsShowPreview {
+        /// Optimistic preview flag.
+        enabled: bool,
+    },
+    /// Change whether desktop notifications play a sound via `notifications.set`.
+    NotificationsSound {
+        /// Optimistic sound flag.
+        enabled: bool,
+    },
     /// Update one or more profile, status, or DND fields of `member`.
     MemberPatch {
         /// Target member.
@@ -334,6 +441,32 @@ enum PendingOp {
         /// Specific preview URL to remove, or `None` to remove every preview on the message.
         url: Option<String>,
     },
+    /// Rename a custom emoji or alias to `name`.
+    EmojiRename {
+        /// Custom emoji ID.
+        emoji: EmojiId,
+        /// Optimistic new short name without colons.
+        name: String,
+    },
+    /// Remove a custom emoji and any aliases pointing to it.
+    EmojiRemove {
+        /// Custom emoji ID.
+        emoji: EmojiId,
+    },
+    /// Complete or delete a personal reminder.
+    Reminder {
+        /// Target reminder ID.
+        id: ReminderId,
+        /// `Some(reminder)` to update; `None` to remove.
+        reminder: Option<Reminder>,
+    },
+    /// Edit, cancel, or send a scheduled message.
+    Scheduled {
+        /// Target scheduled message ID.
+        id: ScheduledMessageId,
+        /// `Some(message)` to update; `None` to remove.
+        message: Option<ScheduledMessage>,
+    },
 }
 
 impl PendingOp {
@@ -348,11 +481,21 @@ impl PendingOp {
             Self::ChannelMuted { channel, .. } => PendingTarget::ChannelMuted(*channel),
             Self::ChannelPatch { channel, patch } => patch.target_for(*channel),
             Self::ChannelMemberCount { channel, .. } => PendingTarget::ChannelMemberCount(*channel),
+            Self::ChannelNotificationLevel { channel, .. } => PendingTarget::ChannelNotificationLevel(*channel),
+            Self::ChannelMentionEveryone { channel, .. } => PendingTarget::ChannelMentionEveryone(*channel),
+            Self::NotificationsLevel { .. } => PendingTarget::NotificationsLevel,
+            Self::NotificationsThreadReplies { .. } => PendingTarget::NotificationsThreadReplies,
+            Self::NotificationsKeywords { .. } => PendingTarget::NotificationsKeywords,
+            Self::NotificationsShowPreview { .. } => PendingTarget::NotificationsShowPreview,
+            Self::NotificationsSound { .. } => PendingTarget::NotificationsSound,
             Self::MemberPatch { member, patch } => patch.target_for(*member),
             Self::Away { .. } => PendingTarget::Away,
             Self::Delete { message, .. } => PendingTarget::Delete(*message),
             Self::GroupDisabled { group, .. } => PendingTarget::GroupDisabled(*group),
             Self::RemovePreview { message, url, .. } => PendingTarget::RemovePreview(*message, url.clone()),
+            Self::EmojiRename { emoji, .. } | Self::EmojiRemove { emoji } => PendingTarget::Emoji(*emoji),
+            Self::Reminder { id, .. } => PendingTarget::Reminder(*id),
+            Self::Scheduled { id, .. } => PendingTarget::Scheduled(*id),
         }
     }
 }
@@ -894,6 +1037,8 @@ struct PendingPost {
     text: String,
     /// Uploaded file IDs attached to this send, in tile order.
     files: Vec<FileId>,
+    /// `true` when one or more attached files never finished uploading, preventing silent sends.
+    missing_files: bool,
     /// Local timestamp when sending started.
     created_at: Timestamp,
     /// Error from the last failed attempt, if any.
@@ -1089,8 +1234,13 @@ pub struct Store {
     confirmed_channels: HashMap<ChannelId, Channel>,
     /// Confirmed member snapshots held while pending member profile, status, or DND changes exist.
     confirmed_members: HashMap<MemberId, Member>,
-    /// Confirmed channel memberships held while pending mark-unread changes exist for them.
+    /// Confirmed channel memberships held while pending membership changes exist for them.
     confirmed_memberships: HashMap<ChannelId, Membership>,
+    /// Confirmed workspace-wide notification preferences held while pending `notifications.set`
+    /// changes are in flight.
+    confirmed_notifications: Option<notify::Preferences>,
+    /// Highest `NotificationsUpdated` event sequence observed.
+    notifications_event_seq: EventSeq,
     /// Confirmed user groups held while pending disable/enable changes exist for them.
     confirmed_groups: HashMap<GroupId, Group>,
     /// Highest [`PendingId`] whose successful HTTP answer updated confirmed state for each target.
@@ -1103,16 +1253,20 @@ pub struct Store {
     group_event_seq: HashMap<GroupId, EventSeq>,
     /// Highest `LinkPreviewsUpdated` event position observed per message ID.
     previews_event_seq: HashMap<MessageId, EventSeq>,
-    /// The current member's personal reminders, keyed by ID.
+    /// The current member's visible personal reminders (confirmed state + pending changes), keyed by ID.
     reminders: HashMap<ReminderId, Reminder>,
+    /// Confirmed personal reminders, updated only by `reminders.list`, events, and settled answers.
+    confirmed_reminders: HashMap<ReminderId, Reminder>,
     /// Highest event position reflected by each reminder's state.
     reminders_known_at: HashMap<ReminderId, EventSeq>,
     /// Event position when a reminder was deleted, blocking older lists from reviving it.
     reminders_removed_at: HashMap<ReminderId, EventSeq>,
     /// Highest event position reflected by a loaded `reminders.list` snapshot.
     reminders_seq: Option<EventSeq>,
-    /// The current member's pending and failed scheduled messages, keyed by ID.
+    /// The current member's visible scheduled messages (confirmed state + pending changes), keyed by ID.
     scheduled: HashMap<ScheduledMessageId, ScheduledMessage>,
+    /// Confirmed scheduled messages, updated only by `scheduled.list`, events, and settled answers.
+    confirmed_scheduled: HashMap<ScheduledMessageId, ScheduledMessage>,
     /// Highest event position reflected by each scheduled message's state.
     scheduled_known_at: HashMap<ScheduledMessageId, EventSeq>,
     /// Event position when a scheduled message was cancelled or sent.
@@ -1165,8 +1319,15 @@ pub struct Store {
     guest_downgrade_at: Option<EventSeq>,
     /// Followed threads and the unread-threads badge count.
     followed: ThreadStore,
-    /// Custom emoji and aliases in this workspace, keyed by short name.
+    /// Server-confirmed custom emoji and aliases in this workspace, keyed by ID.
+    confirmed_emoji: HashMap<EmojiId, CustomEmoji>,
+    /// Highest gateway event sequence observed for each custom emoji ID.
+    emoji_event_seq: HashMap<EmojiId, EventSeq>,
+    /// Visible custom emoji and aliases in this workspace (confirmed + pending optimistic changes),
+    /// keyed by short name.
     emoji: HashMap<String, CustomEmoji>,
+    /// Bumped whenever [`Self::emoji`] changes so virtualized UI lists redraw.
+    emoji_version: u64,
 }
 
 impl Store {
@@ -1193,7 +1354,12 @@ impl Store {
             groups_by_handle.insert(group.handle.clone(), group.id);
             groups.insert(group.id, group);
         }
-        let emoji: HashMap<String, CustomEmoji> = boot.emoji.into_iter().map(|e| (e.name.clone(), e)).collect();
+        let mut confirmed_emoji = HashMap::with_capacity(boot.emoji.len());
+        let mut emoji = HashMap::with_capacity(boot.emoji.len());
+        for entry in boot.emoji {
+            confirmed_emoji.insert(entry.id, entry.clone());
+            emoji.insert(entry.name.clone(), entry);
+        }
         Ok(Self {
             workspace: boot.workspace,
             max_file_bytes: boot.max_file_bytes,
@@ -1239,6 +1405,8 @@ impl Store {
             confirmed_channels: HashMap::new(),
             confirmed_members: HashMap::new(),
             confirmed_memberships: HashMap::new(),
+            confirmed_notifications: None,
+            notifications_event_seq: EventSeq::ZERO,
             confirmed_groups: HashMap::new(),
             settled_pending: HashMap::new(),
             message_event_seq: HashMap::new(),
@@ -1246,10 +1414,12 @@ impl Store {
             group_event_seq: HashMap::new(),
             previews_event_seq: HashMap::new(),
             reminders: HashMap::new(),
+            confirmed_reminders: HashMap::new(),
             reminders_known_at: HashMap::new(),
             reminders_removed_at: HashMap::new(),
             reminders_seq: None,
             scheduled: HashMap::new(),
+            confirmed_scheduled: HashMap::new(),
             scheduled_known_at: HashMap::new(),
             scheduled_removed_at: HashMap::new(),
             scheduled_seq: None,
@@ -1273,7 +1443,10 @@ impl Store {
             expansion_access_revoked_at: HashMap::new(),
             guest_downgrade_at: None,
             followed,
+            confirmed_emoji,
+            emoji_event_seq: HashMap::new(),
             emoji,
+            emoji_version: 0,
         })
     }
 
@@ -1325,6 +1498,12 @@ impl Store {
         self.workspace.settings.manage_groups.allows(self.me.role)
     }
 
+    /// Whether the current member may manage workspace apps under the workspace's settings.
+    #[must_use]
+    pub fn can_manage_apps(&self) -> bool {
+        !self.me.bot && self.workspace.settings.manage_apps.allows(self.me.role)
+    }
+
     /// Whether the current member may add custom emoji and aliases under the workspace's settings.
     #[must_use]
     pub fn can_add_emoji(&self) -> bool {
@@ -1340,6 +1519,43 @@ impl Store {
     /// Every custom emoji and alias in the workspace.
     pub fn custom_emojis(&self) -> impl ExactSizeIterator<Item = &CustomEmoji> {
         self.emoji.values()
+    }
+
+    /// Monotonic version counter bumped whenever the workspace's visible custom emoji change.
+    #[must_use]
+    pub const fn emoji_version(&self) -> u64 {
+        self.emoji_version
+    }
+
+    /// Looks up a visible custom emoji or alias by its [`EmojiId`].
+    #[must_use]
+    pub fn custom_emoji_by_id(&self, id: EmojiId) -> Option<&CustomEmoji> {
+        self.emoji.values().find(|entry| entry.id == id)
+    }
+
+    /// Counts how many other custom emoji aliases transitively point to `id`.
+    #[must_use]
+    pub fn dependent_alias_count(&self, id: EmojiId) -> usize {
+        let Some(root) = self.custom_emoji_by_id(id) else {
+            return 0;
+        };
+        let mut removed_names: HashSet<&str> = HashSet::from([root.name.as_str()]);
+        loop {
+            let mut grew = false;
+            for entry in self.emoji.values() {
+                if !removed_names.contains(entry.name.as_str())
+                    && let Some(target) = entry.alias_target()
+                    && removed_names.contains(target)
+                {
+                    removed_names.insert(entry.name.as_str());
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        removed_names.len().saturating_sub(1)
     }
 
     /// Resolves an emoji short name through any custom aliases to either its backing custom picture
@@ -2082,6 +2298,12 @@ impl Store {
         self.followed.add_thread(self.seq, self.me.id, self.me.role == Role::Guest, &self.channels, channel, thread, output)
     }
 
+    /// Whether a `reminders.list` snapshot has been loaded for this store.
+    #[must_use]
+    pub fn reminders_loaded(&self) -> bool {
+        self.reminders_seq.is_some()
+    }
+
     /// Looks up one of the current member's cached reminders by ID.
     #[must_use]
     pub fn reminder(&self, id: ReminderId) -> Option<&Reminder> {
@@ -2108,7 +2330,8 @@ impl Store {
             return false;
         }
         let incoming_ids: HashSet<ReminderId> = output.reminders.iter().map(|r| r.id).collect();
-        self.reminders
+        let mut touched: Vec<ReminderId> = self.confirmed_reminders.keys().copied().collect();
+        self.confirmed_reminders
             .retain(|id, _| incoming_ids.contains(id) || self.reminders_known_at.get(id).is_some_and(|&known| known > output.seq));
         for reminder in output.reminders {
             let id = reminder.id;
@@ -2120,10 +2343,20 @@ impl Store {
             }
             self.reminders_known_at.insert(id, output.seq);
             self.reminders_removed_at.remove(&id);
-            self.reminders.insert(id, reminder);
+            self.confirmed_reminders.insert(id, reminder);
+            touched.push(id);
+        }
+        for id in touched {
+            self.reconcile_reminder(id);
         }
         self.reminders_seq = Some(self.seq.max(output.seq));
         true
+    }
+
+    /// Whether a full `scheduled.list` snapshot has been loaded for this store.
+    #[must_use]
+    pub fn scheduled_loaded(&self) -> bool {
+        self.scheduled_seq.is_some()
     }
 
     /// Looks up one of the current member's cached scheduled messages by ID.
@@ -2159,7 +2392,8 @@ impl Store {
             return false;
         }
         let incoming_ids: HashSet<ScheduledMessageId> = output.messages.iter().map(|m| m.id).collect();
-        self.scheduled.retain(|id, msg| {
+        let mut touched: Vec<ScheduledMessageId> = self.confirmed_scheduled.keys().copied().collect();
+        self.confirmed_scheduled.retain(|id, msg| {
             let in_scope = channel.is_none_or(|ch| msg.channel == ch);
             let channel_newer = self.scheduled_channel_seq.get(&msg.channel).is_some_and(|&loaded| loaded > output.seq);
             !in_scope
@@ -2180,7 +2414,11 @@ impl Store {
             }
             self.scheduled_known_at.insert(id, output.seq);
             self.scheduled_removed_at.remove(&id);
-            self.scheduled.insert(id, message);
+            self.confirmed_scheduled.insert(id, message);
+            touched.push(id);
+        }
+        for id in touched {
+            self.reconcile_scheduled(id);
         }
         let known = self.seq.max(output.seq);
         match channel {
@@ -2234,6 +2472,12 @@ impl Store {
         true
     }
 
+    /// Whether a `drafts.list` snapshot has been loaded for this store.
+    #[must_use]
+    pub fn drafts_loaded(&self) -> bool {
+        self.drafts_seq.is_some()
+    }
+
     /// Looks up the current member's cached draft for `(channel, thread)`.
     #[must_use]
     pub fn draft(&self, channel: ChannelId, thread: Option<MessageId>) -> Option<&Draft> {
@@ -2275,6 +2519,46 @@ impl Store {
             self.drafts.insert(key, draft);
         }
         self.drafts_seq = Some(self.seq.max(output.seq));
+        true
+    }
+
+    /// Applies the server's `drafts.set` answer for `(channel, thread)`, recording its version
+    /// without overwriting a newer gateway event.
+    ///
+    /// Returns `true` when the saved draft was stored (or already superseded by an identical/newer
+    /// version), and `false` when `output.draft` is `None` because a newer clear won on the server.
+    pub fn apply_draft_set(&mut self, channel: ChannelId, thread: Option<MessageId>, output: drafts::SetOutput) -> bool {
+        let key = (channel, thread);
+        match output.draft {
+            Some(draft) => {
+                let version = draft.version.max(output.version);
+                if self.draft_versions.get(&key).is_some_and(|&known| version <= known) {
+                    return true;
+                }
+                self.draft_versions.insert(key, version);
+                self.drafts.insert(key, draft);
+                true
+            }
+            None => {
+                let version = output.version;
+                if self.draft_versions.get(&key).is_none_or(|&known| version >= known) {
+                    self.draft_versions.insert(key, version);
+                    self.drafts.remove(&key);
+                }
+                false
+            }
+        }
+    }
+
+    /// Applies the server's `drafts.clear` answer for `(channel, thread)`, recording its clear
+    /// tombstone version unless a newer draft or clear is already known.
+    pub fn apply_draft_clear(&mut self, channel: ChannelId, thread: Option<MessageId>, output: drafts::ClearOutput) -> bool {
+        let key = (channel, thread);
+        if self.draft_versions.get(&key).is_some_and(|&known| output.version < known) {
+            return false;
+        }
+        self.draft_versions.insert(key, output.version);
+        self.drafts.remove(&key);
         true
     }
 
@@ -2462,7 +2746,13 @@ impl Store {
                 applied.member = Some(self.me.id);
             }
             Event::NotificationsUpdated { preferences } => {
-                self.notifications = preferences;
+                self.notifications_event_seq = seq;
+                if let Some(confirmed) = &mut self.confirmed_notifications {
+                    *confirmed = preferences;
+                    self.reconcile_notifications();
+                } else {
+                    self.notifications = preferences;
+                }
                 applied.notifications = true;
             }
             Event::MessagePosted { message, mentions, nonce } => {
@@ -2584,22 +2874,26 @@ impl Store {
                 applied.reminder_due = Some(ReminderNotice::SavedItem(item));
             }
             Event::ReminderUpdated { reminder } => {
+                let id = reminder.id;
                 let stale = self.reminders_seq.is_some_and(|loaded| seq <= loaded)
-                    || self.reminders_known_at.get(&reminder.id).is_some_and(|&known| seq <= known);
+                    || self.reminders_known_at.get(&id).is_some_and(|&known| seq <= known);
                 if !stale {
-                    self.reminders_removed_at.remove(&reminder.id);
-                    self.reminders_known_at.insert(reminder.id, seq);
-                    self.reminders.insert(reminder.id, reminder);
+                    self.reminders_removed_at.remove(&id);
+                    self.reminders_known_at.insert(id, seq);
+                    self.confirmed_reminders.insert(id, reminder);
+                    self.reconcile_reminder(id);
                     applied.reminders = true;
                 }
             }
             Event::ReminderDue { reminder } => {
+                let id = reminder.id;
                 let stale = self.reminders_seq.is_some_and(|loaded| seq <= loaded)
-                    || self.reminders_known_at.get(&reminder.id).is_some_and(|&known| seq <= known);
+                    || self.reminders_known_at.get(&id).is_some_and(|&known| seq <= known);
                 if !stale {
-                    self.reminders_removed_at.remove(&reminder.id);
-                    self.reminders_known_at.insert(reminder.id, seq);
-                    self.reminders.insert(reminder.id, reminder.clone());
+                    self.reminders_removed_at.remove(&id);
+                    self.reminders_known_at.insert(id, seq);
+                    self.confirmed_reminders.insert(id, reminder.clone());
+                    self.reconcile_reminder(id);
                     applied.reminders = true;
                     applied.reminder_due = Some(ReminderNotice::Reminder(reminder));
                 }
@@ -2608,30 +2902,34 @@ impl Store {
                 let stale = self.reminders_seq.is_some_and(|loaded| seq <= loaded)
                     || self.reminders_known_at.get(&reminder).is_some_and(|&known| seq <= known);
                 if !stale {
-                    self.reminders.remove(&reminder);
+                    self.confirmed_reminders.remove(&reminder);
                     self.reminders_known_at.insert(reminder, seq);
                     self.reminders_removed_at.insert(reminder, seq);
+                    self.reconcile_reminder(reminder);
                     applied.reminders = true;
                 }
             }
             Event::ScheduledMessageUpdated { message } => {
+                let id = message.id;
                 let stale = self.scheduled_floor(Some(message.channel)).is_some_and(|loaded| seq <= loaded)
-                    || self.scheduled_known_at.get(&message.id).is_some_and(|&known| seq <= known);
+                    || self.scheduled_known_at.get(&id).is_some_and(|&known| seq <= known);
                 if !stale {
-                    self.scheduled_removed_at.remove(&message.id);
-                    self.scheduled_known_at.insert(message.id, seq);
-                    self.scheduled.insert(message.id, message);
+                    self.scheduled_removed_at.remove(&id);
+                    self.scheduled_known_at.insert(id, seq);
+                    self.confirmed_scheduled.insert(id, message);
+                    self.reconcile_scheduled(id);
                     applied.scheduled = true;
                 }
             }
             Event::ScheduledMessageRemoved { scheduled } => {
-                let ch = self.scheduled.get(&scheduled).map(|m| m.channel);
+                let ch = self.confirmed_scheduled.get(&scheduled).or_else(|| self.scheduled.get(&scheduled)).map(|m| m.channel);
                 let stale = self.scheduled_floor(ch).is_some_and(|loaded| seq <= loaded)
                     || self.scheduled_known_at.get(&scheduled).is_some_and(|&known| seq <= known);
                 if !stale {
-                    self.scheduled.remove(&scheduled);
+                    self.confirmed_scheduled.remove(&scheduled);
                     self.scheduled_known_at.insert(scheduled, seq);
                     self.scheduled_removed_at.insert(scheduled, seq);
+                    self.reconcile_scheduled(scheduled);
                     applied.scheduled = true;
                 }
             }
@@ -2678,17 +2976,15 @@ impl Store {
                 }
             }
             Event::EmojiAdded { emoji } | Event::EmojiUpdated { emoji } => {
-                // Remove any prior name for the same ID so renames never leave stale keys behind.
-                self.emoji.retain(|_, existing| existing.id != emoji.id);
-                self.emoji.insert(emoji.name.clone(), emoji);
+                self.emoji_event_seq.insert(emoji.id, seq);
+                self.confirmed_emoji.insert(emoji.id, emoji);
+                self.reconcile_emoji();
                 applied.emoji = true;
             }
-            Event::EmojiRemoved { emoji, name } => {
-                if self.emoji.get(&name).is_some_and(|existing| existing.id == emoji) {
-                    self.emoji.remove(&name);
-                } else {
-                    self.emoji.retain(|_, existing| existing.id != emoji);
-                }
+            Event::EmojiRemoved { emoji, .. } => {
+                self.emoji_event_seq.insert(emoji, seq);
+                self.confirmed_emoji.remove(&emoji);
+                self.reconcile_emoji();
                 applied.emoji = true;
             }
             Event::MessagesPurged { channel, messages, last_seq } => {
@@ -2891,6 +3187,7 @@ impl Store {
                 broadcast,
                 text: post.text.clone(),
                 files: post.files.clone(),
+                missing_files: false,
                 created_at: now,
                 failed: None,
                 order,
@@ -3070,6 +3367,199 @@ impl Store {
         {
             tl.remove_pending(nonce);
         }
+    }
+
+    /// Exports the current confirmed workspace state as a [`BootOutput`] at [`Self::seq`], for
+    /// writing an on-disk copy without baking in unconfirmed local membership edits.
+    #[must_use]
+    pub fn boot_snapshot(&self) -> BootOutput {
+        let mut members: Vec<Member> = self.members.values().cloned().collect();
+        members.sort_by_key(|member| member.id);
+        let mut channels: Vec<ChannelEntry> = self
+            .channels
+            .values()
+            .map(|entry| {
+                let mut cloned = entry.clone();
+                if let Some(confirmed) = self.confirmed_memberships.get(&entry.channel.id) {
+                    cloned.membership = confirmed.clone();
+                }
+                cloned
+            })
+            .collect();
+        channels.sort_by_key(|entry| entry.channel.id);
+        let mut groups: Vec<Group> = self.groups.values().cloned().collect();
+        groups.sort_by_key(|group| group.id);
+        let mut emoji: Vec<CustomEmoji> = self.emoji.values().cloned().collect();
+        emoji.sort_by(|a, b| a.name.cmp(&b.name));
+        BootOutput {
+            workspace: self.workspace.clone(),
+            me: self.me.id,
+            away: self.away,
+            members,
+            channels,
+            groups,
+            unread_threads: self.followed.unread_threads(),
+            followed_threads: self.followed.snapshot(),
+            sections: self.sections.snapshot(),
+            emoji,
+            notifications: self.notifications.clone(),
+            max_file_bytes: self.max_file_bytes,
+            seq: self.seq,
+        }
+    }
+
+    /// Returns the confirmed messages, `more_before` flag, and `tail_seq` for `(channel, thread)`
+    /// when loaded up to the newest message (`!more_after`), stripping local optimistic overlays.
+    #[must_use]
+    pub fn confirmed_timeline(&self, channel: ChannelId, thread: Option<MessageId>) -> Option<(Vec<Message>, bool, EventSeq)> {
+        let timeline = match thread {
+            None => self.timelines.get(&channel)?,
+            Some(root) => self.threads.get(&root)?,
+        };
+        if timeline.more_after {
+            return None;
+        }
+        // Start from confirmed timeline items, swapping out any message with a local overlay for
+        // its server-confirmed snapshot so optimistic reactions or deletes never persist as truth.
+        let mut by_id: HashMap<MessageId, Message> = timeline
+            .confirmed_messages()
+            .map(|msg| {
+                let confirmed = self.confirmed_messages.get(&msg.id).map_or_else(|| msg.clone(), |cm| cm.message.clone());
+                (confirmed.id, confirmed)
+            })
+            .collect();
+        // Also restore messages temporarily hidden by an in-flight optimistic delete.
+        for cm in self.confirmed_messages.values() {
+            let belongs = match thread {
+                None => cm.channel == channel && cm.in_channel,
+                Some(root) => cm.channel == channel && cm.in_thread == Some(root),
+            };
+            if belongs {
+                by_id.entry(cm.message.id).or_insert_with(|| cm.message.clone());
+            }
+        }
+        let mut messages: Vec<Message> = by_id.into_values().collect();
+        messages.sort_by_key(|msg| (msg.seq, msg.id));
+        Some((messages, timeline.more_before, timeline.tail_seq.max(self.seq)))
+    }
+
+    /// Lists all channel IDs whose timelines are loaded up to the newest message (`!more_after`).
+    #[must_use]
+    pub fn loaded_timelines(&self) -> Vec<ChannelId> {
+        self.timelines.iter().filter(|(_, tl)| !tl.more_after).map(|(&id, _)| id).collect()
+    }
+
+    /// Lists all `(channel, root)` threads loaded up to the newest message (`!more_after`).
+    #[must_use]
+    pub fn loaded_threads(&self) -> Vec<(ChannelId, MessageId)> {
+        self.threads
+            .iter()
+            .filter(|(_, tl)| !tl.more_after)
+            .filter_map(|(&root, tl)| tl.channel_id().map(|channel| (channel, root)))
+            .collect()
+    }
+
+    /// Returns all pending and failed sends tracked by this store, ordered oldest first.
+    #[must_use]
+    pub fn pending_sends(&self) -> Vec<PendingSendRecord> {
+        let mut out: Vec<PendingSendRecord> = self
+            .pending
+            .iter()
+            .map(|(&nonce, post)| PendingSendRecord {
+                nonce,
+                channel: post.channel,
+                thread: post.thread,
+                broadcast: post.broadcast,
+                text: post.text.clone(),
+                files: post.files.clone(),
+                missing_files: post.missing_files,
+                created_at: post.created_at,
+                failed: post.failed.clone(),
+                order: post.order,
+                started_seq: post.started_seq,
+            })
+            .collect();
+        out.sort_by_key(|record| (record.order, record.created_at, record.nonce));
+        out
+    }
+
+    /// Returns the full [`PendingSendRecord`] for `nonce`, if tracked.
+    #[must_use]
+    pub fn pending_send_record(&self, nonce: Uuid) -> Option<PendingSendRecord> {
+        let post = self.pending.get(&nonce)?;
+        Some(PendingSendRecord {
+            nonce,
+            channel: post.channel,
+            thread: post.thread,
+            broadcast: post.broadcast,
+            text: post.text.clone(),
+            files: post.files.clone(),
+            missing_files: post.missing_files,
+            created_at: post.created_at,
+            failed: post.failed.clone(),
+            order: post.order,
+            started_seq: post.started_seq,
+        })
+    }
+
+    /// Whether the pending send for `nonce` is missing one or more unuploaded attachments and
+    /// must not be sent as-is.
+    #[must_use]
+    pub fn pending_missing_files(&self, nonce: Uuid) -> bool {
+        self.pending.get(&nonce).is_some_and(|post| post.missing_files)
+    }
+
+    /// Restores a pending or failed send loaded from the on-disk cache into this store and any
+    /// matching loaded timeline.
+    ///
+    /// Ignores entries targeting a channel the member is not in or whose `nonce` is already tracked.
+    pub fn restore_pending(
+        &mut self,
+        post: &Post,
+        created_at: Timestamp,
+        failed: Option<ApiError>,
+        missing_files: bool,
+        order: u64,
+        started_seq: EventSeq,
+    ) {
+        if !self.channels.contains_key(&post.channel) || self.pending.contains_key(&post.nonce) {
+            return;
+        }
+        let broadcast = post.thread.is_some() && post.broadcast;
+        self.next_pending_order = self.next_pending_order.max(order.wrapping_add(1));
+        self.pending.insert(
+            post.nonce,
+            PendingPost {
+                channel: post.channel,
+                thread: post.thread,
+                broadcast,
+                text: post.text.clone(),
+                files: post.files.clone(),
+                missing_files,
+                created_at,
+                failed: failed.clone(),
+                order,
+                started_seq,
+                carried_until: None,
+            },
+        );
+        if (post.thread.is_none() || broadcast)
+            && let Some(tl) = self.timelines.get_mut(&post.channel)
+        {
+            tl.push_pending(post.nonce, post.text.clone(), created_at, failed.clone());
+        }
+        if let Some(root) = post.thread
+            && let Some(tl) = self.threads.get_mut(&root)
+        {
+            tl.push_pending(post.nonce, post.text.clone(), created_at, failed);
+        }
+    }
+
+    /// Records a message that could not be sent because one or more attached files never finished
+    /// uploading, keeping it visible as failed so it is never sent silently without its files.
+    pub fn post_failed_missing_files(&mut self, post: &Post, now: Timestamp, error: ApiError) {
+        let order = self.next_pending_order;
+        self.restore_pending(post, now, Some(error), true, order, self.seq);
     }
 
     /// Queues an optimistic reaction toggle for `self.me` on `(channel, message)` and projects it
@@ -3409,6 +3899,198 @@ impl Store {
         self.reconcile_saved(message);
     }
 
+    /// Queues an optimistic state or due-time update on an existing saved item for `message`.
+    ///
+    /// Returns `None` when `message` is not currently in the store's saved items. Pass the
+    /// returned [`PendingId`] to [`Self::finish_save`] on success or [`Self::fail_pending`] on
+    /// refusal.
+    pub fn begin_update_saved(
+        &mut self,
+        message: MessageId,
+        state: Option<SavedState>,
+        due: saved::DueChange,
+        now: Timestamp,
+    ) -> Option<PendingId> {
+        let mut record = self.saved.get(&message)?.clone();
+        if let Some(new_state) = state {
+            record.entry.state = new_state;
+        }
+        match due {
+            saved::DueChange::Keep => {}
+            saved::DueChange::Set(at) => record.entry.due_at = Some(at),
+            saved::DueChange::Clear => record.entry.due_at = None,
+        }
+        record.entry.updated_at = now;
+        let id = self.push_pending_change(PendingOp::Saved { message, record: Some(record) });
+        self.reconcile_saved(message);
+        Some(id)
+    }
+
+    /// Commits a newly created reminder returned by `reminders.create` without letting a late
+    /// answer overwrite a newer gateway event or removal.
+    pub fn apply_local_reminder(&mut self, reminder: Reminder, since: EventSeq) -> bool {
+        let id = reminder.id;
+        if self.reminders_known_at.get(&id).is_some_and(|&known| known > since)
+            || self.reminders_removed_at.get(&id).is_some_and(|&at| at > since)
+        {
+            return false;
+        }
+        self.confirmed_reminders.insert(id, reminder);
+        self.reconcile_reminder(id);
+        true
+    }
+
+    /// Queues an optimistic completion of reminder `id` at `now`.
+    ///
+    /// Returns `None` when `id` is not cached. Pass the returned [`PendingId`] to
+    /// [`Self::finish_reminder`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_complete_reminder(&mut self, id: ReminderId, now: Timestamp) -> Option<PendingId> {
+        let mut reminder = self.reminders.get(&id)?.clone();
+        reminder.completed_at = Some(now);
+        reminder.updated_at = now;
+        let pending_id = self.push_pending_change(PendingOp::Reminder { id, reminder: Some(reminder) });
+        self.reconcile_reminder(id);
+        Some(pending_id)
+    }
+
+    /// Settles a successful reminder mutation identified by `id` with the server's [`Reminder`].
+    pub fn finish_reminder(&mut self, id: PendingId, reminder: Reminder) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::Reminder { id: reminder_id, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            self.confirmed_reminders.insert(reminder.id, reminder);
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_reminder(reminder_id);
+    }
+
+    /// Queues an optimistic deletion of reminder `id`.
+    ///
+    /// Returns `None` when `id` is not cached. Pass the returned [`PendingId`] to
+    /// [`Self::finish_delete_reminder`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_delete_reminder(&mut self, id: ReminderId) -> Option<PendingId> {
+        if !self.reminders.contains_key(&id) {
+            return None;
+        }
+        let pending_id = self.push_pending_change(PendingOp::Reminder { id, reminder: None });
+        self.reconcile_reminder(id);
+        Some(pending_id)
+    }
+
+    /// Settles a successful `reminders.delete` call identified by `id`.
+    pub fn finish_delete_reminder(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::Reminder { id: reminder_id, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            self.confirmed_reminders.remove(&reminder_id);
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_reminder(reminder_id);
+    }
+
+    /// Commits a newly scheduled message returned by `scheduled.create` without letting a late
+    /// answer overwrite a newer gateway event or removal.
+    pub fn apply_local_scheduled(&mut self, message: ScheduledMessage, since: EventSeq) -> bool {
+        let id = message.id;
+        if self.scheduled_known_at.get(&id).is_some_and(|&known| known > since)
+            || self.scheduled_removed_at.get(&id).is_some_and(|&at| at > since)
+        {
+            return false;
+        }
+        self.confirmed_scheduled.insert(id, message);
+        self.reconcile_scheduled(id);
+        true
+    }
+
+    /// Queues an optimistic edit of scheduled message `id` at `now`.
+    ///
+    /// Returns `None` when `id` is not cached. Pass the returned [`PendingId`] to
+    /// [`Self::finish_scheduled`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_edit_scheduled(
+        &mut self,
+        id: ScheduledMessageId,
+        text: Option<String>,
+        send_at: Option<Timestamp>,
+        broadcast: Option<bool>,
+        files: Option<Vec<FileId>>,
+        now: Timestamp,
+    ) -> Option<PendingId> {
+        let mut msg = self.scheduled.get(&id)?.clone();
+        if let Some(new_text) = text {
+            msg.text = new_text;
+        }
+        if let Some(new_send_at) = send_at {
+            msg.send_at = new_send_at;
+        }
+        if let Some(new_broadcast) = broadcast {
+            msg.broadcast = new_broadcast;
+        }
+        if let Some(new_files) = files {
+            msg.files = new_files;
+        }
+        msg.updated_at = now;
+        let pending_id = self.push_pending_change(PendingOp::Scheduled { id, message: Some(msg) });
+        self.reconcile_scheduled(id);
+        Some(pending_id)
+    }
+
+    /// Settles a successful `scheduled.edit` call identified by `id` with the server's
+    /// [`ScheduledMessage`].
+    pub fn finish_scheduled(&mut self, id: PendingId, message: ScheduledMessage) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::Scheduled { id: scheduled_id, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            self.confirmed_scheduled.insert(message.id, message);
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_scheduled(scheduled_id);
+    }
+
+    /// Queues an optimistic removal of scheduled message `id` (for `scheduled.cancel` or
+    /// `scheduled.sendNow`).
+    ///
+    /// Returns `None` when `id` is not cached. Pass the returned [`PendingId`] to
+    /// [`Self::finish_remove_scheduled`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_remove_scheduled(&mut self, id: ScheduledMessageId) -> Option<PendingId> {
+        if !self.scheduled.contains_key(&id) {
+            return None;
+        }
+        let pending_id = self.push_pending_change(PendingOp::Scheduled { id, message: None });
+        self.reconcile_scheduled(id);
+        Some(pending_id)
+    }
+
+    /// Settles a successful `scheduled.cancel` or `scheduled.sendNow` call identified by `id`.
+    pub fn finish_remove_scheduled(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::Scheduled { id: scheduled_id, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            self.confirmed_scheduled.remove(&scheduled_id);
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_scheduled(scheduled_id);
+    }
+
     /// Queues an optimistic removal of `message` from the current member's saved items.
     ///
     /// Pass the returned [`PendingId`] to [`Self::finish_unsave`] on success or
@@ -3659,6 +4341,135 @@ impl Store {
         self.reconcile_channel(channel);
     }
 
+    /// Queues an optimistic change to `channel`'s notification level override.
+    ///
+    /// Returns `None` if the member is not in `channel`. Pass the returned [`PendingId`] to
+    /// [`Self::finish_channel_notification_level`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_channel_notification_level(&mut self, channel: ChannelId, level: notify::ChannelLevel) -> Option<PendingId> {
+        if !self.ensure_confirmed_membership(channel) {
+            return None;
+        }
+        let id = self.push_pending_change(PendingOp::ChannelNotificationLevel { channel, level });
+        self.reconcile_membership(channel);
+        Some(id)
+    }
+
+    /// Settles a successful `channels.setNotifications` level update identified by `id`.
+    pub fn finish_channel_notification_level(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::ChannelNotificationLevel { channel, level } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            if let Some(confirmed) = self.confirmed_memberships.get_mut(&channel) {
+                confirmed.notifications.level = level;
+            } else if let Some(entry) = self.channels.get_mut(&channel) {
+                entry.membership.notifications.level = level;
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_membership(channel);
+    }
+
+    /// Queues an optimistic change to `channel`'s `@channel`/`@here` notification toggle.
+    ///
+    /// Returns `None` if the member is not in `channel`. Pass the returned [`PendingId`] to
+    /// [`Self::finish_channel_mention_everyone`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_channel_mention_everyone(&mut self, channel: ChannelId, mention_everyone: bool) -> Option<PendingId> {
+        if !self.ensure_confirmed_membership(channel) {
+            return None;
+        }
+        let id = self.push_pending_change(PendingOp::ChannelMentionEveryone { channel, mention_everyone });
+        self.reconcile_membership(channel);
+        Some(id)
+    }
+
+    /// Settles a successful `channels.setNotifications` `@channel`/`@here` update identified by `id`.
+    pub fn finish_channel_mention_everyone(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::ChannelMentionEveryone { channel, mention_everyone } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            if let Some(confirmed) = self.confirmed_memberships.get_mut(&channel) {
+                confirmed.notifications.mention_everyone = mention_everyone;
+            } else if let Some(entry) = self.channels.get_mut(&channel) {
+                entry.membership.notifications.mention_everyone = mention_everyone;
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_membership(channel);
+    }
+
+    /// Queues an optimistic change to the workspace-wide default notification [`notify::Level`].
+    pub fn begin_notifications_level(&mut self, level: notify::Level) -> PendingId {
+        self.ensure_confirmed_notifications();
+        let id = self.push_pending_change(PendingOp::NotificationsLevel { level });
+        self.reconcile_notifications();
+        id
+    }
+
+    /// Queues an optimistic change to the workspace-wide followed-thread replies flag.
+    pub fn begin_notifications_thread_replies(&mut self, enabled: bool) -> PendingId {
+        self.ensure_confirmed_notifications();
+        let id = self.push_pending_change(PendingOp::NotificationsThreadReplies { enabled });
+        self.reconcile_notifications();
+        id
+    }
+
+    /// Queues an optimistic replacement of the workspace-wide notification keywords list.
+    pub fn begin_notifications_keywords(&mut self, keywords: Vec<String>) -> PendingId {
+        self.ensure_confirmed_notifications();
+        let id = self.push_pending_change(PendingOp::NotificationsKeywords { keywords });
+        self.reconcile_notifications();
+        id
+    }
+
+    /// Queues an optimistic change to whether desktop notifications show message previews.
+    pub fn begin_notifications_show_preview(&mut self, enabled: bool) -> PendingId {
+        self.ensure_confirmed_notifications();
+        let id = self.push_pending_change(PendingOp::NotificationsShowPreview { enabled });
+        self.reconcile_notifications();
+        id
+    }
+
+    /// Queues an optimistic change to whether desktop notifications play a sound.
+    pub fn begin_notifications_sound(&mut self, enabled: bool) -> PendingId {
+        self.ensure_confirmed_notifications();
+        let id = self.push_pending_change(PendingOp::NotificationsSound { enabled });
+        self.reconcile_notifications();
+        id
+    }
+
+    /// Settles a successful `notifications.set` update identified by `id`.
+    pub fn finish_notifications(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            let target = self.confirmed_notifications.as_mut().unwrap_or(&mut self.notifications);
+            match &change.op {
+                PendingOp::NotificationsLevel { level } => target.level = *level,
+                PendingOp::NotificationsThreadReplies { enabled } => target.thread_replies = *enabled,
+                PendingOp::NotificationsKeywords { keywords } => target.keywords = keywords.clone(),
+                PendingOp::NotificationsShowPreview { enabled } => target.show_preview = *enabled,
+                PendingOp::NotificationsSound { enabled } => target.sound = *enabled,
+                _ => {
+                    self.reconcile_op(&change.op);
+                    return;
+                }
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_notifications();
+    }
+
     /// Queues an optimistic field-level update to `member` (`members.updateProfile`,
     /// `members.setStatus`, or `members.setDnd`).
     ///
@@ -3767,6 +4578,153 @@ impl Store {
         self.pending_changes.iter().find(|change| change.id == id).is_none_or(|change| !self.can_commit_answer(change))
     }
 
+    /// Queues an optimistic rename of custom emoji `emoji` to `name` and projects it immediately
+    /// (updating direct aliases' target names as well).
+    ///
+    /// Returns `None` if `emoji` is not currently known. Pass the returned [`PendingId`] to
+    /// [`Self::finish_emoji_rename`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_emoji_rename(&mut self, emoji: EmojiId, name: &str) -> Option<PendingId> {
+        if !self.confirmed_emoji.contains_key(&emoji) {
+            return None;
+        }
+        let id = self.push_pending_change(PendingOp::EmojiRename { emoji, name: name.to_owned() });
+        self.reconcile_emoji();
+        Some(id)
+    }
+
+    /// Settles a successful `emoji.rename` call identified by `id`.
+    ///
+    /// Updates confirmed state with `updated` only if no newer gateway event or settled call
+    /// touched the same emoji in the meantime, preserving any live events that arrived in between.
+    pub fn finish_emoji_rename(&mut self, id: PendingId, updated: CustomEmoji) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::EmojiRename { emoji, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            let old_name = self.confirmed_emoji.get(&emoji).map(|prev| prev.name.clone());
+            self.confirmed_emoji.insert(emoji, updated.clone());
+            if let Some(old_name) = old_name
+                && old_name != updated.name
+            {
+                // Keep direct confirmed aliases pointing to the renamed emoji until their own
+                // `EmojiUpdated` gateway events arrive.
+                for entry in self.confirmed_emoji.values_mut() {
+                    if let EmojiSource::Alias { target } = &mut entry.source
+                        && *target == old_name
+                    {
+                        *target = updated.name.clone();
+                    }
+                }
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_emoji();
+    }
+
+    /// Queues an optimistic removal of custom emoji `emoji` (and any transitive aliases pointing
+    /// to it) and projects it immediately.
+    ///
+    /// Returns `None` if `emoji` is not currently known. Pass the returned [`PendingId`] to
+    /// [`Self::finish_emoji_remove`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_emoji_remove(&mut self, emoji: EmojiId) -> Option<PendingId> {
+        if !self.confirmed_emoji.contains_key(&emoji) {
+            return None;
+        }
+        let id = self.push_pending_change(PendingOp::EmojiRemove { emoji });
+        self.reconcile_emoji();
+        Some(id)
+    }
+
+    /// Settles a successful `emoji.remove` call identified by `id`.
+    ///
+    /// Removes the confirmed emoji (and transitive aliases) only if no newer gateway event or
+    /// settled call updated it after this request started.
+    pub fn finish_emoji_remove(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::EmojiRemove { emoji } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            Self::remove_emoji_cascade(&mut self.confirmed_emoji, emoji);
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_emoji();
+    }
+
+    /// Applies a custom emoji returned directly by `emoji.add` or `emoji.alias` before its gateway
+    /// event arrives, ignoring it if a newer gateway event already updated or removed that ID.
+    pub fn apply_local_emoji_added(&mut self, emoji: CustomEmoji, since: EventSeq) {
+        if self.emoji_event_seq.get(&emoji.id).is_some_and(|&ev_seq| ev_seq > since) {
+            return;
+        }
+        self.confirmed_emoji.insert(emoji.id, emoji);
+        self.reconcile_emoji();
+    }
+
+    /// Removes `root` and every transitive alias pointing to it from `map`.
+    fn remove_emoji_cascade(map: &mut HashMap<EmojiId, CustomEmoji>, root: EmojiId) {
+        let Some(removed) = map.remove(&root) else {
+            return;
+        };
+        let mut gone_names: HashSet<String> = HashSet::from([removed.name]);
+        loop {
+            let children: Vec<(EmojiId, String)> = map
+                .values()
+                .filter(|entry| entry.alias_target().is_some_and(|target| gone_names.contains(target)))
+                .map(|entry| (entry.id, entry.name.clone()))
+                .collect();
+            if children.is_empty() {
+                break;
+            }
+            for (child_id, child_name) in children {
+                map.remove(&child_id);
+                gone_names.insert(child_name);
+            }
+        }
+    }
+
+    /// Rebuilds the visible [`Self::emoji`] map from [`Self::confirmed_emoji`] plus all active
+    /// pending emoji renames and removals in creation order.
+    fn reconcile_emoji(&mut self) {
+        let mut projected = self.confirmed_emoji.clone();
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) {
+                continue;
+            }
+            match &change.op {
+                PendingOp::EmojiRename { emoji, name } => {
+                    if let Some(old_name) = projected.get(emoji).map(|entry| entry.name.clone()) {
+                        if let Some(entry) = projected.get_mut(emoji) {
+                            entry.name = name.clone();
+                        }
+                        if old_name != *name {
+                            for other in projected.values_mut() {
+                                if let EmojiSource::Alias { target } = &mut other.source
+                                    && *target == old_name
+                                {
+                                    *target = name.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                PendingOp::EmojiRemove { emoji } => {
+                    Self::remove_emoji_cascade(&mut projected, *emoji);
+                }
+                _ => {}
+            }
+        }
+        self.emoji = projected.into_values().map(|entry| (entry.name.clone(), entry)).collect();
+        self.emoji_version = self.emoji_version.wrapping_add(1);
+    }
+
     /// Removes a single failed pending change `id` and recomputes its target's visible state from
     /// the confirmed state plus any remaining pending changes.
     pub fn fail_pending(&mut self, id: PendingId) {
@@ -3807,9 +4765,10 @@ impl Store {
             PendingTarget::Unread(channel) => {
                 self.read_event_seq.get(channel).copied().max(self.membership_seq.get(channel).copied()).unwrap_or(EventSeq::ZERO)
             }
-            PendingTarget::ChannelStarred(channel) | PendingTarget::ChannelMuted(channel) => {
-                self.membership_seq.get(channel).copied().unwrap_or(EventSeq::ZERO)
-            }
+            PendingTarget::ChannelStarred(channel)
+            | PendingTarget::ChannelMuted(channel)
+            | PendingTarget::ChannelNotificationLevel(channel)
+            | PendingTarget::ChannelMentionEveryone(channel) => self.membership_seq.get(channel).copied().unwrap_or(EventSeq::ZERO),
             PendingTarget::ChannelName(channel)
             | PendingTarget::ChannelTopic(channel)
             | PendingTarget::ChannelPurpose(channel)
@@ -3820,9 +4779,17 @@ impl Store {
                 self.member_seq.get(member).copied().unwrap_or(EventSeq::ZERO)
             }
             PendingTarget::Away => self.away_seq,
+            PendingTarget::NotificationsLevel
+            | PendingTarget::NotificationsThreadReplies
+            | PendingTarget::NotificationsKeywords
+            | PendingTarget::NotificationsShowPreview
+            | PendingTarget::NotificationsSound => self.notifications_event_seq,
             PendingTarget::Delete(message) => self.message_event_seq.get(message).copied().unwrap_or(EventSeq::ZERO),
             PendingTarget::GroupDisabled(group) => self.group_event_seq.get(group).copied().unwrap_or(EventSeq::ZERO),
             PendingTarget::RemovePreview(message, _) => self.previews_event_seq.get(message).copied().unwrap_or(EventSeq::ZERO),
+            PendingTarget::Emoji(emoji) => self.emoji_event_seq.get(emoji).copied().unwrap_or(EventSeq::ZERO),
+            PendingTarget::Reminder(id) => self.reminders_known_at.get(id).copied().unwrap_or(EventSeq::ZERO),
+            PendingTarget::Scheduled(id) => self.scheduled_known_at.get(id).copied().unwrap_or(EventSeq::ZERO),
         }
     }
 
@@ -3853,13 +4820,23 @@ impl Store {
             PendingOp::Unread { channel, .. }
             | PendingOp::MarkRead { channel, .. }
             | PendingOp::ChannelStarred { channel, .. }
-            | PendingOp::ChannelMuted { channel, .. } => self.reconcile_membership(*channel),
+            | PendingOp::ChannelMuted { channel, .. }
+            | PendingOp::ChannelNotificationLevel { channel, .. }
+            | PendingOp::ChannelMentionEveryone { channel, .. } => self.reconcile_membership(*channel),
             PendingOp::ChannelPatch { channel, .. } | PendingOp::ChannelMemberCount { channel, .. } => {
                 self.reconcile_channel(*channel);
             }
             PendingOp::MemberPatch { member, .. } => self.reconcile_member(*member),
             PendingOp::Away { .. } => self.reconcile_away(),
             PendingOp::GroupDisabled { group, .. } => self.reconcile_group(*group),
+            PendingOp::EmojiRename { .. } | PendingOp::EmojiRemove { .. } => self.reconcile_emoji(),
+            PendingOp::NotificationsLevel { .. }
+            | PendingOp::NotificationsThreadReplies { .. }
+            | PendingOp::NotificationsKeywords { .. }
+            | PendingOp::NotificationsShowPreview { .. }
+            | PendingOp::NotificationsSound { .. } => self.reconcile_notifications(),
+            PendingOp::Reminder { id, .. } => self.reconcile_reminder(*id),
+            PendingOp::Scheduled { id, .. } => self.reconcile_scheduled(*id),
         }
     }
 
@@ -4245,9 +5222,57 @@ impl Store {
         }
     }
 
+    /// Recomputes visible `self.reminders[id]` from `self.confirmed_reminders[id]` plus any active
+    /// pending reminder changes in creation order.
+    fn reconcile_reminder(&mut self, id: ReminderId) {
+        let mut current = self.confirmed_reminders.get(&id).cloned();
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) {
+                continue;
+            }
+            if let PendingOp::Reminder { id: target, reminder } = &change.op
+                && *target == id
+            {
+                current = reminder.clone();
+            }
+        }
+        match current {
+            Some(reminder) => {
+                self.reminders.insert(id, reminder);
+            }
+            None => {
+                self.reminders.remove(&id);
+            }
+        }
+    }
+
+    /// Recomputes visible `self.scheduled[id]` from `self.confirmed_scheduled[id]` plus any active
+    /// pending scheduled-message changes in creation order.
+    fn reconcile_scheduled(&mut self, id: ScheduledMessageId) {
+        let mut current = self.confirmed_scheduled.get(&id).cloned();
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) {
+                continue;
+            }
+            if let PendingOp::Scheduled { id: target, message } = &change.op
+                && *target == id
+            {
+                current = message.clone();
+            }
+        }
+        match current {
+            Some(message) => {
+                self.scheduled.insert(id, message);
+            }
+            None => {
+                self.scheduled.remove(&id);
+            }
+        }
+    }
+
     /// Recomputes visible `self.channels[channel].membership` from
-    /// `self.confirmed_memberships[channel]` plus active pending unread, mark-read, starred, and
-    /// muted changes, freeing the snapshot once none remain.
+    /// `self.confirmed_memberships[channel]` plus active pending unread, mark-read, starred,
+    /// muted, and notification override changes, freeing the snapshot once none remain.
     fn reconcile_membership(&mut self, channel: ChannelId) {
         let Some(confirmed) = self.confirmed_memberships.get(&channel).cloned() else {
             return;
@@ -4271,6 +5296,12 @@ impl Store {
                 PendingOp::ChannelMuted { channel: ch, muted } if ch == channel => {
                     visible.muted = muted;
                 }
+                PendingOp::ChannelNotificationLevel { channel: ch, level } if ch == channel => {
+                    visible.notifications.level = level;
+                }
+                PendingOp::ChannelMentionEveryone { channel: ch, mention_everyone } if ch == channel => {
+                    visible.notifications.mention_everyone = mention_everyone;
+                }
                 _ => {}
             }
         }
@@ -4284,11 +5315,56 @@ impl Store {
                     | PendingOp::MarkRead { channel: ch, .. }
                     | PendingOp::ChannelStarred { channel: ch, .. }
                     | PendingOp::ChannelMuted { channel: ch, .. }
+                    | PendingOp::ChannelNotificationLevel { channel: ch, .. }
+                    | PendingOp::ChannelMentionEveryone { channel: ch, .. }
                     if ch == channel
             )
         });
         if !still_pending {
             self.confirmed_memberships.remove(&channel);
+        }
+    }
+
+    /// Captures confirmed workspace notification preferences before the first pending update.
+    fn ensure_confirmed_notifications(&mut self) {
+        if self.confirmed_notifications.is_none() {
+            self.confirmed_notifications = Some(self.notifications.clone());
+        }
+    }
+
+    /// Recomputes visible `self.notifications` from confirmed state plus active pending changes,
+    /// releasing the snapshot once none remain.
+    fn reconcile_notifications(&mut self) {
+        let Some(confirmed) = self.confirmed_notifications.clone() else {
+            return;
+        };
+        let mut visible = confirmed;
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) {
+                continue;
+            }
+            match &change.op {
+                PendingOp::NotificationsLevel { level } => visible.level = *level,
+                PendingOp::NotificationsThreadReplies { enabled } => visible.thread_replies = *enabled,
+                PendingOp::NotificationsKeywords { keywords } => visible.keywords = keywords.clone(),
+                PendingOp::NotificationsShowPreview { enabled } => visible.show_preview = *enabled,
+                PendingOp::NotificationsSound { enabled } => visible.sound = *enabled,
+                _ => {}
+            }
+        }
+        self.notifications = visible;
+        let still_pending = self.pending_changes.iter().any(|c| {
+            matches!(
+                c.op,
+                PendingOp::NotificationsLevel { .. }
+                    | PendingOp::NotificationsThreadReplies { .. }
+                    | PendingOp::NotificationsKeywords { .. }
+                    | PendingOp::NotificationsShowPreview { .. }
+                    | PendingOp::NotificationsSound { .. }
+            )
+        });
+        if !still_pending {
+            self.confirmed_notifications = None;
         }
     }
 
@@ -4427,12 +5503,26 @@ impl Store {
             | PendingOp::MarkRead { channel: ch, .. }
             | PendingOp::ChannelStarred { channel: ch, .. }
             | PendingOp::ChannelMuted { channel: ch, .. }
+            | PendingOp::ChannelNotificationLevel { channel: ch, .. }
+            | PendingOp::ChannelMentionEveryone { channel: ch, .. }
             | PendingOp::ChannelPatch { channel: ch, .. }
             | PendingOp::ChannelMemberCount { channel: ch, .. }
             | PendingOp::Delete { channel: ch, .. }
             | PendingOp::RemovePreview { channel: ch, .. } => *ch != channel,
             PendingOp::Saved { record: Some(record), .. } if drop_saved => record.entry.channel != channel,
-            PendingOp::Saved { .. } | PendingOp::MemberPatch { .. } | PendingOp::Away { .. } | PendingOp::GroupDisabled { .. } => true,
+            PendingOp::Saved { .. }
+            | PendingOp::MemberPatch { .. }
+            | PendingOp::Away { .. }
+            | PendingOp::GroupDisabled { .. }
+            | PendingOp::EmojiRename { .. }
+            | PendingOp::EmojiRemove { .. }
+            | PendingOp::NotificationsLevel { .. }
+            | PendingOp::NotificationsThreadReplies { .. }
+            | PendingOp::NotificationsKeywords { .. }
+            | PendingOp::NotificationsShowPreview { .. }
+            | PendingOp::NotificationsSound { .. }
+            | PendingOp::Reminder { .. }
+            | PendingOp::Scheduled { .. } => true,
         });
         self.confirmed_expansions.retain(|msg_id, _| {
             self.pending_changes
@@ -4654,9 +5744,20 @@ impl Store {
                 | PendingOp::ChannelMuted { .. }
                 | PendingOp::ChannelPatch { .. }
                 | PendingOp::ChannelMemberCount { .. }
+                | PendingOp::ChannelNotificationLevel { .. }
+                | PendingOp::ChannelMentionEveryone { .. }
+                | PendingOp::NotificationsLevel { .. }
+                | PendingOp::NotificationsThreadReplies { .. }
+                | PendingOp::NotificationsKeywords { .. }
+                | PendingOp::NotificationsShowPreview { .. }
+                | PendingOp::NotificationsSound { .. }
                 | PendingOp::MemberPatch { .. }
                 | PendingOp::Away { .. }
-                | PendingOp::GroupDisabled { .. } => true,
+                | PendingOp::GroupDisabled { .. }
+                | PendingOp::Reminder { .. }
+                | PendingOp::Scheduled { .. }
+                | PendingOp::EmojiRename { .. }
+                | PendingOp::EmojiRemove { .. } => true,
             });
             if self.threads.remove(&id).is_some() {
                 applied.thread = Some(id);
@@ -7299,26 +8400,32 @@ mod tests {
         assert!(applied.notify.is_some());
         assert_eq!(store.unread(general).mentions, 1);
 
-        // `manage_groups` setting gates `can_manage_groups()`, and guests never qualify.
+        // `manage_groups` and `manage_apps` gate their helpers, and guests never qualify.
         let mut ws_members = store.workspace().clone();
         ws_members.settings.manage_groups = WhoCan::Members;
+        ws_members.settings.manage_apps = WhoCan::Members;
         store.apply(EventSeq(9), Event::WorkspaceUpdated { workspace: ws_members });
         assert!(store.can_manage_groups());
+        assert!(store.can_manage_apps());
 
         me.role = Role::Guest;
         store.apply(EventSeq(10), Event::MemberUpdated { member: me.clone() });
         assert!(!store.can_manage_groups(), "guests never manage groups");
+        assert!(!store.can_manage_apps(), "guests never manage apps");
 
         me.role = Role::Admin;
         store.apply(EventSeq(11), Event::MemberUpdated { member: me.clone() });
         let mut ws_owners = store.workspace().clone();
         ws_owners.settings.manage_groups = WhoCan::Owners;
+        ws_owners.settings.manage_apps = WhoCan::Owners;
         store.apply(EventSeq(12), Event::WorkspaceUpdated { workspace: ws_owners });
         assert!(!store.can_manage_groups());
+        assert!(!store.can_manage_apps());
 
         me.role = Role::Owner;
         store.apply(EventSeq(13), Event::MemberUpdated { member: me });
         assert!(store.can_manage_groups());
+        assert!(store.can_manage_apps());
     }
 
     /// Link preview events update loaded timelines, replay onto late history pages, and expansions

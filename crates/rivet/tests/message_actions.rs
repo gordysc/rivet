@@ -356,7 +356,7 @@ fn right_click_opens_context_menu_and_copies_link_and_text() {
 fn reaction_picker_searches_and_adds_reaction() {
     let mut runtime = window("reaction-picker");
     let place = runtime.state.home.as_ref().and_then(|home| home.transcript.place()).expect("launch open");
-    let message_id = runtime.state.home.as_ref().unwrap().reaction_picker.as_ref().expect("picker open").message;
+    let message_id = runtime.state.home.as_ref().unwrap().emoji_picker.as_ref().and_then(|p| p.reaction_target()).expect("picker open").1;
     assert!(runtime.find("reaction-picker").is_some());
     assert!(runtime.find("reaction-search").is_some());
 
@@ -365,7 +365,7 @@ fn reaction_picker_searches_and_adds_reaction() {
         s.reaction_picker_submit();
     });
     settle(&mut runtime);
-    assert!(runtime.state.home.as_ref().unwrap().reaction_picker.is_none());
+    assert!(runtime.state.home.as_ref().unwrap().emoji_picker.is_none());
     let msg = runtime.state.home.as_ref().unwrap().store.find_message(place.channel, None, message_id).unwrap();
     assert!(msg.reactions.iter().any(|r| r.emoji == "rocket"));
 }
@@ -554,7 +554,7 @@ fn keyboard_navigation_and_single_key_actions_respect_focus() {
     }
     assert_eq!(runtime.state.draft(place).text, "ertapulc");
     assert!(runtime.state.home.as_ref().unwrap().editing.is_none(), "E must not start editing while typing");
-    assert!(runtime.state.home.as_ref().unwrap().reaction_picker.is_none(), "R must not open picker while typing");
+    assert!(runtime.state.home.as_ref().unwrap().emoji_picker.is_none(), "R must not open picker while typing");
     assert!(runtime.state.home.as_ref().unwrap().thread.is_none(), "T must not open thread while typing");
     assert!(!runtime.state.home.as_ref().unwrap().store.is_saved(mine.id), "A must not save while typing");
     assert!(runtime.state.home.as_ref().unwrap().store.pin_for(place.channel, mine.id).is_none(), "P must not pin while typing");
@@ -589,9 +589,9 @@ fn keyboard_navigation_and_single_key_actions_respect_focus() {
     assert!(runtime.state.home.as_ref().unwrap().store.pin_for(place.channel, mine.id).is_some(), "P pins selected message");
 
     key(&mut runtime, Key::Text("r".into()));
-    assert!(runtime.state.home.as_ref().unwrap().reaction_picker.is_some(), "R opens reaction picker");
+    assert!(runtime.state.home.as_ref().unwrap().emoji_picker.is_some(), "R opens reaction picker");
     key(&mut runtime, Key::Escape);
-    assert!(runtime.state.home.as_ref().unwrap().reaction_picker.is_none());
+    assert!(runtime.state.home.as_ref().unwrap().emoji_picker.is_none());
 
     // Return focus to list and test Delete confirmation.
     runtime.update(|_, tx| tx.focus(focus_key(place), true));
@@ -713,11 +713,11 @@ fn escape_closes_all_layers_in_single_topmost_order() {
     // 7. Self menu closes next.
     key(&mut runtime, Key::Escape);
     assert!(!runtime.state.profile.self_menu);
-    assert!(runtime.state.home.as_ref().unwrap().reaction_picker.is_some());
+    assert!(runtime.state.home.as_ref().unwrap().emoji_picker.is_some());
 
     // 8. Reaction picker closes next.
     key(&mut runtime, Key::Escape);
-    assert!(runtime.state.home.as_ref().unwrap().reaction_picker.is_none());
+    assert!(runtime.state.home.as_ref().unwrap().emoji_picker.is_none());
     assert!(runtime.find("reply-link-bar").is_some());
 
     // 9. Message context menu closes before hover card, composer overlays, inline edit, and thread.

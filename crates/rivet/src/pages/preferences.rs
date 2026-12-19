@@ -1,10 +1,10 @@
-//! The Preferences dialog: Appearance, Accessibility, Keyboard shortcuts, and Writing help.
+//! The Preferences dialog: Appearance, Notifications, Accessibility, Keyboard shortcuts, and Writing help.
 
 use rune::{Cx, El, FocusGroupAxis, Icon, Orientation, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{ControlSize, Dialog, IconButton, IconButtonVariant, Keybind, Kit, SegmentedControl, Switch};
 
 use crate::app::App;
-use crate::pages::writing_help;
+use crate::pages::{notifications, writing_help};
 use crate::preferences::{Appearance, Density, Section, ThemeId};
 use crate::shortcuts::{self, Group, SHORTCUTS, ShortcutId};
 use crate::ui::{Ui, settings, widgets};
@@ -27,6 +27,7 @@ pub fn view(app: &App, ui: &mut Ui<'_>, cx: &Cx<App>) {
 
     let content = match section {
         Section::Appearance => appearance_section(app, k, cx.system_dark()),
+        Section::Notifications => notifications::view(app, k),
         Section::Accessibility => accessibility_section(app, k, cx.system_reduced_motion()),
         Section::Shortcuts => shortcuts_section(k),
         Section::Writing => writing_help::view(app, k),
@@ -66,6 +67,7 @@ pub fn view(app: &App, ui: &mut Ui<'_>, cx: &Cx<App>) {
 fn section_icon(section: Section) -> &'static Icon {
     match section {
         Section::Appearance => &icons::PALETTE,
+        Section::Notifications => &icons::BELL,
         Section::Accessibility => &icons::EYE,
         Section::Shortcuts => &icons::KEYBOARD,
         Section::Writing => &icons::SPARKLES,

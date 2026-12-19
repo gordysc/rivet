@@ -2,7 +2,9 @@
 
 use rivet_core::channel::ChannelKind;
 use rune::{El, Icon, TextEdit, TextStyle, Tx, col, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, Spinner, TextInput};
+use rune_kit::{
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar, Spinner, TextInput,
+};
 
 use crate::app::App;
 use crate::{icons, theme};
@@ -54,6 +56,12 @@ pub fn channel_icon(kind: ChannelKind) -> &'static Icon {
         ChannelKind::Dm => &icons::USER,
         ChannelKind::Group => &icons::USERS,
     }
+}
+
+/// A small "App" mark shown beside a bot member's name, with an accessible label.
+#[must_use]
+pub fn app_badge(k: &Kit) -> El {
+    Badge::new("App").variant(BadgeVariant::Subtle).build(k).label("App")
 }
 
 // Buttons

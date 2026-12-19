@@ -12,12 +12,12 @@ use rivet_core::pins::{self, Pin};
 use rivet_core::saved;
 use rivet_core::workspace::Role;
 use rivet_core::{EventSeq, MemberId, MessageId};
-use rune::{El, Icon, Key, KeyEvent, TextEdit, TextStyle, Tx, col, el, icon, row, text};
-use rune_kit::{Kit, Menu, MenuItem, Placement, TextInput, popover, scrim};
+use rune::{El, Icon, KeyEvent, Tx, el, icon, row};
+use rune_kit::{Kit, Menu, MenuItem, Placement};
 
 use crate::app::{App, Home, Place};
 use crate::link::MessageLink;
-use crate::pages::transcript;
+use crate::pages::{remind, transcript};
 use crate::shortcuts::{self, ShortcutId};
 use crate::ui::dialogs::Confirm;
 use crate::ui::{Ui, emoji, widgets};
@@ -25,37 +25,6 @@ use crate::{icons, theme};
 
 /// Three quick reactions offered directly on every message's hover toolbar.
 pub const QUICK_REACTIONS: [&str; 3] = ["+1", "heart", "tada"];
-
-/// Default grid of frequently used reactions shown before the user filters by shortcode.
-const DEFAULT_PICKER_EMOJIS: [&str; 24] = [
-    "+1",
-    "-1",
-    "heart",
-    "tada",
-    "fire",
-    "eyes",
-    "rocket",
-    "100",
-    "white_check_mark",
-    "sparkles",
-    "clap",
-    "raised_hands",
-    "pray",
-    "thinking",
-    "joy",
-    "smile",
-    "wave",
-    "ship",
-    "bulb",
-    "wrench",
-    "warning",
-    "x",
-    "stopwatch",
-    "speech_balloon",
-];
-
-/// Maximum emoji tiles displayed in the reaction picker grid at once.
-const MAX_PICKER_RESULTS: usize = 24;
 
 /// How long a jumped-to message stays highlighted after scrolling into view.
 pub const JUMP_HIGHLIGHT_DURATION: SignedDuration = SignedDuration::from_secs(3);
@@ -71,6 +40,10 @@ pub enum ActionId {
     ToggleSave,
     /// Pin this message to its channel, or unpin it.
     TogglePin,
+    /// Forward this message to another channel, direct message, or person.
+    Forward,
+    /// Set a personal reminder linked to this message.
+    RemindMe,
     /// Copy a `rivet://` link to this message.
     CopyLink,
     /// Copy the message's plain text to the clipboard.
@@ -237,6 +210,26 @@ pub const MESSAGE_ACTIONS: &[ActionSpec] = &[
         run: |app, _, message, _| app.toggle_pin(message),
     },
     ActionSpec {
+        id: ActionId::Forward,
+        key_id: "forward",
+        group: ActionGroup::Engage,
+        danger: false,
+        label: |_| "Forward message",
+        icon: &icons::FORWARD,
+        available: |ctx| ctx.is_actionable(),
+        run: |app, _, message, tx| app.open_forward_dialog(message, tx),
+    },
+    ActionSpec {
+        id: ActionId::RemindMe,
+        key_id: "remind",
+        group: ActionGroup::Engage,
+        danger: false,
+        label: |_| "Remind me about this",
+        icon: &icons::BELL,
+        available: |ctx| ctx.is_actionable(),
+        run: |app, _, message, tx| app.open_remind_message_dialog(message, tx),
+    },
+    ActionSpec {
         id: ActionId::CopyLink,
         key_id: "copy-link",
         group: ActionGroup::Utility,
@@ -367,19 +360,6 @@ pub struct MessageMenu {
     pub anchor: MenuAnchor,
 }
 
-/// State of an open emoji reaction picker popover.
-#[derive(Clone, Debug)]
-pub struct ReactionPicker {
-    /// Conversation holding the target message.
-    pub place: Place,
-    /// Target message ID.
-    pub message: MessageId,
-    /// Key of the element the popover anchors to (such as `"message-react"` or `"msg-{id}"`).
-    pub anchor_key: String,
-    /// Live search input filtering emoji shortcodes.
-    pub query: TextEdit,
-}
-
 /// Deferred jump to a message whose surrounding history page is still loading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JumpTarget {
@@ -465,7 +445,7 @@ pub fn hover_bar(home: &Home, k: &Kit, place: Place, message: &Message) -> El {
                     .help(format!("React with :{name}:"))
                     .focusable(true)
                     .on_press(move |s: &mut App| s.toggle_reaction(&target, name))
-                    .child(text(emoji::glyph(name).unwrap_or(name)).font(k.text(TextStyle::new(15.0, 400.0))).a11y_hidden()),
+                    .child(emoji::view(k, home, name, 15.0)),
             );
         }
         bar = bar.child(el().w(1.0).h(k.text_size(16.0).min(22.0)).mx(2.0).fill(k.c.border_weak));
@@ -525,14 +505,13 @@ pub fn hover_bar(home: &Home, k: &Kit, place: Place, message: &Message) -> El {
     bar.pin(None, Some(-(btn_size * 0.5)), Some(20.0), None)
 }
 
-/// Mounts the open message context menu or reaction picker into `ui.layer`.
-pub fn overlay(home: &Home, ui: &mut Ui<'_>) {
-    mount_context_menu(home, ui);
-    mount_reaction_picker(home, ui);
+/// Mounts the open message context menu into `ui.layer`.
+pub fn overlay(app: &App, home: &Home, ui: &mut Ui<'_>) {
+    mount_context_menu(app, home, ui);
 }
 
 /// Builds and mounts [`Home::message_menu`] in `ui.layer` when open.
-fn mount_context_menu(home: &Home, ui: &mut Ui<'_>) {
+fn mount_context_menu(app: &App, home: &Home, ui: &mut Ui<'_>) {
     let Some(open) = &home.message_menu else { return };
     let Some(message) = home.store.find_message(open.place.channel, open.place.thread, open.message) else { return };
     let ctx = ActionContext { home, place: open.place, message };
@@ -577,18 +556,30 @@ fn mount_context_menu(home: &Home, ui: &mut Ui<'_>) {
             remove_preview_added = true;
         }
         previous_group = Some(entry.group);
-        let target = message.clone();
-        let run = entry.run;
         let label = (entry.label)(&ctx);
-        let item = MenuItem::new(label)
-            .key(format!("menu-{}", entry.key_id))
-            .icon(entry.icon)
-            .shortcut(entry.shortcut_hint())
-            .danger(entry.danger)
-            .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                s.close_message_menu();
-                run(s, place, &target, tx);
-            });
+        let item = if entry.id == ActionId::RemindMe {
+            let sub = remind::submenu_entries(app, message);
+            let sub_open = home.later.remind_submenu_open;
+            MenuItem::new(label).key(format!("menu-{}", entry.key_id)).icon(entry.icon).submenu(sub, sub_open).on_submenu(
+                |s: &mut App, is_open| {
+                    if let Some(home) = &mut s.home {
+                        home.later.remind_submenu_open = is_open;
+                    }
+                },
+            )
+        } else {
+            let target = message.clone();
+            let run = entry.run;
+            MenuItem::new(label)
+                .key(format!("menu-{}", entry.key_id))
+                .icon(entry.icon)
+                .shortcut(entry.shortcut_hint())
+                .danger(entry.danger)
+                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                    s.close_message_menu();
+                    run(s, place, &target, tx);
+                })
+        };
         menu = menu.item(item);
     }
     if show_remove_preview && !remove_preview_added {
@@ -609,110 +600,15 @@ fn mount_context_menu(home: &Home, ui: &mut Ui<'_>) {
     menu.build_overlay(ui.k, &mut ui.layer);
 }
 
-/// Builds and mounts [`Home::reaction_picker`] in `ui.layer` when open.
-fn mount_reaction_picker(home: &Home, ui: &mut Ui<'_>) {
-    let Some(picker) = &home.reaction_picker else { return };
-    let Some(message) = home.store.find_message(picker.place.channel, picker.place.thread, picker.message) else { return };
-    let k = ui.k;
-    let me = home.store.me().id;
-    let choices = matching_emojis(&picker.query.text);
-
-    let search = TextInput::new(&picker.query)
-        .label("Search emoji")
-        .placeholder("Search emoji…")
-        .width(None)
-        .on_edit(App::reaction_picker_query_mut)
-        .on_submit(|s: &mut App, _| s.reaction_picker_submit())
-        .on_key_preview(|s: &mut App, event, tx| {
-            if event.key == Key::Escape {
-                return s.close_top(tx);
-            }
-            false
-        })
-        .build(k)
-        .key("reaction-search");
-
-    let tile_size = k.text_size(32.0).min(40.0);
-    let tile_gap = 4.0;
-    let grid = if choices.is_empty() {
-        row().key("reaction-empty").w_full().py(18.0).center().child(text("No matching emoji").font(k.ty.ui).color(k.c.text_muted))
-    } else {
-        choices.into_iter().fold(row().w_full().gap(tile_gap).flex_wrap(), |grid, (shortcode, glyph)| {
-            let mine = message.reactions.iter().any(|r| r.emoji == shortcode && r.members.contains(&me));
-            let target = message.clone();
-            let code_for_press = shortcode.clone();
-            let mut tile = row()
-                .key(format!("pick-emoji-{shortcode}"))
-                .size(tile_size, tile_size)
-                .radius(k.radius.sm)
-                .center()
-                .hover_fill(k.c.hover)
-                .role("button")
-                .label(format!("React with {shortcode}"))
-                .help(format!(":{shortcode}:"))
-                .focusable(true)
-                .on_press(move |s: &mut App| {
-                    s.toggle_reaction(&target, &code_for_press);
-                    s.close_reaction_picker();
-                })
-                .child(text(glyph).font(k.text(TextStyle::new(18.0, 400.0))).a11y_hidden());
-            if mine {
-                tile = tile.fill(k.c.text_accent.alpha(0.14)).border(1.0, k.c.text_accent.alpha(0.55));
-            }
-            grid.child(tile)
-        })
-    };
-
-    // 8 columns of `tile_size` + 7 gaps + 20pt horizontal padding gives a balanced 8×3 grid while
-    // clamping cleanly inside narrow 860px windows at 150% text scale.
-    let ideal_w = 8.0 * tile_size + 7.0 * tile_gap + 20.0;
-    let picker_w = ideal_w.min((ui.width - 24.0).max(260.0));
-    let content =
-        col().key("reaction-picker").w(picker_w).padding(10.0).gap(8.0).role("dialog").label("Add reaction").child(search).child(grid);
-
-    ui.layer.push(scrim("reaction-picker-scrim", |s: &mut App| s.close_reaction_picker()));
-    let surface = popover::raised(k, content, k.radius.md);
-    ui.layer.push(popover::anchored(k, surface, &picker.anchor_key, Placement::BottomEnd, 6.0));
-}
-
-/// Returns up to [`MAX_PICKER_RESULTS`] `(shortcode, glyph)` emoji pairs matching `query`.
-fn matching_emojis(query: &str) -> Vec<(String, &'static str)> {
-    let needle = query.trim().trim_matches(':').to_lowercase();
-    if needle.is_empty() {
-        return DEFAULT_PICKER_EMOJIS.iter().filter_map(|&code| emoji::glyph(code).map(|glyph| (code.to_owned(), glyph))).collect();
-    }
-    let mut ranked: Vec<(u8, usize, String, &'static str)> = Vec::new();
-    for item in emojis::iter() {
-        let best = item
-            .shortcodes()
-            .filter_map(|code| {
-                let rank = if code == needle {
-                    0
-                } else if code.starts_with(&needle) {
-                    1
-                } else if code.contains(&needle) {
-                    2
-                } else {
-                    return None;
-                };
-                Some((rank, code.len(), code))
-            })
-            .min();
-        if let Some((rank, len, code)) = best {
-            ranked.push((rank, len, code.to_owned(), item.as_str()));
-        }
-    }
-    ranked.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
-    ranked.into_iter().take(MAX_PICKER_RESULTS).map(|(_, _, code, glyph)| (code, glyph)).collect()
-}
-
 impl App {
     /// Opens the message context menu for `(place, message)` at `anchor`.
     pub fn open_message_menu(&mut self, place: Place, message: MessageId, anchor: MenuAnchor) {
         self.profile.close_hover_card();
         self.close_group_card();
         let Some(home) = &mut self.home else { return };
-        home.reaction_picker = None;
+        home.emoji_picker = None;
+        home.later.remind_submenu_open = false;
+        home.later.schedule_menu = None;
         home.message_menu = Some(MessageMenu { place, message, anchor });
     }
 
@@ -720,44 +616,7 @@ impl App {
     pub fn close_message_menu(&mut self) {
         if let Some(home) = &mut self.home {
             home.message_menu = None;
-        }
-    }
-
-    /// Opens the emoji reaction picker for `(place, message)` anchored to `anchor_key`.
-    pub fn open_reaction_picker(&mut self, place: Place, message: MessageId, anchor_key: String, tx: &mut Tx) {
-        self.profile.close_hover_card();
-        self.close_group_card();
-        let Some(home) = &mut self.home else { return };
-        home.message_menu = None;
-        let mut query = TextEdit::default();
-        query.focused = true;
-        home.reaction_picker = Some(ReactionPicker { place, message, anchor_key, query });
-        tx.focus_when_shown("reaction-search", false);
-    }
-
-    /// Closes the open emoji reaction picker, if any.
-    pub fn close_reaction_picker(&mut self) {
-        if let Some(home) = &mut self.home {
-            home.reaction_picker = None;
-        }
-    }
-
-    /// Mutable access to the open reaction picker's search field.
-    pub fn reaction_picker_query_mut(&mut self) -> &mut TextEdit {
-        self.home.as_mut().and_then(|home| home.reaction_picker.as_mut()).map_or(&mut self.stray, |picker| &mut picker.query)
-    }
-
-    /// Applies the first matching emoji when pressing Return in the reaction picker search input.
-    pub fn reaction_picker_submit(&mut self) {
-        let pick = self.home.as_ref().and_then(|home| {
-            let picker = home.reaction_picker.as_ref()?;
-            let message = home.store.find_message(picker.place.channel, picker.place.thread, picker.message)?.clone();
-            let (shortcode, _) = matching_emojis(&picker.query.text).into_iter().next()?;
-            Some((message, shortcode))
-        });
-        if let Some((message, shortcode)) = pick {
-            self.toggle_reaction(&message, &shortcode);
-            self.close_reaction_picker();
+            home.later.remind_submenu_open = false;
         }
     }
 
@@ -959,6 +818,12 @@ impl App {
     /// Also works for an unjoined public channel already entered into read-only preview mode via
     /// [`App::preview_channel`].
     pub fn open_message_link(&mut self, link: MessageLink, tx: &mut Tx) {
+        self.open_message_link_opt(link, Some(tx));
+    }
+
+    /// Shared implementation of [`Self::open_message_link`] that also works without an active Rune
+    /// [`Tx`] (for example when finishing a cross-workspace jump after a notification click).
+    pub(crate) fn open_message_link_opt(&mut self, link: MessageLink, tx: Option<&mut Tx>) {
         let now = self.now;
         let Some(home) = &self.home else { return };
         if link.workspace != home.store.workspace().id {
@@ -998,7 +863,9 @@ impl App {
                     tr.request_scroll_to(link.message);
                 }
             }
-            tx.scroll_center_in(transcript::list_key(target_place), transcript::row_dom_key(link.message));
+            if let Some(tx) = tx {
+                tx.scroll_center_in(transcript::list_key(target_place), transcript::row_dom_key(link.message));
+            }
             self.changed();
             return;
         }
@@ -1073,9 +940,9 @@ fn find_channel_for_message(home: &Home, message: MessageId) -> Option<rivet_cor
 
 #[cfg(test)]
 mod tests {
-    //! Unit tests for reaction tooltip phrasing, shortcut matching, and picker search.
+    //! Unit tests for reaction tooltip phrasing and shortcut matching.
 
-    use rune::Mods;
+    use rune::{Key, Mods};
 
     use super::*;
 
@@ -1122,15 +989,5 @@ mod tests {
         assert!(action_for_key(&cmd_c).is_none());
         let ctrl_r = KeyEvent { key: Key::Text("r".into()), mods: Mods { ctrl: true, ..Mods::NONE } };
         assert!(action_for_key(&ctrl_r).is_none());
-    }
-
-    /// Checks that the reaction picker returns defaults when empty and filters by shortcode.
-    #[test]
-    fn reaction_picker_lists_defaults_and_filters_shortcodes() {
-        let defaults = matching_emojis("");
-        assert_eq!(defaults.len(), DEFAULT_PICKER_EMOJIS.len());
-        let filtered = matching_emojis("tada");
-        assert!(filtered.first().is_some_and(|(code, _)| code == "tada"));
-        assert!(matching_emojis("not_a_real_emoji_xyz").is_empty());
     }
 }

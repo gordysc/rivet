@@ -222,6 +222,8 @@ struct ExportRow {
     bytes_written: i64,
     /// Current lease token, when running.
     lease_token: Option<Uuid>,
+    /// Current lease expiry, when running.
+    lease_expires_at: Option<jiff_sqlx::Timestamp>,
     /// Claim attempt counter.
     attempts: i32,
     /// Stored ZIP object key, when ready.
@@ -246,14 +248,75 @@ struct ExportRow {
     expires_at: Option<jiff_sqlx::Timestamp>,
 }
 
-/// Expands at compile time to the column list matching [`ExportRow`], keeping SQL strings `&'static str`.
+/// Expands at compile time to the column list matching [`ExportRow`], optionally prefixed with a
+/// table alias such as `"e."`, keeping SQL strings `&'static str`.
 macro_rules! export_columns {
     () => {
-        "id, workspace_id, requested_by, status, from_date, to_date, channel_ids, \
-         include_private, include_files, include_held, snapshot_at, snapshot_seq, \
-         channels_done, channels_total, messages_written, files_written, bytes_written, \
-         lease_token, attempts, storage_key, size_bytes, failure_reason, \
-         created_at, updated_at, started_at, finished_at, cancelled_by, cancelled_at, expires_at"
+        export_columns!("")
+    };
+    ($p:literal) => {
+        concat!(
+            $p,
+            "id, ",
+            $p,
+            "workspace_id, ",
+            $p,
+            "requested_by, ",
+            $p,
+            "status, ",
+            $p,
+            "from_date, ",
+            $p,
+            "to_date, ",
+            $p,
+            "channel_ids, ",
+            $p,
+            "include_private, ",
+            $p,
+            "include_files, ",
+            $p,
+            "include_held, ",
+            $p,
+            "snapshot_at, ",
+            $p,
+            "snapshot_seq, ",
+            $p,
+            "channels_done, ",
+            $p,
+            "channels_total, ",
+            $p,
+            "messages_written, ",
+            $p,
+            "files_written, ",
+            $p,
+            "bytes_written, ",
+            $p,
+            "lease_token, ",
+            $p,
+            "lease_expires_at, ",
+            $p,
+            "attempts, ",
+            $p,
+            "storage_key, ",
+            $p,
+            "size_bytes, ",
+            $p,
+            "failure_reason, ",
+            $p,
+            "created_at, ",
+            $p,
+            "updated_at, ",
+            $p,
+            "started_at, ",
+            $p,
+            "finished_at, ",
+            $p,
+            "cancelled_by, ",
+            $p,
+            "cancelled_at, ",
+            $p,
+            "expires_at"
+        )
     };
 }
 
@@ -820,18 +883,34 @@ async fn claim_next_export(app: &App) -> Result<Option<ExportRow>> {
     let max_per_ws = i64::from(app.exports.options.max_concurrent_workspace.max(1));
 
     let mut tx = app.begin_db().await?;
-    // Scan a small window of claimable candidates and take a per-workspace advisory transaction
-    // lock before checking the workspace concurrency count so two servers never double-claim two
-    // different jobs for the same workspace simultaneously.
+    // Exclude workspaces already at `max_concurrent_workspace` BEFORE applying `limit 20`, and pick
+    // at most the oldest claimable export per eligible workspace so busy workspaces cannot starve
+    // ready ones. Taking a per-workspace advisory transaction lock before the final `update` still
+    // guarantees two servers never claim past one workspace's limit simultaneously.
     let candidates: Vec<(ExportId, WorkspaceId)> = sqlx::query_as(
         "select id, workspace_id
-           from workspace_exports
-          where status = 'pending'
-             or (status = 'running' and lease_expires_at <= $1)
+           from (
+               select distinct on (e.workspace_id) e.id, e.workspace_id, e.created_at
+                 from workspace_exports e
+                where (
+                          e.status = 'pending'
+                          or (e.status = 'running' and e.lease_expires_at <= $1)
+                      )
+                  and (
+                      select count(*)
+                        from workspace_exports active
+                       where active.workspace_id = e.workspace_id
+                         and active.status = 'running'
+                         and active.lease_expires_at > $1
+                         and active.id <> e.id
+                  ) < $2
+                order by e.workspace_id asc, e.created_at asc, e.id asc
+           ) eligible
           order by created_at asc, id asc
           limit 20",
     )
     .bind(now_sql)
+    .bind(max_per_ws)
     .fetch_all(&mut *tx)
     .await?;
 
@@ -875,7 +954,7 @@ async fn claim_next_export(app: &App) -> Result<Option<ExportRow>> {
                from target
               where e.id = target.id
              returning ",
-            export_columns!()
+            export_columns!("e.")
         ))
         .bind(export_id)
         .bind(now_sql)
@@ -898,7 +977,7 @@ async fn run_claimed_export(app: App, row: ExportRow, _permit: OwnedSemaphorePer
     let _worker_guard = app.drain.track_worker();
     let span = tracing::info_span!("worker.run", worker = Worker::WorkspaceExports.as_str());
     async move {
-        let Some(lease_token) = row.lease_token else {
+        let (Some(lease_token), Some(lease_expires_at)) = (row.lease_token, row.lease_expires_at) else {
             return;
         };
         let attempt_started_at = match pg_timestamp(app.now()) {
@@ -924,6 +1003,7 @@ async fn run_claimed_export(app: App, row: ExportRow, _permit: OwnedSemaphorePer
             snapshot_at: row.snapshot_at.to_jiff(),
             snapshot_seq: row.snapshot_seq,
             lease_token,
+            lease_expires_at: lease_expires_at.to_jiff(),
             attempt_started_at,
         };
 
@@ -1356,5 +1436,10 @@ mod tests {
 
         let ws = WorkspaceId::new();
         assert_eq!(workspace_claim_lock_key(ws), workspace_claim_lock_key(ws));
+
+        // Every returned column in qualified `export_columns!("e.")` must start with `e.`.
+        for col in export_columns!("e.").split(',') {
+            assert!(col.trim().starts_with("e."), "unqualified column in export_columns: {col:?}");
+        }
     }
 }

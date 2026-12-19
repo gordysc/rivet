@@ -79,6 +79,8 @@ create index export_downloads_expires on export_downloads (expires_at);
 
 -- Keyset paging indexes for streaming live and legal-hold messages and files in chronological order.
 create index messages_export_order on messages (channel_id, created_at, seq, id);
+create index messages_thread_export_order on messages (thread_id, created_at, seq, id)
+    where thread_id is not null;
 create index preserved_messages_export_order on preserved_messages (workspace_id, channel_id, message_created_at, seq, captured_at, id);
 create index preserved_files_workspace_message on preserved_files (workspace_id, message_id, id)
     where message_id is not null;

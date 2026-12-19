@@ -39,14 +39,14 @@ Here is what happens to changes made while an export runs:
 
 - **New messages:** Messages posted after `snapshot_at` have a higher `seq` and never enter the export.
 - **New channels, reactions, pins, and members:** Items added after `snapshot_at` (or `snapshot_seq` for pins) do not enter the export.
-- **Edited messages:** A message posted before `snapshot_at` and edited while the export runs exports with its text when its page is read. If an active legal hold covers the message and `include_held` is enabled, the pre-edit snapshot also appears as a held entry.
-- **Deleted messages:** A message deleted while the export runs is omitted (or written as a thread `tombstone` if replies remain). If an active legal hold covers it and `include_held` is enabled, its preserved snapshot appears as a held entry.
-- **Deleted files:** If someone deletes an unheld file before its day flushes, the worker skips the missing bytes instead of failing the archive.
+- **Edited messages:** A message posted before `snapshot_at` and edited while the export runs exports with its text when its page is read. If an active legal hold covers the message and `include_held` is enabled, the pre-edit snapshot also appears as a held entry because held snapshots filter by the original message's `seq <= snapshot_seq`.
+- **Deleted messages:** A message deleted while the export runs is omitted (or written as a thread `tombstone` if replies remain). If an active legal hold covers it and `include_held` is enabled, its preserved snapshot still appears as a held entry.
+- **Deleted files:** If someone deletes an unheld file before its day flushes, the worker skips the missing bytes instead of failing the archive. If an active legal hold covers a file deleted from a live message and `include_held` is enabled, the preserved file still appears on that live message marked with `rivet_held`.
 
 ## Multi-server workers, takeover, drain, and expiry
 
-- **Single claim across servers:** Workers claim `pending` exports with `FOR UPDATE SKIP LOCKED` and a per-workspace advisory lock.
-- **Heartbeat and crash takeover:** Each running worker renews `lease_expires_at` and updates progress counters every 15 seconds (with a 60-second lease). If a server crashes, another server claims the expired lease and rebuilds the ZIP cleanly from scratch.
+- **Single claim across servers:** Workers exclude workspaces already at `RIVET_EXPORT_MAX_CONCURRENT_WORKSPACE` before picking candidates, then claim with `FOR UPDATE SKIP LOCKED` and a per-workspace advisory lock.
+- **Heartbeat, deadline, and crash takeover:** An independent heartbeat task renews `lease_expires_at` and updates progress counters every 15 seconds (with a 60-second lease) even while storage uploads are slow. A whole-build deadline wraps the entire build including final ZIP completion. Losing the lease stops the build right away so a stale attempt never overwrites another server's archive. If a server crashes, another server claims the expired lease and rebuilds the ZIP from scratch.
 - **Cancellation:** Cancelling an export marks it `cancelled` right away. The active worker sees the changed state on its next checkpoint, aborts the upload, and releases its storage claim.
 - **Graceful drain:** When a server enters shutdown drain, running exports abort their partial upload and return to `pending` so another server picks them up immediately.
 - **Expiry:** A background sweep (`exports_sweep`) marks expired `ready` exports as `expired`, removes their download links, and clears `storage_key`. A database trigger inserts the removed key into `storage_deletions`, so the existing file sweep removes the stored ZIP bytes.

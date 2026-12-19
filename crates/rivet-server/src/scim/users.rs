@@ -906,7 +906,28 @@ pub(super) async fn create(State(app): State<App>, req: Request) -> Response {
                 )
                 .await?;
             } else {
-                match deactivate_member_in_change(&mut change, ws_id, before, audit_actor, audit_actor, Some("scim"), now).await? {
+                // Check last-owner before modifying profile fields so a 409 conflict rolls back
+                // cleanly, then apply profile fields before deactivating so synced values stay in sync.
+                if before.role == Role::Owner
+                    && before.deactivated_at.is_none()
+                    && !has_another_owner(change.db(), ws_id, member_id).await?
+                {
+                    return Err(last_owner_conflict());
+                }
+                apply_profile_fields_in_change(
+                    &mut change,
+                    ws_id,
+                    member_id,
+                    Some(&norm.display_name),
+                    Some(&norm.full_name),
+                    (!norm.title.is_empty()).then_some(norm.title.as_str()),
+                    (!norm.phone.is_empty()).then_some(norm.phone.as_str()),
+                    norm.time_zone.as_deref().map(Some),
+                    now,
+                )
+                .await?;
+                let fresh = members::fetch_member(change.db(), ws_id, member_id).await?.unwrap_or(before);
+                match deactivate_member_in_change(&mut change, ws_id, fresh, audit_actor, audit_actor, Some("scim"), now).await? {
                     DeactivateOutcome::Deactivated(_) => ended_members.push((ws_id, member_id)),
                     DeactivateOutcome::AlreadyDeactivated(_) => {}
                     DeactivateOutcome::LastOwner => {
@@ -1576,13 +1597,47 @@ async fn apply_user_changes(
         let member_id = before.id;
         match desired_active {
             Some(false) => {
-                // Pre-verify last-owner protection and deactivate with the exact same helper as admin deactivation.
+                // Pre-verify last-owner protection before applying profile updates so a 409
+                // conflict rolls back cleanly, then apply any profile changes before deactivating
+                // so `synced_*` and the stored member profile never diverge on later reactivation.
                 if before.role == Role::Owner
                     && before.deactivated_at.is_none()
                     && !has_another_owner(change.db(), ws_id, member_id).await?
                 {
                     return Err(last_owner_conflict());
                 }
+                let before = if has_profile_updates {
+                    let changed_fields = apply_profile_fields_in_change(
+                        &mut change,
+                        ws_id,
+                        member_id,
+                        apply_display_name.as_deref(),
+                        apply_full_name.as_deref(),
+                        apply_title.as_deref(),
+                        apply_phone.as_deref(),
+                        apply_time_zone.as_ref().map(|opt| opt.as_deref()),
+                        now,
+                    )
+                    .await?;
+                    if !changed_fields.is_empty()
+                        && let Some(actor_id) = audit_actor
+                    {
+                        record_audit(
+                            &mut change,
+                            ws_id,
+                            actor_id,
+                            "member.profile_updated",
+                            "member",
+                            Some(member_id.0),
+                            json!({ "via": "scim", "token_id": auth.token_id, "fields": changed_fields }),
+                            now,
+                        )
+                        .await?;
+                    }
+                    members::fetch_member(change.db(), ws_id, member_id).await?.unwrap_or(before)
+                } else {
+                    before
+                };
                 match deactivate_member_in_change(&mut change, ws_id, before, audit_actor, audit_actor, Some("scim"), now).await? {
                     DeactivateOutcome::Deactivated(_) => ended_members.push((ws_id, member_id)),
                     DeactivateOutcome::AlreadyDeactivated(_) => {}
