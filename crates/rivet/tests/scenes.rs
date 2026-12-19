@@ -6,6 +6,8 @@ use rivet::app::Connection;
 use rivet::backend::Backend;
 use rivet::demo;
 use rivet::launch::{DEFAULT_SIZE, MIN_SIZE, SCENES, spec};
+use rivet::pages::sidebar;
+use rivet::preferences::{Appearance, Density, Section, ThemeId};
 use rivet::saved;
 use rivet_client::gateway::Update;
 use rivet_client::session::SavedState;
@@ -63,6 +65,27 @@ fn press(runtime: &mut Runtime<rivet::app::App>, key: &str) {
 fn key(runtime: &mut Runtime<rivet::app::App>, key: Key) {
     runtime.key(KeyEvent { key, mods: Mods::default() });
     settle(runtime);
+}
+
+/// Sends `key` with explicit `mods` and settles animations.
+fn key_mods(runtime: &mut Runtime<rivet::app::App>, key: Key, mods: Mods) {
+    runtime.key(KeyEvent { key, mods });
+    settle(runtime);
+}
+
+/// Platform primary command modifiers (Cmd on macOS, Ctrl elsewhere).
+fn cmd_mods() -> Mods {
+    if cfg!(target_os = "macos") { Mods { cmd: true, logo: true, ..Mods::NONE } } else { Mods { cmd: true, ctrl: true, ..Mods::NONE } }
+}
+
+/// Returns the key of the currently focused element in `runtime`, if any.
+fn focused_key(runtime: &Runtime<rivet::app::App>) -> Option<String> {
+    runtime.elements().into_iter().find(|element| element.focused).and_then(|element| element.key)
+}
+
+/// Returns the full element path of the currently focused element in `runtime`, if any.
+fn focused_path(runtime: &Runtime<rivet::app::App>) -> Option<String> {
+    runtime.elements().into_iter().find(|element| element.focused).map(|element| element.path)
 }
 
 /// Verifies opening a thread beside the channel at default width and closing it with Escape.
@@ -650,12 +673,6 @@ fn channel_search_loads_next_pages_and_ignores_stale_searches() {
     assert!(runtime.find("load-more-channels").is_none());
 }
 
-/// Sends `key` with explicit modifier flags and settles animations.
-fn key_mods(runtime: &mut Runtime<rivet::app::App>, key: Key, mods: Mods) {
-    runtime.key(KeyEvent { key, mods });
-    settle(runtime);
-}
-
 /// Verifies toggling the formatting toolbar and applying bold via toolbar click and shortcut.
 #[test]
 fn formatting_toolbar_hides_and_toggles_bold() {
@@ -992,4 +1009,289 @@ fn enter_continues_and_ends_a_star_list() {
     key(&mut runtime, Key::Enter);
     assert_eq!(runtime.state.draft(place).text, "* first\n");
     assert_eq!(runtime.state.backend.pending_count(Post::NAME), 0, "ending empty star item must not send");
+}
+
+/// Verifies Ctrl/Cmd+, opens Preferences, arrow keys switch sections, and Escape closes it.
+#[test]
+fn preferences_opens_with_shortcut_switches_sections_and_closes_on_escape() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    assert_eq!(runtime.state.preferences_open, None);
+
+    key_mods(&mut runtime, Key::Command(','), cmd_mods());
+    assert_eq!(runtime.state.preferences_open, Some(Section::Appearance));
+    assert!(runtime.find("pref-tab-appearance").is_some());
+
+    key(&mut runtime, Key::Down);
+    assert_eq!(runtime.state.preferences_open, Some(Section::Accessibility));
+
+    key(&mut runtime, Key::Down);
+    assert_eq!(runtime.state.preferences_open, Some(Section::Shortcuts));
+
+    key(&mut runtime, Key::Escape);
+    assert_eq!(runtime.state.preferences_open, None);
+}
+
+/// Verifies Preferences opens from the workspace menu and updates theme, layout, and color mode.
+#[test]
+fn preferences_opens_from_workspace_menu_and_applies_changes() {
+    let mut runtime = window("workspace-menu", DEFAULT_SIZE);
+    press(&mut runtime, "preferences");
+    assert_eq!(runtime.state.preferences_open, Some(Section::Appearance));
+    assert!(!runtime.state.workspace_menu);
+
+    press(&mut runtime, "theme-forest");
+    assert_eq!(runtime.state.preferences.theme, ThemeId::Forest);
+
+    press(&mut runtime, "density-compact");
+    assert_eq!(runtime.state.preferences.density, Density::Compact);
+
+    press(&mut runtime, "appearance-light");
+    assert_eq!(runtime.state.preferences.appearance, Appearance::Light);
+}
+
+/// Verifies Ctrl/Cmd++, Ctrl/Cmd+=, Ctrl/Cmd+-, and Ctrl/Cmd+0 step and reset text size.
+#[test]
+fn text_size_shortcuts_step_and_reset() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    assert_eq!(runtime.state.preferences.text_size, 100);
+
+    key_mods(&mut runtime, Key::Command('+'), Mods { shift: true, ..cmd_mods() });
+    assert_eq!(runtime.state.preferences.text_size, 110);
+
+    key_mods(&mut runtime, Key::Command('='), cmd_mods());
+    assert_eq!(runtime.state.preferences.text_size, 120);
+
+    key_mods(&mut runtime, Key::Command('-'), cmd_mods());
+    assert_eq!(runtime.state.preferences.text_size, 110);
+
+    key_mods(&mut runtime, Key::Command('0'), cmd_mods());
+    assert_eq!(runtime.state.preferences.text_size, 100);
+}
+
+/// Verifies F6 and Shift+F6 cycle focus between the sidebar, conversation, and thread panes.
+#[test]
+fn f6_cycles_between_sidebar_conversation_and_thread() {
+    let mut runtime = window("thread", DEFAULT_SIZE);
+    let active_channel =
+        runtime.state.home.as_ref().and_then(|home| home.channel()).map(|channel| format!("channel-{}", channel.id)).expect("open channel");
+    let start = focused_path(&runtime).expect("thread composer is focused");
+    assert!(start.contains("inspector-pane") && start.contains("reply-field"), "expected focus in thread composer, got {start}");
+
+    key(&mut runtime, Key::Function(6));
+    assert_eq!(focused_key(&runtime).as_deref(), Some(active_channel.as_str()));
+
+    key(&mut runtime, Key::Function(6));
+    let main_focus = focused_path(&runtime).expect("conversation is focused");
+    assert!(
+        main_focus.contains("main-pane") && main_focus.contains("transcript-rows"),
+        "expected focus in conversation list, got {main_focus}"
+    );
+
+    key(&mut runtime, Key::Function(6));
+    let back_to_thread = focused_path(&runtime).expect("thread is focused again");
+    assert!(
+        back_to_thread.contains("inspector-pane") && back_to_thread.contains("reply-field"),
+        "expected remembered focus in thread composer, got {back_to_thread}"
+    );
+
+    key_mods(&mut runtime, Key::Function(6), Mods { shift: true, ..Mods::default() });
+    let back_to_main = focused_path(&runtime).expect("conversation is focused again");
+    assert!(
+        back_to_main.contains("main-pane") && back_to_main.contains("transcript-rows"),
+        "expected remembered focus in conversation list, got {back_to_main}"
+    );
+}
+
+/// Verifies Alt+Up/Down step through channels in sidebar order and Shift jumps to unread ones.
+#[test]
+fn alt_arrows_step_channels_and_shift_jumps_to_unread() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    let ordered = sidebar::ordered_channels(runtime.state.home.as_ref().expect("signed in"));
+    assert!(ordered.len() >= 8);
+    let shown = |runtime: &Runtime<rivet::app::App>| runtime.state.home.as_ref().and_then(|home| home.channel()).map(|c| c.id);
+    assert_eq!(shown(&runtime), Some(ordered[0]));
+
+    let alt = Mods { alt: true, ..Mods::default() };
+    let alt_shift = Mods { alt: true, shift: true, ..Mods::default() };
+
+    key_mods(&mut runtime, Key::Down, alt);
+    assert_eq!(shown(&runtime), Some(ordered[1]));
+
+    key_mods(&mut runtime, Key::Up, alt);
+    assert_eq!(shown(&runtime), Some(ordered[0]));
+
+    // Start on `#leadership` (right before muted unread `#random`) so Alt+Shift+Down must skip it.
+    let leadership = ordered[4];
+    runtime.update(|s, _| s.open_channel(leadership));
+    settle(&mut runtime);
+
+    key_mods(&mut runtime, Key::Down, alt_shift);
+    let jumped = shown(&runtime).expect("channel open");
+    assert_ne!(jumped, leadership);
+    let home = runtime.state.home.as_ref().expect("signed in");
+    let entry = home.store.channel(jumped).expect("channel exists");
+    assert!(!entry.membership.muted, "Alt+Shift+Down must skip muted channels");
+    assert!(home.store.unread(jumped).has_unread, "Alt+Shift+Down must land on an unread channel");
+}
+
+/// Verifies Tab and Shift+Tab move focus in order and Down arrow moves selection inside the sidebar.
+#[test]
+fn tab_shift_tab_and_arrows_navigate_the_sidebar() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    let ordered = sidebar::ordered_channels(runtime.state.home.as_ref().expect("signed in"));
+    runtime.update(|_, tx| tx.focus("workspace", true));
+    settle(&mut runtime);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("workspace"));
+
+    key(&mut runtime, Key::Tab);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("find"));
+
+    key(&mut runtime, Key::Tab);
+    assert_eq!(focused_key(&runtime).as_deref(), Some(format!("channel-{}", ordered[0]).as_str()));
+
+    key(&mut runtime, Key::Down);
+    let current = runtime.state.home.as_ref().and_then(|home| home.channel()).map(|c| c.id);
+    assert_eq!(current, Some(ordered[1]));
+    assert_eq!(focused_key(&runtime).as_deref(), Some(format!("channel-{}", ordered[1]).as_str()));
+
+    // Shift+Tab leaves the roving channel list onto the Channels header action, then "Find a channel".
+    key_mods(&mut runtime, Key::Tab, Mods { shift: true, ..Mods::default() });
+    assert_eq!(focused_key(&runtime).as_deref(), Some("add-channel"));
+
+    key_mods(&mut runtime, Key::Tab, Mods { shift: true, ..Mods::default() });
+    assert_eq!(focused_key(&runtime).as_deref(), Some("find"));
+}
+
+/// Verifies Escape closes only the topmost open surface (confirm -> preferences -> thread).
+#[test]
+fn escape_closes_topmost_layer_one_at_a_time() {
+    let mut runtime = window("thread", DEFAULT_SIZE);
+    key_mods(&mut runtime, Key::Command(','), cmd_mods());
+    runtime.update(|s, _| s.ask_to_sign_out());
+    settle(&mut runtime);
+
+    assert!(runtime.state.confirm.is_some());
+    assert!(runtime.state.preferences_open.is_some());
+    assert!(runtime.state.home.as_ref().is_some_and(|home| home.thread.is_some()));
+
+    key(&mut runtime, Key::Escape);
+    assert!(runtime.state.confirm.is_none());
+    assert!(runtime.state.preferences_open.is_some());
+
+    key(&mut runtime, Key::Escape);
+    assert!(runtime.state.preferences_open.is_none());
+    assert!(runtime.state.home.as_ref().is_some_and(|home| home.thread.is_some()));
+
+    key(&mut runtime, Key::Escape);
+    assert!(runtime.state.home.as_ref().is_some_and(|home| home.thread.is_none()));
+}
+
+/// Verifies workspace key preview does not steal arrows or Escape from an open suggestion list.
+#[test]
+fn suggestion_list_keeps_arrows_and_escape_from_workspace_preview() {
+    let mut runtime = window("thread", DEFAULT_SIZE);
+    let place = runtime.state.home.as_ref().and_then(|home| home.thread.as_ref()).and_then(|t| t.place()).expect("thread open");
+    runtime.update(|s, _| {
+        let edit = s.draft(place);
+        *edit = TextEdit::new("Looping in @");
+        edit.focused = true;
+    });
+    settle(&mut runtime);
+    let first_option = {
+        let home = runtime.state.home.as_ref().expect("signed in");
+        let trigger = rivet::compose::detect_trigger(home.drafts.get(&place).expect("draft")).expect("trigger");
+        let items = rivet::compose::suggestions_for(&home.store, &trigger);
+        assert!(items.len() >= 2);
+        format!("reply-suggestions-option-{}", items[0].id())
+    };
+    assert!(runtime.find(&first_option).is_some());
+
+    key(&mut runtime, Key::Down);
+    let active = runtime.state.home.as_ref().and_then(|h| h.composers.get(&place)).map_or(0, |c| c.suggestions.active);
+    assert_eq!(active, 1, "Down arrow must advance the open suggestion list");
+
+    key(&mut runtime, Key::Up);
+    let active = runtime.state.home.as_ref().and_then(|h| h.composers.get(&place)).map_or(0, |c| c.suggestions.active);
+    assert_eq!(active, 0, "Up arrow must step back in the open suggestion list");
+
+    // First Escape closes only the suggestion popup and leaves the thread open.
+    key(&mut runtime, Key::Escape);
+    assert!(runtime.find(&first_option).is_none());
+    assert!(runtime.state.home.as_ref().is_some_and(|h| h.thread.is_some()));
+
+    // Second Escape closes the thread now that the suggestion popup is dismissed.
+    key(&mut runtime, Key::Escape);
+    assert!(runtime.state.home.as_ref().is_some_and(|h| h.thread.is_none()));
+}
+
+/// Verifies workspace key preview does not steal arrows or Escape from an open inline link editor.
+#[test]
+fn link_editor_keeps_arrows_and_escape_from_workspace_preview() {
+    let mut runtime = window("thread", DEFAULT_SIZE);
+    let place = runtime.state.home.as_ref().and_then(|home| home.thread.as_ref()).and_then(|t| t.place()).expect("thread open");
+    press(&mut runtime, "reply-fmt-link");
+    assert!(runtime.find("reply-link-bar").is_some());
+
+    let url = "https://example.com";
+    runtime.update(|s, _| {
+        let link = s.home.as_mut().and_then(|h| h.composers.get_mut(&place)).and_then(|c| c.link.as_mut()).expect("link editor open");
+        link.url = TextEdit::new(url);
+        link.url.focused = true;
+    });
+    settle(&mut runtime);
+
+    key(&mut runtime, Key::Left);
+    let caret = runtime
+        .state
+        .home
+        .as_ref()
+        .and_then(|h| h.composers.get(&place))
+        .and_then(|c| c.link.as_ref())
+        .expect("link editor stays open")
+        .url
+        .focus;
+    assert!(caret < url.len(), "Left arrow must move caret inside the link URL field");
+    assert!(runtime.state.home.as_ref().is_some_and(|h| h.thread.is_some()));
+
+    // First Escape closes only the link bar and keeps the thread open.
+    key(&mut runtime, Key::Escape);
+    assert!(runtime.find("reply-link-bar").is_none());
+    assert!(runtime.state.home.as_ref().is_some_and(|h| h.thread.is_some()));
+
+    // Second Escape closes the thread.
+    key(&mut runtime, Key::Escape);
+    assert!(runtime.state.home.as_ref().is_some_and(|h| h.thread.is_none()));
+}
+
+/// Verifies workspace key preview does not steal arrows or Escape from an inline message editor.
+#[test]
+fn inline_editor_keeps_arrows_and_escape_from_workspace_preview() {
+    let mut runtime = window("editing", DEFAULT_SIZE);
+    runtime.update(|s, _| {
+        let editing = s.home.as_mut().and_then(|h| h.editing.as_mut()).expect("editing open");
+        editing.edit = TextEdit::new("Line one\nLine two");
+        editing.edit.focused = true;
+    });
+    settle(&mut runtime);
+
+    key(&mut runtime, Key::Up);
+    let caret = runtime.state.home.as_ref().and_then(|h| h.editing.as_ref()).expect("still editing").edit.focus;
+    assert!(caret <= "Line one".len(), "Up arrow must move caret to the first line inside the inline editor");
+
+    // Open a suggestion popup inside the inline editor: first Escape dismisses only the popup.
+    runtime.update(|s, _| {
+        let editing = s.home.as_mut().and_then(|h| h.editing.as_mut()).expect("still editing");
+        editing.edit = TextEdit::new("Ships :ta");
+        editing.edit.focused = true;
+    });
+    settle(&mut runtime);
+    assert!(runtime.find("edit-suggestions-option-emoji-tada").is_some());
+
+    key(&mut runtime, Key::Escape);
+    assert!(runtime.find("edit-suggestions-option-emoji-tada").is_none());
+    assert!(runtime.state.home.as_ref().is_some_and(|h| h.editing.is_some()));
+
+    // Second Escape cancels inline editing.
+    key(&mut runtime, Key::Escape);
+    assert!(runtime.state.home.as_ref().is_some_and(|h| h.editing.is_none()));
 }

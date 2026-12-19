@@ -25,6 +25,9 @@ macro_rules! icons {
 icons! {
     SEARCH = "i-search", r#"<circle cx="11" cy="11" r="7"/><path d="m20.5 20.5-4.5-4.5"/>"#;
     PLUS = "i-plus", r#"<path d="M12 5v14"/><path d="M5 12h14"/>"#;
+    MINUS = "i-minus", r#"<path d="M5 12h14"/>"#;
+    PALETTE = "i-palette", r#"<circle cx="13.5" cy="6.5" r="0.8" fill="currentColor"/><circle cx="17.5" cy="10.5" r="0.8" fill="currentColor"/><circle cx="8.5" cy="7.5" r="0.8" fill="currentColor"/><circle cx="6.5" cy="12.5" r="0.8" fill="currentColor"/><path d="M12 2.5a9.5 9.5 0 0 0 0 19c1.3 0 2.3-1 2.3-2.3 0-.6-.2-1.1-.6-1.5-.4-.4-.6-.9-.6-1.5a2 2 0 0 1 2-2h2.2a4.2 4.2 0 0 0 4.2-4.2C21.5 5.8 17.2 2.5 12 2.5Z"/>"#;
+    KEYBOARD = "i-keyboard", r#"<rect x="2.5" y="5.5" width="19" height="13" rx="2"/><path d="M6.5 9.5h.01"/><path d="M10 9.5h.01"/><path d="M14 9.5h.01"/><path d="M17.5 9.5h.01"/><path d="M8 14.5h8"/>"#;
     MORE = "i-more", r#"<circle cx="5.5" cy="12" r="0.9" fill="currentColor"/><circle cx="12" cy="12" r="0.9" fill="currentColor"/><circle cx="18.5" cy="12" r="0.9" fill="currentColor"/>"#;
     COPY = "i-copy", r#"<rect x="8.5" y="8.5" width="12" height="12" rx="2"/><path d="M5 15.5a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 5 3.5h9A1.5 1.5 0 0 1 15.5 5"/>"#;
     CHECK = "i-check", r#"<path d="m5 12.5 4.5 4.5L19 7.5"/>"#;

@@ -11,13 +11,16 @@ use rune_kit::{Kit, ScrollBar};
 use uuid::Uuid;
 
 use crate::app::{App, Home, Place};
+use crate::preferences::Density;
 use crate::ui::{Ui, avatar, composer as ui_composer, emoji, markup, time, widgets};
 use crate::{icons, theme};
 
 /// Messages from one person this close together share one face and name.
 const GROUP_WITHIN: SignedDuration = SignedDuration::from_mins(5);
-/// How much of the left edge faces and times take.
+/// How much of the left edge faces and times take in comfortable layout.
 const GUTTER: f32 = 36.0;
+/// How much of the left edge timestamps take in compact layout.
+const COMPACT_GUTTER: f32 = 58.0;
 /// Offered beside every message.
 const QUICK_REACTIONS: [&str; 3] = ["+1", "heart", "tada"];
 
@@ -60,6 +63,8 @@ pub struct Transcript {
     load_version: u64,
     /// Message currently under the pointer, which reveals its floating action bar.
     hovered: Option<MessageId>,
+    /// Message currently holding keyboard focus, which also reveals its floating action bar.
+    focused: Option<MessageId>,
 }
 
 impl Transcript {
@@ -236,18 +241,27 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
     // Clone `k` so the `'static` `virtual_rows` render closure can own a `Kit` by value.
     let kit = k.clone();
     let window_height = ui.height;
+    let compact = ui.prefs.density == Density::Compact;
+    let estimated_row = k.text_size(if compact { 32.0 } else { 48.0 });
+    let list_label = if place.thread.is_some() { "Thread messages" } else { "Messages" };
     let rows = col()
         .key(format!("{key}-rows"))
+        .role("list")
+        .label(list_label)
+        .focus_group()
+        .focus_group_memory(true)
+        .landmark_entry()
         .w_full()
         .pb(12.0)
         .growth(GrowthSpec::default())
         .virtual_rows(
             transcript.rows.len(),
-            48.0,
+            estimated_row,
             move |s: &App, i| row_key(s, place, i).into(),
             move |s: &App, i| row_at(s, &kit, place, i, window_height),
         )
-        .virtual_rows_version((transcript.version, transcript.rows.len(), transcript.load_version));
+        // Include appearance, load state, and preference flags so virtual rows redraw immediately.
+        .virtual_rows_version((transcript.version, transcript.rows.len(), transcript.load_version, k.dark, ui.prefs));
     let list = col()
         .key(list_key(place))
         .w_full()
@@ -280,23 +294,26 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
 
 /// Draws the floating "Newest messages" button pinned to the bottom-right corner.
 fn jump_to_end(k: &Kit, place: Place) -> El {
+    let height = k.text_size(32.0);
     row()
         .key("jump")
         .pin(None, None, Some(20.0), Some(12.0))
-        .h(32.0)
+        .h(height)
         .px(14.0)
         .gap(6.0)
         .center_y()
-        .radius(16.0)
+        .radius(height * 0.5)
         .fill(theme::tokens(k).raised)
         .border(1.0, k.c.border_base)
         .shadow(4.0, 16.0, k.c.black.alpha(0.16))
         .role("button")
+        .label("Jump to newest messages")
+        .focusable(true)
         .on_press(move |s: &mut App, tx: &mut rune::Tx| {
             tx.scroll_to_bottom(list_key(place));
             s.changed();
         })
-        .child(icon(&icons::ARROW_DOWN, 14.0).color(k.c.icon_base))
+        .child(icon(&icons::ARROW_DOWN, k.text_size(14.0)).color(k.c.icon_base).a11y_hidden())
         .child(text("Newest messages").font(k.ty.text_small_medium).color(k.c.text_base))
 }
 
@@ -334,10 +351,13 @@ fn row_key(app: &App, place: Place, i: usize) -> String {
 /// Renders the virtualized row at index `i` for `place`.
 fn row_at(app: &App, k: &Kit, place: Place, i: usize, window_height: f32) -> El {
     let Some((home, transcript, items)) = at(app, place) else { return el() };
+    let compact = app.preferences.density == Density::Compact;
     match transcript.rows.get(i) {
         Some(Row::Top) => top(home, transcript, k, place),
-        Some(Row::Day(date)) => divider(k, &time::day(*date, app.zone.to_datetime(app.now).date()), k.c.text_muted, k.c.border_weak),
-        Some(Row::New) => divider(k, "New", theme::tokens(k).copper, theme::tokens(k).copper.alpha(0.5)),
+        Some(Row::Day(date)) => {
+            divider(k, &time::day(*date, app.zone.to_datetime(app.now).date()), k.c.text_muted, k.c.border_weak, compact)
+        }
+        Some(Row::New) => divider(k, "New", k.c.text_accent, k.c.text_accent.alpha(0.5), compact),
         Some(Row::Item { index, lead }) => match items.get(*index) {
             Some(Item::Message(message)) if message.kind != MessageKind::Text => note(app, home, k, message),
             Some(Item::Message(message)) => {
@@ -366,16 +386,19 @@ fn top(home: &Home, transcript: &Transcript, k: &Kit, place: Place) -> El {
                 .px(20.0)
                 .py(12.0)
                 .gap(10.0)
+                .flex_wrap()
                 .center()
                 .role("alert")
-                .child(icon(&icons::ALERT, 15.0).color(k.c.danger.icon))
+                .child(icon(&icons::ALERT, k.text_size(15.0)).color(k.c.danger.icon).a11y_hidden())
                 .child(
                     text(format!("Couldn't load older messages. {reason}")).font(k.ty.ui).color(k.c.danger.fg).wrap().shrink().min_w(0.0),
                 )
-                .child(widgets::secondary(k, "Try again", move |s: &mut App| s.load_older(place)).key("retry-older"));
+                .child(
+                    widgets::secondary(k, "Try again", move |s: &mut App| s.load_older(place)).key("retry-older").focus_group_item(false),
+                );
             return col().w_full().no_scroll_anchor().child(failed);
         }
-        let loading = row().key("older-loading").w_full().h(48.0).center().child(widgets::busy(k, "Loading older messages…"));
+        let loading = row().key("older-loading").w_full().h(k.text_size(48.0)).center().child(widgets::busy(k, "Loading older messages…"));
         return col().w_full().no_scroll_anchor().child(loading);
     }
     if place.thread.is_some() {
@@ -391,31 +414,33 @@ fn top(home: &Home, transcript: &Transcript, k: &Kit, place: Place) -> El {
     } else {
         channel.purpose.clone()
     };
+    let badge_size = k.text_size(44.0).min(58.0);
     col()
         .w_full()
         .px(20.0)
-        .pt(48.0)
+        .pt(40.0)
         .pb(20.0)
         .gap(6.0)
         .child(
             row()
-                .size(44.0, 44.0)
+                .size(badge_size, badge_size)
                 .mb(6.0)
                 .radius(12.0)
                 .center()
                 .fill(k.c.layer_02)
-                .child(icon(widgets::channel_icon(channel.kind), 22.0).color(k.c.icon_base)),
+                .a11y_hidden()
+                .child(icon(widgets::channel_icon(channel.kind), k.text_size(22.0).min(30.0)).color(k.c.icon_base)),
         )
-        .child(text(title).font(widgets::TITLE).color(k.c.text_base).wrap())
+        .child(text(title).font(k.text(widgets::TITLE)).color(k.c.text_base).role("heading").wrap())
         .child(text(detail).font(k.ty.body).color(k.c.text_muted).wrap())
 }
 
 /// Draws a horizontal rule interrupted by a centered heading `label`.
-fn divider(k: &Kit, label: &str, ink: rune::Color, line: rune::Color) -> El {
+fn divider(k: &Kit, label: &str, ink: rune::Color, line: rune::Color, compact: bool) -> El {
     let rule = || el().h(1.0).grow(1.0).fill(line);
     row()
         .w_full()
-        .h(36.0)
+        .h(k.text_size(if compact { 26.0 } else { 36.0 }))
         .px(20.0)
         .gap(12.0)
         .center_y()
@@ -426,26 +451,48 @@ fn divider(k: &Kit, label: &str, ink: rune::Color, line: rune::Color) -> El {
 
 /// Something that happened, quietly.
 fn note(app: &App, home: &Home, k: &Kit, message: &Message) -> El {
+    let compact = app.preferences.density == Density::Compact;
     let who = home.member_name(message.author);
     let what = match message.kind {
         MessageKind::Joined => "joined".to_owned(),
         MessageKind::Left => "left".to_owned(),
         MessageKind::Text | MessageKind::Notice => home.plain(&message.text),
     };
+    let clock = time::clock(message.created_at, &app.zone);
+    let gutter = if compact { k.text_size(COMPACT_GUTTER) } else { GUTTER };
     row()
         .w_full()
         .px(20.0)
-        .py(4.0)
-        .gap(12.0)
+        .py(if compact { 2.0 } else { 4.0 })
+        .gap(if compact { 10.0 } else { 12.0 })
         .center_y()
-        .child(el().w(GUTTER))
+        .child(if compact { text(clock.clone()).font(k.ty.small).color(k.c.text_faint).w(gutter).truncate() } else { el().w(gutter) })
         .child(text(format!("{who} {what}")).font(k.ty.ui).color(k.c.text_muted).wrap().shrink().min_w(0.0))
-        .child(text(time::clock(message.created_at, &app.zone)).font(k.ty.small).color(k.c.text_faint))
+        .children((!compact).then(|| text(clock).font(k.ty.small).color(k.c.text_faint)))
 }
 
-/// The face, name and time above someone's words, or room for the time when it's a follow-up.
+/// The face, name and time above someone's words, or a compact timestamp column without avatars.
 fn frame(app: &App, home: &Home, k: &Kit, author: MemberId, at: Timestamp, lead: bool, body: El) -> El {
+    let compact = app.preferences.density == Density::Compact;
     let clock = time::clock(at, &app.zone);
+    if compact {
+        let gutter = k.text_size(COMPACT_GUTTER);
+        let side = row().w(gutter).pt(k.text_size(3.0)).child(text(clock).font(k.ty.small).color(k.c.text_faint).truncate());
+        let mut content = col().grow(1.0).min_w(0.0).gap(1.0);
+        if lead {
+            content = content
+                .child(text(home.member_name(author).to_owned()).font(k.text(TextStyle::new(14.0, 650.0))).color(k.c.text_base).truncate());
+        }
+        return row()
+            .w_full()
+            .px(20.0)
+            .pt(if lead { 5.0 } else { 1.0 })
+            .pb(1.0)
+            .gap(10.0)
+            .items_start()
+            .child(side)
+            .child(content.child(body));
+    }
     let side = if lead {
         match home.store.member(author) {
             Some(member) => avatar::member(k, member, GUTTER),
@@ -459,9 +506,10 @@ fn frame(app: &App, home: &Home, k: &Kit, author: MemberId, at: Timestamp, lead:
         content = content.child(
             row()
                 .gap(8.0)
+                .flex_wrap()
                 .center_y()
                 .min_w(0.0)
-                .child(text(home.member_name(author).to_owned()).font(TextStyle::new(15.0, 650.0)).color(k.c.text_base).truncate())
+                .child(text(home.member_name(author).to_owned()).font(k.text(TextStyle::new(15.0, 650.0))).color(k.c.text_base).truncate())
                 .child(text(clock).font(k.ty.small).color(k.c.text_faint)),
         );
     }
@@ -482,14 +530,27 @@ struct MessageRow<'a> {
     window_height: f32,
 }
 
+/// Builds a concise accessible summary of `message` for screen readers.
+fn message_label(app: &App, home: &Home, message: &Message) -> String {
+    let who = home.member_name(message.author);
+    let clock = time::clock(message.created_at, &app.zone);
+    if message.deleted {
+        return format!("{who}, {clock}: Deleted message");
+    }
+    let plain = home.plain(&message.text);
+    let edited = if message.edited_at.is_some() { " (edited)" } else { "" };
+    format!("{who}, {clock}: {plain}{edited}")
+}
+
 /// Draws one confirmed text message, including its editor, reactions, thread summary, and hover bar.
 fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row: MessageRow<'_>) -> El {
     let MessageRow { place, message, lead, window_height } = row;
+    let compact = app.preferences.density == Density::Compact;
     let id = message.id;
     let is_editing = home.editing.as_ref().is_some_and(|editing| editing.message == id);
-    let mut body = col().w_full().min_w(0.0).gap(6.0);
+    let mut body = col().w_full().min_w(0.0).gap(if compact { 3.0 } else { 6.0 });
     if let Some(editing) = home.editing.as_ref().filter(|editing| editing.message == id) {
-        body = body.child(ui_composer::edit_view(k, home.toolbar_visible, editing, window_height));
+        body = body.child(ui_composer::edit_view(k, home.toolbar_visible, editing, window_height, compact));
     } else if message.deleted {
         body = body.child(text("This message was deleted.").font(k.ty.body).color(k.c.text_faint));
     } else {
@@ -499,7 +560,7 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row: M
         }
     }
     if !message.reactions.is_empty() {
-        body = body.child(reactions(home, k, message));
+        body = body.child(reactions(home, k, message, compact));
     }
     if let Some(replies) = message.replies.as_ref().filter(|_| place.thread.is_none()) {
         body = body.child(thread_summary(app, home, k, id, replies));
@@ -507,34 +568,50 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row: M
     let me = home.store.me().id;
     let calls = rivet_core::markup::mentions(&message.text).includes(me) && message.author != me;
     let hovered = transcript.hovered == Some(id);
-    let mut shown = el().w_full().child(frame(app, home, k, message.author, message.created_at, lead, body)).on_hover_change(
-        move |s: &mut App, inside, _| {
+    let focused = transcript.focused == Some(id);
+    let mut shown = el()
+        .w_full()
+        .role("listitem")
+        .label(message_label(app, home, message))
+        .focusable(true)
+        .keyboard_focus_only()
+        .focus_ring(2.0, -2.0, k.c.border_focus)
+        .child(frame(app, home, k, message.author, message.created_at, lead, body))
+        .on_hover_change(move |s: &mut App, inside, _| {
             if let Some(transcript) = s.home.as_mut().and_then(|home| home.transcript_at(place))
                 && (inside || transcript.hovered == Some(id))
             {
                 transcript.hovered = inside.then_some(id);
             }
-        },
-    );
+        })
+        .on_focus_within_change(move |s: &mut App, within, _| {
+            if let Some(transcript) = s.home.as_mut().and_then(|home| home.transcript_at(place))
+                && (within || transcript.focused == Some(id))
+            {
+                transcript.focused = within.then_some(id);
+            }
+        });
     if calls {
         shown = shown.fill(theme::tokens(k).mention);
-    } else if hovered {
+    } else if hovered || focused {
         shown = shown.fill(k.c.layer_01);
     }
-    if hovered && !message.deleted && !is_editing {
+    if (hovered || focused) && !message.deleted && !is_editing {
         shown = shown.child(actions(home, k, place, message));
     }
     shown
 }
 
-/// What can be done to the message under the pointer.
+/// What can be done to the message under the pointer or keyboard focus.
 fn actions(home: &Home, k: &Kit, place: Place, message: &Message) -> El {
     // `Box<dyn Fn>` erases each closure's unique type so `button` can take any action closure.
     let button = |glyph, help: &str, act: Box<dyn Fn(&mut App, &mut Tx)>| {
-        widgets::icon_button(k, glyph, help, move |s: &mut App, tx: &mut Tx| act(s, tx))
+        widgets::icon_button(k, glyph, help, move |s: &mut App, tx: &mut Tx| act(s, tx)).focus_group_item(false)
     };
     let mut bar = row()
         .key("actions")
+        .role("toolbar")
+        .label("Message actions")
         .padding(2.0)
         .gap(1.0)
         .center_y()
@@ -542,20 +619,23 @@ fn actions(home: &Home, k: &Kit, place: Place, message: &Message) -> El {
         .fill(theme::tokens(k).raised)
         .border(1.0, k.c.border_base)
         .shadow(2.0, 8.0, k.c.black.alpha(0.10));
+    let btn_size = k.text_size(28.0);
     for name in QUICK_REACTIONS {
         let target = message.clone();
         bar = bar.child(
             row()
                 .key(name)
-                .size(28.0, 28.0)
+                .size(btn_size, btn_size)
                 .radius(k.radius.sm)
                 .center()
                 .hover_fill(k.c.hover)
                 .role("button")
                 .label(format!("React with {name}"))
                 .help(format!("React with :{name}:"))
+                .focusable(true)
+                .focus_group_item(false)
                 .on_press(move |s: &mut App| s.toggle_reaction(&target, name))
-                .child(text(emoji::glyph(name).unwrap_or(name)).font(TextStyle::new(15.0, 400.0))),
+                .child(text(emoji::glyph(name).unwrap_or(name)).font(k.text(TextStyle::new(15.0, 400.0))).a11y_hidden()),
         );
     }
     let id = message.id;
@@ -583,8 +663,9 @@ fn actions(home: &Home, k: &Kit, place: Place, message: &Message) -> El {
 }
 
 /// Draws the wrapping row of reaction pills under `message`, highlighting the reader's own.
-fn reactions(home: &Home, k: &Kit, message: &Message) -> El {
+fn reactions(home: &Home, k: &Kit, message: &Message, compact: bool) -> El {
     let me = home.store.me().id;
+    let pill_h = k.text_size(if compact { 22.0 } else { 26.0 });
     message.reactions.iter().fold(row().gap(4.0).flex_wrap(), |line, reaction| {
         let mine = reaction.members.contains(&me);
         let names: Vec<&str> = reaction.members.iter().map(|id| if *id == me { "You" } else { home.member_name(*id) }).collect();
@@ -593,24 +674,27 @@ fn reactions(home: &Home, k: &Kit, message: &Message) -> El {
         line.child(
             row()
                 .key(format!("r-{}", reaction.emoji))
-                .h(26.0)
+                .h(pill_h)
                 .px(8.0)
                 .gap(5.0)
                 .center_y()
-                .radius(13.0)
+                .radius(pill_h * 0.5)
                 .fill(if mine { k.c.text_accent.alpha(0.14) } else { k.c.layer_02 })
                 .border(1.0, if mine { k.c.text_accent.alpha(0.6) } else { k.c.layer_02 })
                 .hover(k.c.hover)
                 .role("button")
                 .label(format!("{}, {}", reaction.emoji, names.len()))
                 .help(format!("{} reacted with :{}:", names.join(", "), reaction.emoji))
+                .focusable(true)
+                .focus_group_item(false)
                 .on_press(move |s: &mut App| s.toggle_reaction(&target, &name))
-                .child(text(shown).font(TextStyle::new(14.0, 400.0)))
-                .child(text(names.len().to_string()).font(k.ty.text_small_medium).color(if mine {
-                    k.c.text_accent
-                } else {
-                    k.c.text_muted
-                })),
+                .child(text(shown).font(k.text(TextStyle::new(14.0, 400.0))).a11y_hidden())
+                .child(
+                    text(names.len().to_string())
+                        .font(k.ty.text_small_medium)
+                        .color(if mine { k.c.text_accent } else { k.c.text_muted })
+                        .a11y_hidden(),
+                ),
         )
     })
 }
@@ -618,11 +702,12 @@ fn reactions(home: &Home, k: &Kit, message: &Message) -> El {
 /// Draws the clickable reply-count bar under a thread root message.
 fn thread_summary(app: &App, home: &Home, k: &Kit, id: MessageId, replies: &rivet_core::message::ThreadSummary) -> El {
     let count = if replies.count == 1 { "1 reply".to_owned() } else { format!("{} replies", replies.count) };
+    let last = format!("Last reply {}", time::ago(replies.last_at, app.now, &app.zone));
     let faces = replies
         .members
         .iter()
         .filter_map(|id| home.store.member(*id))
-        .fold(row().gap(3.0), |faces, member| faces.child(avatar::member(k, member, 22.0)));
+        .fold(row().gap(3.0), |faces, member| faces.child(avatar::member(k, member, k.text_size(22.0).min(30.0))));
     row()
         .key("thread")
         .self_start()
@@ -630,14 +715,18 @@ fn thread_summary(app: &App, home: &Home, k: &Kit, id: MessageId, replies: &rive
         .px(6.0)
         .ml(-6.0)
         .gap(8.0)
+        .flex_wrap()
         .center_y()
         .radius(k.radius.md)
         .hover_fill(k.c.layer_02)
         .role("button")
+        .label(format!("{count}, {last}"))
+        .focusable(true)
+        .focus_group_item(false)
         .on_press(move |s: &mut App| s.open_thread(id))
         .child(faces)
-        .child(text(count).font(k.ty.ui_medium).color(k.c.text_accent))
-        .child(text(format!("Last reply {}", time::ago(replies.last_at, app.now, &app.zone))).font(k.ty.text_small).color(k.c.text_faint))
+        .child(text(count).font(k.ty.ui_medium).color(k.c.text_accent).a11y_hidden())
+        .child(text(last).font(k.ty.text_small).color(k.c.text_faint).a11y_hidden())
 }
 
 /// A message on its way, or one that didn't get there.
@@ -658,8 +747,9 @@ struct Pending<'a> {
 
 /// Draws a pending or failed optimistic message, with Retry and Discard actions on failure.
 fn pending(app: &App, home: &Home, k: &Kit, place: Place, message: &Pending<'_>) -> El {
+    let compact = app.preferences.density == Density::Compact;
     let words = markup::view(k, home, message.text);
-    let mut body = col().w_full().min_w(0.0).gap(6.0);
+    let mut body = col().w_full().min_w(0.0).gap(if compact { 3.0 } else { 6.0 });
     match message.failed {
         None => body = body.child(words.opacity(0.6)),
         Some(reason) => {
@@ -667,11 +757,12 @@ fn pending(app: &App, home: &Home, k: &Kit, place: Place, message: &Pending<'_>)
             body = body.child(words).child(
                 row()
                     .gap(8.0)
+                    .flex_wrap()
                     .center_y()
-                    .child(icon(&icons::ALERT, 14.0).color(k.c.danger.icon))
+                    .child(icon(&icons::ALERT, k.text_size(14.0)).color(k.c.danger.icon).a11y_hidden())
                     .child(text(format!("Not sent. {reason}")).font(k.ty.text_small).color(k.c.danger.fg).wrap().shrink().min_w(0.0))
-                    .child(widgets::quiet(k, "Try again", move |s: &mut App| s.retry(place, nonce, again.clone())))
-                    .child(widgets::quiet(k, "Discard", move |s: &mut App| s.discard(nonce))),
+                    .child(widgets::quiet(k, "Try again", move |s: &mut App| s.retry(place, nonce, again.clone())).focus_group_item(false))
+                    .child(widgets::quiet(k, "Discard", move |s: &mut App| s.discard(nonce)).focus_group_item(false)),
             );
         }
     }

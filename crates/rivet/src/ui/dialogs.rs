@@ -65,7 +65,7 @@ pub fn confirm(app: &App, ui: &mut Ui<'_>) {
 /// A dialog's buttons: the way out, then the way forward.
 #[must_use]
 pub fn footer(cancel: El, act: El) -> El {
-    row().w_full().padding(16.0).gap(8.0).center_y().justify_end().child(cancel).child(act)
+    row().w_full().padding(16.0).gap(8.0).flex_wrap().center_y().justify_end().child(cancel).child(act)
 }
 
 /// An invite to a workspace.

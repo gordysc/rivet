@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use crate::app::{App, Connection, Place};
 use crate::backend::Backend;
+use crate::preferences::{Density, Section, ThemeId};
 use crate::ui::dialogs::InviteCode;
 
 /// IDs that never change, so faces keep their colours from one snapshot to the next.
@@ -672,4 +673,70 @@ pub fn channel_draft_scene(app: &mut App) {
         home.drafts
             .insert(Place { channel: channel_id(20), thread: None }, TextEdit::new("Free at 11:30 if you want to look at the board."));
     }
+}
+
+/// Preferences open to the Appearance section.
+pub fn preferences_appearance_scene(app: &mut App) {
+    app.open_preferences(Section::Appearance);
+}
+
+/// Preferences open to the Accessibility section.
+pub fn preferences_accessibility_scene(app: &mut App) {
+    app.open_preferences(Section::Accessibility);
+}
+
+/// Preferences open to the Keyboard shortcuts section.
+pub fn preferences_shortcuts_scene(app: &mut App) {
+    app.open_preferences(Section::Shortcuts);
+}
+
+/// The main channel in compact message layout.
+pub fn compact_scene(app: &mut App) {
+    app.preferences.density = Density::Compact;
+}
+
+/// The main channel at 150% text size with underlined links enabled.
+pub fn large_text_scene(app: &mut App) {
+    app.preferences.text_size = 150;
+    app.preferences.underline_links = true;
+}
+
+/// The main channel using the Forest theme.
+pub fn theme_forest_scene(app: &mut App) {
+    app.preferences.theme = ThemeId::Forest;
+}
+
+/// The main channel using the Aubergine theme.
+pub fn theme_aubergine_scene(app: &mut App) {
+    app.preferences.theme = ThemeId::Aubergine;
+}
+
+/// The main channel using the Ocean theme.
+pub fn theme_ocean_scene(app: &mut App) {
+    app.preferences.theme = ThemeId::Ocean;
+}
+
+/// Composer toolbar at 150% text size for verifying large-text layout in small windows.
+pub fn composer_large_text_scene(app: &mut App) {
+    composer_toolbar_scene(app);
+    app.preferences.text_size = 150;
+    app.preferences.underline_links = true;
+}
+
+/// Mention suggestion popup at 150% text size for verifying popup layout in small windows.
+pub fn suggest_mention_large_text_scene(app: &mut App) {
+    suggest_mention_scene(app);
+    app.preferences.text_size = 150;
+}
+
+/// Composer toolbar using the Forest theme.
+pub fn composer_forest_scene(app: &mut App) {
+    composer_toolbar_scene(app);
+    app.preferences.theme = ThemeId::Forest;
+}
+
+/// Mention suggestion popup using the Forest theme.
+pub fn suggest_mention_forest_scene(app: &mut App) {
+    suggest_mention_scene(app);
+    app.preferences.theme = ThemeId::Forest;
 }

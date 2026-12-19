@@ -83,6 +83,12 @@ impl Browser {
         *self = Self { asked: self.asked + 1, ..Self::default() };
     }
 
+    /// Whether any channel or people dialog is open.
+    #[must_use]
+    pub const fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
     /// Opens the list of channels, for snapshots.
     pub fn show_find(&mut self) {
         self.open = Some(Open::Find);
@@ -237,6 +243,7 @@ pub fn view(app: &App, ui: &mut Ui<'_>) {
 fn find(app: &App, ui: &Ui<'_>) -> El {
     let k = ui.k;
     let browser = &app.browser;
+    let first_found = browser.found.first().map(|entry| format!("found-{}", entry.channel.id));
     let field = rune_kit::TextInput::new(&browser.query)
         .label("Search channels")
         .placeholder("Search by name or purpose")
@@ -251,7 +258,18 @@ fn find(app: &App, ui: &Ui<'_>) -> El {
             }
         })
         .build(k)
-        .key(FIRST_FIELD);
+        .key(FIRST_FIELD)
+        .on_key_preview(move |_: &mut App, event, tx| {
+            // Down from the search box moves keyboard focus straight into the result list.
+            if event.key == rune::Key::Down
+                && event.mods == rune::Mods::default()
+                && let Some(target) = &first_found
+            {
+                tx.focus(target.clone(), true);
+                return true;
+            }
+            false
+        });
     let list = if let Some(error) = &browser.error {
         widgets::empty(k, &icons::UNPLUG, "Couldn't look for channels", error, None)
     } else if browser.found.is_empty() && browser.busy {
@@ -259,7 +277,12 @@ fn find(app: &App, ui: &Ui<'_>) -> El {
     } else if browser.found.is_empty() {
         widgets::empty(k, &icons::HASH, "No channels found", "Try another word, or make the channel yourself.", None)
     } else {
-        let mut rows = browser.found.iter().fold(col().w_full().gap(1.0).px(12.0).pb(12.0), |list, entry| list.child(found(entry, ui)));
+        let mut rows = browser
+            .found
+            .iter()
+            .fold(col().w_full().gap(1.0).px(12.0).pb(12.0).role("list").label("Channels").focus_group(), |list, entry| {
+                list.child(found(entry, ui))
+            });
         if browser.loading_more {
             rows = rows.child(row().key("more-loading").w_full().py(10.0).center().child(widgets::busy(k, "Loading more…")));
         } else if let Some(error) = &browser.more_error {
@@ -270,19 +293,19 @@ fn find(app: &App, ui: &Ui<'_>) -> El {
                     .px(8.0)
                     .py(8.0)
                     .gap(8.0)
+                    .flex_wrap()
                     .center_y()
                     .child(widgets::problem(k, error).grow(1.0).min_w(0.0))
-                    .child(widgets::secondary(k, "Try again", |s: &mut App| s.more_channels()).key("load-more-channels")),
+                    .child(
+                        widgets::secondary(k, "Try again", |s: &mut App| s.more_channels())
+                            .key("load-more-channels")
+                            .focus_group_item(false),
+                    ),
             );
         } else if browser.next.is_some() {
-            rows = rows.child(
-                row()
-                    .key("more-channels")
-                    .w_full()
-                    .pt(8.0)
-                    .center()
-                    .child(widgets::secondary(k, "Show more", |s: &mut App| s.more_channels()).key("load-more-channels")),
-            );
+            rows = rows.child(row().key("more-channels").w_full().pt(8.0).center().child(
+                widgets::secondary(k, "Show more", |s: &mut App| s.more_channels()).key("load-more-channels").focus_group_item(false),
+            ));
         }
         widgets::scroll(k, "found", rows)
     };
@@ -310,13 +333,14 @@ fn found(entry: &BrowseEntry, ui: &Ui<'_>) -> El {
         .center_y()
         .radius(k.radius.md)
         .hover_fill(k.c.hover)
-        .role("button")
+        .role("listitem")
         .label(format!("{}{}", channel.name, if entry.joined { "" } else { ", join" }))
+        .focusable(true)
         .on_press(move |s: &mut App| {
             s.browser.close();
             s.open_channel(id);
         })
-        .child(icon(widgets::channel_icon(channel.kind), 17.0).color(k.c.icon_muted))
+        .child(icon(widgets::channel_icon(channel.kind), k.text_size(17.0).min(24.0)).color(k.c.icon_muted).a11y_hidden())
         .child(
             col()
                 .grow(1.0)
@@ -387,6 +411,7 @@ fn people(app: &App, home: &Home, ui: &Ui<'_>) -> El {
         .collect();
     // `sort_by_cached_key` lowercases each display name once rather than on every comparison.
     matching.sort_by_cached_key(|member| (member.id == me, member.display_name.to_lowercase(), member.id));
+    let first_person = matching.first().map(|member| format!("person-{}", member.id));
     let field = rune_kit::TextInput::new(&browser.query)
         .label("Search people")
         .placeholder("Search by name")
@@ -394,50 +419,66 @@ fn people(app: &App, home: &Home, ui: &Ui<'_>) -> El {
         .on_edit(|s: &mut App| &mut s.browser.query)
         .on_submit(|s: &mut App, _| s.write_to_chosen())
         .build(k)
-        .key(FIRST_FIELD);
-    let rows = matching.iter().take(PEOPLE_SHOWN).fold(col().w_full().gap(1.0).px(12.0).pb(12.0), |list, member| {
-        let id = member.id;
-        let chosen = browser.chosen.contains(&id);
-        // The full name only says something when it isn't the name above it.
-        let full_name = Some(member.full_name.as_str()).filter(|name| *name != member.display_name);
-        let detail = [full_name, Some(member.title.as_str())].into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>();
-        let detail = detail.join(" · ");
-        let mark = if chosen { icon(&icons::CHECK, 16.0).color(k.c.text_accent) } else { el().size(16.0, 16.0) };
-        list.child(
-            row()
-                .key(format!("person-{id}"))
-                .w_full()
-                .px(8.0)
-                .py(6.0)
-                .gap(12.0)
-                .center_y()
-                .radius(k.radius.md)
-                .hover_fill(k.c.hover)
-                .role("checkbox")
-                .label(member.display_name.clone())
-                .checked(chosen)
-                .on_press(move |s: &mut App, tx: &mut Tx| {
-                    // Back to the field, so that the next name can be typed and Return goes on.
-                    tx.focus(FIRST_FIELD, false);
-                    let chosen = &mut s.browser.chosen;
-                    match chosen.iter().position(|other| *other == id) {
-                        // `drop` discards the removed ID so both match arms evaluate to `()`.
-                        Some(at) => drop(chosen.remove(at)),
-                        None => chosen.push(id),
-                    }
-                })
-                .child(avatar::member(k, member, 28.0))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(text(member.display_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
-                        // Nobody has to fill these in, and a name with nothing under it belongs in the middle.
-                        .children((!detail.is_empty()).then(|| text(detail).font(k.ty.text_small).color(k.c.text_muted).truncate())),
-                )
-                .child(mark),
-        )
-    });
+        .key(FIRST_FIELD)
+        .on_key_preview(move |_: &mut App, event, tx| {
+            if event.key == rune::Key::Down
+                && event.mods == rune::Mods::default()
+                && let Some(target) = &first_person
+            {
+                tx.focus(target.clone(), true);
+                return true;
+            }
+            false
+        });
+    let rows = matching.iter().take(PEOPLE_SHOWN).fold(
+        col().w_full().gap(1.0).px(12.0).pb(12.0).role("list").label("People").focus_group(),
+        |list, member| {
+            let id = member.id;
+            let chosen = browser.chosen.contains(&id);
+            // The full name only says something when it isn't the name above it.
+            let full_name = Some(member.full_name.as_str()).filter(|name| *name != member.display_name);
+            let detail = [full_name, Some(member.title.as_str())].into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>();
+            let detail = detail.join(" · ");
+            let mark_size = k.text_size(16.0).min(22.0);
+            let mark =
+                if chosen { icon(&icons::CHECK, mark_size).color(k.c.text_accent).a11y_hidden() } else { el().size(mark_size, mark_size) };
+            list.child(
+                row()
+                    .key(format!("person-{id}"))
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(12.0)
+                    .center_y()
+                    .radius(k.radius.md)
+                    .hover_fill(k.c.hover)
+                    .role("checkbox")
+                    .label(member.display_name.clone())
+                    .checked(chosen)
+                    .focusable(true)
+                    .on_press(move |s: &mut App, tx: &mut Tx| {
+                        // Back to the field, so that the next name can be typed and Return goes on.
+                        tx.focus(FIRST_FIELD, false);
+                        let chosen = &mut s.browser.chosen;
+                        match chosen.iter().position(|other| *other == id) {
+                            // `drop` discards the removed ID so both match arms evaluate to `()`.
+                            Some(at) => drop(chosen.remove(at)),
+                            None => chosen.push(id),
+                        }
+                    })
+                    .child(avatar::member(k, member, k.text_size(28.0).min(38.0)))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(text(member.display_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+                            // Nobody has to fill these in, and a name with nothing under it belongs in the middle.
+                            .children((!detail.is_empty()).then(|| text(detail).font(k.ty.text_small).color(k.c.text_muted).truncate())),
+                    )
+                    .child(mark),
+            )
+        },
+    );
     let list = if matching.is_empty() {
         widgets::empty(k, &icons::USERS, "Nobody found", "Try another name.", None)
     } else {
@@ -448,9 +489,7 @@ fn people(app: &App, home: &Home, ui: &Ui<'_>) -> El {
         1 => widgets::primary(k, "Write", |s: &mut App| s.write_to_chosen()),
         n => widgets::primary(k, &format!("Write to {n} people"), |s: &mut App| s.write_to_chosen()),
     };
-    col()
-        .w_full()
-        .child(row().w_full().px(20.0).pb(12.0).child(field.grow(1.0)))
-        .child(el().w_full().h(list_height(ui)).child(list))
-        .child(dialogs::footer(widgets::quiet(k, "Cancel", |s: &mut App| s.browser.close()), row().h(32.0).center_y().child(go)))
+    col().w_full().child(row().w_full().px(20.0).pb(12.0).child(field.grow(1.0))).child(el().w_full().h(list_height(ui)).child(list)).child(
+        dialogs::footer(widgets::quiet(k, "Cancel", |s: &mut App| s.browser.close()), row().min_h(k.text_size(32.0)).center_y().child(go)),
+    )
 }

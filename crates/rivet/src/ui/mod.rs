@@ -5,16 +5,19 @@ pub mod composer;
 pub mod dialogs;
 pub mod emoji;
 pub mod markup;
+pub mod settings;
 pub mod time;
 pub mod toasts;
 pub mod widgets;
 
-use rune::{Cx, El, Key, KeyEvent, Tx, col};
+use rune::{Cx, El, KeyEvent, Tx, col};
 use rune_kit::Kit;
 use rune_kit::shell::{self, SidebarToggle, SplitView, Toolbar};
 
 use crate::app::{App, Home};
-use crate::pages::{browse, channel, sidebar, sign_in};
+use crate::pages::{browse, channel, preferences, sidebar, sign_in};
+use crate::preferences::{Preferences, Section};
+use crate::shortcuts::{self, Handler, ShortcutId};
 use crate::theme;
 
 /// What a page needs to draw itself.
@@ -23,8 +26,12 @@ use crate::theme;
 pub struct Ui<'a> {
     /// Colours, type and spacing.
     pub k: &'a Kit,
+    /// Active user preferences for this frame.
+    pub prefs: Preferences,
     /// Drawn above the page: menus and dialogs push theirs here.
     pub layer: Vec<El>,
+    /// The window's width, in points.
+    pub width: f32,
     /// The window's height, in points.
     pub height: f32,
 }
@@ -34,13 +41,25 @@ pub(crate) const MIN_CONVERSATION: f32 = 360.0;
 
 /// Draws the window.
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
-    let k = theme::kit(cx.system_dark());
-    let mut ui = Ui { k: &k, layer: Vec::new(), height: cx.window_size().1 };
+    let prefs = app.preferences;
+    if let Some(reduced) = prefs.reduced_motion {
+        cx.reduced_motion(reduced);
+    }
+    let dark = prefs.is_dark(cx.system_dark());
+    let k = theme::build(prefs.theme, dark, prefs.scale(), prefs.underline_links);
+    cx.foreground(k.c.text_base);
+    cx.focus_ring(2.0, 1.5, k.c.border_focus);
+    cx.press_on_return();
+    cx.tab_into_view();
+
+    let (width, height) = cx.window_size();
+    let mut ui = Ui { k: &k, prefs, layer: Vec::new(), width, height };
     let body = match &app.home {
         Some(home) => workspace(app, home, &mut ui, cx),
         None => sign_in::view(app, &ui),
     };
     browse::view(app, &mut ui);
+    preferences::view(app, &mut ui, cx);
     dialogs::invite(app, &mut ui);
     dialogs::confirm(app, &mut ui);
     toasts::view(app, &mut ui);
@@ -79,33 +98,100 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
     if let Some(thread) = beside {
         split = split.inspector(&app.pane, |s: &mut App| &mut s.pane, thread);
     }
-    split.build(ui.k)
+    // `on_key_preview` runs before focused text fields consume Alt+Arrow or global chords, while
+    // leaving Escape, plain arrows, Enter, Tab, and formatting chords to open composer popups,
+    // link editors, and inline editors. Stops at modal boundaries so dialogs still own their keys.
+    split.build(ui.k).on_key_preview(on_workspace_key_preview)
 }
 
-/// Shortcuts that work wherever focus is. `true` when the key was one.
-pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if app.home.is_none() {
-        return false;
-    }
-    if event.is_command('k') {
-        app.browser.find(tx);
-        app.search_channels();
-        return true;
-    }
+/// Intercepts workspace shortcuts while focus is inside the workspace (including text fields),
+/// without stealing Escape, plain arrows, or composer formatting chords from popups and editors.
+fn on_workspace_key_preview(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     if shell::is_sidebar_toggle(event) {
         app.sidebar.toggle();
         app.changed();
         return true;
     }
-    if event.key == Key::Escape {
-        if app.home.as_ref().is_some_and(|home| home.editing.is_some()) {
-            app.cancel_editing(tx);
-            return true;
-        }
-        if app.home.as_ref().is_some_and(|home| home.thread.is_some()) {
-            app.close_thread();
-            return true;
-        }
+    let Some(shortcut) = shortcuts::match_workspace_preview_shortcut(event) else {
+        return false;
+    };
+    dispatch(app, shortcut.id, shortcut.handler, tx)
+}
+
+/// Shortcuts that work wherever focus is. `true` when the key was one.
+pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if app.home.is_some() && shell::is_sidebar_toggle(event) {
+        app.sidebar.toggle();
+        app.changed();
+        return true;
     }
-    false
+    let Some(shortcut) = shortcuts::match_app_shortcut(event) else {
+        return false;
+    };
+    dispatch(app, shortcut.id, shortcut.handler, tx)
+}
+
+/// Runs the action for a matched [`ShortcutId`] from [`shortcuts::SHORTCUTS`].
+fn dispatch(app: &mut App, id: ShortcutId, handler: Handler, tx: &mut Tx) -> bool {
+    if handler == Handler::Workspace && app.home.is_none() {
+        return false;
+    }
+    match id {
+        ShortcutId::OpenPreferences => {
+            if app.preferences_open.is_some() {
+                app.close_preferences();
+            } else {
+                app.open_preferences(Section::Appearance);
+            }
+            true
+        }
+        ShortcutId::TextLarger => {
+            app.step_text_size(true);
+            true
+        }
+        ShortcutId::TextSmaller => {
+            app.step_text_size(false);
+            true
+        }
+        ShortcutId::TextReset => {
+            app.reset_text_size();
+            true
+        }
+        ShortcutId::FindChannel => {
+            app.browser.find(tx);
+            app.search_channels();
+            true
+        }
+        ShortcutId::ToggleSidebar => {
+            app.sidebar.toggle();
+            app.changed();
+            true
+        }
+        ShortcutId::PreviousChannel => {
+            app.step_channel(false, false);
+            true
+        }
+        ShortcutId::NextChannel => {
+            app.step_channel(true, false);
+            true
+        }
+        ShortcutId::PreviousUnread => {
+            app.step_channel(false, true);
+            true
+        }
+        ShortcutId::NextUnread => {
+            app.step_channel(true, true);
+            true
+        }
+        ShortcutId::CloseTop => app.close_top(tx),
+        ShortcutId::NextPane
+        | ShortcutId::PreviousPane
+        | ShortcutId::FocusNext
+        | ShortcutId::FocusPrevious
+        | ShortcutId::ListNavigate
+        | ShortcutId::SendMessage
+        | ShortcutId::NewLine
+        | ShortcutId::EditLastMessage
+        | ShortcutId::Format(_) => false,
+    }
 }

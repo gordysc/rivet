@@ -18,21 +18,31 @@ pub const DISPLAY: TextStyle = TextStyle { line_height: 34.0, ..TextStyle::new(2
 /// Something is on its way.
 #[must_use]
 pub fn busy(k: &Kit, label: &str) -> El {
-    row().gap(8.0).center_y().child(Spinner::new().size(14.0).build(k)).child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_muted))
+    row()
+        .gap(8.0)
+        .center_y()
+        .role("status")
+        .label(label.to_owned())
+        .child(Spinner::new().size(k.text_size(14.0)).build(k))
+        .child(text(label.to_owned()).font(k.ty.ui).color(k.c.text_muted).a11y_hidden())
 }
 
 /// How many messages call for the reader.
 #[must_use]
 pub fn badge(k: &Kit, count: i64) -> El {
     let label = if count > 99 { "99+".to_owned() } else { count.to_string() };
+    let spoken = if count == 1 { "1 unread mention".to_owned() } else { format!("{label} unread mentions") };
+    let height = k.text_size(18.0);
     row()
-        .h(18.0)
-        .min_w(18.0)
+        .h(height)
+        .min_w(height)
         .px(5.0)
         .center()
-        .radius(9.0)
+        .radius(height * 0.5)
         .fill(theme::tokens(k).copper)
-        .child(text(label).font(TextStyle::new(11.0, 650.0)).color(k.c.white))
+        .role("status")
+        .label(spoken)
+        .child(text(label).font(k.text(TextStyle::new(11.0, 650.0))).color(k.c.white).a11y_hidden())
 }
 
 /// The sign beside a channel's name.
@@ -71,7 +81,7 @@ const FIELD_HEIGHT: f32 = 30.0;
 
 /// An action on the line of the field it belongs to, and as tall as that field.
 pub fn beside_field<M>(k: &Kit, label: &str, act: impl rune::IntoPressHandler<M>) -> El {
-    secondary(k, label, act).h(FIELD_HEIGHT)
+    secondary(k, label, act).h(k.text_size(FIELD_HEIGHT))
 }
 
 /// A way out, or an action that shouldn't draw the eye.
@@ -122,12 +132,22 @@ pub fn scroll(k: &Kit, key: &str, body: El) -> El {
 /// What a page shows when there's nothing in it: what would be here, and how to get it.
 #[must_use]
 pub fn empty(k: &Kit, glyph: &'static Icon, title: &str, detail: &str, action: Option<El>) -> El {
+    let box_size = k.text_size(48.0).min(64.0);
     let mut body = col()
         .max_w(400.0)
         .gap(6.0)
         .items_center()
-        .child(row().size(48.0, 48.0).mb(8.0).radius(14.0).center().fill(k.c.layer_02).child(icon(glyph, 22.0).color(k.c.icon_muted)))
-        .child(text(title.to_owned()).font(k.ty.body_medium).color(k.c.text_base))
+        .child(
+            row()
+                .size(box_size, box_size)
+                .mb(8.0)
+                .radius(14.0)
+                .center()
+                .fill(k.c.layer_02)
+                .a11y_hidden()
+                .child(icon(glyph, k.text_size(22.0).min(30.0)).color(k.c.icon_muted)),
+        )
+        .child(text(title.to_owned()).font(k.ty.body_medium).color(k.c.text_base).wrap().align(rune::Align::Center))
         .child(text(detail.to_owned()).font(k.ty.ui).color(k.c.text_muted).wrap().align(rune::Align::Center));
     if let Some(action) = action {
         body = body.child(row().mt(12.0).gap(8.0).child(action));
@@ -144,6 +164,6 @@ pub fn problem(k: &Kit, reason: &str) -> El {
         .gap(8.0)
         .items_start()
         .role("alert")
-        .child(icon(&icons::ALERT, 16.0).color(k.c.danger.icon))
+        .child(icon(&icons::ALERT, k.text_size(16.0)).color(k.c.danger.icon).a11y_hidden())
         .child(text(reason.to_owned()).font(k.ty.ui).color(k.c.danger.fg).wrap().grow(1.0).min_w(0.0))
 }

@@ -26,8 +26,10 @@ use uuid::Uuid;
 use crate::backend::Backend;
 use crate::compose::{self, ComposerState, Editing};
 use crate::pages::browse::Browser;
+use crate::pages::sidebar;
 use crate::pages::sign_in::SignIn;
 use crate::pages::transcript::Transcript;
+use crate::preferences::{Appearance, Density, Preferences, Section, ThemeId};
 use crate::saved;
 use crate::ui::dialogs::{Confirm, InviteCode};
 use crate::ui::markup::Names;
@@ -267,7 +269,7 @@ pub struct App {
     /// Where it's kept. `None` keeps nothing, for snapshots and tests.
     pub saved_path: Option<PathBuf>,
     /// Background thread that writes `saved` in order off the UI thread.
-    saver: Option<saved::Saver>,
+    saver: Option<saved::Saver<SavedState>>,
     /// `false` until startup finishes loading `saved_path` off the UI thread, preventing early saves
     /// from overwriting the file with empty state.
     pub(crate) saved_loaded: bool,
@@ -301,6 +303,12 @@ pub struct App {
     pub invite: Option<InviteCode>,
     /// The menu under the workspace's name is open.
     pub workspace_menu: bool,
+    /// Preferences kept on this computer across workspaces.
+    pub preferences: Preferences,
+    /// Background thread that writes `preferences` in order off the UI thread.
+    preferences_saver: Option<saved::Saver<Preferences>>,
+    /// The active Preferences section while the Preferences dialog is open.
+    pub preferences_open: Option<Section>,
     /// What a field edits when what it belonged to went away with its last key on the way.
     pub(crate) stray: TextEdit,
     /// Monotonic counter assigning a unique ID to each [`Toast`].
@@ -338,6 +346,9 @@ impl App {
             toasts: Vec::new(),
             invite: None,
             workspace_menu: false,
+            preferences: Preferences::default(),
+            preferences_saver: None,
+            preferences_open: None,
             stray: TextEdit::default(),
             next_id: 0,
             switch_id: 0,
@@ -354,6 +365,13 @@ impl App {
         self.saved_path = Some(path);
         self.saved_loaded = false;
         self.sign_in.busy = true;
+    }
+
+    /// Configures `path` for ordered background saving of local preferences off the UI thread.
+    ///
+    /// Does no file IO on the calling thread.
+    pub fn configure_preferences(&mut self, path: PathBuf) {
+        self.preferences_saver = Some(saved::Saver::new(path));
     }
 
     /// Whether an open thread replaces the main conversation at `window_width`.
@@ -697,10 +715,15 @@ impl App {
         }
     }
 
-    /// Queues the current saved state and waits for the background writer to finish, for quitting.
+    /// Queues the current saved state and preferences and waits for both background writers to
+    /// finish, for quitting.
     pub fn flush_save(&mut self) {
         self.save();
         if let Some(saver) = &self.saver {
+            saver.flush();
+        }
+        if let Some(saver) = &self.preferences_saver {
+            saver.save(self.preferences);
             saver.flush();
         }
     }
@@ -709,6 +732,18 @@ impl App {
 
     /// Shows a channel the reader is in, or joins it first if they aren't.
     pub fn open_channel(&mut self, channel: ChannelId) {
+        self.open_channel_with_focus(channel, true);
+    }
+
+    /// Shows a channel without moving keyboard focus into the composer.
+    ///
+    /// Used when arrowing through the sidebar so focus stays on the channel list.
+    pub fn select_channel(&mut self, channel: ChannelId) {
+        self.open_channel_with_focus(channel, false);
+    }
+
+    /// Opens `channel`, optionally moving keyboard focus into its composer.
+    fn open_channel_with_focus(&mut self, channel: ChannelId, focus_composer: bool) {
         let Some(home) = &mut self.home else { return };
         let Some(entry) = home.store.channel(channel) else {
             self.backend.call(Join { channel }, |app, answer| app.entered(answer.map(|entry| entry.channel.id)));
@@ -720,7 +755,9 @@ impl App {
             home.transcript = Transcript::new(Place { channel, thread: None }, Some(entry.membership.last_read));
             home.thread = None;
         }
-        home.focus(Place { channel, thread: None });
+        if focus_composer {
+            home.focus(Place { channel, thread: None });
+        }
         let workspace = home.store.workspace().id;
         let dirty = home.drafts_dirty;
         if let Some(account) = self.saved_account_mut() {
@@ -1128,5 +1165,145 @@ impl App {
         // More than a few say nothing that the newest don't.
         let excess = self.toasts.len().saturating_sub(4);
         self.toasts.drain(..excess);
+    }
+
+    // Preferences and keyboard navigation
+
+    /// Opens the Preferences dialog at `section`.
+    pub fn open_preferences(&mut self, section: Section) {
+        self.workspace_menu = false;
+        self.preferences_open = Some(section);
+    }
+
+    /// Closes the Preferences dialog.
+    pub fn close_preferences(&mut self) {
+        self.preferences_open = None;
+    }
+
+    /// Queues local preferences to be written off the UI thread when persistence is configured.
+    pub fn save_preferences(&self) {
+        if let Some(saver) = &self.preferences_saver {
+            saver.save(self.preferences);
+        }
+    }
+
+    /// Changes light, dark, or system appearance, updates window chrome, and saves immediately.
+    pub fn set_appearance(&mut self, appearance: Appearance, tx: &mut rune::Tx) {
+        if self.preferences.appearance == appearance {
+            return;
+        }
+        self.preferences.appearance = appearance;
+        tx.set_color_scheme(appearance.color_scheme());
+        self.save_preferences();
+    }
+
+    /// Changes the active colour theme and saves immediately.
+    pub fn set_theme(&mut self, theme: ThemeId) {
+        if self.preferences.theme == theme {
+            return;
+        }
+        self.preferences.theme = theme;
+        self.save_preferences();
+    }
+
+    /// Changes the message layout density and saves immediately.
+    pub fn set_density(&mut self, density: Density) {
+        if self.preferences.density == density {
+            return;
+        }
+        self.preferences.density = density;
+        self.save_preferences();
+    }
+
+    /// Moves text size one step larger (`up == true`) or smaller (`up == false`), saving if changed.
+    pub fn step_text_size(&mut self, up: bool) {
+        let changed = if up { self.preferences.step_text_up() } else { self.preferences.step_text_down() };
+        if changed {
+            self.save_preferences();
+        }
+    }
+
+    /// Resets text size to 100%, saving if changed.
+    pub fn reset_text_size(&mut self) {
+        if self.preferences.reset_text_size() {
+            self.save_preferences();
+        }
+    }
+
+    /// Sets or clears the reduced-motion override and saves immediately.
+    pub fn set_reduced_motion(&mut self, reduced: Option<bool>) {
+        if self.preferences.reduced_motion == reduced {
+            return;
+        }
+        self.preferences.reduced_motion = reduced;
+        self.save_preferences();
+    }
+
+    /// Toggles always-underlined links in messages and saves immediately.
+    pub fn toggle_underline_links(&mut self) {
+        self.preferences.underline_links = !self.preferences.underline_links;
+        self.save_preferences();
+    }
+
+    /// Moves to the next (`forward == true`) or previous channel in sidebar order.
+    ///
+    /// When `unread_only` is `true`, skips muted channels and already-read channels, staying put if
+    /// no other unread channel exists.
+    pub fn step_channel(&mut self, forward: bool, unread_only: bool) {
+        let Some(home) = &self.home else { return };
+        let ordered = sidebar::ordered_channels(home);
+        if ordered.is_empty() {
+            return;
+        }
+        let current = home.channel().map(|channel| channel.id);
+        let index = current.and_then(|id| ordered.iter().position(|other| *other == id)).unwrap_or(0);
+        let len = ordered.len();
+        let target = if unread_only {
+            (1..len).find_map(|offset| {
+                let candidate = if forward { (index + offset) % len } else { (index + len - offset) % len };
+                let id = ordered[candidate];
+                let entry = home.store.channel(id)?;
+                let unread = home.store.unread(id);
+                (unread.has_unread && !entry.membership.muted).then_some(id)
+            })
+        } else {
+            let next = if forward { (index + 1) % len } else { (index + len - 1) % len };
+            Some(ordered[next])
+        };
+        if let Some(channel) = target
+            && current != Some(channel)
+        {
+            self.open_channel(channel);
+        }
+    }
+
+    /// Closes the topmost open dialog, menu, inline editor, or thread. Returns `true` if one closed.
+    pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
+        if self.confirm.take().is_some() {
+            return true;
+        }
+        if self.invite.take().is_some() {
+            return true;
+        }
+        if self.preferences_open.take().is_some() {
+            return true;
+        }
+        if self.browser.is_open() {
+            self.browser.close();
+            return true;
+        }
+        if self.workspace_menu {
+            self.workspace_menu = false;
+            return true;
+        }
+        if self.home.as_ref().is_some_and(|home| home.editing.is_some()) {
+            self.cancel_editing(tx);
+            return true;
+        }
+        if self.home.as_ref().is_some_and(|home| home.thread.is_some()) {
+            self.close_thread();
+            return true;
+        }
+        false
     }
 }

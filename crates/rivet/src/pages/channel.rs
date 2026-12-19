@@ -1,6 +1,7 @@
 //! The open channel: its conversation, and the thread beside it.
 
 use rune::{El, TextStyle, col, icon, row, text};
+use rune_kit::shell::toolbar_height;
 
 use crate::app::{App, Home};
 use crate::icons;
@@ -11,15 +12,26 @@ use crate::ui::{Ui, avatar, composer as ui_composer, dialogs::Confirm, widgets};
 pub fn title(home: &Home, ui: &Ui<'_>) -> El {
     let k = ui.k;
     let Some(channel) = home.channel() else { return row() };
-    let mut line = row().gap(8.0).center_y().min_w(0.0);
+    let mut line = row().gap(8.0).center_y().shrink().min_w(0.0);
     line = line.child(match home.other_person(channel) {
-        Some(member) => avatar::member(k, member, 22.0),
-        None => icon(widgets::channel_icon(channel.kind), 17.0).color(k.c.icon_base),
+        Some(member) => avatar::member(k, member, k.text_size(22.0).min(30.0)),
+        None => icon(widgets::channel_icon(channel.kind), k.text_size(17.0).min(24.0)).color(k.c.icon_base).a11y_hidden(),
     });
-    line =
-        line.child(text(home.channel_title(channel)).key("page-title").font(TextStyle::new(16.0, 650.0)).color(k.c.text_base).truncate());
+    line = line.child(
+        text(home.channel_title(channel))
+            .key("page-title")
+            .font(k.text(TextStyle::new(16.0, 650.0)))
+            .color(k.c.text_base)
+            .role("heading")
+            .truncate()
+            .shrink()
+            .min_w(0.0),
+    );
     if !channel.topic.is_empty() {
-        line = line.child(text(channel.topic.clone()).key("page-topic").font(k.ty.ui).color(k.c.text_muted).truncate().shrink().min_w(0.0));
+        // High shrink weight lets the topic give way before the channel name truncates.
+        line = line.child(
+            text(channel.topic.clone()).key("page-topic").font(k.ty.ui).color(k.c.text_muted).truncate().shrink_by(1000.0).min_w(0.0),
+        );
     }
     line
 }
@@ -31,13 +43,14 @@ pub fn actions(home: &Home, ui: &Ui<'_>) -> Vec<El> {
     let (id, name) = (channel.id, channel.name.clone());
     let people = row()
         .key("people")
-        .h(28.0)
+        .h(k.text_size(28.0))
         .px(8.0)
         .gap(6.0)
         .center_y()
+        .role("status")
         .label(format!("{} members", channel.member_count))
-        .child(icon(&icons::USERS, 15.0).color(k.c.icon_muted))
-        .child(text(channel.member_count.to_string()).font(k.ty.text_small_medium).color(k.c.text_muted));
+        .child(icon(&icons::USERS, k.text_size(15.0).min(21.0)).color(k.c.icon_muted).a11y_hidden())
+        .child(text(channel.member_count.to_string()).font(k.ty.text_small_medium).color(k.c.text_muted).a11y_hidden());
     // `move` transfers owned `name` and `Copy` `id` into the button handler; the inner `move` moves `id` again.
     let leave = widgets::icon_button(k, &icons::LOGOUT, "Leave channel", move |s: &mut App| {
         s.confirm = Some(Confirm::new(
@@ -76,13 +89,13 @@ pub fn thread(app: &App, home: &Home, ui: &mut Ui<'_>) -> Option<El> {
     let channel = home.channel().map(|channel| home.channel_title(channel)).unwrap_or_default();
     let head = row()
         .w_full()
-        .h(48.0)
+        .h(toolbar_height(k))
         .pl(20.0)
         .pr(10.0)
         .gap(8.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
-        .child(text("Thread").font(TextStyle::new(16.0, 650.0)).color(k.c.text_base))
+        .child(text("Thread").font(k.text(TextStyle::new(16.0, 650.0))).color(k.c.text_base).role("heading"))
         .child(text(channel).font(k.ty.ui).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0))
         .child(widgets::icon_button(k, &icons::CLOSE, "Close thread", |s: &mut App| s.close_thread()).key("close-thread"));
     let list = transcript::view(home, thread, ui, "thread").grow(1.0).min_h(0.0);
