@@ -9,19 +9,28 @@ use rivet::demo;
 use rivet::emoji_images::{
     DecodedEmoji, MAX_CACHE_BYTES, MAX_CACHE_ENTRIES, MAX_DECODE_ALLOC, MAX_PREFETCH_EMOJI, decode_emoji_bytes, demo_badge_pixels,
 };
-use rivet::emoji_manager::{can_add, can_edit, validate_alias, validate_new_name};
-use rivet::emoji_picker::Category;
+use rivet::emoji_manager::{ManagerMode, can_add, can_edit, validate_alias, validate_new_name};
+use rivet::emoji_picker::{Category, PICKER_SCROLL_KEY, picker_row_key};
+use rivet::later::LaterTab;
 use rivet::launch::{DEFAULT_SIZE, MIN_SIZE, SCENES, spec};
 use rivet::preferences::{EmojiSkinTone, Preferences};
 use rivet::ui::emoji::{self, Resolved};
+use rivet_client::gateway::Update;
 use rivet_client::session::{SavedAccount, SavedServer, SavedState};
 use rivet_client::store::Store;
+use rivet_core::drafts::Draft;
 use rivet_core::emoji::{Add, Alias, CustomEmoji, EmojiImage, EmojiSource, Remove, Rename};
 use rivet_core::file::{File, FileKind};
 use rivet_core::member::Member;
 use rivet_core::message::{Message, React};
+use rivet_core::reminders::{self, Reminder};
+use rivet_core::saved::{self, SavedItem, SavedState as CoreSavedState};
+use rivet_core::scheduled::{self, ScheduledMessage, ScheduledStatus};
 use rivet_core::workspace::{BootOutput, Role, WhoCan};
-use rivet_core::{ApiError, EmojiId, ErrorCode, Event, EventSeq, FileId, MemberId, Method, WorkspaceId, samples};
+use rivet_core::{
+    ApiError, ChannelId, EmojiId, ErrorCode, Event, EventSeq, FileId, MemberId, MessageId, Method, ReminderId, ScheduledMessageId,
+    WorkspaceId, samples,
+};
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime, TextEdit, Tx};
 use url::Url;
 
@@ -583,4 +592,390 @@ fn emoji_image_cache_settles_to_zero_requests_when_over_capacity() {
         .apply(big_msg.seq, Event::MessagePosted { message: big_msg, mentions: Default::default(), nonce: None });
     app2.changed();
     assert_eq!(app2.backend.emoji_fetch_count(), 0, "saturated byte budget must not loop downloads");
+}
+
+/// Verifies scrolling the custom emoji manager and the emoji picker past [`MAX_PREFETCH_EMOJI`]
+/// fetches custom emoji pictures entering the visible viewport while still settling to zero
+/// requests when idle.
+#[test]
+fn scrolling_picker_and_manager_loads_visible_custom_emoji_past_prefetch_cap() {
+    let total = MAX_PREFETCH_EMOJI + 72;
+
+    // 1. Custom emoji manager: scroll to the bottom row and confirm it loads.
+    let mut mgr = window("channel", DEFAULT_SIZE);
+    let me = mgr.state.home.as_ref().unwrap().store.me().id;
+    let mut seq = mgr.state.home.as_ref().unwrap().store.seq().0;
+    let mut last_mgr_id = EmojiId::new();
+    for i in 0..total {
+        let name = format!("mgr_{i:03}");
+        let emoji = sample_image_emoji(&name, me, false);
+        last_mgr_id = emoji.id;
+        seq += 1;
+        mgr.state.home.as_mut().unwrap().store.apply(EventSeq(seq), Event::EmojiAdded { emoji });
+    }
+    mgr.state.backend.clear_pending();
+    mgr.update(|s, tx| s.open_emoji_manager(tx));
+    settle(&mut mgr);
+
+    let mut fetched = 0usize;
+    while let Some(fetch) = mgr.state.backend.take_emoji_fetch() {
+        fetched += 1;
+        assert!(fetched <= MAX_PREFETCH_EMOJI, "initial manager window must stay within MAX_PREFETCH_EMOJI");
+        fetch.deliver(&mut mgr.state, Ok(TWO_FRAME_GIF.to_vec()));
+        while let Some(job) = mgr.state.backend.take_background() {
+            job(&mut mgr.state);
+        }
+    }
+    settle(&mut mgr);
+    assert_eq!(mgr.state.backend.emoji_fetch_count(), 0, "idle manager settles to zero requests");
+    let last_mgr_name = format!("mgr_{:03}", total - 1);
+    assert!(
+        matches!(emoji::resolve(mgr.state.home.as_ref().unwrap(), &last_mgr_name, false), Resolved::Fallback(_)),
+        "tail row beyond MAX_PREFETCH_EMOJI starts unloaded"
+    );
+
+    // Scroll the manager list to the bottom; `on_scroll_offset_state` updates visible rows and
+    // triggers fetching for the tail emoji without touching keyboard selection.
+    mgr.update(|_, tx| tx.scroll_to_bottom_instant("emoji-manager-scroll"));
+    settle(&mut mgr);
+    let mut saw_last = false;
+    while let Some(fetch) = mgr.state.backend.take_emoji_fetch() {
+        if fetch.id == last_mgr_id {
+            saw_last = true;
+        }
+        fetch.deliver(&mut mgr.state, Ok(TWO_FRAME_GIF.to_vec()));
+        while let Some(job) = mgr.state.backend.take_background() {
+            job(&mut mgr.state);
+        }
+    }
+    assert!(saw_last, "scrolling manager to bottom must fetch tail custom emoji");
+    assert!(
+        matches!(emoji::resolve(mgr.state.home.as_ref().unwrap(), &last_mgr_name, false), Resolved::Image(_)),
+        "tail custom emoji renders as image after scrolling manager"
+    );
+    mgr.state.changed();
+    assert_eq!(mgr.state.backend.emoji_fetch_count(), 0, "idle manager settles to zero requests after scroll");
+
+    // 2. Emoji picker: scroll the Custom section down without changing selection.
+    let mut pick = window("channel", DEFAULT_SIZE);
+    let me2 = pick.state.home.as_ref().unwrap().store.me().id;
+    let mut seq2 = pick.state.home.as_ref().unwrap().store.seq().0;
+    let mut last_pick_id = EmojiId::new();
+    for i in 0..total {
+        let name = format!("zzz_{i:03}");
+        let emoji = sample_image_emoji(&name, me2, false);
+        last_pick_id = emoji.id;
+        seq2 += 1;
+        pick.state.home.as_mut().unwrap().store.apply(EventSeq(seq2), Event::EmojiAdded { emoji });
+    }
+    pick.state.backend.clear_pending();
+    press(&mut pick, "insert-emoji");
+    pick.update(|s, tx| s.emoji_picker_jump_category(Category::Custom, tx));
+    settle(&mut pick);
+
+    let selected_before_scroll = pick.state.home.as_ref().unwrap().emoji_picker.as_ref().unwrap().selected;
+    while let Some(fetch) = pick.state.backend.take_emoji_fetch() {
+        fetch.deliver(&mut pick.state, Ok(TWO_FRAME_GIF.to_vec()));
+        while let Some(job) = pick.state.backend.take_background() {
+            job(&mut pick.state);
+        }
+    }
+    settle(&mut pick);
+    assert_eq!(pick.state.backend.emoji_fetch_count(), 0, "idle picker settles to zero requests");
+    let last_pick_name = format!("zzz_{:03}", total - 1);
+    assert!(
+        matches!(emoji::resolve(pick.state.home.as_ref().unwrap(), &last_pick_name, false), Resolved::Fallback(_)),
+        "tail picker custom emoji beyond MAX_PREFETCH_EMOJI starts unloaded"
+    );
+
+    // Find the last row of the Custom section and scroll directly to it without moving selection.
+    let last_custom_row = {
+        let picker = pick.state.home.as_ref().unwrap().emoji_picker.as_ref().unwrap();
+        let entry_idx = picker.layout.entries.iter().position(|e| e.shortcode == last_pick_name).expect("tail custom entry exists");
+        picker.layout.entry_row[entry_idx]
+    };
+    pick.update(|_, tx| tx.scroll_into_view_in(PICKER_SCROLL_KEY, picker_row_key(last_custom_row)));
+    settle(&mut pick);
+    assert_eq!(
+        pick.state.home.as_ref().unwrap().emoji_picker.as_ref().unwrap().selected,
+        selected_before_scroll,
+        "viewport scroll must not alter keyboard selection"
+    );
+
+    let mut saw_last_pick = false;
+    while let Some(fetch) = pick.state.backend.take_emoji_fetch() {
+        if fetch.id == last_pick_id {
+            saw_last_pick = true;
+        }
+        fetch.deliver(&mut pick.state, Ok(TWO_FRAME_GIF.to_vec()));
+        while let Some(job) = pick.state.backend.take_background() {
+            job(&mut pick.state);
+        }
+    }
+    assert!(saw_last_pick, "scrolling picker into tail custom rows must fetch their images");
+    assert!(
+        matches!(emoji::resolve(pick.state.home.as_ref().unwrap(), &last_pick_name, false), Resolved::Image(_)),
+        "tail picker custom emoji renders as image after scrolling"
+    );
+    pick.state.changed();
+    assert_eq!(pick.state.backend.emoji_fetch_count(), 0, "idle picker settles to zero requests after scroll");
+}
+
+/// Verifies an open emoji picker refreshes live on `EmojiAdded`, `EmojiUpdated`, and
+/// `EmojiRemoved`, keeping query, selection (where still present), and scroll window intact so
+/// clicks and Enter never insert stale names.
+#[test]
+fn open_picker_refreshes_on_live_emoji_events_preserving_query_selection_and_scroll() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    let place = runtime.state.home.as_ref().unwrap().transcript.place().unwrap();
+    let me = runtime.state.home.as_ref().unwrap().store.me().id;
+    let parrot = runtime.state.home.as_ref().unwrap().store.custom_emoji("party_parrot").unwrap().clone();
+
+    // Open composer picker, jump to Custom, select `party_parrot`, and scroll to a non-zero offset.
+    press(&mut runtime, "insert-emoji");
+    runtime.update(|s, tx| {
+        s.emoji_picker_jump_category(Category::Custom, tx);
+        let picker = s.home.as_mut().unwrap().emoji_picker.as_mut().unwrap();
+        let idx = picker.layout.entries.iter().position(|e| e.shortcode == "party_parrot").expect("party_parrot in Custom");
+        picker.selected = idx;
+        tx.scroll_to_instant(PICKER_SCROLL_KEY, 0.0, 96.0);
+    });
+    settle(&mut runtime);
+    let visible_before = runtime.state.home.as_ref().unwrap().emoji_picker.as_ref().unwrap().visible_rows.clone();
+
+    // 1. `EmojiAdded` before `party_parrot` alphabetically: selection stays on `party_parrot` and
+    // scroll window stays intact.
+    let seq1 = EventSeq(runtime.state.home.as_ref().unwrap().store.seq().0 + 1);
+    let added = sample_image_emoji("aaa_first", me, false);
+    runtime.update(|s, _| s.apply(Update::Event { seq: seq1, event: Event::EmojiAdded { emoji: added } }));
+    settle(&mut runtime);
+    {
+        let picker = runtime.state.home.as_ref().unwrap().emoji_picker.as_ref().unwrap();
+        assert!(picker.layout.entries.iter().any(|e| e.shortcode == "aaa_first"), "new emoji appears in open picker");
+        assert_eq!(picker.layout.entries[picker.selected].shortcode, "party_parrot", "selection stays on party_parrot");
+        assert_eq!(picker.visible_rows, visible_before, "scroll window preserved across EmojiAdded");
+    }
+
+    // 2. `EmojiUpdated` renames `party_parrot` -> `disco_parrot`: selection follows the renamed
+    // emoji by ID and pressing Enter inserts `:disco_parrot:` (not the old name).
+    let seq2 = EventSeq(runtime.state.home.as_ref().unwrap().store.seq().0 + 1);
+    let mut renamed = parrot.clone();
+    renamed.name = "disco_parrot".into();
+    runtime.update(|s, _| s.apply(Update::Event { seq: seq2, event: Event::EmojiUpdated { emoji: renamed } }));
+    settle(&mut runtime);
+    {
+        let picker = runtime.state.home.as_ref().unwrap().emoji_picker.as_ref().unwrap();
+        assert!(picker.layout.entries.iter().all(|e| e.shortcode != "party_parrot"), "old name removed from picker");
+        assert_eq!(picker.layout.entries[picker.selected].shortcode, "disco_parrot", "selection tracks renamed emoji");
+        assert_eq!(picker.visible_rows, visible_before, "scroll window preserved across EmojiUpdated");
+    }
+    key(&mut runtime, Key::Enter);
+    assert!(runtime.state.draft(place).text.contains(":disco_parrot:"), "Enter inserts renamed shortcode");
+    assert!(!runtime.state.draft(place).text.contains(":party_parrot:"), "Enter never inserts stale name");
+
+    // 3. `EmojiRemoved` while a search query is active keeps the query, removes the deleted entry,
+    // and clamps selection to a valid shown entry.
+    press(&mut runtime, "insert-emoji");
+    runtime.update(|s, _| {
+        let mut q = TextEdit::new("ship");
+        q.focused = true;
+        *s.reaction_picker_query_mut() = q;
+        s.emoji_picker_query_changed();
+    });
+    settle(&mut runtime);
+    let ship_it_id = runtime.state.home.as_ref().unwrap().store.custom_emoji("ship_it").unwrap().id;
+    let seq3 = EventSeq(runtime.state.home.as_ref().unwrap().store.seq().0 + 1);
+    runtime.update(|s, _| {
+        s.apply(Update::Event { seq: seq3, event: Event::EmojiRemoved { emoji: ship_it_id, name: "ship_it".into() } });
+    });
+    settle(&mut runtime);
+    let expected_shown = {
+        let picker = runtime.state.home.as_ref().unwrap().emoji_picker.as_ref().unwrap();
+        assert_eq!(picker.query.text, "ship", "search query preserved across EmojiRemoved");
+        assert!(picker.layout.entries.iter().all(|e| e.shortcode != "ship_it"), "removed emoji disappears immediately");
+        picker.layout.entries[picker.selected].shortcode.clone()
+    };
+    key(&mut runtime, Key::Enter);
+    assert!(
+        runtime.state.draft(place).text.contains(&format!(":{expected_shown}:")),
+        "Enter inserts the currently shown entry :{expected_shown}:"
+    );
+}
+
+/// Verifies two picture choices in one Add Emoji form each carry their own request ID so an older
+/// read cannot overwrite a newer choice or clear `checking` early.
+#[test]
+fn add_image_form_ignores_older_choice_and_keeps_checking_until_latest() {
+    let mut app = demo::app(Backend::null());
+    app.open_emoji_manager_add(&mut Tx::default());
+
+    let dir = std::env::temp_dir();
+    let tag = EmojiId::new();
+    let first_path = dir.join(format!("first_choice_{tag}.gif"));
+    let second_path = dir.join(format!("second_choice_{tag}.gif"));
+    std::fs::write(&first_path, TWO_FRAME_GIF).expect("write first temp gif");
+    std::fs::write(&second_path, TWO_FRAME_GIF).expect("write second temp gif");
+
+    // Start choice #1, then choice #2 before #1 finishes.
+    app.emoji_manager_stage_path(first_path.clone());
+    let first_job = app.backend.take_background().expect("first inspect job queued");
+    app.emoji_manager_stage_path(second_path.clone());
+    let second_job = app.backend.take_background().expect("second inspect job queued");
+
+    // Older choice #1 finishes first: must be ignored and must NOT clear `checking`.
+    first_job(&mut app);
+    {
+        let ManagerMode::AddImage(form) = &app.home.as_ref().unwrap().emoji_manager.mode else {
+            panic!("AddImage form still open");
+        };
+        assert!(form.checking, "older choice finishing must keep checking true while newer choice is pending");
+        assert!(form.staged.is_none(), "older choice must not stage its image");
+    }
+
+    // Newer choice #2 finishes: clears `checking` and stages the second file.
+    second_job(&mut app);
+    {
+        let ManagerMode::AddImage(form) = &app.home.as_ref().unwrap().emoji_manager.mode else {
+            panic!("AddImage form still open");
+        };
+        assert!(!form.checking, "latest choice clears checking");
+        let staged = form.staged.as_ref().expect("second image staged");
+        assert!(staged.file_name.starts_with("second_choice_"), "got {}", staged.file_name);
+    }
+
+    // Also verify reverse completion order: newer finishes first, then older arrives late and
+    // must not overwrite the staged newer image.
+    app.emoji_manager_stage_path(first_path.clone());
+    let stale_job = app.backend.take_background().expect("stale inspect job queued");
+    app.emoji_manager_stage_path(second_path.clone());
+    let fresh_job = app.backend.take_background().expect("fresh inspect job queued");
+    fresh_job(&mut app);
+    stale_job(&mut app);
+    {
+        let ManagerMode::AddImage(form) = &app.home.as_ref().unwrap().emoji_manager.mode else {
+            panic!("AddImage form still open");
+        };
+        assert!(!form.checking);
+        let staged = form.staged.as_ref().expect("newer image stays staged");
+        assert!(staged.file_name.starts_with("second_choice_"), "stale read overwrote newer image: {}", staged.file_name);
+    }
+
+    let _ = std::fs::remove_file(first_path);
+    let _ = std::fs::remove_file(second_path);
+}
+
+/// Verifies the open Later page scans the active tab (Saved, Reminders, Scheduled, Drafts) so
+/// custom emoji used only in Later still load their pictures.
+#[test]
+fn open_later_page_prefetches_custom_emoji_from_active_tab() {
+    let mut app = demo::app(Backend::null());
+    let now = app.now;
+    let me = app.home.as_ref().unwrap().store.me().id;
+    let other_channel = app
+        .home
+        .as_ref()
+        .unwrap()
+        .store
+        .channels()
+        .map(|entry| entry.channel.id)
+        .find(|&id| Some(id) != app.home.as_ref().unwrap().transcript.place().map(|p| p.channel))
+        .unwrap_or_else(ChannelId::new);
+
+    let saved_emoji = sample_image_emoji("later_saved", me, false);
+    let remind_emoji = sample_image_emoji("later_remind", me, false);
+    let sched_emoji = sample_image_emoji("later_sched", me, false);
+    let draft_emoji = sample_image_emoji("later_draft", me, false);
+    let (saved_id, remind_id, sched_id, draft_id) = (saved_emoji.id, remind_emoji.id, sched_emoji.id, draft_emoji.id);
+
+    {
+        let home = app.home.as_mut().unwrap();
+        let mut seq = home.store.seq().0;
+        for emoji in [saved_emoji, remind_emoji, sched_emoji, draft_emoji] {
+            seq += 1;
+            home.store.apply(EventSeq(seq), Event::EmojiAdded { emoji });
+        }
+        seq += 1;
+        let saved_msg = Message {
+            id: MessageId::new(),
+            channel: other_channel,
+            seq: EventSeq(seq),
+            author: me,
+            text: "Revisit :later_saved:".into(),
+            ..samples::message("Revisit :later_saved:")
+        };
+        home.store.add_saved_page(saved::ListOutput {
+            items: vec![SavedItem { message: saved_msg, state: CoreSavedState::InProgress, due_at: None, saved_at: now, updated_at: now }],
+            next: None,
+            seq: EventSeq(seq),
+        });
+        home.store.set_reminders(reminders::ListOutput {
+            reminders: vec![Reminder {
+                id: ReminderId::new(),
+                text: "Ping team :later_remind:".into(),
+                channel: None,
+                message: None,
+                due_at: now,
+                fired_at: None,
+                completed_at: None,
+                created_at: now,
+                updated_at: now,
+            }],
+            seq: EventSeq(seq),
+        });
+        home.store.set_scheduled(
+            None,
+            scheduled::ListOutput {
+                messages: vec![ScheduledMessage {
+                    id: ScheduledMessageId::new(),
+                    channel: other_channel,
+                    thread: None,
+                    broadcast: false,
+                    text: "Release note :later_sched:".into(),
+                    files: Vec::new(),
+                    send_at: now,
+                    status: ScheduledStatus::Pending,
+                    failure_reason: None,
+                    message: None,
+                    created_at: now,
+                    updated_at: now,
+                }],
+                seq: EventSeq(seq),
+            },
+        );
+        home.store.set_drafts(rivet_core::drafts::ListOutput {
+            drafts: vec![Draft {
+                channel: other_channel,
+                thread: None,
+                text: "WIP :later_draft:".into(),
+                version: EventSeq(seq),
+                updated_at: now,
+            }],
+            seq: EventSeq(seq),
+        });
+    }
+    app.backend.clear_pending();
+
+    // Closed Later page must not prefetch emoji used only in Later.
+    app.changed();
+    assert_eq!(app.backend.emoji_fetch_count(), 0, "closed Later page must not fetch Later-only emoji");
+
+    // Switch across each Later tab and verify its custom emoji fetches and resolves to an image.
+    let cases = [
+        (LaterTab::Saved, saved_id, "later_saved"),
+        (LaterTab::Reminders, remind_id, "later_remind"),
+        (LaterTab::Scheduled, sched_id, "later_sched"),
+        (LaterTab::Drafts, draft_id, "later_draft"),
+    ];
+    for (tab, id, name) in cases {
+        app.open_later(Some(tab));
+        let fetch = app.backend.take_emoji_fetch_by_id(id).unwrap_or_else(|| panic!("expected fetch for :{name}: on {tab:?} tab"));
+        fetch.deliver(&mut app, Ok(TWO_FRAME_GIF.to_vec()));
+        while let Some(job) = app.backend.take_background() {
+            job(&mut app);
+        }
+        assert!(
+            matches!(emoji::resolve(app.home.as_ref().unwrap(), name, false), Resolved::Image(_)),
+            ":{name}: should resolve as loaded image on {tab:?} tab"
+        );
+    }
 }

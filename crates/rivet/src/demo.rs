@@ -2350,6 +2350,7 @@ pub fn emoji_manager_add_scene(app: &mut App) {
     if let Some(home) = &mut app.home {
         home.emoji_manager.mode = ManagerMode::AddImage(Box::new(AddImageForm {
             form_id: 1,
+            inspect_id: 0,
             staged: Some(StagedEmojiImage {
                 file_name: "launch_badge.png".into(),
                 size: 14_280,
