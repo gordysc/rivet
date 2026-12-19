@@ -383,10 +383,18 @@ impl ThreadStore {
         removed_any
     }
 
-    /// Drops tracked threads in channels the member is not joined to when downgraded to guest.
+    /// Drops tracked threads, stale reload markers, and cached channel metadata in channels the
+    /// member is not joined to when downgraded to guest.
     pub(crate) fn on_became_guest(&mut self, seq: EventSeq, joined: &HashMap<ChannelId, ChannelEntry>) -> bool {
-        let mut unjoined_channels: Vec<ChannelId> =
-            self.threads.values().filter(|t| !joined.contains_key(&t.channel)).map(|t| t.channel).collect();
+        self.last_unread_change = self.last_unread_change.max(seq);
+        let mut unjoined_channels: Vec<ChannelId> = self
+            .threads
+            .values()
+            .map(|t| t.channel)
+            .chain(self.stale_threads.values().map(|&(ch, _)| ch))
+            .chain(self.channels.keys().copied())
+            .filter(|ch| !joined.contains_key(ch))
+            .collect();
         unjoined_channels.sort_unstable();
         unjoined_channels.dedup();
         let mut changed = false;
@@ -406,9 +414,20 @@ impl ThreadStore {
     /// Merges one `threads.list` page into the store, replaying newer buffered events and rejecting
     /// stale or superseded answers.
     ///
+    /// When `is_guest` is `true`, entries from channels not in `joined` are skipped so an
+    /// in-flight page from before a downgrade to guest cannot revive unreadable public threads.
+    ///
     /// Returns `false` and leaves state unchanged when `output.seq` is older than the replay
     /// buffer's floor or when a newer first page is already loaded.
-    pub(crate) fn add_page(&mut self, current_seq: EventSeq, me: MemberId, request: List, output: ListOutput) -> bool {
+    pub(crate) fn add_page(
+        &mut self,
+        current_seq: EventSeq,
+        me: MemberId,
+        is_guest: bool,
+        joined: &HashMap<ChannelId, ChannelEntry>,
+        request: List,
+        output: ListOutput,
+    ) -> bool {
         if output.seq < current_seq && output.seq < self.recent_floor {
             return false;
         }
@@ -433,6 +452,9 @@ impl ThreadStore {
         }
 
         for incoming in output.threads {
+            if is_guest && !joined.contains_key(&incoming.channel.id) {
+                continue;
+            }
             self.merge_entry(current_seq, me, output.seq, incoming);
         }
 
@@ -442,17 +464,23 @@ impl ThreadStore {
 
     /// Merges one access-checked `threads.get` answer into the store and clears its reload flag.
     ///
-    /// Returns `false` when `output.seq` is older than the replay buffer's floor or when the
-    /// channel was lost at or after `output.seq`.
+    /// Returns `false` when `output.seq` is older than the replay buffer's floor, when the
+    /// channel was lost at or after `output.seq`, or when the caller is a guest not in `channel`.
+    #[expect(clippy::too_many_arguments, reason = "pure store transition taking caller state without borrowing Store")]
     pub(crate) fn add_thread(
         &mut self,
         current_seq: EventSeq,
         me: MemberId,
+        is_guest: bool,
+        joined: &HashMap<ChannelId, ChannelEntry>,
         channel: ChannelId,
         thread: MessageId,
         output: GetOutput,
     ) -> bool {
         if output.seq < current_seq && output.seq < self.recent_floor {
+            return false;
+        }
+        if is_guest && !joined.contains_key(&channel) {
             return false;
         }
         if self.lost_channels.get(&channel).is_some_and(|&lost_at| output.seq <= lost_at) {
@@ -870,6 +898,7 @@ mod tests {
             dnd_schedule: None,
             role,
             deactivated: false,
+            guest_expires_at: None,
             joined_at: ts(0),
         }
     }
@@ -937,6 +966,8 @@ mod tests {
                 org_id: OrgId::new(),
                 name: "Acme".into(),
                 slug: "acme".into(),
+                icon_file: None,
+                settings: rivet_core::workspace::WorkspaceSettings::default(),
                 created_at: ts(0),
             },
             me: me.id,
@@ -1415,5 +1446,72 @@ mod tests {
         v2.name = "stale-name".into();
         store.apply(EventSeq(9), Event::ChannelUpdated { channel: v2 });
         assert_eq!(store.followed_thread(root.id).unwrap().channel.name, "press");
+    }
+
+    /// Checks that downgrading `me` to Guest drops threads in unjoined public channels, decrements
+    /// `unread_threads`, and blocks in-flight `threads.list` / `threads.get` answers from reviving them.
+    #[test]
+    fn downgrade_to_guest_drops_unjoined_threads_and_blocks_inflight_pages() {
+        let (mut store, mut me, bob, general, _) = fixture(Role::Member, 2);
+        let unjoined = channel_entry(ChannelKind::Public, "open").channel;
+        let gen_root = msg(general.id, me.id, 1, "in general", None);
+        let gen_reply = msg(general.id, bob.id, 2, "reply general", Some(gen_root.id));
+        let open_root = msg(unjoined.id, me.id, 3, "in open", None);
+        let open_reply = msg(unjoined.id, bob.id, 4, "reply open", Some(open_root.id));
+        let extra_open_root = msg(unjoined.id, bob.id, 5, "another in open", None);
+        let extra_open_reply = msg(unjoined.id, bob.id, 5, "reply another", Some(extra_open_root.id));
+
+        assert!(store.add_threads_page(
+            List::default(),
+            ListOutput {
+                threads: vec![
+                    thread_entry(&general, gen_root.clone(), vec![gen_reply], 1, 1, false),
+                    thread_entry(&unjoined, open_root.clone(), vec![open_reply.clone()], 3, 1, false),
+                ],
+                next: None,
+                unread_threads: 2,
+                seq: EventSeq(5),
+            },
+        ));
+        assert_eq!(store.unread_threads(), 2);
+
+        // Downgrading to Guest drops `#open`'s thread and updates `unread_threads` to 1.
+        me.role = Role::Guest;
+        let applied = store.apply(EventSeq(6), Event::MemberUpdated { member: me });
+        assert!(applied.threads);
+        assert_eq!(store.unread_threads(), 1);
+        assert!(store.followed_thread(gen_root.id).is_some());
+        assert!(store.followed_thread(open_root.id).is_none());
+
+        // In-flight `threads.list` and `threads.get` answers from before the downgrade cannot
+        // revive `#open`'s threads or overwrite `unread_threads`.
+        assert!(store.add_threads_page(
+            List::default(),
+            ListOutput {
+                threads: vec![thread_entry(&unjoined, extra_open_root.clone(), vec![extra_open_reply], 5, 1, false)],
+                next: None,
+                unread_threads: 2,
+                seq: EventSeq(5),
+            },
+        ));
+        assert!(store.followed_thread(extra_open_root.id).is_none());
+        assert_eq!(store.unread_threads(), 1);
+        assert!(!store.add_thread(
+            unjoined.id,
+            open_root.id,
+            GetOutput {
+                thread: Some(thread_entry(&unjoined, open_root.clone(), vec![open_reply], 3, 1, false)),
+                unread_threads: 2,
+                seq: EventSeq(5),
+            },
+        ));
+        assert!(store.followed_thread(open_root.id).is_none());
+        assert_eq!(store.unread_threads(), 1);
+
+        // Subsequently leaving `#general` as a guest drops `#general`'s thread and zeros `unread_threads`.
+        let left = store.apply(EventSeq(7), Event::ChannelLeft { channel: general.id });
+        assert!(left.threads);
+        assert!(store.followed_thread(gen_root.id).is_none());
+        assert_eq!(store.unread_threads(), 0);
     }
 }

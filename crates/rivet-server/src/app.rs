@@ -10,7 +10,7 @@ use axum::routing::get;
 use jiff::{SignedDuration, Timestamp};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Postgres, Transaction};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
@@ -24,13 +24,26 @@ use crate::presence::{Presence, PresenceTimings};
 use crate::rpc::Rpc;
 use crate::storage::Storage;
 use crate::totp::SecretKey;
-use crate::{accounts, bookmarks, channels, files, invites, members, messages, pins, presence, saved, search, threads, workspaces};
+use crate::{accounts, admin, bookmarks, channels, files, invites, members, messages, pins, presence, saved, search, threads, workspaces};
+
+/// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
+/// far-future deadlines while keeping idle wakeups negligible.
+const MAX_CLOCK_SLEEP: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The server's clock. Production uses wall time; tests can advance it without sleeping.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Clock {
     /// Milliseconds added to wall time; zero in production and shared across clones via `Arc`.
     offset_ms: Arc<AtomicI64>,
+    /// Broadcasts each [`advance`](Self::advance) call so [`sleep_until`](Self::sleep_until)
+    /// timers recompute their remaining wait immediately.
+    ticks: watch::Sender<u64>,
+}
+
+impl Default for Clock {
+    fn default() -> Self {
+        Self { offset_ms: Arc::new(AtomicI64::new(0)), ticks: watch::channel(0).0 }
+    }
 }
 
 impl Clock {
@@ -41,10 +54,40 @@ impl Clock {
         Timestamp::now().checked_add(SignedDuration::from_millis(offset)).unwrap_or_else(|_| Timestamp::now())
     }
 
-    /// Moves this clock forward by `duration`.
+    /// Moves this clock forward by `duration` and wakes any sleepers waiting on
+    /// [`sleep_until`](Self::sleep_until).
     pub fn advance(&self, duration: Duration) {
         let ms = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
         self.offset_ms.fetch_add(ms, Ordering::Relaxed);
+        self.ticks.send_modify(|tick| *tick = tick.wrapping_add(1));
+    }
+
+    /// Waits until [`now`](Self::now) reaches or passes `deadline`, waking immediately when
+    /// [`advance`](Self::advance) moves the clock forward.
+    pub async fn sleep_until(&self, deadline: Timestamp) {
+        let mut ticks = self.ticks.subscribe();
+        loop {
+            // Mark the current tick as seen before reading `now()` so an `advance` racing with the
+            // read still leaves `ticks.changed()` ready immediately.
+            ticks.borrow_and_update();
+            let now = self.now();
+            if now >= deadline {
+                return;
+            }
+            let remaining = deadline.duration_since(now);
+            let wait = Duration::try_from(remaining).unwrap_or(Duration::ZERO).min(MAX_CLOCK_SLEEP);
+            if wait.is_zero() {
+                return;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                changed = ticks.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -255,6 +298,7 @@ impl App {
         let rpc = Rpc::default();
         let rpc = accounts::routes(rpc);
         let rpc = workspaces::routes(rpc);
+        let rpc = admin::routes(rpc);
         let rpc = invites::routes(rpc);
         let rpc = members::routes(rpc);
         let rpc = channels::routes(rpc);

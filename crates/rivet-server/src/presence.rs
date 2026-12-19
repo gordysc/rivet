@@ -89,7 +89,7 @@ pub fn routes(rpc: Rpc) -> Rpc {
 ///
 /// When the database fails before the preference change commits.
 async fn set(app: App, actor: Actor, req: Set) -> Result<Empty> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let updated = sqlx::query("update members set away = $2 where id = $1 and workspace_id = $3 and away <> $2")
         .bind(actor.member)
         .bind(req.away)

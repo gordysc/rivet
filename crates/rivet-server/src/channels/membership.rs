@@ -17,7 +17,7 @@ use crate::{App, Error, Result, members, messages, threads};
 
 /// Handles `channels.join`, adding the caller to a readable public channel.
 pub(super) async fn join(app: App, actor: Actor, req: Join) -> Result<ChannelEntry> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
     if joined {
         return entry(change.db(), channel.id, actor.member).await;
@@ -25,7 +25,7 @@ pub(super) async fn join(app: App, actor: Actor, req: Join) -> Result<ChannelEnt
     if channel.archived {
         return Err(ApiError::forbidden("That channel is archived, so nobody can join it.").into());
     }
-    let entry = add(&mut change, channel.id, actor.member).await?;
+    let entry = add(&mut change, channel.id, actor.member, app.now()).await?;
     messages::record(&mut change, &actor, channel.id, MessageKind::Joined, "").await?;
     change.commit().await?;
     Ok(entry)
@@ -33,7 +33,7 @@ pub(super) async fn join(app: App, actor: Actor, req: Join) -> Result<ChannelEnt
 
 /// Handles `channels.leave`, removing the caller from a non-default, non-archived channel.
 pub(super) async fn leave(app: App, actor: Actor, req: Leave) -> Result<Empty> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
     if channel.kind.is_direct() {
         return Err(ApiError::invalid("Direct messages can't be left.").into());
@@ -59,7 +59,7 @@ pub(super) async fn invite(app: App, actor: Actor, req: Invite) -> Result<Empty>
     let mut seen = HashSet::with_capacity(req.members.len());
     let members: Vec<MemberId> = req.members.into_iter().filter(|m| seen.insert(*m)).collect();
 
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
     let perms = Permissions::for_channel(actor.role, actor.member, &channel, joined);
     if !perms.invite {
@@ -119,7 +119,7 @@ pub(super) async fn invite(app: App, actor: Actor, req: Invite) -> Result<Empty>
         let entry = ChannelEntry { channel: updated.clone(), membership: membership.clone() };
         change.log(Audience::Member(member), &Event::ChannelJoined { entry }).await?;
     }
-    threads::on_channel_access_restored(&mut change, actor.workspace, channel.id, updated.kind, &to_add).await?;
+    threads::on_channel_access_restored(&mut change, actor.workspace, channel.id, updated.kind, &to_add, app.now()).await?;
     announce(&mut change, updated).await?;
     messages::record(&mut change, &actor, channel.id, MessageKind::Notice, &invite_notice(&to_add)).await?;
     change.commit().await?;
@@ -146,7 +146,7 @@ fn invite_notice(added: &[MemberId]) -> String {
 
 /// Handles `channels.remove`, removing another member from a channel.
 pub(super) async fn remove_member(app: App, actor: Actor, req: Remove) -> Result<Empty> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
     let perms = Permissions::for_channel(actor.role, actor.member, &channel, joined);
     if !perms.remove {
@@ -238,7 +238,7 @@ pub(super) async fn members(app: App, actor: Actor, req: Members) -> Result<Memb
 
 /// Handles `channels.markRead`, setting the caller's channel read cursor.
 pub(super) async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<Membership> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     // Reading ahead of the log would hide messages nobody has written yet.
     let read = req.seq.clamp(EventSeq::ZERO, change.position());
     let updated = sqlx::query("update channel_members set last_read = $3 where channel_id = $1 and member_id = $2")
@@ -259,7 +259,7 @@ pub(super) async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<M
 
 /// Moves the caller's read position to just before `req.message`, on all their devices.
 pub(super) async fn mark_unread(app: App, actor: Actor, req: MarkUnread) -> Result<Membership> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let message = messages::find(change.db(), &actor, req.message).await?;
     if message.kind != MessageKind::Text {
         return Err(ApiError::invalid("Only regular messages can be marked unread.").into());
@@ -294,7 +294,7 @@ pub(super) async fn mark_unread(app: App, actor: Actor, req: MarkUnread) -> Resu
 
 /// Handles `channels.setPreferences`, updating mute and star flags for the caller.
 pub(super) async fn set_preferences(app: App, actor: Actor, req: SetPreferences) -> Result<Membership> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let current: Option<(bool, bool)> =
         sqlx::query_as("select muted, starred from channel_members where channel_id = $1 and member_id = $2")
             .bind(req.channel)

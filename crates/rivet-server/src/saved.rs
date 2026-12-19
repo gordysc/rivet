@@ -70,7 +70,7 @@ fn parse_cursor(after: Option<&str>) -> Result<Option<(EventSeq, MessageId)>> {
 
 /// Saves a message for the caller in [`SavedState::InProgress`].
 async fn save(app: App, actor: Actor, req: Save) -> Result<SavedItem> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let message = messages::find(change.db(), &actor, req.message).await?;
     if message.kind != MessageKind::Text {
         return Err(ApiError::invalid("Only regular messages can be saved.").into());
@@ -121,7 +121,7 @@ async fn save(app: App, actor: Actor, req: Save) -> Result<SavedItem> {
 
 /// Changes the state or due time of one of the caller's saved items.
 async fn update(app: App, actor: Actor, req: Update) -> Result<SavedItem> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let existing: Option<SavedWithChannel> = sqlx::query_as(
         "select s.message_id, s.state, s.due_at, s.saved_at, s.updated_at, s.updated_seq, m.channel_id
            from saved_items s
@@ -175,7 +175,7 @@ async fn update(app: App, actor: Actor, req: Update) -> Result<SavedItem> {
 
 /// Removes a message from the caller's saved items.
 async fn remove(app: App, actor: Actor, req: Remove) -> Result<Empty> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let deleted = sqlx::query("delete from saved_items where workspace_id = $1 and member_id = $2 and message_id = $3")
         .bind(actor.workspace)
         .bind(actor.member)
@@ -194,9 +194,10 @@ async fn remove(app: App, actor: Actor, req: Remove) -> Result<Empty> {
 async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
     let cursor = parse_cursor(req.after.as_deref())?;
     let limit = i64::from(req.limit.clamp(1, MAX_PAGE));
-    let can_read_public = actor.role > Role::Guest;
 
     let mut tx = app.snapshot().await?;
+    let actor = actor.refresh(&mut tx, app.now()).await?;
+    let can_read_public = actor.role > Role::Guest;
     let seq: EventSeq =
         sqlx::query_scalar("select event_seq from workspaces where id = $1").bind(actor.workspace).fetch_one(&mut *tx).await?;
     // Fetch one extra row to tell whether another page follows.

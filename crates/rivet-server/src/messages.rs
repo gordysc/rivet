@@ -2,13 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 
+use jiff::Timestamp;
 use rivet_core::channel::{ChannelKind, Membership};
 use rivet_core::event::Mentions;
 use rivet_core::file::{File, MAX_PER_MESSAGE};
 use rivet_core::message::{
     Anchor, Delete, Edit, History, HistoryOutput, MAX_PAGE, MAX_TEXT, Message, MessageKind, Post, React, Reaction, ThreadSummary,
 };
-use rivet_core::workspace::Role;
+use rivet_core::workspace::{EditWindow, Role};
 use rivet_core::{ApiError, ChannelId, Empty, Event, EventSeq, FileId, MemberId, MessageId, markup};
 use sqlx::PgConnection;
 use sqlx::types::Json;
@@ -18,7 +19,7 @@ use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::channels::{access, writable};
 use crate::rpc::Rpc;
-use crate::{App, Result, files};
+use crate::{App, Result, files, workspaces};
 
 /// The most different emoji one message can have.
 const MAX_REACTIONS: i64 = 50;
@@ -159,7 +160,8 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
     let text = check_text(&req.text, !req.files.is_empty())?;
     let mut mentions = markup::mentions(text);
 
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
+    let now = app.now();
     let already: Option<MessageId> = sqlx::query_scalar("select id from messages where author_id = $1 and nonce = $2")
         .bind(actor.member)
         .bind(req.nonce)
@@ -172,6 +174,12 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
         return Ok(message);
     }
     writable(change.db(), &actor, req.channel).await?;
+    if mentions.everyone {
+        let settings = workspaces::fetch_settings(change.db(), actor.workspace).await?;
+        if !settings.mention_everyone.allows(actor.role) {
+            return Err(ApiError::forbidden("You aren't allowed to notify everyone in a channel.").into());
+        }
+    }
     if let Some(root) = req.thread {
         // Match history's visibility rule (and Slack's): a deleted root with no replies is gone
         // and can't start a new thread, while one with existing replies keeps its tombstone.
@@ -198,26 +206,30 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
         client_nonce: Some(req.nonce),
         files: &req.files,
     };
-    let message = insert(&mut change, &actor, req.channel, &new, &mut mentions).await?;
+    let message = insert(&mut change, &actor, req.channel, &new, &mut mentions, now).await?;
     change.commit().await?;
     Ok(message)
 }
 
-/// Verifies every file is in this workspace, uploaded by `actor`, and not yet shared.
+/// Verifies every file is in this workspace, uploaded by `actor`, and not yet shared or used as the
+/// workspace icon.
 async fn check_files(db: &mut PgConnection, actor: &Actor, files: &[FileId]) -> Result<()> {
     if files.is_empty() {
         return Ok(());
     }
-    let rows: Vec<(FileId, MemberId, Option<MessageId>)> =
-        sqlx::query_as("select id, uploaded_by, message_id from files where id = any($1) and workspace_id = $2 for update")
-            .bind(files)
-            .bind(actor.workspace)
-            .fetch_all(db)
-            .await?;
-    if rows.len() != files.len() || rows.iter().any(|(_, uploader, _)| *uploader != actor.member) {
+    let rows: Vec<(FileId, MemberId, Option<MessageId>, bool)> = sqlx::query_as(
+        "select f.id, f.uploaded_by, f.message_id,
+                exists(select from workspaces w where w.id = $2 and w.icon_file_id = f.id)
+           from files f where f.id = any($1) and f.workspace_id = $2 for update",
+    )
+    .bind(files)
+    .bind(actor.workspace)
+    .fetch_all(db)
+    .await?;
+    if rows.len() != files.len() || rows.iter().any(|(_, uploader, _, _)| *uploader != actor.member) {
         return Err(ApiError::not_found("One of those files doesn't exist, or isn't yours.").into());
     }
-    if rows.iter().any(|(_, _, message)| message.is_some()) {
+    if rows.iter().any(|(_, _, message, is_icon)| message.is_some() || *is_icon) {
         return Err(ApiError::conflict("One of those files has already been shared.").into());
     }
     Ok(())
@@ -248,12 +260,19 @@ struct New<'a> {
 /// When the database does.
 pub async fn record(change: &mut Change, actor: &Actor, channel: ChannelId, kind: MessageKind, text: &str) -> Result<Message> {
     let new = New { kind, text, thread: None, broadcast: false, nonce: Uuid::now_v7(), client_nonce: None, files: &[] };
-    insert(change, actor, channel, &new, &mut Mentions::default()).await
+    insert(change, actor, channel, &new, &mut Mentions::default(), Timestamp::now()).await
 }
 
 /// Adds a message, and updates everything that counts messages. `mentions` is cut down to people in
 /// the workspace.
-async fn insert(change: &mut Change, actor: &Actor, channel: ChannelId, new: &New<'_>, mentions: &mut Mentions) -> Result<Message> {
+async fn insert(
+    change: &mut Change,
+    actor: &Actor,
+    channel: ChannelId,
+    new: &New<'_>,
+    mentions: &mut Mentions,
+    now: Timestamp,
+) -> Result<Message> {
     let (id, seq) = (MessageId::new(), change.reserve());
     // A broadcast reply only advances its author's `last_read` when nothing in the channel was
     // already unread; run this before inserting the message or moving `channels.last_seq` so only
@@ -277,8 +296,8 @@ async fn insert(change: &mut Change, actor: &Actor, channel: ChannelId, new: &Ne
     }
     let has_link = new.kind == MessageKind::Text && markup::has_link(new.text);
     sqlx::query(
-        "insert into messages (id, workspace_id, channel_id, seq, author_id, kind, text, thread_id, broadcast, mentions_everyone, has_link, nonce)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        "insert into messages (id, workspace_id, channel_id, seq, author_id, kind, text, thread_id, broadcast, mentions_everyone, has_link, nonce, created_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
     )
     .bind(id)
     .bind(actor.workspace)
@@ -292,6 +311,7 @@ async fn insert(change: &mut Change, actor: &Actor, channel: ChannelId, new: &Ne
     .bind(mentions.everyone)
     .bind(has_link)
     .bind(new.nonce)
+    .bind(jiff_sqlx::Timestamp::from(now))
     .execute(change.db())
     .await?;
     for (position, file_id) in new.files.iter().enumerate() {
@@ -327,7 +347,7 @@ async fn insert(change: &mut Change, actor: &Actor, channel: ChannelId, new: &Ne
     if let Some(root) = new.thread {
         update_thread(change, root).await?;
         if new.kind == MessageKind::Text {
-            crate::threads::on_reply(change, actor, channel, root, seq, &mentions.members).await?;
+            crate::threads::on_reply(change, actor, channel, root, seq, &mentions.members, now).await?;
         }
     }
     Ok(message)
@@ -454,7 +474,8 @@ async fn notify_mention_changes(
 
 /// Handles `messages.edit`, refreshing mention counts for affected unread members.
 async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
+    let now = app.now();
     let before = find(change.db(), &actor, req.message).await?;
     let text = check_text(&req.text, !before.files.is_empty())?;
     let mentions = markup::mentions(text);
@@ -462,6 +483,17 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
         return Err(ApiError::forbidden("You can only edit your own messages.").into());
     }
     let channel = writable(change.db(), &actor, before.channel).await?;
+    let settings = workspaces::fetch_settings(change.db(), actor.workspace).await?;
+    if !settings.message_edit_window.allows(before.created_at, now) {
+        let msg = match settings.message_edit_window {
+            EditWindow::Never => "Messages can't be edited in this workspace.",
+            EditWindow::Seconds(_) | EditWindow::Always => "The time limit for editing this message has passed.",
+        };
+        return Err(ApiError::forbidden(msg).into());
+    }
+    if mentions.everyone && !settings.mention_everyone.allows(actor.role) {
+        return Err(ApiError::forbidden("You aren't allowed to notify everyone in a channel.").into());
+    }
     if before.text == text {
         return Ok(before);
     }
@@ -471,10 +503,11 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
         sqlx::query_scalar("select member_id from mentions where message_id = $1").bind(before.id).fetch_all(change.db()).await?;
 
     let has_link = markup::has_link(text);
-    sqlx::query("update messages set text = $2, edited_at = now(), mentions_everyone = $3, has_link = $4 where id = $1")
+    sqlx::query("update messages set text = $2, edited_at = $4, mentions_everyone = $3, has_link = $5 where id = $1")
         .bind(before.id)
         .bind(text)
         .bind(mentions.everyone)
+        .bind(jiff_sqlx::Timestamp::from(now))
         .bind(has_link)
         .execute(change.db())
         .await?;
@@ -501,6 +534,7 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
                 new_everyone: mentions.everyone,
                 old_mentions: &old_mentions,
                 new_mentions: &new_mentions,
+                now,
             },
         )
         .await?;
@@ -531,7 +565,8 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
 
 /// Handles `messages.delete`, soft-deleting the row and refreshing affected members' mention counts.
 async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
+    let now = app.now();
     let before = find(change.db(), &actor, req.message).await?;
     let channel = access(change.db(), &actor, before.channel).await?.channel;
     if channel.archived {
@@ -581,6 +616,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
                 is_reply: true,
                 old_everyone,
                 old_mentions: &old_mentions,
+                now,
             },
         )
         .await?;
@@ -597,6 +633,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
                 is_reply: false,
                 old_everyone,
                 old_mentions: &old_mentions,
+                now,
             },
         )
         .await?;
@@ -620,7 +657,7 @@ async fn react(app: App, actor: Actor, req: React) -> Result<Empty> {
     if !markup::is_emoji_name(&req.emoji) {
         return Err(ApiError::invalid("That isn't an emoji's name.").into());
     }
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let message = find(change.db(), &actor, req.message).await?;
     writable(change.db(), &actor, message.channel).await?;
     let changed = if req.on {

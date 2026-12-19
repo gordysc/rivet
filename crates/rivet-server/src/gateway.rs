@@ -57,6 +57,9 @@ pub struct Hub {
     feeds: Mutex<HashMap<WorkspaceId, Weak<Feed>>>,
     /// Open connections keyed by session, so ending a session closes all of its sockets immediately.
     sessions: Mutex<HashMap<SessionId, watch::Sender<bool>>>,
+    /// Open connections keyed by `(workspace, member)`, so deactivating a member closes only their
+    /// sockets in that workspace without ending their sessions in other workspaces.
+    members: Mutex<HashMap<(WorkspaceId, MemberId), watch::Sender<bool>>>,
     /// Background bus-listener task, aborted when the hub drops so its `PgPool` clone is released.
     listener: Mutex<Option<AbortHandle>>,
 }
@@ -97,6 +100,34 @@ impl Drop for SessionWatch {
         // Only remove if this was the last receiver on the entry currently registered.
         if sessions.get(&self.session).is_some_and(|tx| tx.receiver_count() <= 1) {
             sessions.remove(&self.session);
+        }
+    }
+}
+
+/// Watches whether a member lost access to one workspace, cleaning up the hub entry on drop.
+struct MemberWatch {
+    /// Owning hub whose `members` map this guard cleans up on drop.
+    hub: Arc<Hub>,
+    /// The `(workspace, member)` pair being watched.
+    key: (WorkspaceId, MemberId),
+    /// Level-triggered receiver: becomes `true` once the member loses access to this workspace.
+    ended: watch::Receiver<bool>,
+}
+
+impl MemberWatch {
+    /// Resolves once the member has been deactivated or left this workspace.
+    async fn wait_ended(&mut self) {
+        if self.ended.wait_for(|ended| *ended).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl Drop for MemberWatch {
+    fn drop(&mut self) {
+        let mut members = self.hub.members.lock().expect("the members lock is never poisoned");
+        if members.get(&self.key).is_some_and(|tx| tx.receiver_count() <= 1) {
+            members.remove(&self.key);
         }
     }
 }
@@ -169,7 +200,7 @@ enum Effect {
     Left(ChannelId),
     /// This channel was deleted, or became private without this member.
     Deleted(ChannelId),
-    /// A member's role, or whether they're still here, may have changed.
+    /// A member's role, guest end date, or whether they're still here, may have changed.
     Member {
         /// Which member changed.
         id: MemberId,
@@ -177,6 +208,8 @@ enum Effect {
         role: Role,
         /// Whether they were deactivated.
         deactivated: bool,
+        /// Optional end date when the member is a guest.
+        guest_expires_at: Option<Timestamp>,
     },
 }
 
@@ -184,7 +217,7 @@ impl Hub {
     /// A hub with nobody connected.
     #[must_use]
     pub fn new(db: PgPool) -> Self {
-        Self { db, feeds: Mutex::default(), sessions: Mutex::default(), listener: Mutex::default() }
+        Self { db, feeds: Mutex::default(), sessions: Mutex::default(), members: Mutex::default(), listener: Mutex::default() }
     }
 
     /// Starts forwarding bus notices into this hub until the hub is dropped.
@@ -212,6 +245,23 @@ impl Hub {
             if let Some(tx) = sessions.remove(id) {
                 let _ = tx.send(true);
             }
+        }
+    }
+
+    /// Registers a gateway connection for `(workspace, member)` so it wakes if that member loses
+    /// workspace access.
+    fn watch_member(self: &Arc<Self>, workspace: WorkspaceId, member: MemberId) -> MemberWatch {
+        let key = (workspace, member);
+        let mut members = self.members.lock().expect("the members lock is never poisoned");
+        let ended = members.entry(key).or_insert_with(|| watch::channel(false).0).subscribe();
+        MemberWatch { hub: Arc::clone(self), key, ended }
+    }
+
+    /// Signals every open gateway connection for `member` in `workspace` to close.
+    fn end_member(&self, workspace: WorkspaceId, member: MemberId) {
+        let mut members = self.members.lock().expect("the members lock is never poisoned");
+        if let Some(tx) = members.remove(&(workspace, member)) {
+            let _ = tx.send(true);
         }
     }
 
@@ -292,6 +342,10 @@ async fn listen_weak(bus: Bus, hub: Weak<Hub>) {
             Ok(Notice::SessionsEnded { sessions }) => {
                 let Some(hub) = hub.upgrade() else { return };
                 hub.end_sessions(&sessions);
+            }
+            Ok(Notice::MemberEnded { workspace, member }) => {
+                let Some(hub) = hub.upgrade() else { return };
+                hub.end_member(workspace, member);
             }
             // Each feed looks at its log by itself before long.
             Err(broadcast::error::RecvError::Lagged(missed)) => tracing::warn!(missed, "fell behind the bus"),
@@ -383,7 +437,9 @@ fn effect(payload: &str) -> Effect {
         Ok(Event::ChannelJoined { entry }) => Effect::Joined(entry.channel.id),
         Ok(Event::ChannelLeft { channel }) => Effect::Left(channel),
         Ok(Event::ChannelDeleted { channel }) => Effect::Deleted(channel),
-        Ok(Event::MemberUpdated { member }) => Effect::Member { id: member.id, role: member.role, deactivated: member.deactivated },
+        Ok(Event::MemberUpdated { member }) => {
+            Effect::Member { id: member.id, role: member.role, deactivated: member.deactivated, guest_expires_at: member.guest_expires_at }
+        }
         _ => Effect::Nothing,
     }
 }
@@ -409,6 +465,7 @@ pub async fn connect(State(app): State<App>, actor: Actor, upgrade: WebSocketUpg
             id: Uuid::now_v7(),
             socket,
             actor,
+            guest_expires_at: None,
             channels: HashSet::new(),
             known_active: HashSet::new(),
             seq: EventSeq::ZERO,
@@ -461,6 +518,11 @@ fn session_ended() -> ApiError {
     ApiError::new(ErrorCode::Unauthenticated, "Your session has ended. Sign in again.")
 }
 
+/// The error a client gets when its workspace membership ended.
+fn member_ended() -> ApiError {
+    ApiError::forbidden("You're no longer a member of this workspace.")
+}
+
 /// One client's WebSocket.
 struct Connection {
     /// Identifies this connection's row in the `connections` table.
@@ -469,6 +531,8 @@ struct Connection {
     socket: WebSocket,
     /// Authenticated workspace member and session behind this socket.
     actor: Actor,
+    /// Optional end date when `actor` is a guest; delivery stops the moment `app.clock` passes it.
+    guest_expires_at: Option<Timestamp>,
     /// The channels the member is in, kept in step with the events sent.
     channels: HashSet<ChannelId>,
     /// Active members this guest connection already knows are active, so newly shared channels
@@ -489,18 +553,25 @@ struct Connection {
 }
 
 impl Connection {
-    /// Serves the client until the socket or the session ends.
+    /// Reports whether this connection belongs to a guest whose access end date has passed at `now`.
+    fn is_expired(&self, now: Timestamp) -> bool {
+        self.actor.role == Role::Guest && self.guest_expires_at.is_some_and(|until| now >= until)
+    }
+
+    /// Serves the client until the socket, workspace access, or session ends.
     async fn run(&mut self, app: &App) -> Result<(), Ended> {
-        // Watch before checking the database so an end-session notice arriving during the upgrade
-        // handshake cannot be missed.
+        // Watch before checking the database so a notice arriving during the upgrade handshake
+        // cannot be missed.
         let mut session_watch = app.hub.watch_session(self.actor.signed_in.session);
+        let mut member_watch = app.hub.watch_member(self.actor.workspace, self.actor.member);
         self.check_session(&app.db, app.now()).await?;
 
-        // Ending the session drops `serve` wherever it waits: for the hello, in the replay, or on a
-        // slow client. `biased` looks at the session first each time there's something to do.
+        // Ending the session or workspace membership drops `serve` wherever it waits. `biased`
+        // checks termination watches first each time there's something to do.
         tokio::select! {
             biased;
             () = session_watch.wait_ended() => Err(session_ended().into()),
+            () = member_watch.wait_ended() => Err(member_ended().into()),
             result = self.serve(app) => result,
         }
     }
@@ -526,16 +597,33 @@ impl Connection {
         if self.actor.role == Role::Guest {
             self.known_active = active.iter().copied().collect();
         }
+        if self.is_expired(app.now()) {
+            return Err(member_ended().into());
+        }
         self.send(&ServerFrame::Ready { seq: self.seq, active }).await?;
 
         let mut check_up = time::interval(CHECK_UP);
         check_up.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut heard_from = Instant::now();
         loop {
+            if self.is_expired(app.now()) {
+                return Err(member_ended().into());
+            }
             // Compute the fixed deadline when a rate-limited presence change is waiting, or stay
             // inert (`pending`) when none is queued so other branches don't reset the timer.
             let flush_at = self.presence_pending.and_then(|_| self.presence_written_at.map(|at| at + app.presence.change_gap()));
+            // Re-read the guest expiry deadline on every iteration so live updates via
+            // `Event::MemberUpdated` shorten, extend, or clear the timer without reconnecting.
+            let expires_at = (self.actor.role == Role::Guest).then_some(self.guest_expires_at).flatten();
             tokio::select! {
+                () = async {
+                    match expires_at {
+                        Some(until) => app.clock.sleep_until(until).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    return Err(member_ended().into());
+                }
                 item = items.recv() => match item {
                     Ok(item) => self.pass_on(app, item).await?,
                     Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -572,17 +660,25 @@ impl Connection {
     async fn catch_up(&mut self, app: &App) -> Result<(), Ended> {
         // One snapshot so position, channels, guest-visible peers, and missed events all agree.
         let mut tx = app.snapshot().await?;
-        let (now, role, channels, oldest): (EventSeq, Role, Vec<ChannelId>, Option<EventSeq>) = sqlx::query_as(
-            "select w.event_seq, m.role, array(select channel_id from channel_members where member_id = m.id),
+        let found: Option<(EventSeq, Role, Option<jiff_sqlx::Timestamp>, Vec<ChannelId>, Option<EventSeq>)> = sqlx::query_as(
+            "select w.event_seq, m.role, m.guest_expires_at,
+                    array(select channel_id from channel_members where member_id = m.id),
                     (select min(seq) from events where workspace_id = w.id)
                from workspaces w join members m on m.workspace_id = w.id
-              where w.id = $1 and m.id = $2",
+              where w.id = $1 and m.id = $2
+                and m.deactivated_at is null
+                and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $3)",
         )
         .bind(self.actor.workspace)
         .bind(self.actor.member)
-        .fetch_one(&mut *tx)
+        .bind(jiff_sqlx::Timestamp::from(app.now()))
+        .fetch_optional(&mut *tx)
         .await?;
+        let Some((now, role, guest_expires_at, channels, oldest)) = found else {
+            return Err(member_ended().into());
+        };
         self.actor.role = role;
+        self.guest_expires_at = (role == Role::Guest).then_some(guest_expires_at.map(|t| t.to_jiff())).flatten();
         self.channels = channels.into_iter().collect();
 
         // Old events are deleted in time, and a restored database can be behind its clients.
@@ -622,6 +718,9 @@ impl Connection {
             return Err(Ended::Reload);
         }
         for event in missed {
+            if self.is_expired(app.now()) {
+                return Err(member_ended().into());
+            }
             if let Some(peers) = &visible_peers
                 && is_hidden_member_update(&event, peers)
             {
@@ -635,14 +734,35 @@ impl Connection {
 
     /// Sends an item if the member may see it, and takes note of what it changes.
     async fn pass_on(&mut self, app: &App, item: Item) -> Result<(), Ended> {
+        // Check expiry before delivering any event or signal, even if the deadline timer hasn't
+        // polled yet in the `select!` loop.
+        if self.is_expired(app.now()) {
+            return Err(member_ended().into());
+        }
         let wanted = match item.kind {
             // Already sent while catching up.
             ItemKind::Event(seq, _) if seq <= self.seq => return Ok(()),
+            // Stop before forwarding the event itself so the client immediately receives `Closing`.
+            ItemKind::Event(_, Effect::Member { id, deactivated: true, .. }) if id == self.actor.member => {
+                return Err(member_ended().into());
+            }
             ItemKind::Event(..) => true,
             ItemKind::Signal { skip_member, skip_connection, .. } => {
                 skip_member != Some(self.actor.member) && skip_connection != Some(self.id)
             }
         };
+        // Apply a live guest-deadline update before sending `MemberUpdated` so the new deadline is
+        // active by the time the client sees the frame (and an already-elapsed deadline closes at once).
+        if let ItemKind::Event(_, Effect::Member { id, role, deactivated: false, guest_expires_at }) = item.kind
+            && id == self.actor.member
+            && (role == Role::Guest) == (self.actor.role == Role::Guest)
+        {
+            self.actor.role = role;
+            self.guest_expires_at = (role == Role::Guest).then_some(guest_expires_at).flatten();
+            if self.is_expired(app.now()) {
+                return Err(member_ended().into());
+            }
+        }
         let visible = self.may_see(&item.target) && !self.is_hidden_workspace_member(&item);
         if wanted && visible {
             self.send_text(item.frame).await?;
@@ -674,15 +794,16 @@ impl Connection {
                 self.channels.remove(&channel);
                 self.refresh_known_active(app).await?;
             }
-            Effect::Member { id, role, deactivated } if id == self.actor.member => {
+            Effect::Member { id, role, deactivated, guest_expires_at } if id == self.actor.member => {
                 if deactivated {
-                    return Err(ApiError::forbidden("You're no longer a member of this workspace.").into());
+                    return Err(member_ended().into());
                 }
                 // Becoming a guest, or ceasing to be one, changes which channels exist for them.
                 if (role == Role::Guest) != (self.actor.role == Role::Guest) {
                     return Err(Ended::Reload);
                 }
                 self.actor.role = role;
+                self.guest_expires_at = (role == Role::Guest).then_some(guest_expires_at).flatten();
             }
             _ => {}
         }
@@ -751,6 +872,9 @@ impl Connection {
 
     /// Processes one inbound [`ClientFrame`] from the WebSocket.
     async fn handle(&mut self, app: &App, frame: ClientFrame) -> Result<(), Ended> {
+        if self.is_expired(app.now()) {
+            return Err(member_ended().into());
+        }
         match frame {
             ClientFrame::Hello { .. } => return Err(ApiError::invalid("You've already said hello.").into()),
             ClientFrame::Ping => self.send(&ServerFrame::Pong).await?,
@@ -797,6 +921,9 @@ impl Connection {
 
     /// Writes a connection's `active` change to Postgres and starts the next rate-limit window.
     async fn apply_presence(&mut self, app: &App, active: bool) -> Result<(), Ended> {
+        if self.is_expired(app.now()) {
+            return Err(member_ended().into());
+        }
         app.presence.set_active(self.id, self.actor.workspace, self.actor.member, active).await?;
         self.presence_applied = active;
         self.presence_written_at = Some(Instant::now());
@@ -804,14 +931,39 @@ impl Connection {
         Ok(())
     }
 
-    /// Ends the connection once its session has: after signing out, say.
+    /// Ends the connection once its session ends or the member loses access to this workspace, and
+    /// reconciles the cached guest end date from Postgres.
     async fn check_session(&mut self, db: &PgPool, now: Timestamp) -> Result<(), Ended> {
-        let alive: bool = sqlx::query_scalar("select exists(select from sessions where id = $1 and expires_at > $2)")
-            .bind(self.actor.signed_in.session)
-            .bind(jiff_sqlx::Timestamp::from(now))
-            .fetch_one(db)
-            .await?;
-        if alive { Ok(()) } else { Err(session_ended().into()) }
+        let now_sql = jiff_sqlx::Timestamp::from(now);
+        let (session_alive, role, guest_expires_at): (bool, Option<Role>, Option<jiff_sqlx::Timestamp>) = sqlx::query_as(
+            "select exists(select from sessions where id = $1 and expires_at > $4),
+                    m.role,
+                    m.guest_expires_at
+               from (select 1) as probe
+               left join members m
+                 on m.workspace_id = $2
+                and m.id = $3
+                and m.deactivated_at is null
+                and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $4)",
+        )
+        .bind(self.actor.signed_in.session)
+        .bind(self.actor.workspace)
+        .bind(self.actor.member)
+        .bind(now_sql)
+        .fetch_one(db)
+        .await?;
+        if !session_alive {
+            return Err(session_ended().into());
+        }
+        let Some(role) = role else {
+            return Err(member_ended().into());
+        };
+        if self.registered && (role == Role::Guest) != (self.actor.role == Role::Guest) {
+            return Err(Ended::Reload);
+        }
+        self.actor.role = role;
+        self.guest_expires_at = (role == Role::Guest).then_some(guest_expires_at.map(|t| t.to_jiff())).flatten();
+        Ok(())
     }
 
     /// The client's next frame. Dropping this before it finishes loses nothing.

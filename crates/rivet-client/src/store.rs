@@ -14,7 +14,7 @@ use rivet_core::message::{Anchor, History, HistoryOutput, Message, MessageKind, 
 use rivet_core::pins::{self, Pin};
 use rivet_core::saved::{self, SavedEntry, SavedState};
 use rivet_core::thread::{GetOutput as ThreadGetOutput, List as ThreadList, ListOutput as ThreadListOutput, ThreadEntry, ThreadState};
-use rivet_core::workspace::{BootOutput, Role, Workspace};
+use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceSettings};
 use rivet_core::{ApiError, BookmarkId, ChannelId, ErrorCode, Event, EventSeq, MemberId, MessageId};
 use uuid::Uuid;
 
@@ -543,6 +543,39 @@ impl Store {
         &self.workspace
     }
 
+    /// Current workspace-wide policies and allowed sign-up domains.
+    #[must_use]
+    pub fn settings(&self) -> &WorkspaceSettings {
+        &self.workspace.settings
+    }
+
+    /// Whether the current member may create channels under the workspace's settings.
+    #[must_use]
+    pub fn can_create_channels(&self) -> bool {
+        self.workspace.settings.create_channels.allows(self.me.role)
+    }
+
+    /// Whether the current member may invite people under the workspace's settings.
+    #[must_use]
+    pub fn can_invite_members(&self) -> bool {
+        self.workspace.settings.invite_members.allows(self.me.role)
+    }
+
+    /// Whether the current member may use `@channel`, `@here` and `@everyone`.
+    #[must_use]
+    pub fn can_mention_everyone(&self) -> bool {
+        self.workspace.settings.mention_everyone.allows(self.me.role)
+    }
+
+    /// Whether the current member may edit `message` at `now` under the workspace's edit window.
+    #[must_use]
+    pub fn can_edit_message(&self, message: &Message, now: Timestamp) -> bool {
+        message.author == self.me.id
+            && message.kind == MessageKind::Text
+            && !message.deleted
+            && self.workspace.settings.message_edit_window.allows(message.created_at, now)
+    }
+
     /// The current member.
     #[must_use]
     pub fn me(&self) -> &Member {
@@ -893,12 +926,12 @@ impl Store {
     /// Merges one page returned by `threads.list`, replaying newer buffered events without
     /// rolling back state or reviving unfollowed threads or lost channels.
     pub fn add_threads_page(&mut self, request: ThreadList, output: ThreadListOutput) -> bool {
-        self.followed.add_page(self.seq, self.me.id, request, output)
+        self.followed.add_page(self.seq, self.me.id, self.me.role == Role::Guest, &self.channels, request, output)
     }
 
     /// Merges one access-checked `threads.get` answer into the store and clears its reload flag.
     pub fn add_thread(&mut self, channel: ChannelId, thread: MessageId, output: ThreadGetOutput) -> bool {
-        self.followed.add_thread(self.seq, self.me.id, channel, thread, output)
+        self.followed.add_thread(self.seq, self.me.id, self.me.role == Role::Guest, &self.channels, channel, thread, output)
     }
 
     /// Applies one durable gateway event at `seq`.
@@ -922,22 +955,29 @@ impl Store {
                     self.me = member.clone();
                     // A member downgraded to guest can no longer read public channels they aren't in.
                     if self.me.role == Role::Guest {
-                        let dropped: Vec<MessageId> = self
+                        let dropped: Vec<(MessageId, ChannelId)> = self
                             .saved
                             .iter()
                             .filter(|(_, record)| !self.channels.contains_key(&record.entry.channel))
-                            .map(|(&msg_id, _)| msg_id)
+                            .map(|(&msg_id, record)| (msg_id, record.entry.channel))
                             .collect();
                         if !dropped.is_empty() {
-                            for msg_id in dropped {
+                            for (msg_id, channel) in dropped {
                                 self.saved.remove(&msg_id);
                                 self.saved_msg_known_at.remove(&msg_id);
+                                self.saved_access_revoked_at.insert(channel, seq);
                             }
                             applied.saved = true;
                         }
                         if self.followed.on_became_guest(seq, &self.channels) {
                             applied.threads = true;
                         }
+                    }
+                }
+                if member.deactivated {
+                    self.active.remove(&id);
+                    for typers in self.typing.values_mut() {
+                        typers.retain(|&(member_id, _)| member_id != id);
                     }
                 }
                 self.removed_names.remove(&id);
@@ -2114,6 +2154,7 @@ mod tests {
             dnd_schedule: None,
             role: Role::Member,
             deactivated: false,
+            guest_expires_at: None,
             joined_at: ts(0),
         }
     }
@@ -2172,6 +2213,8 @@ mod tests {
                 org_id: OrgId::new(),
                 name: "Acme".into(),
                 slug: "acme".into(),
+                icon_file: None,
+                settings: WorkspaceSettings::default(),
                 created_at: ts(0),
             },
             me: me.id,
@@ -2614,6 +2657,8 @@ mod tests {
                 org_id: OrgId::new(),
                 name: "BigCo".into(),
                 slug: "bigco".into(),
+                icon_file: None,
+                settings: WorkspaceSettings::default(),
                 created_at: ts(0),
             },
             me: me.id,
@@ -2818,6 +2863,8 @@ mod tests {
                 org_id: OrgId::new(),
                 name: "Acme".into(),
                 slug: "acme".into(),
+                icon_file: None,
+                settings: WorkspaceSettings::default(),
                 created_at: ts(0),
             },
             me: MemberId::new(),
@@ -3627,5 +3674,70 @@ mod tests {
         assert_eq!(items.len(), 5);
         assert!(matches!(&items[3], Item::Message(m) if m.text == "arrives by event"));
         assert!(matches!(&items[4], Item::Pending { nonce, failed: Some(_), .. } if *nonce == failed_nonce));
+    }
+
+    /// Confirms `WorkspaceUpdated` and `MemberUpdated` keep settings, permissions, and deactivation in sync.
+    #[test]
+    fn workspace_settings_and_member_admin_events_update_store() {
+        use rivet_core::FileId;
+        use rivet_core::workspace::{EditWindow, WhoCan};
+
+        let (mut store, mut me, mut bob, general, _) = fixture();
+        let own_msg = msg(general, me.id, 5, "hello");
+        assert!(store.can_create_channels());
+        assert!(store.can_invite_members());
+        assert!(store.can_mention_everyone());
+        assert!(store.can_edit_message(&own_msg, ts(500)));
+
+        // Restricting workspace settings updates `workspace()` and the permission helpers at once.
+        let icon = FileId::new();
+        let mut updated_ws = store.workspace().clone();
+        updated_ws.name = "Acme Corp".into();
+        updated_ws.icon_file = Some(icon);
+        updated_ws.settings = WorkspaceSettings {
+            create_channels: WhoCan::Admins,
+            invite_members: WhoCan::Owners,
+            mention_everyone: WhoCan::Admins,
+            message_edit_window: EditWindow::Seconds(60),
+            allowed_domains: vec!["acme.example".into()],
+        };
+        let applied = store.apply(EventSeq(6), Event::WorkspaceUpdated { workspace: updated_ws });
+        assert!(applied.applied && applied.workspace);
+        assert_eq!(store.workspace().name, "Acme Corp");
+        assert_eq!(store.workspace().icon_file, Some(icon));
+        assert_eq!(store.settings().allowed_domains, ["acme.example"]);
+        assert!(!store.can_create_channels());
+        assert!(!store.can_invite_members());
+        assert!(!store.can_mention_everyone());
+        assert!(store.can_edit_message(&own_msg, ts(65)));
+        assert!(!store.can_edit_message(&own_msg, ts(66)));
+
+        // Promoting `me` to Admin grants admin-gated permissions while keeping owner-only ones closed.
+        me.role = Role::Admin;
+        store.apply(EventSeq(7), Event::MemberUpdated { member: me.clone() });
+        assert!(store.can_create_channels());
+        assert!(!store.can_invite_members());
+        assert!(store.can_mention_everyone());
+
+        // Setting `EditWindow::Never` blocks edits immediately.
+        let mut never_edit = store.workspace().clone();
+        never_edit.settings.message_edit_window = EditWindow::Never;
+        store.apply(EventSeq(8), Event::WorkspaceUpdated { workspace: never_edit });
+        assert!(!store.can_edit_message(&own_msg, ts(5)));
+
+        // Deactivating a colleague clears their active presence and typing indicator right away.
+        store.set_active(vec![bob.id]);
+        store.signal(Signal::Typing { channel: general, thread: None, member: bob.id }, ts(10));
+        assert!(store.is_active(bob.id));
+        assert_eq!(store.typing(general, None, ts(11)), [bob.id]);
+
+        bob.deactivated = true;
+        bob.guest_expires_at = Some(ts(20));
+        let applied = store.apply(EventSeq(9), Event::MemberUpdated { member: bob.clone() });
+        assert_eq!(applied.member, Some(bob.id));
+        assert!(store.member(bob.id).unwrap().deactivated);
+        assert_eq!(store.member(bob.id).unwrap().guest_expires_at, Some(ts(20)));
+        assert!(!store.is_active(bob.id));
+        assert!(store.typing(general, None, ts(11)).is_empty());
     }
 }

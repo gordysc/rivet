@@ -1,13 +1,110 @@
 //! Organisations, their workspaces, and the people in them.
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::account::Secret;
 use crate::channel::ChannelEntry;
 pub use crate::member::Member;
 use crate::thread::FollowedThread;
-use crate::{EventSeq, InviteId, MemberId, OrgId, WorkspaceId, method};
+use crate::{EventSeq, FileId, InviteId, MemberId, OrgId, WorkspaceId, method};
+
+/// Who may perform a workspace action, ordered from broadest to strictest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
+pub enum WhoCan {
+    /// Any full member, admin or owner (never guests).
+    #[default]
+    Members,
+    /// Only admins and owners.
+    Admins,
+    /// Only owners.
+    Owners,
+}
+
+impl WhoCan {
+    /// Minimum [`Role`] allowed by this setting.
+    #[must_use]
+    pub const fn min_role(self) -> Role {
+        match self {
+            Self::Members => Role::Member,
+            Self::Admins => Role::Admin,
+            Self::Owners => Role::Owner,
+        }
+    }
+
+    /// Whether someone with `role` is allowed.
+    #[must_use]
+    pub fn allows(self, role: Role) -> bool {
+        role >= self.min_role()
+    }
+}
+
+/// How long after posting a member may edit their own message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "seconds", rename_all = "snake_case")]
+pub enum EditWindow {
+    /// Messages can be edited at any time.
+    #[default]
+    Always,
+    /// Messages cannot be edited after posting.
+    Never,
+    /// Messages can be edited within this many seconds of posting (at least 1).
+    Seconds(u32),
+}
+
+impl EditWindow {
+    /// Whether a message posted at `posted_at` may still be edited at `now`.
+    #[must_use]
+    pub fn allows(self, posted_at: Timestamp, now: Timestamp) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Seconds(secs) => now.duration_since(posted_at) <= SignedDuration::from_secs(i64::from(secs)),
+        }
+    }
+
+    /// Converts a stored database column value (`None` = always, `Some(0)` = never, `Some(n)` = `n` seconds).
+    #[must_use]
+    pub fn from_db_secs(secs: Option<i32>) -> Self {
+        match secs {
+            None => Self::Always,
+            Some(n) if n <= 0 => Self::Never,
+            Some(n) => Self::Seconds(u32::try_from(n).unwrap_or_default()),
+        }
+    }
+
+    /// Encodes this window for Postgres storage (`None` = always, `Some(0)` = never, `Some(n)` = `n` seconds).
+    #[must_use]
+    pub fn to_db_secs(self) -> Option<i32> {
+        match self {
+            Self::Always => None,
+            Self::Never => Some(0),
+            Self::Seconds(secs) => Some(i32::try_from(secs).unwrap_or(i32::MAX)),
+        }
+    }
+}
+
+/// Workspace-wide policies and allowed sign-up domains.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSettings {
+    /// Who may create public and private channels.
+    #[serde(default)]
+    pub create_channels: WhoCan,
+    /// Who may invite people to the workspace.
+    #[serde(default)]
+    pub invite_members: WhoCan,
+    /// Who may use `@channel`, `@here` and `@everyone`.
+    #[serde(default)]
+    pub mention_everyone: WhoCan,
+    /// How long after posting a member may edit their own message.
+    #[serde(default)]
+    pub message_edit_window: EditWindow,
+    /// Lowercase email domains whose verified accounts may join without an invite.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_domains: Vec<String>,
+}
 
 /// A place people work together. Everything but accounts belongs to exactly one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +117,12 @@ pub struct Workspace {
     pub name: String,
     /// Its name in links: lowercase letters, digits and hyphens.
     pub slug: String,
+    /// Uploaded image file used as the workspace's icon, if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_file: Option<FileId>,
+    /// Workspace-wide policies and allowed join domains.
+    #[serde(default)]
+    pub settings: WorkspaceSettings,
     /// When it was made.
     pub created_at: Timestamp,
 }

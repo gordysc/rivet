@@ -2006,6 +2006,7 @@ mod tests {
         let launch = ChannelId::new();
         let dm = ChannelId::new();
         let member = |id, display: &str, full: &str, title: &str| Member {
+            guest_expires_at: None,
             id,
             display_name: display.into(),
             full_name: full.into(),
@@ -2039,6 +2040,8 @@ mod tests {
         };
         let boot = BootOutput {
             workspace: Workspace {
+                icon_file: None,
+                settings: Default::default(),
                 id: WorkspaceId::new(),
                 org_id: OrgId::new(),
                 name: "Test".into(),

@@ -238,7 +238,7 @@ async fn save(app: &App, actor: &Actor, name: &str, key: &str, received: &Receiv
     let size = i64::try_from(received.size).map_err(|_| too_large(app.max_file_bytes))?;
     let (media_type, kind) = sniff(&received.head);
 
-    let mut change = Change::begin(app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(app, *actor).await?;
     let row: FileRow = sqlx::query_as(
         "insert into files (id, workspace_id, uploaded_by, name, size, media_type, kind, storage_key)
          values ($1, $2, $3, $4, $5, $6, $7, $8)
@@ -367,7 +367,7 @@ async fn record_thumbnail(app: &App, workspace: WorkspaceId, id: FileId, key: &s
     let size = i64::try_from(made.bytes.len()).context("the thumbnail is too large")?;
     // The change holds the workspace, so the file can't be shared, and its channel can't be
     // archived, between this update and the commit.
-    let mut change = Change::begin(app, workspace).await?;
+    let mut change = Change::begin_background(app, workspace).await?;
     let updated: Option<Updated> = sqlx::query_as(
         "update files
             set width = $2, height = $3, thumbnail_key = $4, thumbnail_media_type = $5, thumbnail_size = $6
@@ -501,7 +501,17 @@ async fn load_readable_in(db: &mut PgConnection, actor: &Actor, id: FileId) -> R
             Err(Error::Api(api)) if api.code == ErrorCode::NotFound => return Err(gone().into()),
             Err(error) => return Err(error),
         },
-        None if file.uploaded_by != actor.member => return Err(gone().into()),
+        None if file.uploaded_by != actor.member => {
+            // Every active member of the workspace (including guests) may view the workspace icon.
+            let is_icon: bool = sqlx::query_scalar("select exists(select from workspaces where id = $1 and icon_file_id = $2)")
+                .bind(actor.workspace)
+                .bind(file.id)
+                .fetch_one(&mut *db)
+                .await?;
+            if !is_icon {
+                return Err(gone().into());
+            }
+        }
         None => {}
     }
     Ok(file)
@@ -628,10 +638,18 @@ async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
 
 /// Deletes a file (its uploader's own, or anyone's for an admin) and removes its bytes after commit.
 async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let file = load_readable_in(change.db(), &actor, req.file).await?;
     if file.uploaded_by != actor.member && actor.role < Role::Admin {
         return Err(ApiError::forbidden("You can only delete your own files.").into());
+    }
+    let is_icon: bool = sqlx::query_scalar("select exists(select from workspaces where id = $1 and icon_file_id = $2)")
+        .bind(actor.workspace)
+        .bind(file.id)
+        .fetch_one(change.db())
+        .await?;
+    if is_icon {
+        return Err(ApiError::conflict("Remove this image as the workspace icon before deleting it.").into());
     }
     refuse_if_archived(change.db(), &actor, &file).await?;
     // Read keys from the deleted row so a concurrent thumbnail update can't be missed.
@@ -656,7 +674,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
 /// Renames a file (its uploader's own, or anyone's for an admin) and notifies its channel if shared.
 async fn rename(app: App, actor: Actor, req: Rename) -> Result<File> {
     let name = clean_name(&req.name)?;
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let file = load_readable_in(change.db(), &actor, req.file).await?;
     if file.uploaded_by != actor.member && actor.role < Role::Admin {
         return Err(ApiError::forbidden("You can only rename your own files.").into());
@@ -726,6 +744,7 @@ pub async fn sweep_once(db: &PgPool, storage: &Storage, unshared_older_than: Dur
                    from files
                   where message_id is null
                     and created_at <= now() - make_interval(secs => $1)
+                    and not exists (select from workspaces w where w.icon_file_id = files.id)
                   order by created_at
                   limit $2
                   for update skip locked

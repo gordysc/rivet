@@ -279,7 +279,7 @@ async fn sign_out(app: App, caller: SignedIn, _: SignOut) -> Result<Empty> {
 /// Returns the caller's account and the workspaces they belong to.
 async fn me(app: App, caller: SignedIn, _: Me) -> Result<MeOutput> {
     let account = fetch_account(&app.db, caller.account).await?;
-    let workspaces = workspaces::entries(&app.db, caller.account).await?;
+    let workspaces = workspaces::entries(&app.db, caller.account, app.now()).await?;
     Ok(MeOutput { account, workspaces })
 }
 
@@ -801,9 +801,9 @@ async fn insert_session(db: impl PgExecutor<'_>, account: Account, user_agent: &
 
 /// Locks an account until `tx` ends, so that changes to its password and its codes take turns.
 ///
-/// Call it before touching the account's codes. Everything that locks both takes the account first,
-/// so two of them can't each hold what the other waits for.
-async fn lock_account(tx: &mut PgConnection, account: AccountId) -> Result<()> {
+/// Call it before touching the account's codes or locking a workspace row. Everything that locks
+/// both takes the account first, so two of them can't each hold what the other waits for.
+pub(crate) async fn lock_account(tx: &mut PgConnection, account: AccountId) -> Result<()> {
     sqlx::query("select id from accounts where id = $1 for update").bind(account).execute(&mut *tx).await?;
     Ok(())
 }
@@ -954,7 +954,7 @@ fn add_duration(now: Timestamp, duration: Duration) -> Timestamp {
 }
 
 /// Trims, lowercases, and performs a basic syntax check on an email address.
-fn tidy_email(email: &str) -> Result<String> {
+pub(crate) fn tidy_email(email: &str) -> Result<String> {
     let email = email.trim().to_lowercase();
     // Only sending mail to it can say more than this.
     let plausible = email.len() <= 254
