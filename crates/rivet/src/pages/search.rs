@@ -1340,10 +1340,7 @@ fn people_tab(app: &App, home: &Home, docked: bool, ui: &Ui<'_>) -> El {
         if let Some(local) = format_member_local_time(member, app.now) {
             meta_parts.push(local);
         }
-        let status_line = member.active_status(app.now).map(|st| {
-            let icon_part = emoji::glyph(&st.emoji).unwrap_or("");
-            if icon_part.is_empty() { st.text.clone() } else { format!("{icon_part} {}", st.text) }
-        });
+        let status_el = member.active_status(app.now).and_then(|st| emoji::status_row(k, home, st, 13.5, k.c.text_muted));
 
         let mut info = col().grow(1.0).min_w(0.0).gap(2.0).child(
             row()
@@ -1356,8 +1353,8 @@ fn people_tab(app: &App, home: &Home, docked: bool, ui: &Ui<'_>) -> El {
         if !meta_parts.is_empty() {
             info = info.child(text(meta_parts.join(" · ")).font(k.ty.text_small).color(k.c.text_muted).truncate());
         }
-        if let Some(st) = status_line.filter(|s| !s.trim().is_empty()) {
-            info = info.child(text(st).font(k.ty.text_small).color(k.c.text_muted).truncate());
+        if let Some(st) = status_el {
+            info = info.child(st);
         }
 
         let mut card = row()
@@ -1555,14 +1552,19 @@ fn message_hit_card(app: &App, home: &Home, hit: &MessageHit, style: HitCardStyl
         header = header.child(Badge::new(label).variant(BadgeVariant::Neutral).icon(&icons::FILE).build(k));
     }
 
-    let author_row = row()
+    let mut author_row = row()
         .w_full()
         .gap(8.0)
         .center_y()
         .child(profile::author_avatar(home, k, hit.message.author, avatar_size, format!("search-hit-avatar-{index}")))
         .child(profile::author_name(home, k, hit.message.author, compact, format!("search-hit-author-{index}")));
+    if let Some(status) = home.store.member(hit.message.author).and_then(|member| member.active_status(app.now))
+        && let Some(badge) = emoji::status_badge(k, home, status, 13.0)
+    {
+        author_row = author_row.child(badge);
+    }
 
-    let excerpt_el = highlighted_excerpt(k, &hit.excerpt, k.ty.body);
+    let excerpt_el = emoji::attach_inline_images(highlighted_excerpt(k, &hit.excerpt, k.ty.body), k, home, &hit.excerpt.text, 16.0);
 
     let mut card = col()
         .key(result_row_key(SearchTab::Messages, index))

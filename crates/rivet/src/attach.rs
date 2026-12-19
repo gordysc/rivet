@@ -16,7 +16,7 @@ use rivet_core::{ApiError, ChannelId, FileId};
 use rune::{ClipboardContent, ClipboardImage, FileDialogFilesResult, FileDialogOptions, ImageLimits, Pixels, TextEdit, Tx};
 use uuid::Uuid;
 
-use crate::app::{App, Place};
+use crate::app::{App, Home, Place};
 use crate::pages::composer;
 
 /// Longest pixel side for decoded composer image previews (64 pt at 2× display scale).
@@ -509,7 +509,7 @@ impl App {
     ///
     /// Ignores drags while an existing message is being edited inline or a modal dialog is open.
     pub fn set_drop_hover(&mut self, place: Place, over: bool) {
-        if over && self.has_blocking_dialog() {
+        if over && (self.has_blocking_dialog() || self.home.as_ref().is_some_and(Home::is_previewing)) {
             if let Some(home) = &mut self.home {
                 home.attach.drop_hover = None;
             }
@@ -588,9 +588,13 @@ impl App {
     }
 
     /// Handles a paste event when no text field is focused, attaching copied files or images to
-    /// the active composer while ignoring plain text.
+    /// the active composer (or staging into the open custom emoji upload form) while ignoring
+    /// plain text.
     pub fn paste_into_active_composer(&mut self, clipboard: &ClipboardContent) {
-        if self.confirm.is_some() || self.invite.is_some() || self.preferences_open.is_some() || self.browser.is_open() {
+        if self.emoji_manager_paste(clipboard) {
+            return;
+        }
+        if self.has_blocking_dialog() || self.home.as_ref().is_some_and(Home::is_previewing) {
             return;
         }
         let Some(place) = self.active_attach_place() else { return };
@@ -752,24 +756,10 @@ impl App {
         false
     }
 
-    /// Reports whether a modal dialog or full-page utility view covers the composer and must block
-    /// composer drops.
-    fn has_blocking_dialog(&self) -> bool {
-        self.confirm.is_some()
-            || self.invite.is_some()
-            || self.preferences_open.is_some()
-            || self.quick_switcher.open
-            || self.showing_utility_page()
-            || self.browser.is_open()
-            || self.details.is_open()
-            || self.profile.has_dialog()
-            || self.home.as_ref().is_some_and(|home| home.sidebar.dialog.is_some() || home.groups.manager.is_some() || home.is_previewing())
-    }
-
     /// Checks whether `place` belongs to an open, non-archived channel and no message is being
     /// edited inline or covered by a modal dialog; toasts an error if the channel is archived.
     fn channel_allows_attachments(&mut self, place: Place) -> bool {
-        if self.has_blocking_dialog() {
+        if self.has_blocking_dialog() || self.home.as_ref().is_some_and(Home::is_previewing) {
             return false;
         }
         let Some(home) = &self.home else { return false };

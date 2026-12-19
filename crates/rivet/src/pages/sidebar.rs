@@ -526,8 +526,10 @@ fn custom_section_header(home: &Home, section: &Section, index: usize, total: us
         .on_drag(move |s: &mut App, drag: &mut Drag, tx: &mut Tx| handle_section_drag(s, id, drag, tx))
         .child(icon(chevron, k.text_size(12.0).min(17.0)).color(k.c.icon_muted).a11y_hidden());
 
-    if let Some(glyph) = section.emoji.as_deref().and_then(emoji::glyph) {
-        header = header.child(text(glyph).font(k.text(TextStyle::new(13.0, 400.0))).a11y_hidden());
+    if let Some(code) = section.emoji.as_deref()
+        && !code.is_empty()
+    {
+        header = header.child(emoji::view(k, home, code, 13.0));
     }
 
     header = header
@@ -1195,6 +1197,9 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         }))
         .item(MenuItem::new("User groups…").key("user-groups").on_select(|s: &mut App| {
             s.open_groups();
+        }))
+        .item(MenuItem::new("Custom emoji…").key("custom-emoji").on_select_tx(|s: &mut App, tx: &mut Tx| {
+            s.open_emoji_manager(tx);
         }))
         .separator()
         .item(

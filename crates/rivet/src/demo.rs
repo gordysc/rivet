@@ -9,6 +9,7 @@ use rivet_client::session::{SavedAccount, SavedServer, SavedState};
 use rivet_client::store::Store;
 use rivet_core::account::{Account, Secret};
 use rivet_core::channel::{BrowseEntry, Channel, ChannelEntry, ChannelKind, Membership};
+use rivet_core::emoji::{CustomEmoji, EmojiImage, EmojiSource};
 use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::file::{File, FileKind};
 use rivet_core::group::Group;
@@ -19,11 +20,12 @@ use rivet_core::pins::{self, Pin};
 use rivet_core::saved::{self, SavedItem, SavedState as CoreSavedState};
 use rivet_core::search::{Excerpt, FileHit, Highlight, MessageHit, QuickChannel};
 use rivet_core::sections::{BuiltInGroup, BuiltInSection, Section, SectionSort, SidebarSections};
-use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceEntry, WorkspaceSettings};
+use rivet_core::workspace::{BootOutput, Role, WhoCan, Workspace, WorkspaceEntry, WorkspaceSettings};
 use rivet_core::{
-    AccountId, ApiError, ChannelId, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, OrgId, SectionId, WorkspaceId,
+    AccountId, ApiError, ChannelId, EmojiId, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, OrgId, SectionId,
+    WorkspaceId,
 };
-use rune::TextEdit;
+use rune::{TextEdit, Tx};
 use url::Url;
 use uuid::Uuid;
 
@@ -31,9 +33,12 @@ use crate::app::{App, Connection, Place};
 use crate::attach::{Attachment, Renaming, UploadState, demo_preview_pixels};
 use crate::backend::Backend;
 use crate::compose::ComposerTarget;
+use crate::emoji_images::demo_badge_pixels;
+use crate::emoji_manager::{AddImageForm, ManagerMode, StagedEmojiImage};
+use crate::emoji_picker::Category;
 use crate::find::{QuickItemId, SearchTab, SearchViewMode};
 use crate::link_previews::{DemoImage, demo_card_image};
-use crate::pages::message_actions::{JUMP_HIGHLIGHT_DURATION, MenuAnchor, ReactionPicker};
+use crate::pages::message_actions::{JUMP_HIGHLIGHT_DURATION, MenuAnchor};
 use crate::pages::{details, profile};
 use crate::preferences::{Density, Section as PrefSection, ThemeId};
 use crate::providers::{Provider, Readiness};
@@ -58,6 +63,80 @@ fn channel_id(n: u128) -> ChannelId {
 /// Builds a stable demo [`SectionId`] from index `n`.
 fn section_id(n: u128) -> SectionId {
     SectionId(id(5, n))
+}
+
+/// Builds a stable demo [`EmojiId`] from index `n`.
+fn emoji_id(n: u128) -> EmojiId {
+    EmojiId(id(6, n))
+}
+
+/// Sample custom workspace emoji and aliases loaded in the demo workspace.
+fn demo_custom_emoji() -> Vec<CustomEmoji> {
+    vec![
+        CustomEmoji {
+            id: emoji_id(1),
+            name: "northwind".into(),
+            source: EmojiSource::Image(EmojiImage {
+                media_type: "image/png".into(),
+                size: 4_820,
+                width: 128,
+                height: 128,
+                animated: false,
+            }),
+            created_by: member_id(MAYA),
+            created_at: ago(60 * 24 * 14),
+        },
+        CustomEmoji {
+            id: emoji_id(2),
+            name: "party_parrot".into(),
+            source: EmojiSource::Image(EmojiImage {
+                media_type: "image/gif".into(),
+                size: 18_420,
+                width: 128,
+                height: 128,
+                animated: true,
+            }),
+            created_by: member_id(YUKI),
+            created_at: ago(60 * 24 * 5),
+        },
+        CustomEmoji {
+            id: emoji_id(3),
+            name: "ship_it".into(),
+            source: EmojiSource::Image(EmojiImage {
+                media_type: "image/png".into(),
+                size: 6_140,
+                width: 128,
+                height: 128,
+                animated: false,
+            }),
+            created_by: member_id(TOMAS),
+            created_at: ago(60 * 24 * 2),
+        },
+        CustomEmoji {
+            id: emoji_id(4),
+            name: "polly".into(),
+            source: EmojiSource::Alias { target: "party_parrot".into() },
+            created_by: member_id(DEV),
+            created_at: ago(60 * 24),
+        },
+        CustomEmoji {
+            id: emoji_id(5),
+            name: "celebrate".into(),
+            source: EmojiSource::Alias { target: "tada".into() },
+            created_by: member_id(NOOR),
+            created_at: ago(60 * 6),
+        },
+    ]
+}
+
+/// Inserts deterministic demo [`rune::Pixels`] for each sample custom image emoji.
+fn seed_demo_emoji_images(home: &mut crate::app::Home) {
+    let nw = demo_badge_pixels([184, 78, 36], [250, 240, 230], [136, 52, 20]);
+    let parrot = demo_badge_pixels([42, 168, 128], [255, 224, 96], [24, 124, 92]);
+    let ship = demo_badge_pixels([38, 118, 186], [242, 248, 255], [24, 84, 140]);
+    home.emoji_images.insert_demo(emoji_id(1), nw.clone(), nw, false);
+    home.emoji_images.insert_demo(emoji_id(2), parrot.clone(), parrot, true);
+    home.emoji_images.insert_demo(emoji_id(3), ship.clone(), ship, false);
 }
 
 /// The people: display name, full name and title. The first is the reader.
@@ -475,7 +554,7 @@ fn store() -> Option<Store> {
         followed_threads: Vec::new(),
         sections: demo_sections(),
         max_file_bytes: Some(rivet_core::file::DEFAULT_MAX_FILE_BYTES),
-        emoji: Vec::new(),
+        emoji: demo_custom_emoji(),
         notifications: rivet_core::notify::Preferences::default(),
         seq: EventSeq(1_000),
     };
@@ -543,6 +622,7 @@ pub fn app(backend: Backend) -> App {
                 last_channels: BTreeMap::from([(workspace, channel_id(LAUNCH))]),
                 drafts: BTreeMap::new(),
                 recent_searches: BTreeMap::new(),
+                recent_emoji: Vec::new(),
             }],
         }];
     }
@@ -555,6 +635,7 @@ pub fn app(backend: Backend) -> App {
     if let Some(home) = &mut app.home {
         home.connection = Connection::Online;
         home.saved_loaded = true;
+        seed_demo_emoji_images(home);
     }
     app
 }
@@ -1109,9 +1190,9 @@ pub fn reaction_picker_scene(app: &mut App) {
     let target = MessageId(id(3, 10));
     if let Some(home) = &mut app.home {
         home.transcript.hover(target);
-        home.reaction_picker =
-            Some(ReactionPicker { place, message: target, anchor_key: "message-react".to_owned(), query: TextEdit::default() });
     }
+    let mut tx = Tx::default();
+    app.open_reaction_picker(place, target, "message-react".to_owned(), &mut tx);
 }
 
 /// Pinned and saved marks on messages, alongside keyboard focus selection in the message list.
@@ -1981,4 +2062,115 @@ pub fn link_expansion_scene(app: &mut App) {
         );
     }
     app.changed();
+}
+
+/// Composer emoji picker open above the composer, showing categories, recent, custom, and preview.
+pub fn emoji_picker_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    let mut tx = Tx::default();
+    app.open_composer_emoji_picker(ComposerTarget::Place(place), "insert-emoji".to_owned(), &mut tx);
+}
+
+/// Emoji picker filtered by search query showing custom and built-in matches.
+pub fn emoji_picker_search_scene(app: &mut App) {
+    emoji_picker_scene(app);
+    let mut query = TextEdit::new("parrot");
+    query.focused = true;
+    *app.reaction_picker_query_mut() = query;
+    app.emoji_picker_query_changed();
+}
+
+/// Emoji picker scrolled to the Custom category with the skin-tone chooser expanded.
+pub fn emoji_picker_skin_tones_scene(app: &mut App) {
+    emoji_picker_scene(app);
+    let mut tx = Tx::default();
+    app.emoji_picker_jump_category(Category::Custom, &mut tx);
+    app.emoji_picker_toggle_skin_tone();
+}
+
+/// Channel showcasing inline custom emoji, jumbo custom emoji, custom reactions, member status
+/// emoji, and `:removed_emoji:` fallback text.
+pub fn custom_emoji_messages_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        // Give Tomás an active custom emoji status so status rendering shows in the transcript.
+        if let Some(mut tomas) = home.store.member(member_id(TOMAS)).cloned() {
+            tomas.status = Some(Status { emoji: "ship_it".into(), text: "Testing Mk II units".into(), until: None });
+            home.store.apply(EventSeq(1_001), Event::MemberUpdated { member: tomas });
+        }
+        let mut inline_msg =
+            message(90, LAUNCH, TOMAS, 2, "Bench build passed :northwind: :polly: — ready to tag release! (Old icon: :removed_emoji:)");
+        inline_msg.seq = EventSeq(1_002);
+        inline_msg.reactions =
+            vec![reaction("party_parrot", &[MAYA, YUKI, DEV]), reaction("ship_it", &[TOMAS, NOOR]), reaction("celebrate", &[MAYA])];
+        let mut jumbo_msg = message(91, LAUNCH, YUKI, 1, ":party_parrot: :northwind: :tada:");
+        jumbo_msg.seq = EventSeq(1_003);
+        home.store.apply(EventSeq(1_002), Event::MessagePosted { message: inline_msg, mentions: Mentions::default(), nonce: None });
+        home.store.apply(EventSeq(1_003), Event::MessagePosted { message: jumbo_msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Custom emoji management dialog showing searchable list, attribution, aliases, and controls.
+pub fn emoji_manager_scene(app: &mut App) {
+    let mut tx = Tx::default();
+    app.open_emoji_manager(&mut tx);
+}
+
+/// Custom emoji management dialog open on the "Add custom emoji" form with a staged image preview.
+pub fn emoji_manager_add_scene(app: &mut App) {
+    emoji_manager_scene(app);
+    let preview = demo_badge_pixels([184, 78, 36], [255, 244, 232], [136, 52, 20]);
+    if let Some(home) = &mut app.home {
+        home.emoji_manager.mode = ManagerMode::AddImage(Box::new(AddImageForm {
+            form_id: 1,
+            staged: Some(StagedEmojiImage {
+                file_name: "launch_badge.png".into(),
+                size: 14_280,
+                source: rivet_client::upload::UploadSource::Bytes(std::sync::Arc::from(&[][..])),
+                preview: Some(preview),
+            }),
+            name: TextEdit::new("launch_badge"),
+            drop_hover: false,
+            checking: false,
+            busy_label: None,
+            upload_id: None,
+            error: None,
+        }));
+    }
+}
+
+/// Custom emoji management dialog open on the "Add emoji alias" form with a live target preview.
+pub fn emoji_manager_alias_scene(app: &mut App) {
+    emoji_manager_scene(app);
+    let mut tx = Tx::default();
+    app.emoji_manager_start_add_alias(Some("party_parrot".into()), &mut tx);
+    *app.emoji_alias_name_mut() = TextEdit::new("disco");
+}
+
+/// Custom emoji management dialog in a workspace with no custom emoji yet.
+pub fn emoji_manager_empty_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let existing: Vec<(EmojiId, String)> = home.store.custom_emojis().map(|e| (e.id, e.name.clone())).collect();
+        let mut seq = home.store.seq().0;
+        for (id, name) in existing {
+            seq += 1;
+            home.store.apply(EventSeq(seq), Event::EmojiRemoved { emoji: id, name });
+        }
+    }
+    emoji_manager_scene(app);
+}
+
+/// Custom emoji management dialog viewed by a regular member when only admins may add emoji.
+pub fn emoji_manager_readonly_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let mut ws = home.store.workspace().clone();
+        ws.settings.add_emoji = WhoCan::Admins;
+        let seq1 = EventSeq(home.store.seq().0 + 1);
+        home.store.apply(seq1, Event::WorkspaceUpdated { workspace: ws });
+        let mut me = home.store.me().clone();
+        me.role = Role::Member;
+        let seq2 = EventSeq(home.store.seq().0 + 1);
+        home.store.apply(seq2, Event::MemberUpdated { member: me });
+    }
+    emoji_manager_scene(app);
 }

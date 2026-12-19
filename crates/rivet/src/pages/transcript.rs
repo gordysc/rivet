@@ -8,7 +8,7 @@ use rivet_core::channel::Permissions;
 use rivet_core::message::{Anchor, Message, MessageKind};
 use rivet_core::pins::Pin;
 use rivet_core::{EventSeq, MemberId, MessageId};
-use rune::{El, GrowthSpec, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune::{El, GrowthSpec, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, ScrollBar};
 use uuid::Uuid;
 
@@ -429,13 +429,17 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
             move |s: &App, i| row_key(s, place, i).into(),
             move |s: &App, i| row_at(s, &kit, place, i, window_height),
         )
-        // Include appearance, load state, preview states, and preference flags so virtual rows redraw immediately.
+        // Include appearance, load state, preview states, preference flags, and custom emoji
+        // changes so virtual rows redraw immediately.
         .virtual_rows_version((
             transcript.version,
             transcript.rows.len(),
             transcript.load_version,
             home.store.expansions_version(),
             home.link_previews.version(),
+            home.store.emoji_version(),
+            home.emoji_images.version(),
+            theme::tokens(k).reduced_motion,
             k.dark,
             ui.prefs,
         ));
@@ -493,22 +497,13 @@ fn list_a11y_label(home: &Home, place: Place) -> String {
 fn handle_list_key(app: &mut App, place: Place, event: &KeyEvent, tx: &mut Tx) -> bool {
     // Single-key shortcuts and list navigation must never fire while typing or while an overlay
     // owns the keyboard.
-    if tx.text_focused()
-        || app.confirm.is_some()
-        || app.invite.is_some()
-        || app.preferences_open.is_some()
-        || app.browser.is_open()
-        || app.details.is_open()
-        || app.profile.has_dialog()
-        || app.workspace_menu
-        || app.profile.self_menu
-    {
+    if tx.text_focused() || app.has_blocking_dialog() || app.workspace_menu || app.profile.self_menu {
         return false;
     }
     let overlay_open = app.home.as_ref().is_some_and(|home| {
         home.editing.is_some()
             || home.message_menu.is_some()
-            || home.reaction_picker.is_some()
+            || home.emoji_picker.is_some()
             || home.sidebar.dialog.is_some()
             || home.sidebar.menu.is_some()
     });
@@ -899,15 +894,21 @@ fn frame(app: &App, home: &Home, k: &Kit, meta: MessageFrame<'_>, body: El) -> E
     };
     let mut content = col().grow(1.0).min_w(0.0).gap(2.0);
     if meta.lead {
-        content = content.child(
-            row()
-                .gap(8.0)
-                .flex_wrap()
-                .center_y()
-                .min_w(0.0)
-                .child(profile::author_name(home, k, meta.author, false, format!("msg-author-{}", meta.row_id)))
-                .child(text(clock).font(k.ty.small).color(k.c.text_faint)),
-        );
+        let author_status = home.store.member(meta.author).and_then(|member| member.active_status(app.now));
+        let mut header = row().gap(8.0).flex_wrap().center_y().min_w(0.0).child(profile::author_name(
+            home,
+            k,
+            meta.author,
+            false,
+            format!("msg-author-{}", meta.row_id),
+        ));
+        if let Some(status) = author_status
+            && let Some(badge) = emoji::status_badge(k, home, status, 14.0)
+        {
+            header = header.child(badge);
+        }
+        header = header.child(text(clock).font(k.ty.small).color(k.c.text_faint));
+        content = content.child(header);
     }
     let top_pad = if meta.has_marks {
         3.0
@@ -940,10 +941,11 @@ fn active_toolbar_target(home: &Home, transcript: &Transcript, place: Place) -> 
     if home.editing.is_some() {
         return None;
     }
-    if let Some(picker) = &home.reaction_picker
-        && picker.place == place
+    if let Some(picker) = &home.emoji_picker
+        && let Some((picker_place, picker_msg)) = picker.reaction_target()
+        && picker_place == place
     {
-        return Some(picker.message);
+        return Some(picker_msg);
     }
     if let Some(menu) = &home.message_menu
         && menu.place == place
@@ -1101,7 +1103,7 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row_da
     let selected = transcript.selected == Some(id);
     let highlighted = transcript.highlighted(app.now) == Some(id);
     let menu_on_row = home.message_menu.as_ref().is_some_and(|menu| menu.place == place && menu.message == id);
-    let picker_on_row = home.reaction_picker.as_ref().is_some_and(|picker| picker.place == place && picker.message == id);
+    let picker_on_row = home.emoji_picker.as_ref().is_some_and(|picker| picker.is_reaction_on(place, id));
     let show_bar = actionable && !is_editing && active_toolbar_target(home, transcript, place) == Some(id);
     let list_selected = selected && transcript.list_focused && home.editing.is_none();
 
@@ -1179,7 +1181,6 @@ fn reactions(home: &Home, k: &Kit, place: Place, message: &Message, compact: boo
     let mut line = message.reactions.iter().fold(row().gap(4.0).flex_wrap().center_y(), |line, reaction| {
         let mine = reaction.members.contains(&me.id);
         let tooltip = message_actions::format_reaction_tooltip(home, reaction);
-        let shown = emoji::glyph(&reaction.emoji).map_or_else(|| format!(":{}:", reaction.emoji), str::to_owned);
         let (target, name) = (message.clone(), reaction.emoji.clone());
         let mut pill = row()
             .key(format!("r-{}", reaction.emoji))
@@ -1193,7 +1194,7 @@ fn reactions(home: &Home, k: &Kit, place: Place, message: &Message, compact: boo
             .role("button")
             .label(tooltip.clone())
             .help(tooltip)
-            .child(text(shown).font(k.text(TextStyle::new(14.0, 400.0))).a11y_hidden())
+            .child(emoji::view(k, home, &reaction.emoji, 14.0))
             .child(
                 text(reaction.members.len().to_string())
                     .font(k.ty.text_small_medium)

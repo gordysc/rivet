@@ -10,7 +10,7 @@ use rune::{El, Key, Mods, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, TextInput};
 
 use crate::app::{App, Home};
-use crate::ui::{Ui, avatar, dialogs, settings, widgets};
+use crate::ui::{Ui, avatar, dialogs, emoji, settings, widgets};
 use crate::{icons, theme};
 
 /// Maximum people rendered at once in the member picker before typing narrows the list.
@@ -268,7 +268,7 @@ impl App {
         let (request, known, default_channels) = {
             let Some(home) = &mut self.home else { return };
             home.message_menu = None;
-            home.reaction_picker = None;
+            home.emoji_picker = None;
             home.groups.request_id = home.groups.request_id.wrapping_add(1);
             let request = home.groups.request_id;
             let default_channels = home.store.group(group).map(|g| g.default_channels.clone()).unwrap_or_default();
@@ -308,7 +308,7 @@ impl App {
         let default_channels = {
             let Some(home) = &mut self.home else { return };
             home.message_menu = None;
-            home.reaction_picker = None;
+            home.emoji_picker = None;
             home.attach.drop_hover = None;
             home.groups.card = None;
             let mut query = TextEdit::default();
@@ -1025,7 +1025,7 @@ pub fn standalone_card_view(app: &App, ui: &mut Ui<'_>) {
     if home.groups.manager.is_none()
         && let Some(card) = &home.groups.card
     {
-        card_dialog(home, card, ui);
+        card_dialog(app, home, card, ui);
     }
 }
 
@@ -1034,9 +1034,9 @@ pub fn standalone_card_view(app: &App, ui: &mut Ui<'_>) {
 pub fn manager_view(app: &App, ui: &mut Ui<'_>) {
     let Some(home) = &app.home else { return };
     if let Some(manager) = &home.groups.manager {
-        manager_dialog(home, manager, ui);
+        manager_dialog(app, home, manager, ui);
         if let Some(card) = &home.groups.card {
-            card_dialog(home, card, ui);
+            card_dialog(app, home, card, ui);
         }
     }
 }
@@ -1112,7 +1112,7 @@ fn pill_badge(k: &Kit, label: &str, fill: rune::Color, ink: rune::Color) -> El {
 }
 
 /// Draws the floating group card dialog.
-fn card_dialog(home: &Home, card: &GroupCard, ui: &mut Ui<'_>) {
+fn card_dialog(app: &App, home: &Home, card: &GroupCard, ui: &mut Ui<'_>) {
     let k = ui.k;
     let width = (ui.width - 32.0).min(CARD_WIDTH);
     let can_manage = home.store.can_manage_groups();
@@ -1316,7 +1316,16 @@ fn card_dialog(home: &Home, card: &GroupCard, ui: &mut Ui<'_>) {
                         col()
                             .grow(1.0)
                             .min_w(0.0)
-                            .child(text(shown_name).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+                            .child(
+                                row()
+                                    .gap(5.0)
+                                    .center_y()
+                                    .min_w(0.0)
+                                    .child(text(shown_name).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+                                    .children(
+                                        member.and_then(|m| m.active_status(app.now)).and_then(|s| emoji::status_badge(k, home, s, 13.0)),
+                                    ),
+                            )
                             .children((!detail.is_empty()).then(|| text(detail).font(k.ty.text_small).color(k.c.text_muted).truncate())),
                     ),
             );
@@ -1363,7 +1372,7 @@ fn card_dialog(home: &Home, card: &GroupCard, ui: &mut Ui<'_>) {
 }
 
 /// Draws the workspace "User groups" modal dialog (list, form, or member editor).
-fn manager_dialog(home: &Home, manager: &GroupsManager, ui: &mut Ui<'_>) {
+fn manager_dialog(app: &App, home: &Home, manager: &GroupsManager, ui: &mut Ui<'_>) {
     let k = ui.k;
     let width = (ui.width - 32.0).min(MANAGER_WIDTH);
     let height = (ui.height - 48.0).clamp(380.0, 620.0);
@@ -1382,7 +1391,7 @@ fn manager_dialog(home: &Home, manager: &GroupsManager, ui: &mut Ui<'_>) {
                 Some(group) => format!("Members of @{}", group.handle),
                 None => "Group members".to_owned(),
             };
-            (title, members_view(home, editor, ui))
+            (title, members_view(app, home, editor, ui))
         }
     };
 
@@ -1914,7 +1923,7 @@ fn labelled_field(k: &Kit, label: &str, control: El, help: Option<&str>, error: 
 }
 
 /// Draws the group member editor with search, checkboxes, and a clear pre-save default-channels notice.
-fn members_view(home: &Home, editor: &MembersEditor, ui: &mut Ui<'_>) -> El {
+fn members_view(app: &App, home: &Home, editor: &MembersEditor, ui: &mut Ui<'_>) -> El {
     let k = ui.k;
     let group = home.store.group(editor.group);
 
@@ -2033,7 +2042,14 @@ fn members_view(home: &Home, editor: &MembersEditor, ui: &mut Ui<'_>) -> El {
                         col()
                             .grow(1.0)
                             .min_w(0.0)
-                            .child(text(member.display_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+                            .child(
+                                row()
+                                    .gap(5.0)
+                                    .center_y()
+                                    .min_w(0.0)
+                                    .child(text(member.display_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+                                    .children(member.active_status(app.now).and_then(|s| emoji::status_badge(k, home, s, 13.0))),
+                            )
                             .children((!detail.is_empty()).then(|| text(detail).font(k.ty.text_small).color(k.c.text_muted).truncate())),
                     )
                     .child(mark),

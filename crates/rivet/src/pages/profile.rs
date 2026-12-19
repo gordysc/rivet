@@ -331,7 +331,7 @@ impl App {
         }
         home.thread = None;
         home.message_menu = None;
-        home.reaction_picker = None;
+        home.emoji_picker = None;
         home.groups.card = None;
         self.profile.hover = None;
         self.profile.close_self_menu();
@@ -615,10 +615,10 @@ fn apply_member_answer(app: &mut App, workspace: WorkspaceId, pending_id: Pendin
     }
 }
 
-/// Whether a message menu, reaction picker, or sidebar overlay is open, which suppresses hover cards.
+/// Whether a message menu, emoji picker, or sidebar overlay is open, which suppresses hover cards.
 fn message_overlay_open(app: &App) -> bool {
     app.home.as_ref().is_some_and(|home| {
-        home.message_menu.is_some() || home.reaction_picker.is_some() || home.sidebar.dialog.is_some() || home.sidebar.menu.is_some()
+        home.message_menu.is_some() || home.emoji_picker.is_some() || home.sidebar.dialog.is_some() || home.sidebar.menu.is_some()
     })
 }
 
@@ -795,7 +795,7 @@ pub fn hover_card(app: &App, ui: &mut Ui<'_>) {
 
     // Active status line.
     if let Some(status) = member.active_status(app.now) {
-        content = content.child(status_pill(app, k, status));
+        content = content.child(status_pill(app, home, k, status));
     }
 
     // Local time and DND summary.
@@ -955,7 +955,7 @@ pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
 
     // Active status card.
     if let Some(status) = member.active_status(app.now) {
-        body = body.child(status_pill(app, k, status).key("profile-status-card"));
+        body = body.child(status_pill(app, home, k, status).key("profile-status-card"));
     }
 
     // Primary actions.
@@ -1050,12 +1050,11 @@ fn detail_row(k: &Kit, glyph: &'static rune::Icon, heading: &str, value: String,
 }
 
 /// Renders a member's active status card with emoji, note, and optional clear time.
-fn status_pill(app: &App, k: &Kit, status: &Status) -> El {
-    let glyph =
-        (!status.emoji.is_empty()).then(|| emoji::glyph(&status.emoji).map_or_else(|| format!(":{}:", status.emoji), str::to_owned));
+fn status_pill(app: &App, home: &Home, k: &Kit, status: &Status) -> El {
+    let code = status.emoji.trim().trim_matches(':');
     let mut line = row().w_full().px(10.0).py(8.0).gap(8.0).center_y().radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak);
-    if let Some(glyph) = glyph {
-        line = line.child(text(glyph).font(k.text(TextStyle::new(16.0, 400.0))));
+    if !code.is_empty() {
+        line = line.child(emoji::view(k, home, code, 16.0));
     }
     let mut info = col().grow(1.0).min_w(0.0).gap(1.0);
     if !status.text.is_empty() {
@@ -1255,10 +1254,8 @@ fn status_dialog_view(app: &App, ui: &mut Ui<'_>) {
                     d.emoji_picker = !d.emoji_picker;
                 }
             });
-        if !dialog.emoji.is_empty()
-            && let Some(glyph) = emoji::glyph(&dialog.emoji)
-        {
-            btn = btn.child(text(glyph).font(k.text(TextStyle::new(17.0, 400.0))));
+        if !dialog.emoji.trim().is_empty() {
+            btn = btn.child(emoji::view(k, home, &dialog.emoji, 17.0));
         } else {
             btn = btn.child(icon(&icons::SMILE, k.text_size(16.0).min(22.0)).color(k.c.icon_muted).a11y_hidden());
         }

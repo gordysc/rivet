@@ -23,7 +23,8 @@ use rivet_core::scheduled::{self, ScheduledMessage};
 use rivet_core::thread::{GetOutput as ThreadGetOutput, List as ThreadList, ListOutput as ThreadListOutput, ThreadEntry, ThreadState};
 use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceSettings};
 use rivet_core::{
-    ApiError, BookmarkId, ChannelId, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, ReminderId, ScheduledMessageId,
+    ApiError, BookmarkId, ChannelId, EmojiId, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, ReminderId,
+    ScheduledMessageId,
 };
 use uuid::Uuid;
 
@@ -219,6 +220,8 @@ enum PendingTarget {
     GroupDisabled(GroupId),
     /// Removal of one preview URL (or all previews when `None`) on `message`.
     RemovePreview(MessageId, Option<String>),
+    /// Custom emoji metadata for `emoji`.
+    Emoji(EmojiId),
 }
 
 /// Typed optimistic operation on a single target, layered on top of confirmed server state.
@@ -331,6 +334,18 @@ enum PendingOp {
         /// Specific preview URL to remove, or `None` to remove every preview on the message.
         url: Option<String>,
     },
+    /// Rename a custom emoji or alias to `name`.
+    EmojiRename {
+        /// Custom emoji ID.
+        emoji: EmojiId,
+        /// Optimistic new short name without colons.
+        name: String,
+    },
+    /// Remove a custom emoji and any aliases pointing to it.
+    EmojiRemove {
+        /// Custom emoji ID.
+        emoji: EmojiId,
+    },
 }
 
 impl PendingOp {
@@ -350,6 +365,7 @@ impl PendingOp {
             Self::Delete { message, .. } => PendingTarget::Delete(*message),
             Self::GroupDisabled { group, .. } => PendingTarget::GroupDisabled(*group),
             Self::RemovePreview { message, url, .. } => PendingTarget::RemovePreview(*message, url.clone()),
+            Self::EmojiRename { emoji, .. } | Self::EmojiRemove { emoji } => PendingTarget::Emoji(*emoji),
         }
     }
 }
@@ -1138,8 +1154,15 @@ pub struct Store {
     guest_downgrade_at: Option<EventSeq>,
     /// Followed threads and the unread-threads badge count.
     followed: ThreadStore,
-    /// Custom emoji and aliases in this workspace, keyed by short name.
+    /// Server-confirmed custom emoji and aliases in this workspace, keyed by ID.
+    confirmed_emoji: HashMap<EmojiId, CustomEmoji>,
+    /// Highest gateway event sequence observed for each custom emoji ID.
+    emoji_event_seq: HashMap<EmojiId, EventSeq>,
+    /// Visible custom emoji and aliases in this workspace (confirmed + pending optimistic changes),
+    /// keyed by short name.
     emoji: HashMap<String, CustomEmoji>,
+    /// Bumped whenever [`Self::emoji`] changes so virtualized UI lists redraw.
+    emoji_version: u64,
 }
 
 impl Store {
@@ -1166,7 +1189,12 @@ impl Store {
             groups_by_handle.insert(group.handle.clone(), group.id);
             groups.insert(group.id, group);
         }
-        let emoji: HashMap<String, CustomEmoji> = boot.emoji.into_iter().map(|e| (e.name.clone(), e)).collect();
+        let mut confirmed_emoji = HashMap::with_capacity(boot.emoji.len());
+        let mut emoji = HashMap::with_capacity(boot.emoji.len());
+        for entry in boot.emoji {
+            confirmed_emoji.insert(entry.id, entry.clone());
+            emoji.insert(entry.name.clone(), entry);
+        }
         Ok(Self {
             workspace: boot.workspace,
             max_file_bytes: boot.max_file_bytes,
@@ -1242,7 +1270,10 @@ impl Store {
             expansion_access_revoked_at: HashMap::new(),
             guest_downgrade_at: None,
             followed,
+            confirmed_emoji,
+            emoji_event_seq: HashMap::new(),
             emoji,
+            emoji_version: 0,
         })
     }
 
@@ -1309,6 +1340,43 @@ impl Store {
     /// Every custom emoji and alias in the workspace.
     pub fn custom_emojis(&self) -> impl ExactSizeIterator<Item = &CustomEmoji> {
         self.emoji.values()
+    }
+
+    /// Monotonic version counter bumped whenever the workspace's visible custom emoji change.
+    #[must_use]
+    pub const fn emoji_version(&self) -> u64 {
+        self.emoji_version
+    }
+
+    /// Looks up a visible custom emoji or alias by its [`EmojiId`].
+    #[must_use]
+    pub fn custom_emoji_by_id(&self, id: EmojiId) -> Option<&CustomEmoji> {
+        self.emoji.values().find(|entry| entry.id == id)
+    }
+
+    /// Counts how many other custom emoji aliases transitively point to `id`.
+    #[must_use]
+    pub fn dependent_alias_count(&self, id: EmojiId) -> usize {
+        let Some(root) = self.custom_emoji_by_id(id) else {
+            return 0;
+        };
+        let mut removed_names: HashSet<&str> = HashSet::from([root.name.as_str()]);
+        loop {
+            let mut grew = false;
+            for entry in self.emoji.values() {
+                if !removed_names.contains(entry.name.as_str())
+                    && let Some(target) = entry.alias_target()
+                    && removed_names.contains(target)
+                {
+                    removed_names.insert(entry.name.as_str());
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        removed_names.len().saturating_sub(1)
     }
 
     /// Resolves an emoji short name through any custom aliases to either its backing custom picture
@@ -2580,17 +2648,15 @@ impl Store {
                 }
             }
             Event::EmojiAdded { emoji } | Event::EmojiUpdated { emoji } => {
-                // Remove any prior name for the same ID so renames never leave stale keys behind.
-                self.emoji.retain(|_, existing| existing.id != emoji.id);
-                self.emoji.insert(emoji.name.clone(), emoji);
+                self.emoji_event_seq.insert(emoji.id, seq);
+                self.confirmed_emoji.insert(emoji.id, emoji);
+                self.reconcile_emoji();
                 applied.emoji = true;
             }
-            Event::EmojiRemoved { emoji, name } => {
-                if self.emoji.get(&name).is_some_and(|existing| existing.id == emoji) {
-                    self.emoji.remove(&name);
-                } else {
-                    self.emoji.retain(|_, existing| existing.id != emoji);
-                }
+            Event::EmojiRemoved { emoji, .. } => {
+                self.emoji_event_seq.insert(emoji, seq);
+                self.confirmed_emoji.remove(&emoji);
+                self.reconcile_emoji();
                 applied.emoji = true;
             }
             Event::Unknown => {
@@ -3659,6 +3725,153 @@ impl Store {
         self.pending_changes.iter().find(|change| change.id == id).is_none_or(|change| !self.can_commit_answer(change))
     }
 
+    /// Queues an optimistic rename of custom emoji `emoji` to `name` and projects it immediately
+    /// (updating direct aliases' target names as well).
+    ///
+    /// Returns `None` if `emoji` is not currently known. Pass the returned [`PendingId`] to
+    /// [`Self::finish_emoji_rename`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_emoji_rename(&mut self, emoji: EmojiId, name: &str) -> Option<PendingId> {
+        if !self.confirmed_emoji.contains_key(&emoji) {
+            return None;
+        }
+        let id = self.push_pending_change(PendingOp::EmojiRename { emoji, name: name.to_owned() });
+        self.reconcile_emoji();
+        Some(id)
+    }
+
+    /// Settles a successful `emoji.rename` call identified by `id`.
+    ///
+    /// Updates confirmed state with `updated` only if no newer gateway event or settled call
+    /// touched the same emoji in the meantime, preserving any live events that arrived in between.
+    pub fn finish_emoji_rename(&mut self, id: PendingId, updated: CustomEmoji) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::EmojiRename { emoji, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            let old_name = self.confirmed_emoji.get(&emoji).map(|prev| prev.name.clone());
+            self.confirmed_emoji.insert(emoji, updated.clone());
+            if let Some(old_name) = old_name
+                && old_name != updated.name
+            {
+                // Keep direct confirmed aliases pointing to the renamed emoji until their own
+                // `EmojiUpdated` gateway events arrive.
+                for entry in self.confirmed_emoji.values_mut() {
+                    if let EmojiSource::Alias { target } = &mut entry.source
+                        && *target == old_name
+                    {
+                        *target = updated.name.clone();
+                    }
+                }
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_emoji();
+    }
+
+    /// Queues an optimistic removal of custom emoji `emoji` (and any transitive aliases pointing
+    /// to it) and projects it immediately.
+    ///
+    /// Returns `None` if `emoji` is not currently known. Pass the returned [`PendingId`] to
+    /// [`Self::finish_emoji_remove`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_emoji_remove(&mut self, emoji: EmojiId) -> Option<PendingId> {
+        if !self.confirmed_emoji.contains_key(&emoji) {
+            return None;
+        }
+        let id = self.push_pending_change(PendingOp::EmojiRemove { emoji });
+        self.reconcile_emoji();
+        Some(id)
+    }
+
+    /// Settles a successful `emoji.remove` call identified by `id`.
+    ///
+    /// Removes the confirmed emoji (and transitive aliases) only if no newer gateway event or
+    /// settled call updated it after this request started.
+    pub fn finish_emoji_remove(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::EmojiRemove { emoji } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            Self::remove_emoji_cascade(&mut self.confirmed_emoji, emoji);
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_emoji();
+    }
+
+    /// Applies a custom emoji returned directly by `emoji.add` or `emoji.alias` before its gateway
+    /// event arrives, ignoring it if a newer gateway event already updated or removed that ID.
+    pub fn apply_local_emoji_added(&mut self, emoji: CustomEmoji, since: EventSeq) {
+        if self.emoji_event_seq.get(&emoji.id).is_some_and(|&ev_seq| ev_seq > since) {
+            return;
+        }
+        self.confirmed_emoji.insert(emoji.id, emoji);
+        self.reconcile_emoji();
+    }
+
+    /// Removes `root` and every transitive alias pointing to it from `map`.
+    fn remove_emoji_cascade(map: &mut HashMap<EmojiId, CustomEmoji>, root: EmojiId) {
+        let Some(removed) = map.remove(&root) else {
+            return;
+        };
+        let mut gone_names: HashSet<String> = HashSet::from([removed.name]);
+        loop {
+            let children: Vec<(EmojiId, String)> = map
+                .values()
+                .filter(|entry| entry.alias_target().is_some_and(|target| gone_names.contains(target)))
+                .map(|entry| (entry.id, entry.name.clone()))
+                .collect();
+            if children.is_empty() {
+                break;
+            }
+            for (child_id, child_name) in children {
+                map.remove(&child_id);
+                gone_names.insert(child_name);
+            }
+        }
+    }
+
+    /// Rebuilds the visible [`Self::emoji`] map from [`Self::confirmed_emoji`] plus all active
+    /// pending emoji renames and removals in creation order.
+    fn reconcile_emoji(&mut self) {
+        let mut projected = self.confirmed_emoji.clone();
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) {
+                continue;
+            }
+            match &change.op {
+                PendingOp::EmojiRename { emoji, name } => {
+                    if let Some(old_name) = projected.get(emoji).map(|entry| entry.name.clone()) {
+                        if let Some(entry) = projected.get_mut(emoji) {
+                            entry.name = name.clone();
+                        }
+                        if old_name != *name {
+                            for other in projected.values_mut() {
+                                if let EmojiSource::Alias { target } = &mut other.source
+                                    && *target == old_name
+                                {
+                                    *target = name.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                PendingOp::EmojiRemove { emoji } => {
+                    Self::remove_emoji_cascade(&mut projected, *emoji);
+                }
+                _ => {}
+            }
+        }
+        self.emoji = projected.into_values().map(|entry| (entry.name.clone(), entry)).collect();
+        self.emoji_version = self.emoji_version.wrapping_add(1);
+    }
+
     /// Removes a single failed pending change `id` and recomputes its target's visible state from
     /// the confirmed state plus any remaining pending changes.
     pub fn fail_pending(&mut self, id: PendingId) {
@@ -3715,6 +3928,7 @@ impl Store {
             PendingTarget::Delete(message) => self.message_event_seq.get(message).copied().unwrap_or(EventSeq::ZERO),
             PendingTarget::GroupDisabled(group) => self.group_event_seq.get(group).copied().unwrap_or(EventSeq::ZERO),
             PendingTarget::RemovePreview(message, _) => self.previews_event_seq.get(message).copied().unwrap_or(EventSeq::ZERO),
+            PendingTarget::Emoji(emoji) => self.emoji_event_seq.get(emoji).copied().unwrap_or(EventSeq::ZERO),
         }
     }
 
@@ -3752,6 +3966,7 @@ impl Store {
             PendingOp::MemberPatch { member, .. } => self.reconcile_member(*member),
             PendingOp::Away { .. } => self.reconcile_away(),
             PendingOp::GroupDisabled { group, .. } => self.reconcile_group(*group),
+            PendingOp::EmojiRename { .. } | PendingOp::EmojiRemove { .. } => self.reconcile_emoji(),
         }
     }
 
@@ -4324,7 +4539,12 @@ impl Store {
             | PendingOp::Delete { channel: ch, .. }
             | PendingOp::RemovePreview { channel: ch, .. } => *ch != channel,
             PendingOp::Saved { record: Some(record), .. } if drop_saved => record.entry.channel != channel,
-            PendingOp::Saved { .. } | PendingOp::MemberPatch { .. } | PendingOp::Away { .. } | PendingOp::GroupDisabled { .. } => true,
+            PendingOp::Saved { .. }
+            | PendingOp::MemberPatch { .. }
+            | PendingOp::Away { .. }
+            | PendingOp::GroupDisabled { .. }
+            | PendingOp::EmojiRename { .. }
+            | PendingOp::EmojiRemove { .. } => true,
         });
         self.confirmed_expansions.retain(|msg_id, _| {
             self.pending_changes

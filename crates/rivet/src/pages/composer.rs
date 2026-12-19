@@ -25,7 +25,7 @@ pub fn view(app: &App, home: &Home, place: Place, ui: &mut Ui<'_>) -> El {
         (None, true) => format!("Message {title}"),
         (None, false) => format!("Message #{title}"),
     };
-    let card = composer::channel_view(home, place, &placeholder, ui);
+    let card = composer::channel_view(app, home, place, &placeholder, ui);
     let compact = ui.prefs.density == crate::preferences::Density::Compact;
     let mut stack = col().key(if place.thread.is_some() { "reply-composer" } else { "composer" }).w_full().px(20.0).child(card);
     if place.thread.is_some() {

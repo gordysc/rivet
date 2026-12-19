@@ -14,7 +14,7 @@ use rivet_core::file::{self, File};
 use rivet_core::message::Forwarded;
 use rivet_core::pins::Pin;
 use rivet_core::{ApiError, ChannelId, FileId, MemberId, MessageId, WorkspaceId};
-use rune::{El, FocusGroupAxis, Icon, Orientation, TextEdit, TextStyle, Tx, col, el, icon, row, text};
+use rune::{El, FocusGroupAxis, Icon, Orientation, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Kit, SegmentedControl, TextInput};
 
 use crate::app::{App, Home};
@@ -374,7 +374,7 @@ impl App {
         }
         if let Some(home) = &mut self.home {
             home.message_menu = None;
-            home.reaction_picker = None;
+            home.emoji_picker = None;
             home.attach.drop_hover = None;
         }
         self.profile.close_hover_card();
@@ -1380,10 +1380,9 @@ fn members_tab(app: &App, home: &Home, channel: &Channel, perms: Permissions, k:
                     name_line = name_line.child(text("(you)").font(k.ty.small).color(k.c.text_faint));
                 }
                 if let Some(status) = member.active_status(app.now)
-                    && !status.emoji.is_empty()
-                    && let Some(glyph) = emoji::glyph(&status.emoji)
+                    && let Some(badge) = emoji::status_badge(k, home, status, 13.0)
                 {
-                    name_line = name_line.child(text(glyph).font(k.text(TextStyle::new(13.0, 400.0))));
+                    name_line = name_line.child(badge);
                 }
                 if let Some(badge) = profile::role_badge(k, member) {
                     name_line = name_line.child(badge);
@@ -1634,6 +1633,7 @@ fn pin_card(app: &App, home: &Home, k: &Kit, pin: &Pin, can_unpin: bool, compact
                 })
                 .child(text(home.member_name(author).to_owned()).font(k.ty.ui_medium).color(k.c.text_base)),
         )
+        .children(home.store.member(author).and_then(|m| m.active_status(app.now)).and_then(|s| emoji::status_badge(k, home, s, 13.0)))
         .child(text(posted).font(k.ty.small).color(k.c.text_faint).grow(1.0).min_w(0.0).truncate())
         .child(
             Button::new("Jump")

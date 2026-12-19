@@ -297,16 +297,7 @@ fn person_row(app: &App, home: &Home, member: &Member, selected: bool, compact: 
         );
     }
 
-    let status_el = member.active_status(app.now).and_then(|st| {
-        let glyph = emoji::glyph(&st.emoji).unwrap_or("");
-        let label = match (glyph.is_empty(), st.text.trim().is_empty()) {
-            (true, true) => return None,
-            (false, true) => glyph.to_owned(),
-            (true, false) => st.text.clone(),
-            (false, false) => format!("{glyph} {}", st.text),
-        };
-        Some(text(label).font(k.ty.text_small).color(k.c.text_base).truncate())
-    });
+    let status_el = member.active_status(app.now).and_then(|st| emoji::status_row(k, home, st, 14.0, k.c.text_base));
 
     let mut details = col().grow(1.0).min_w(160.0).gap(2.0).child(heading);
     if has_meta {

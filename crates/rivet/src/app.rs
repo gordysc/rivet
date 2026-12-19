@@ -29,12 +29,15 @@ use uuid::Uuid;
 use crate::attach::{AttachState, UploadState};
 use crate::backend::Backend;
 use crate::compose::{self, ComposerState, Editing};
+use crate::emoji_images::EmojiImages;
+use crate::emoji_manager::EmojiManager;
+use crate::emoji_picker::EmojiPicker;
 use crate::find::{DirectoryState, QuickSwitcherState, SearchState, record_recent_search, remove_recent_search};
 use crate::link_previews::PreviewImageCache;
 use crate::pages::browse::Browser;
 use crate::pages::details::DetailsUi;
 use crate::pages::groups::GroupsState;
-use crate::pages::message_actions::{JumpTarget, MessageMenu, ReactionPicker};
+use crate::pages::message_actions::{JumpTarget, MessageMenu};
 use crate::pages::profile::ProfileUi;
 use crate::pages::sidebar;
 use crate::pages::sign_in::SignIn;
@@ -44,7 +47,8 @@ use crate::preferences::{Appearance, Density, Preferences, Section, ThemeId};
 use crate::saved;
 use crate::sidebar::SidebarOrg;
 use crate::ui::dialogs::{Confirm, InviteCode, IssuedInvite};
-use crate::ui::markup::Names;
+use crate::ui::emoji;
+use crate::ui::markup::{MarkupEmoji, Names};
 
 /// Messages asked for at a time: about three screens.
 const PAGE: u16 = 60;
@@ -174,8 +178,12 @@ pub struct Home {
     pub sidebar: SidebarOrg,
     /// Open context menu on a message, if any.
     pub message_menu: Option<MessageMenu>,
-    /// Open emoji reaction picker popover on a message, if any.
-    pub reaction_picker: Option<ReactionPicker>,
+    /// Open unified emoji picker popover (for reactions or the composer), if any.
+    pub emoji_picker: Option<EmojiPicker>,
+    /// Decoded custom workspace emoji picture cache and background fetch queue.
+    pub emoji_images: EmojiImages,
+    /// Open custom emoji management dialog state.
+    pub emoji_manager: EmojiManager,
     /// Open group card and user groups management dialog state.
     pub groups: GroupsState,
     /// Thread composers currently checked for "Also send to #channel".
@@ -230,7 +238,9 @@ impl Home {
             editing: None,
             sidebar: SidebarOrg::default(),
             message_menu: None,
-            reaction_picker: None,
+            emoji_picker: None,
+            emoji_images: EmojiImages::new(),
+            emoji_manager: EmojiManager::default(),
             groups: GroupsState::default(),
             broadcast_places: HashSet::new(),
             pins_retry: HashMap::new(),
@@ -418,6 +428,14 @@ impl Names for Home {
     fn is_me(&self, id: MemberId) -> bool {
         self.store.me().id == id
     }
+
+    fn custom_emoji(&self, name: &str, reduced_motion: bool) -> Option<MarkupEmoji> {
+        match emoji::resolve(self, name, reduced_motion) {
+            emoji::Resolved::Glyph(glyph) => Some(MarkupEmoji::Glyph(glyph)),
+            emoji::Resolved::Image(pixels) => Some(MarkupEmoji::Image(pixels.clone())),
+            emoji::Resolved::Fallback(_) => None,
+        }
+    }
 }
 
 /// The whole app.
@@ -501,6 +519,8 @@ pub struct App {
     next_edit_session: u64,
     /// Monotonic counter assigning a unique ID to each request to refine a draft.
     pub(crate) next_refine: u64,
+    /// Monotonic counter assigning a unique ID to each opened emoji picker.
+    next_emoji_picker: u64,
 }
 
 impl App {
@@ -546,7 +566,32 @@ impl App {
             switching: None,
             next_edit_session: 0,
             next_refine: 0,
+            next_emoji_picker: 0,
         }
+    }
+
+    /// Whether a modal dialog or full-page utility view currently covers the conversation and
+    /// blocks composer drops, paste into the composer, and transcript shortcuts.
+    #[must_use]
+    pub fn has_blocking_dialog(&self) -> bool {
+        self.confirm.is_some()
+            || self.invite.is_some()
+            || self.preferences_open.is_some()
+            || self.quick_switcher.open
+            || self.showing_utility_page()
+            || self.browser.is_open()
+            || self.details.is_open()
+            || self.profile.has_dialog()
+            || self
+                .home
+                .as_ref()
+                .is_some_and(|home| home.sidebar.dialog.is_some() || home.groups.manager.is_some() || home.emoji_manager.is_open())
+    }
+
+    /// Allocates a fresh monotonic ID for an opened emoji picker popover.
+    pub(crate) fn next_emoji_picker_id(&mut self) -> u64 {
+        self.next_emoji_picker += 1;
+        self.next_emoji_picker
     }
 
     /// Configures `path` for background loading and ordered background saving between runs.
@@ -643,6 +688,7 @@ impl App {
         self.load_if_empty();
         self.mark_read();
         self.request_preview_images();
+        self.pump_emoji_images();
     }
 
     /// Moves the clock on, expiring old notices and hover cards, and firing due backoff retries and search debounces.
@@ -786,6 +832,8 @@ impl App {
             home.drafts = old.drafts;
             home.composers = old.composers;
             home.attach = old.attach;
+            home.emoji_images = old.emoji_images;
+            home.emoji_images.prune_removed(&home.store);
             home.toolbar_visible = old.toolbar_visible;
             home.drafts_dirty = old.drafts_dirty;
             home.editing = old.editing;
@@ -877,6 +925,9 @@ impl App {
     /// Goes elsewhere when the open channel is gone, and unselects peers who left view.
     fn react_to(&mut self, applied: Applied) {
         let Some(home) = &mut self.home else { return };
+        if applied.emoji {
+            home.emoji_images.prune_removed(&home.store);
+        }
         if let Some(member) = applied.member
             && home.store.member(member).is_none()
         {
@@ -1038,6 +1089,11 @@ impl App {
         self.saved.servers.iter_mut().find(|known| known.url == *server)?.accounts.iter_mut().find(|known| known.id == id)
     }
 
+    /// Crate-visible mutable access to the active [`SavedAccount`], for recent emoji persistence.
+    pub(crate) fn saved_account_mut_pub(&mut self) -> Option<&mut SavedAccount> {
+        self.saved_account_mut()
+    }
+
     /// Copies the open workspace's non-empty unsent text drafts into [`Self::saved`].
     ///
     /// Staged unsent file attachments stay in memory only and are forgotten after an app restart.
@@ -1118,7 +1174,7 @@ impl App {
         let last_read = entry.membership.last_read;
         home.editing = None;
         home.message_menu = None;
-        home.reaction_picker = None;
+        home.emoji_picker = None;
         home.heading_to = None;
         if home.pending_jump.is_some_and(|jump| jump.place.channel != channel) {
             home.pending_jump = None;
@@ -1208,7 +1264,7 @@ impl App {
         }
         home.editing = None;
         home.message_menu = None;
-        home.reaction_picker = None;
+        home.emoji_picker = None;
         home.thread = None;
         let id = channel.id;
         home.previewing = Some(channel);
@@ -2082,27 +2138,28 @@ impl App {
     /// 8. Channel details inner editor or add-people picker (`details` inner)
     /// 9. Channel details dialog (`details`)
     /// 10. User groups dialog, or a group card opened over it (`home.groups.manager`)
-    /// 11. Workspace menu (`workspace_menu`)
-    /// 12. Own-avatar account menu (`profile.self_menu`)
-    /// 13. Search filter or sort menu (`search.menu`)
-    /// 14. Reaction picker (`home.reaction_picker`)
-    /// 15. Message context menu (`home.message_menu`)
-    /// 16. Sidebar section dialog (`home.sidebar.dialog`)
-    /// 17. Sidebar context menu (`home.sidebar.menu`)
-    /// 18. File-drop highlight (`home.attach.drop_hover`)
-    /// 19. Member hover card (`profile` hover card)
-    /// 20. Standalone user group card (`home.groups.card`)
-    /// 21. Composer suggestions or link form
-    /// 22. Inline attachment rename (`home.attach.renaming`)
-    /// 23. Waiting-to-send attachment bar (`cancel_active_waiting_send`)
-    /// 24. Inline message edit (`home.editing`)
-    /// 25. Thread pane (`home.thread`)
-    /// 26. Profile pane (`profile.open`)
-    /// 27. Full search page (`search.is_page()`)
-    /// 28. Channel browser page (`browser.is_page()`)
-    /// 29. People directory page (`directory.open`)
-    /// 30. Read-only channel preview (`home.is_previewing()`)
-    /// 31. Docked search results pane (`search.is_docked()`)
+    /// 11. Custom emoji management dialog, or its inner form/rename (`home.emoji_manager`)
+    /// 12. Workspace menu (`workspace_menu`)
+    /// 13. Own-avatar account menu (`profile.self_menu`)
+    /// 14. Search filter or sort menu (`search.menu`)
+    /// 15. Unified emoji picker (`home.emoji_picker`)
+    /// 16. Message context menu (`home.message_menu`)
+    /// 17. Sidebar section dialog (`home.sidebar.dialog`)
+    /// 18. Sidebar context menu (`home.sidebar.menu`)
+    /// 19. File-drop highlight (`home.attach.drop_hover`)
+    /// 20. Member hover card (`profile` hover card)
+    /// 21. Standalone user group card (`home.groups.card`)
+    /// 22. Composer suggestions or link form
+    /// 23. Inline attachment rename (`home.attach.renaming`)
+    /// 24. Waiting-to-send attachment bar (`cancel_active_waiting_send`)
+    /// 25. Inline message edit (`home.editing`)
+    /// 26. Thread pane (`home.thread`)
+    /// 27. Profile pane (`profile.open`)
+    /// 28. Full search page (`search.is_page()`)
+    /// 29. Channel browser page (`browser.is_page()`)
+    /// 30. People directory page (`directory.open`)
+    /// 31. Read-only channel preview (`home.is_previewing()`)
+    /// 32. Docked search results pane (`search.is_docked()`)
     ///
     /// Restores keyboard focus cleanly on close. Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
@@ -2143,6 +2200,12 @@ impl App {
         if self.close_groups_manager_top(tx) {
             return true;
         }
+        if self.close_emoji_manager_layer() {
+            if self.home.as_ref().is_none_or(|home| !home.emoji_manager.is_open()) {
+                tx.focus("workspace", false);
+            }
+            return true;
+        }
         if self.workspace_menu {
             self.workspace_menu = false;
             tx.focus("workspace", false);
@@ -2156,8 +2219,8 @@ impl App {
         if self.search.menu.take().is_some() {
             return true;
         }
-        if self.home.as_ref().is_some_and(|home| home.reaction_picker.is_some()) {
-            self.close_reaction_picker();
+        if self.home.as_ref().is_some_and(|home| home.emoji_picker.is_some()) {
+            self.close_emoji_picker_with_focus(tx);
             return true;
         }
         if self.home.as_ref().is_some_and(|home| home.message_menu.is_some()) {

@@ -224,6 +224,116 @@ impl Section {
     }
 }
 
+/// Preferred skin tone for emoji that support skin-tone modifiers.
+///
+/// Stored in local [`Preferences`] and applied across the emoji picker and suggestions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EmojiSkinTone {
+    /// Default yellow skin tone (no modifier suffix).
+    #[default]
+    Default,
+    /// Light skin tone (`::skin-tone-2`).
+    Light,
+    /// Medium-light skin tone (`::skin-tone-3`).
+    MediumLight,
+    /// Medium skin tone (`::skin-tone-4`).
+    Medium,
+    /// Medium-dark skin tone (`::skin-tone-5`).
+    MediumDark,
+    /// Dark skin tone (`::skin-tone-6`).
+    Dark,
+}
+
+impl EmojiSkinTone {
+    /// Every skin-tone choice in Fitzpatrick scale order.
+    pub const ALL: [Self; 6] = [Self::Default, Self::Light, Self::MediumLight, Self::Medium, Self::MediumDark, Self::Dark];
+
+    /// Plain accessible label for this skin tone.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default skin tone",
+            Self::Light => "Light skin tone",
+            Self::MediumLight => "Medium-light skin tone",
+            Self::Medium => "Medium skin tone",
+            Self::MediumDark => "Medium-dark skin tone",
+            Self::Dark => "Dark skin tone",
+        }
+    }
+
+    /// Stable element-key slug for this skin tone.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Light => "light",
+            Self::MediumLight => "medium-light",
+            Self::Medium => "medium",
+            Self::MediumDark => "medium-dark",
+            Self::Dark => "dark",
+        }
+    }
+
+    /// Sample waving-hand glyph illustrating this skin tone.
+    #[must_use]
+    pub const fn sample(self) -> &'static str {
+        match self {
+            Self::Default => "👋",
+            Self::Light => "👋🏻",
+            Self::MediumLight => "👋🏼",
+            Self::Medium => "👋🏽",
+            Self::MediumDark => "👋🏾",
+            Self::Dark => "👋🏿",
+        }
+    }
+
+    /// Slack-style skin-tone suffix appended to shortcodes that support skin tones, or `None` for
+    /// [`Self::Default`].
+    #[must_use]
+    pub const fn suffix(self) -> Option<&'static str> {
+        match self {
+            Self::Default => None,
+            Self::Light => Some("::skin-tone-2"),
+            Self::MediumLight => Some("::skin-tone-3"),
+            Self::Medium => Some("::skin-tone-4"),
+            Self::MediumDark => Some("::skin-tone-5"),
+            Self::Dark => Some("::skin-tone-6"),
+        }
+    }
+
+    /// Matching [`emojis::SkinTone`] variant for looking up the toned Unicode glyph.
+    #[must_use]
+    pub const fn as_unicode_tone(self) -> emojis::SkinTone {
+        match self {
+            Self::Default => emojis::SkinTone::Default,
+            Self::Light => emojis::SkinTone::Light,
+            Self::MediumLight => emojis::SkinTone::MediumLight,
+            Self::Medium => emojis::SkinTone::Medium,
+            Self::MediumDark => emojis::SkinTone::MediumDark,
+            Self::Dark => emojis::SkinTone::Dark,
+        }
+    }
+
+    /// Formats `shortcode` with this skin tone's suffix when `emoji` supports skin tones.
+    #[must_use]
+    pub fn format_shortcode(self, shortcode: &str, emoji: &emojis::Emoji) -> String {
+        if let Some(suffix) = self.suffix()
+            && emoji.with_skin_tone(self.as_unicode_tone()).is_some()
+        {
+            format!("{shortcode}{suffix}")
+        } else {
+            shortcode.to_owned()
+        }
+    }
+
+    /// Returns `emoji` toned with this skin tone, or the default glyph if unsupported.
+    #[must_use]
+    pub fn glyph_for(self, emoji: &'static emojis::Emoji) -> &'static str {
+        emoji.with_skin_tone(self.as_unicode_tone()).unwrap_or(emoji).as_str()
+    }
+}
+
 /// Local preferences saved on this computer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Preferences {
@@ -258,6 +368,9 @@ pub struct Preferences {
     /// Show images inside external link preview cards when previews are enabled.
     #[serde(default = "default_true")]
     pub show_link_preview_images: bool,
+    /// Preferred skin tone for emoji in the picker and suggestions.
+    #[serde(default)]
+    pub emoji_skin_tone: EmojiSkinTone,
 }
 
 /// Returns [`VERSION`] for serde default initialization.
@@ -296,6 +409,7 @@ impl Preferences {
             refine_with: None,
             show_link_previews: true,
             show_link_preview_images: true,
+            emoji_skin_tone: EmojiSkinTone::Default,
         }
     }
 
@@ -409,6 +523,7 @@ mod tests {
             refine_with: Some(Provider::Antigravity),
             show_link_previews: false,
             show_link_preview_images: false,
+            emoji_skin_tone: EmojiSkinTone::Medium,
         };
         let bytes = serde_json::to_vec(&prefs).unwrap();
         assert_eq!(Preferences::from_json(&bytes), Some(prefs));

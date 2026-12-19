@@ -133,6 +133,15 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("link-preview-loading", demo::link_preview_loading_scene),
     ("link-preview-failed", demo::link_preview_failed_scene),
     ("link-expansion", demo::link_expansion_scene),
+    ("emoji-picker", demo::emoji_picker_scene),
+    ("emoji-picker-search", demo::emoji_picker_search_scene),
+    ("emoji-picker-skin-tones", demo::emoji_picker_skin_tones_scene),
+    ("custom-emoji-messages", demo::custom_emoji_messages_scene),
+    ("emoji-manager", demo::emoji_manager_scene),
+    ("emoji-manager-add", demo::emoji_manager_add_scene),
+    ("emoji-manager-alias", demo::emoji_manager_alias_scene),
+    ("emoji-manager-empty", demo::emoji_manager_empty_scene),
+    ("emoji-manager-readonly", demo::emoji_manager_readonly_scene),
 ];
 
 /// The app with the demo in it, which is what snapshots and tests draw.
