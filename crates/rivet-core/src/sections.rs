@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ApiError, ChannelId, Empty, SectionId, method};
+use crate::{ApiError, ChannelId, Empty, EventSeq, SectionId, method};
 
 /// The most custom sections one member can have in a workspace.
 pub const MAX_SECTIONS: usize = 50;
@@ -201,6 +201,16 @@ pub fn check_emoji(input: &str) -> Result<Option<&str>, ApiError> {
     Ok(Some(emoji))
 }
 
+/// A custom section and the workspace event position of the change that produced it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SectionOutput {
+    /// The created or updated custom section.
+    pub section: Section,
+    /// Event position of this change, or the workspace position when nothing changed.
+    #[serde(default)]
+    pub seq: EventSeq,
+}
+
 /// Creates a custom sidebar section at the end of the caller's custom sections.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Create {
@@ -213,7 +223,7 @@ pub struct Create {
     #[serde(default)]
     pub sort: SectionSort,
 }
-method!(Create, "sections.create" => Section);
+method!(Create, "sections.create" => SectionOutput);
 
 /// Updates a custom section's name, emoji, collapsed state, or sort order. `None` leaves a field
 /// unchanged.
@@ -234,7 +244,7 @@ pub struct Update {
     #[serde(default)]
     pub sort: Option<SectionSort>,
 }
-method!(Update, "sections.update" => Section);
+method!(Update, "sections.update" => SectionOutput);
 
 /// Deletes a custom section and returns its conversations to the built-in groups.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -260,6 +270,9 @@ method!(Reorder, "sections.reorder" => ReorderOutput);
 pub struct ReorderOutput {
     /// All of the caller's custom section IDs in their new display order.
     pub order: Vec<SectionId>,
+    /// Event position of this change, or the workspace position when nothing changed.
+    #[serde(default)]
+    pub seq: EventSeq,
 }
 
 /// Moves a conversation into a custom section (with an optional manual position) or back to its
@@ -287,6 +300,19 @@ pub struct MoveChannelOutput {
     /// Conversations in the target custom section in manual order; empty when `section` is `None`.
     #[serde(default)]
     pub order: Vec<ChannelId>,
+    /// Event position of this change, or the workspace position when nothing changed.
+    #[serde(default)]
+    pub seq: EventSeq,
+}
+
+/// A built-in sidebar group's state and the workspace event position of the change that produced it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltInSectionOutput {
+    /// The updated built-in group state.
+    pub section: BuiltInSection,
+    /// Event position of this change, or the current workspace position when nothing changed.
+    #[serde(default)]
+    pub seq: EventSeq,
 }
 
 /// Updates a built-in sidebar group's collapsed state or sort order. `None` leaves a field
@@ -303,7 +329,7 @@ pub struct UpdateBuiltIn {
     #[serde(default)]
     pub sort: Option<SectionSort>,
 }
-method!(UpdateBuiltIn, "sections.updateBuiltIn" => BuiltInSection);
+method!(UpdateBuiltIn, "sections.updateBuiltIn" => BuiltInSectionOutput);
 
 #[cfg(test)]
 mod tests {

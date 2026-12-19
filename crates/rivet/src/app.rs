@@ -1257,27 +1257,45 @@ impl App {
     /// Moves to the next (`forward == true`) or previous channel in sidebar order.
     ///
     /// When `unread_only` is `true`, skips muted channels and already-read channels, staying put if
-    /// no other unread channel exists.
+    /// no other unread channel exists. When the open channel is not among the visible sidebar rows
+    /// (for example, hidden by the "Unread only" filter), forward picks the first visible candidate
+    /// and backward picks the last.
     pub fn step_channel(&mut self, forward: bool, unread_only: bool) {
         let Some(home) = &self.home else { return };
         let ordered = sidebar::ordered_channels(home);
         if ordered.is_empty() {
             return;
         }
+        let is_unread = |id: ChannelId| {
+            let Some(entry) = home.store.channel(id) else { return false };
+            home.store.unread(id).has_unread && !entry.membership.muted
+        };
         let current = home.channel().map(|channel| channel.id);
-        let index = current.and_then(|id| ordered.iter().position(|other| *other == id)).unwrap_or(0);
         let len = ordered.len();
-        let target = if unread_only {
-            (1..len).find_map(|offset| {
+        let target = match current.and_then(|id| ordered.iter().position(|other| *other == id)) {
+            Some(index) if unread_only => (1..len).find_map(|offset| {
                 let candidate = if forward { (index + offset) % len } else { (index + len - offset) % len };
                 let id = ordered[candidate];
-                let entry = home.store.channel(id)?;
-                let unread = home.store.unread(id);
-                (unread.has_unread && !entry.membership.muted).then_some(id)
-            })
-        } else {
-            let next = if forward { (index + 1) % len } else { (index + len - 1) % len };
-            Some(ordered[next])
+                is_unread(id).then_some(id)
+            }),
+            Some(index) => {
+                let next = if forward { (index + 1) % len } else { (index + len - 1) % len };
+                Some(ordered[next])
+            }
+            None if unread_only => {
+                if forward {
+                    ordered.iter().copied().find(|&id| is_unread(id))
+                } else {
+                    ordered.iter().rev().copied().find(|&id| is_unread(id))
+                }
+            }
+            None => {
+                if forward {
+                    ordered.first().copied()
+                } else {
+                    ordered.last().copied()
+                }
+            }
         };
         if let Some(channel) = target
             && current != Some(channel)

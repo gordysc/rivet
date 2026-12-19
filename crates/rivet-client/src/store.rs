@@ -506,7 +506,7 @@ impl Store {
         let followed = ThreadStore::new(boot.unread_threads, &boot.followed_threads, &boot.channels, boot.seq);
         let channels: HashMap<ChannelId, ChannelEntry> = boot.channels.into_iter().map(|c| (c.channel.id, c)).collect();
         let joined: HashSet<ChannelId> = channels.keys().copied().collect();
-        let sections = SectionStore::from_boot(boot.sections, &joined);
+        let sections = SectionStore::from_boot(boot.sections, &joined, boot.seq);
         Ok(Self {
             workspace: boot.workspace,
             me,
@@ -1145,25 +1145,29 @@ impl Store {
                 }
             }
             Event::SectionUpdated { section } => {
-                self.sections.apply_updated(section);
-                applied.sections = true;
+                if self.sections.apply_updated_at(seq, section) {
+                    applied.sections = true;
+                }
             }
             Event::SectionDeleted { section } => {
-                self.sections.apply_deleted(section);
+                self.sections.apply_deleted_at(seq, section);
                 applied.sections = true;
             }
             Event::SectionsReordered { order } => {
-                self.sections.apply_reordered(&order);
-                applied.sections = true;
+                if self.sections.apply_reordered_at(seq, &order) {
+                    applied.sections = true;
+                }
             }
             Event::SectionChannelMoved { channel, section, order } => {
                 let channels = &self.channels;
-                self.sections.apply_channel_moved(channel, section, &order, |id| channels.contains_key(&id));
-                applied.sections = true;
+                if self.sections.apply_channel_moved_at(seq, channel, section, &order, |id| channels.contains_key(&id)) {
+                    applied.sections = true;
+                }
             }
             Event::BuiltInSectionUpdated { section } => {
-                self.sections.apply_built_in_updated(section);
-                applied.sections = true;
+                if self.sections.apply_built_in_updated_at(seq, section) {
+                    applied.sections = true;
+                }
             }
             Event::Unknown => {
                 // We couldn't decode this event, so buffered history before it may be incomplete.
@@ -1552,7 +1556,7 @@ impl Store {
     fn remove_channel(&mut self, channel: ChannelId, at: EventSeq, drop_saved: bool, applied: &mut Applied) {
         self.removed_channels.insert(channel, at);
         self.channels.remove(&channel);
-        if self.sections.remove_channel(channel) {
+        if self.sections.remove_channel_at(at, channel) {
             applied.sections = true;
         }
         self.timelines.remove(&channel);

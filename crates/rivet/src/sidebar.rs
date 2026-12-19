@@ -377,7 +377,8 @@ impl App {
             // Update optimistically and close the dialog at once; undo with a toast on server refusal.
             let Some(home) = &mut self.home else { return };
             home.sidebar.dialog = None;
-            let Some(previous) = home.store.sections_mut().set_local_section(id, Some(name.clone()), Some(emoji.clone()), None, None)
+            let Some((previous, started_at)) =
+                home.store.sections_mut().set_local_section(id, Some(name.clone()), Some(emoji.clone()), None, None)
             else {
                 return;
             };
@@ -392,14 +393,19 @@ impl App {
             self.backend.call(request, move |app, answer| match answer {
                 Ok(updated) => {
                     if let Some(home) = &mut app.home {
-                        home.store.sections_mut().apply_updated(updated.meta());
+                        home.store.sections_mut().apply_updated_at(updated.seq, updated.section.meta());
                     }
                 }
                 Err(error) => {
-                    if let Some(home) = &mut app.home
-                        && home.store.sections().section(id).is_some_and(|current| current.name == name && current.emoji == emoji)
-                    {
-                        home.store.sections_mut().set_local_section(id, Some(previous.name), Some(previous.emoji), None, None);
+                    if let Some(home) = &mut app.home {
+                        home.store.sections_mut().rollback_section(
+                            id,
+                            started_at,
+                            Some((&name, previous.name)),
+                            Some((emoji.as_deref(), previous.emoji)),
+                            None,
+                            None,
+                        );
                     }
                     app.toast_error(error.message);
                 }
@@ -412,12 +418,15 @@ impl App {
             let request = Create { name, emoji, sort: SectionSort::Alphabetical };
             self.backend.call(request, move |app, answer| match answer {
                 Ok(created) => {
-                    let id = created.id;
-                    if let Some(home) = &mut app.home {
-                        home.store.sections_mut().apply_updated(created.meta());
+                    let id = created.section.id;
+                    let still_exists = if let Some(home) = &mut app.home {
+                        home.store.sections_mut().apply_updated_at(created.seq, created.section.meta());
                         home.sidebar.dialog = None;
-                    }
-                    if let Some(channel) = move_channel {
+                        home.store.sections().section(id).is_some()
+                    } else {
+                        false
+                    };
+                    if still_exists && let Some(channel) = move_channel {
                         app.move_channel_to_section(channel, Some(id), None);
                     }
                 }
@@ -438,19 +447,17 @@ impl App {
         let Some(home) = &mut self.home else { return };
         let Some(current) = home.store.sections().section(id) else { return };
         let next = !current.collapsed;
-        let Some(previous) = home.store.sections_mut().set_local_section(id, None, None, Some(next), None) else { return };
+        let Some((previous, started_at)) = home.store.sections_mut().set_local_section(id, None, None, Some(next), None) else { return };
         self.backend.call(Update { section: id, name: None, emoji: None, collapsed: Some(next), sort: None }, move |app, answer| {
             match answer {
                 Ok(updated) => {
                     if let Some(home) = &mut app.home {
-                        home.store.sections_mut().apply_updated(updated.meta());
+                        home.store.sections_mut().apply_updated_at(updated.seq, updated.section.meta());
                     }
                 }
                 Err(error) => {
-                    if let Some(home) = &mut app.home
-                        && home.store.sections().section(id).is_some_and(|s| s.collapsed == next)
-                    {
-                        home.store.sections_mut().set_local_section(id, None, None, Some(previous.collapsed), None);
+                    if let Some(home) = &mut app.home {
+                        home.store.sections_mut().rollback_section(id, started_at, None, None, Some((next, previous.collapsed)), None);
                     }
                     app.toast_error(error.message);
                 }
@@ -464,19 +471,17 @@ impl App {
         if home.store.sections().section(id).is_none_or(|s| s.sort == sort) {
             return;
         }
-        let Some(previous) = home.store.sections_mut().set_local_section(id, None, None, None, Some(sort)) else { return };
+        let Some((previous, started_at)) = home.store.sections_mut().set_local_section(id, None, None, None, Some(sort)) else { return };
         self.backend.call(Update { section: id, name: None, emoji: None, collapsed: None, sort: Some(sort) }, move |app, answer| {
             match answer {
                 Ok(updated) => {
                     if let Some(home) = &mut app.home {
-                        home.store.sections_mut().apply_updated(updated.meta());
+                        home.store.sections_mut().apply_updated_at(updated.seq, updated.section.meta());
                     }
                 }
                 Err(error) => {
-                    if let Some(home) = &mut app.home
-                        && home.store.sections().section(id).is_some_and(|s| s.sort == sort)
-                    {
-                        home.store.sections_mut().set_local_section(id, None, None, None, Some(previous.sort));
+                    if let Some(home) = &mut app.home {
+                        home.store.sections_mut().rollback_section(id, started_at, None, None, None, Some((sort, previous.sort)));
                     }
                     app.toast_error(error.message);
                 }
@@ -488,18 +493,16 @@ impl App {
     pub fn toggle_built_in_collapsed(&mut self, group: BuiltInGroup) {
         let Some(home) = &mut self.home else { return };
         let next = !home.store.sections().built_in(group).collapsed;
-        let previous = home.store.sections_mut().set_local_built_in(group, Some(next), None);
+        let (previous, started_at) = home.store.sections_mut().set_local_built_in(group, Some(next), None);
         self.backend.call(UpdateBuiltIn { group, collapsed: Some(next), sort: None }, move |app, answer| match answer {
             Ok(updated) => {
                 if let Some(home) = &mut app.home {
-                    home.store.sections_mut().apply_built_in_updated(updated);
+                    home.store.sections_mut().apply_built_in_updated_at(updated.seq, updated.section);
                 }
             }
             Err(error) => {
-                if let Some(home) = &mut app.home
-                    && home.store.sections().built_in(group).collapsed == next
-                {
-                    home.store.sections_mut().set_local_built_in(group, Some(previous.collapsed), None);
+                if let Some(home) = &mut app.home {
+                    home.store.sections_mut().rollback_built_in(group, started_at, Some((next, previous.collapsed)), None);
                 }
                 app.toast_error(error.message);
             }
@@ -512,18 +515,16 @@ impl App {
         if home.store.sections().built_in(group).sort == sort {
             return;
         }
-        let previous = home.store.sections_mut().set_local_built_in(group, None, Some(sort));
+        let (previous, started_at) = home.store.sections_mut().set_local_built_in(group, None, Some(sort));
         self.backend.call(UpdateBuiltIn { group, collapsed: None, sort: Some(sort) }, move |app, answer| match answer {
             Ok(updated) => {
                 if let Some(home) = &mut app.home {
-                    home.store.sections_mut().apply_built_in_updated(updated);
+                    home.store.sections_mut().apply_built_in_updated_at(updated.seq, updated.section);
                 }
             }
             Err(error) => {
-                if let Some(home) = &mut app.home
-                    && home.store.sections().built_in(group).sort == sort
-                {
-                    home.store.sections_mut().set_local_built_in(group, None, Some(previous.sort));
+                if let Some(home) = &mut app.home {
+                    home.store.sections_mut().rollback_built_in(group, started_at, None, Some((sort, previous.sort)));
                 }
                 app.toast_error(error.message);
             }
@@ -547,11 +548,12 @@ impl App {
     /// Deletes custom section `id` immediately and restores it with a notice if the server refuses.
     pub fn delete_section(&mut self, id: SectionId) {
         let Some(home) = &mut self.home else { return };
-        let Some(removed) = home.store.sections_mut().apply_deleted(id) else { return };
+        let Some((removed, started_at)) = home.store.sections_mut().delete_section_local(id) else { return };
         self.backend.call(Delete { section: id }, move |app, answer| {
             if let Err(error) = answer {
                 if let Some(home) = &mut app.home {
-                    home.store.sections_mut().restore_section(removed);
+                    let joined: Vec<ChannelId> = home.store.channels().map(|e| e.channel.id).collect();
+                    home.store.sections_mut().rollback_deleted(removed, started_at, |ch| joined.contains(&ch));
                 }
                 app.toast_error(error.message);
             }
@@ -571,20 +573,17 @@ impl App {
         let moved = next_order.remove(from_index);
         next_order.insert(clamped, moved);
 
-        home.store.sections_mut().apply_reordered(&next_order);
+        let (previous_order, started_at) = home.store.sections_mut().reorder_local(&next_order);
         let sent_order = next_order.clone();
         self.backend.call(Reorder { order: next_order }, move |app, answer| match answer {
             Ok(output) => {
                 if let Some(home) = &mut app.home {
-                    home.store.sections_mut().apply_reordered(&output.order);
+                    home.store.sections_mut().apply_reordered_at(output.seq, &output.order);
                 }
             }
             Err(error) => {
                 if let Some(home) = &mut app.home {
-                    let current: Vec<SectionId> = home.store.sections().custom().iter().map(|s| s.id).collect();
-                    if current == sent_order {
-                        home.store.sections_mut().apply_reordered(&prev_order);
-                    }
+                    home.store.sections_mut().rollback_reordered(&sent_order, &previous_order, started_at);
                 }
                 app.toast_error(error.message);
             }
@@ -604,7 +603,8 @@ impl App {
 
     /// Moves `channel` to custom section `target` (or back to built-in groups when `target` is
     /// `None`) at optional manual `position`. Unstars the channel if it was starred so it visibly
-    /// lands in the chosen section immediately.
+    /// lands in the chosen section immediately. Choosing the section `channel` is already in
+    /// without an explicit new position changes nothing.
     pub fn move_channel_to_section(&mut self, channel: ChannelId, target: Option<SectionId>, position: Option<usize>) {
         let was_starred = self.home.as_ref().and_then(|home| home.store.channel(channel)).is_some_and(|e| e.membership.starred);
         if was_starred {
@@ -612,25 +612,22 @@ impl App {
         }
 
         let Some(home) = &mut self.home else { return };
-        let Some((prev_section, prev_pos)) = home.store.sections_mut().move_channel_local(channel, target, position) else {
+        let Some(undo) = home.store.sections_mut().move_channel_local(channel, target, position) else {
             return;
         };
-        if prev_section == target && position.is_none() {
-            return;
-        }
         let pos_u32 = position.and_then(|p| u32::try_from(p).ok());
         self.backend.call(MoveChannel { channel, section: target, position: pos_u32 }, move |app, answer| match answer {
             Ok(output) => {
                 if let Some(home) = &mut app.home {
                     let joined: Vec<ChannelId> = home.store.channels().map(|e| e.channel.id).collect();
-                    home.store.sections_mut().apply_channel_moved(channel, output.section, &output.order, |id| joined.contains(&id));
+                    home.store
+                        .sections_mut()
+                        .apply_channel_moved_at(output.seq, channel, output.section, &output.order, |id| joined.contains(&id));
                 }
             }
             Err(error) => {
-                if let Some(home) = &mut app.home
-                    && home.store.sections().section_for(channel) == target
-                {
-                    home.store.sections_mut().move_channel_local(channel, prev_section, prev_pos);
+                if let Some(home) = &mut app.home {
+                    home.store.sections_mut().rollback_channel_move(undo);
                 }
                 app.toast_error(error.message);
             }

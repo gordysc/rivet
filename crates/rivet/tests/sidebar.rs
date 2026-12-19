@@ -6,9 +6,10 @@ use rivet::demo;
 use rivet::launch::{DEFAULT_SIZE, SCENES, spec};
 use rivet::pages::sidebar as sidebar_page;
 use rivet::sidebar::{GROUP_CHANNELS, GROUP_DIRECTS, GROUP_STARRED, MenuTarget, SidebarMenu, section_group_id};
+use rivet_client::gateway::Update as GatewayUpdate;
 use rivet_core::channel::{ChannelKind, MarkRead, SetPreferences};
-use rivet_core::sections::{BuiltInGroup, Delete, MoveChannel, Reorder, SectionSort, Update, UpdateBuiltIn};
-use rivet_core::{ApiError, ErrorCode, Method};
+use rivet_core::sections::{BuiltInGroup, Delete, MoveChannel, Reorder, SectionOutput, SectionSort, Update, UpdateBuiltIn};
+use rivet_core::{ApiError, ErrorCode, Event, EventSeq, Method};
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
 use rune_kit::SortableMove;
 
@@ -26,6 +27,11 @@ fn settle(runtime: &mut Runtime<rivet::app::App>) {
     runtime.frame(0.0);
     runtime.settle_all();
     runtime.frame(0.0);
+}
+
+/// Returns the key of the currently focused element in `runtime`, if any.
+fn focused_key(runtime: &Runtime<rivet::app::App>) -> Option<String> {
+    runtime.elements().into_iter().find(|element| element.focused).and_then(|element| element.key)
 }
 
 /// Clicks the element keyed `key` and settles the frame.
@@ -212,9 +218,14 @@ fn keyboard_and_sortable_moves_respect_group_rules() {
     let custom_ids: Vec<_> = runtime.state.home.as_ref().unwrap().store.sections().custom().iter().map(|s| s.id).collect();
     assert_eq!(custom_ids, [sec2, sec1]);
 
-    // Focus `#design` inside by-hand section `sec1` and press Ctrl/Cmd+Shift+Up to move it before `#firmware`.
-    runtime.update(|_, tx| tx.focus(format!("channel-{design}"), true));
+    // Select and focus `#design` inside by-hand section `sec1`, then press Ctrl/Cmd+Shift+Up to
+    // move it before `#firmware`. `sidebar-list` uses `focus_follows`, so focus follows selection.
+    runtime.update(|s, tx| {
+        s.select_channel(design);
+        tx.focus(format!("channel-{design}"), true);
+    });
     settle(&mut runtime);
+    assert_eq!(focused_key(&runtime).as_deref(), Some(format!("channel-{design}").as_str()));
     runtime.key(KeyEvent { key: Key::Up, mods: move_mods() });
     settle(&mut runtime);
     assert_eq!(runtime.state.home.as_ref().unwrap().store.sections().section(sec1).unwrap().channels, [design, firmware]);
@@ -280,4 +291,138 @@ fn leaving_channel_and_deleting_section_from_context_menu_confirm_first() {
     assert!(runtime.state.confirm.is_some(), "deleting a section must ask first");
     press(&mut runtime, "confirm-cancel");
     assert!(runtime.state.confirm.is_none());
+}
+
+/// Checks that choosing the section a conversation is already in changes nothing (does not move
+/// it to the end locally and sends no `sections.moveChannel` call).
+#[test]
+fn choosing_current_section_preserves_manual_order_and_sends_nothing() {
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+    let (sec1, firmware, design, general) = {
+        let home = app.home.as_ref().expect("signed in");
+        let sec1 = home.store.sections().custom()[0].id;
+        let find_id = |name: &str| home.store.channels().find(|e| e.channel.name == name).expect(name).channel.id;
+        (sec1, find_id("firmware"), find_id("design"), find_id("general"))
+    };
+
+    assert_eq!(app.home.as_ref().unwrap().store.sections().section(sec1).unwrap().channels, [firmware, design]);
+
+    // Picking `#firmware`'s current custom section without an explicit slot must leave `[firmware, design]` intact.
+    app.move_channel_to_section(firmware, Some(sec1), None);
+    assert_eq!(app.home.as_ref().unwrap().store.sections().section(sec1).unwrap().channels, [firmware, design]);
+    assert!(app.backend.take_call(MoveChannel::NAME).is_none(), "no RPC should be sent for a current-section no-op");
+
+    // Picking the built-in group for a channel already outside custom sections is also a no-op.
+    app.move_channel_to_section(general, None, None);
+    assert_eq!(app.home.as_ref().unwrap().store.sections().section_for(general), None);
+    assert!(app.backend.take_call(MoveChannel::NAME).is_none());
+}
+
+/// Checks that `Alt+Shift+Up/Down` and `Alt+Up/Down` land on the first (forward) or last
+/// (backward) visible candidate when the open conversation is hidden by the "Unread only" filter,
+/// both with several unread conversations and with only one.
+#[test]
+fn unread_and_channel_shortcuts_work_when_open_channel_is_hidden_by_unread_filter() {
+    let mut runtime = window("channel");
+    let (general, design) = {
+        let home = runtime.state.home.as_ref().expect("signed in");
+        let find_id = |name: &str| home.store.channels().find(|e| e.channel.name == name).expect(name).channel.id;
+        (find_id("general"), find_id("design"))
+    };
+
+    // Open read `#general`, then turn on "Unread only" so `#general` is hidden from `ordered_channels`.
+    runtime.update(|s, _| {
+        s.open_channel(general);
+        s.toggle_unread_only();
+    });
+    settle(&mut runtime);
+
+    let visible = sidebar_page::ordered_channels(runtime.state.home.as_ref().unwrap());
+    assert!(visible.len() >= 2, "demo has several unread conversations");
+    assert!(!visible.contains(&general), "read open channel is hidden under unread only");
+    let first = visible[0];
+    let last = *visible.last().unwrap();
+    let alt = Mods { alt: true, ..Mods::default() };
+    let alt_shift = Mods { alt: true, shift: true, ..Mods::default() };
+
+    // With several unread conversations: forward lands on the first, backward on the last.
+    runtime.key(KeyEvent { key: Key::Down, mods: alt_shift });
+    settle(&mut runtime);
+    assert_eq!(runtime.state.home.as_ref().unwrap().channel().unwrap().id, first);
+
+    runtime.update(|s, _| s.open_channel(general));
+    settle(&mut runtime);
+    runtime.key(KeyEvent { key: Key::Up, mods: alt_shift });
+    settle(&mut runtime);
+    assert_eq!(runtime.state.home.as_ref().unwrap().channel().unwrap().id, last);
+
+    runtime.update(|s, _| s.open_channel(general));
+    settle(&mut runtime);
+    runtime.key(KeyEvent { key: Key::Down, mods: alt });
+    settle(&mut runtime);
+    assert_eq!(runtime.state.home.as_ref().unwrap().channel().unwrap().id, first);
+
+    runtime.update(|s, _| s.open_channel(general));
+    settle(&mut runtime);
+    runtime.key(KeyEvent { key: Key::Up, mods: alt });
+    settle(&mut runtime);
+    assert_eq!(runtime.state.home.as_ref().unwrap().channel().unwrap().id, last);
+
+    // Leave only `#design` unread while read `#general` is open and hidden.
+    runtime.update(|s, _| {
+        let others: Vec<_> = s.home.as_ref().unwrap().store.channels().map(|e| e.channel.id).filter(|&id| id != design).collect();
+        for id in others {
+            s.mark_channel_read_now(id);
+        }
+        s.open_channel(general);
+    });
+    settle(&mut runtime);
+    assert_eq!(sidebar_page::ordered_channels(runtime.state.home.as_ref().unwrap()), vec![design]);
+
+    for (key, mods) in [(Key::Down, alt_shift), (Key::Up, alt_shift), (Key::Down, alt), (Key::Up, alt)] {
+        runtime.update(|s, _| s.open_channel(general));
+        settle(&mut runtime);
+        runtime.key(KeyEvent { key, mods });
+        settle(&mut runtime);
+        assert_eq!(runtime.state.home.as_ref().unwrap().channel().unwrap().id, design);
+    }
+}
+
+/// Checks that late HTTP replies and failed optimistic callbacks in [`App`] never resurrect a
+/// deleted section or undo a newer gateway event.
+#[test]
+fn late_replies_and_failed_updates_do_not_overwrite_newer_gateway_events() {
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+    let (sec1_snapshot, sec2_snapshot) = {
+        let custom = app.home.as_ref().unwrap().store.sections().custom();
+        (custom[0].clone(), custom[1].clone())
+    };
+    let (sec1, sec2) = (sec1_snapshot.id, sec2_snapshot.id);
+
+    // 1. Local update on sec1 is in flight while another device deletes sec1 at seq 1002;
+    // the older update reply (seq 1001) must NOT resurrect sec1.
+    app.toggle_custom_section_collapsed(sec1);
+    let update_call = app.backend.take_call(Update::NAME).expect("sections.update sent");
+    app.apply(GatewayUpdate::Event { seq: EventSeq(1_002), event: Event::SectionDeleted { section: sec1 } });
+    assert!(app.home.as_ref().unwrap().store.sections().section(sec1).is_none());
+
+    let mut stale = sec1_snapshot;
+    stale.collapsed = true;
+    update_call.deliver(&mut app, Ok(SectionOutput { section: stale, seq: EventSeq(1_001) }));
+    assert!(app.home.as_ref().unwrap().store.sections().section(sec1).is_none());
+
+    // 2. Local collapse on sec2 is in flight; another device collapses and renames sec2 at seq 1003;
+    // local update then fails -> rollback must NOT uncollapse sec2.
+    app.toggle_custom_section_collapsed(sec2);
+    let failed_call = app.backend.take_call(Update::NAME).expect("sections.update sent");
+    let mut newer_meta = sec2_snapshot.meta();
+    newer_meta.name = "Ops (synced)".into();
+    newer_meta.collapsed = true;
+    app.apply(GatewayUpdate::Event { seq: EventSeq(1_003), event: Event::SectionUpdated { section: newer_meta } });
+    failed_call.deliver_err(&mut app, ApiError::new(ErrorCode::Unreachable, "Offline."));
+    let sec2_now = app.home.as_ref().unwrap().store.sections().section(sec2).expect("sec2 still exists");
+    assert!(sec2_now.collapsed);
+    assert_eq!(sec2_now.name, "Ops (synced)");
 }

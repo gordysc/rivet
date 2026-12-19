@@ -38,20 +38,24 @@ async fn sections_lifecycle_boot_and_two_device_sync(db: PgPool) {
     let (mut phone_ws, mut bob_ws, mut eve_ws) = (adas_phone.listen().await, bob.listen().await, eve.listen().await);
 
     // Create two custom sections.
-    let launch = ada.call(Create { name: "Launch".into(), emoji: Some("rocket".into()), sort: SectionSort::Manual }).await.unwrap();
+    let launch_out = ada.call(Create { name: "Launch".into(), emoji: Some("rocket".into()), sort: SectionSort::Manual }).await.unwrap();
+    let launch = launch_out.section;
     assert_eq!(
         (launch.name.as_str(), launch.emoji.as_deref(), launch.position, launch.sort),
         ("Launch", Some("rocket"), 0, SectionSort::Manual)
     );
     assert!(!launch.collapsed && launch.channels.is_empty());
-    assert_eq!(phone_ws.event().await.1, Event::SectionUpdated { section: launch.meta() });
+    let (seq, ev) = phone_ws.event().await;
+    assert_eq!((seq, ev), (launch_out.seq, Event::SectionUpdated { section: launch.meta() }));
 
-    let ops = ada.call(Create { name: "Operations".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap();
+    let ops_out = ada.call(Create { name: "Operations".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap();
+    let ops = ops_out.section;
     assert_eq!((ops.position, ops.sort), (1, SectionSort::Alphabetical));
-    assert_eq!(phone_ws.event().await.1, Event::SectionUpdated { section: ops.meta() });
+    let (seq, ev) = phone_ws.event().await;
+    assert_eq!((seq, ev), (ops_out.seq, Event::SectionUpdated { section: ops.meta() }));
 
     // Rename, set/clear emoji, collapse, and change sort.
-    let updated = ada
+    let updated_out = ada
         .call(Update {
             section: ops.id,
             name: Some("Ops & Support".into()),
@@ -61,59 +65,75 @@ async fn sections_lifecycle_boot_and_two_device_sync(db: PgPool) {
         })
         .await
         .unwrap();
+    let updated = updated_out.section;
     assert_eq!(
         (updated.name.as_str(), updated.emoji.as_deref(), updated.collapsed, updated.sort),
         ("Ops & Support", Some("wrench"), true, SectionSort::Recent)
     );
-    assert_eq!(phone_ws.event().await.1, Event::SectionUpdated { section: updated.meta() });
+    let (seq, ev) = phone_ws.event().await;
+    assert_eq!((seq, ev), (updated_out.seq, Event::SectionUpdated { section: updated.meta() }));
 
-    let cleared = ada.call(Update { section: ops.id, name: None, emoji: Some(String::new()), collapsed: None, sort: None }).await.unwrap();
+    let cleared_out =
+        ada.call(Update { section: ops.id, name: None, emoji: Some(String::new()), collapsed: None, sort: None }).await.unwrap();
+    let cleared = cleared_out.section;
     assert_eq!(cleared.emoji, None);
-    assert_eq!(phone_ws.event().await.1, Event::SectionUpdated { section: cleared.meta() });
+    let (seq, ev) = phone_ws.event().await;
+    assert_eq!((seq, ev), (cleared_out.seq, Event::SectionUpdated { section: cleared.meta() }));
 
-    // No-op update emits no event.
-    ada.call(Update { section: ops.id, name: Some("Ops & Support".into()), emoji: None, collapsed: Some(true), sort: None }).await.unwrap();
+    // No-op update emits no event and reports the unchanged workspace event position.
+    let noop_update = ada
+        .call(Update { section: ops.id, name: Some("Ops & Support".into()), emoji: None, collapsed: Some(true), sort: None })
+        .await
+        .unwrap();
+    assert_eq!(noop_update.seq, cleared_out.seq);
     phone_ws.assert_quiet().await;
 
     // Move channels into Launch in manual order: [design, general, dm] -> move dm to 0 -> [dm, design, general].
     let moved1 = ada.call(MoveChannel { channel: design, section: Some(launch.id), position: None }).await.unwrap();
     assert_eq!(moved1.order, [design]);
-    assert_eq!(phone_ws.event().await.1, Event::SectionChannelMoved { channel: design, section: Some(launch.id), order: vec![design] });
+    let (seq, ev) = phone_ws.event().await;
+    assert_eq!((seq, ev), (moved1.seq, Event::SectionChannelMoved { channel: design, section: Some(launch.id), order: vec![design] }));
 
     let moved2 = ada.call(MoveChannel { channel: general, section: Some(launch.id), position: None }).await.unwrap();
     assert_eq!(moved2.order, [design, general]);
+    let (seq, ev) = phone_ws.event().await;
     assert_eq!(
-        phone_ws.event().await.1,
-        Event::SectionChannelMoved { channel: general, section: Some(launch.id), order: vec![design, general] }
+        (seq, ev),
+        (moved2.seq, Event::SectionChannelMoved { channel: general, section: Some(launch.id), order: vec![design, general] })
     );
 
     let moved3 = ada.call(MoveChannel { channel: dm, section: Some(launch.id), position: Some(0) }).await.unwrap();
     assert_eq!(moved3.order, [dm, design, general]);
+    let (seq, ev) = phone_ws.event().await;
     assert_eq!(
-        phone_ws.event().await.1,
-        Event::SectionChannelMoved { channel: dm, section: Some(launch.id), order: vec![dm, design, general] }
+        (seq, ev),
+        (moved3.seq, Event::SectionChannelMoved { channel: dm, section: Some(launch.id), order: vec![dm, design, general] })
     );
 
     // Moving a channel from Launch to Ops keeps it in at most one custom section.
     let moved4 = ada.call(MoveChannel { channel: general, section: Some(ops.id), position: Some(99) }).await.unwrap();
     assert_eq!(moved4.order, [general]);
-    assert_eq!(phone_ws.event().await.1, Event::SectionChannelMoved { channel: general, section: Some(ops.id), order: vec![general] });
+    let (seq, ev) = phone_ws.event().await;
+    assert_eq!((seq, ev), (moved4.seq, Event::SectionChannelMoved { channel: general, section: Some(ops.id), order: vec![general] }));
 
     // Moving infra to None when it isn't in any custom section is a no-op.
     let noop = ada.call(MoveChannel { channel: infra, section: None, position: None }).await.unwrap();
-    assert_eq!((noop.section, noop.order.is_empty()), (None, true));
+    assert_eq!((noop.section, noop.order.is_empty(), noop.seq), (None, true, moved4.seq));
     phone_ws.assert_quiet().await;
 
     // Reorder custom sections: [ops, launch].
     let reordered = ada.call(Reorder { order: vec![ops.id, launch.id] }).await.unwrap();
     assert_eq!(reordered.order, [ops.id, launch.id]);
-    assert_eq!(phone_ws.event().await.1, Event::SectionsReordered { order: vec![ops.id, launch.id] });
+    let (seq, ev) = phone_ws.event().await;
+    assert_eq!((seq, ev), (reordered.seq, Event::SectionsReordered { order: vec![ops.id, launch.id] }));
 
     // Update built-in group state (Starred, Channels, Direct messages).
-    let built =
+    let built_out =
         ada.call(UpdateBuiltIn { group: BuiltInGroup::Channels, collapsed: Some(true), sort: Some(SectionSort::Recent) }).await.unwrap();
+    let built = built_out.section;
     assert_eq!(built, BuiltInSection { group: BuiltInGroup::Channels, collapsed: true, sort: SectionSort::Recent });
-    assert_eq!(phone_ws.event().await.1, Event::BuiltInSectionUpdated { section: built });
+    let (seq, ev) = phone_ws.event().await;
+    assert_eq!((seq, ev), (built_out.seq, Event::BuiltInSectionUpdated { section: built }));
 
     // Boot returns custom sections in display order with their channels and built-in settings.
     let boot = ada.boot().await;
@@ -150,9 +170,9 @@ async fn sections_refusals_guests_validation_and_limits(db: PgPool) {
     let guest_room = ada.call(CreateChannel { name: "guest-room".into(), purpose: String::new(), private: true }).await.unwrap().channel.id;
     ada.call(Invite { channel: guest_room, members: vec![guest.member()] }).await.unwrap();
 
-    let ada_sec = ada.call(Create { name: "Ada only".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap();
-    let bob_sec = bob.call(Create { name: "Bob only".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap();
-    let guest_sec = guest.call(Create { name: "Guest projects".into(), emoji: None, sort: SectionSort::Manual }).await.unwrap();
+    let ada_sec = ada.call(Create { name: "Ada only".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap().section;
+    let bob_sec = bob.call(Create { name: "Bob only".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap().section;
+    let guest_sec = guest.call(Create { name: "Guest projects".into(), emoji: None, sort: SectionSort::Manual }).await.unwrap().section;
 
     // Another member and another workspace cannot view, edit, delete, reorder or move into Ada's section.
     for person in [&bob, &guest, &eve] {
@@ -172,7 +192,7 @@ async fn sections_refusals_guests_validation_and_limits(db: PgPool) {
     assert_eq!(bob.refused(MoveChannel { channel: secret, section: Some(bob_sec.id), position: None }).await, ErrorCode::NotFound);
     assert_eq!(guest.refused(MoveChannel { channel: open, section: Some(guest_sec.id), position: None }).await, ErrorCode::NotFound);
     assert_eq!(guest.refused(MoveChannel { channel: secret, section: Some(guest_sec.id), position: None }).await, ErrorCode::NotFound);
-    let eve_sec = eve.call(Create { name: "Eve".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap();
+    let eve_sec = eve.call(Create { name: "Eve".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap().section;
     assert_eq!(eve.refused(MoveChannel { channel: open, section: Some(eve_sec.id), position: None }).await, ErrorCode::NotFound);
 
     // Regular member on an unjoined public channel gets Forbidden ("Join the channel first.").
@@ -216,7 +236,7 @@ async fn sections_refusals_guests_validation_and_limits(db: PgPool) {
     .await
     .unwrap();
 
-    let last = bob.call(Create { name: "Final slot".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap();
+    let last = bob.call(Create { name: "Final slot".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap().section;
     assert_eq!(last.position, u32::try_from(MAX_SECTIONS - 1).unwrap());
     assert_eq!(bob.refused(Create { name: "One too many".into(), emoji: None, sort: SectionSort::Alphabetical }).await, ErrorCode::Invalid);
     bob.call(Delete { section: last.id }).await.unwrap();
@@ -237,7 +257,7 @@ async fn losing_leaving_and_rejoining_channels_never_leaks_through_sections(db: 
     bob.call(Join { channel: doomed }).await.unwrap();
     ada.call(Invite { channel: secret, members: vec![bob.member()] }).await.unwrap();
 
-    let sec = bob.call(Create { name: "Work".into(), emoji: None, sort: SectionSort::Manual }).await.unwrap();
+    let sec = bob.call(Create { name: "Work".into(), emoji: None, sort: SectionSort::Manual }).await.unwrap().section;
     bob.call(MoveChannel { channel: open, section: Some(sec.id), position: None }).await.unwrap();
     bob.call(MoveChannel { channel: secret, section: Some(sec.id), position: None }).await.unwrap();
     bob.call(MoveChannel { channel: doomed, section: Some(sec.id), position: None }).await.unwrap();
@@ -272,9 +292,9 @@ async fn concurrent_reorders_from_two_devices_are_safe(db: PgPool) {
     };
     let phone = Person { token: Some(phone_session.token), ..ada.clone() };
 
-    let s1 = ada.call(Create { name: "One".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap();
-    let s2 = ada.call(Create { name: "Two".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap();
-    let s3 = ada.call(Create { name: "Three".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap();
+    let s1 = ada.call(Create { name: "One".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap().section;
+    let s2 = ada.call(Create { name: "Two".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap().section;
+    let s3 = ada.call(Create { name: "Three".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap().section;
 
     // Two devices reorder simultaneously.
     let (r1, r2) =
@@ -285,7 +305,7 @@ async fn concurrent_reorders_from_two_devices_are_safe(db: PgPool) {
     assert_eq!(r2.order.len(), 3);
 
     // Device 1 creates s4 while Device 2 sends a reorder containing only [s1, s2, s3]: s4 is kept.
-    let s4 = ada.call(Create { name: "Four".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap();
+    let s4 = ada.call(Create { name: "Four".into(), emoji: None, sort: SectionSort::Alphabetical }).await.unwrap().section;
     let kept = phone.call(Reorder { order: vec![s1.id, s2.id, s3.id] }).await.unwrap();
     assert_eq!(kept.order, [s1.id, s2.id, s3.id, s4.id]);
 

@@ -8,8 +8,8 @@
 use std::collections::{HashMap, HashSet};
 
 use rivet_core::sections::{
-    BuiltInGroup, BuiltInSection, Create, Delete, MAX_SECTIONS, MoveChannel, MoveChannelOutput, Reorder, ReorderOutput, Section,
-    SectionSort, SidebarSections, Update, UpdateBuiltIn, check_emoji, check_name,
+    BuiltInGroup, BuiltInSection, BuiltInSectionOutput, Create, Delete, MAX_SECTIONS, MoveChannel, MoveChannelOutput, Reorder,
+    ReorderOutput, Section, SectionOutput, SectionSort, SidebarSections, Update, UpdateBuiltIn, check_emoji, check_name,
 };
 use rivet_core::{ApiError, ChannelId, Empty, Event, MemberId, SectionId, WorkspaceId};
 use sqlx::PgConnection;
@@ -203,7 +203,7 @@ async fn compact_section_channels(db: &mut PgConnection, actor: &Actor, section:
 }
 
 /// Creates a custom sidebar section at the end of the caller's custom sections.
-async fn create(app: App, actor: Actor, req: Create) -> Result<Section> {
+async fn create(app: App, actor: Actor, req: Create) -> Result<SectionOutput> {
     let name = check_name(&req.name)?;
     let emoji = req.emoji.as_deref().map(check_emoji).transpose()?.flatten();
 
@@ -240,12 +240,13 @@ async fn create(app: App, actor: Actor, req: Create) -> Result<Section> {
 
     let section = row.into_section(Vec::new());
     change.log(Audience::Member(actor.member), &Event::SectionUpdated { section: section.meta() }).await?;
+    let seq = change.position();
     change.commit().await?;
-    Ok(section)
+    Ok(SectionOutput { section, seq })
 }
 
 /// Changes a custom section's name, emoji, collapsed state, or sort order.
-async fn update(app: App, actor: Actor, req: Update) -> Result<Section> {
+async fn update(app: App, actor: Actor, req: Update) -> Result<SectionOutput> {
     let name = req.name.as_deref().map(check_name).transpose()?;
     // `None` keeps the existing emoji; `Some(None)` clears it; `Some(Some(e))` sets it.
     let emoji = req.emoji.as_deref().map(check_emoji).transpose()?;
@@ -263,7 +264,8 @@ async fn update(app: App, actor: Actor, req: Update) -> Result<Section> {
 
     if next_name == before.name && next_emoji == before.emoji.as_deref() && next_collapsed == before.collapsed && next_sort == before.sort {
         let channels = fetch_section_channels(change.db(), &actor, before.id).await?;
-        return Ok(before.into_section(channels));
+        let seq = change.position();
+        return Ok(SectionOutput { section: before.into_section(channels), seq });
     }
 
     let row: SectionRow = sqlx::query_as(
@@ -283,8 +285,9 @@ async fn update(app: App, actor: Actor, req: Update) -> Result<Section> {
     let channels = fetch_section_channels(change.db(), &actor, before.id).await?;
     let section = row.into_section(channels);
     change.log(Audience::Member(actor.member), &Event::SectionUpdated { section: section.meta() }).await?;
+    let seq = change.position();
     change.commit().await?;
-    Ok(section)
+    Ok(SectionOutput { section, seq })
 }
 
 /// Deletes a custom section, returning its conversations to the built-in groups, and compacts
@@ -345,7 +348,8 @@ async fn reorder(app: App, actor: Actor, req: Reorder) -> Result<ReorderOutput> 
     }
 
     if final_order == existing {
-        return Ok(ReorderOutput { order: final_order });
+        let seq = change.position();
+        return Ok(ReorderOutput { order: final_order, seq });
     }
 
     let positions: Vec<i32> = (0..final_order.len()).map(|i| i32::try_from(i).unwrap_or(i32::MAX)).collect();
@@ -362,8 +366,9 @@ async fn reorder(app: App, actor: Actor, req: Reorder) -> Result<ReorderOutput> 
     .await?;
 
     change.log(Audience::Member(actor.member), &Event::SectionsReordered { order: final_order.clone() }).await?;
+    let seq = change.position();
     change.commit().await?;
-    Ok(ReorderOutput { order: final_order })
+    Ok(ReorderOutput { order: final_order, seq })
 }
 
 /// Moves a joined conversation into a custom section (optionally at a manual position) or back to
@@ -391,7 +396,8 @@ async fn move_channel(app: App, actor: Actor, req: MoveChannel) -> Result<MoveCh
 
     let Some(target_section) = req.section else {
         let Some(old_section) = current_section else {
-            return Ok(MoveChannelOutput { section: None, order: Vec::new() });
+            let seq = change.position();
+            return Ok(MoveChannelOutput { section: None, order: Vec::new(), seq });
         };
         sqlx::query("delete from sidebar_section_channels where member_id = $1 and channel_id = $2")
             .bind(actor.member)
@@ -403,13 +409,15 @@ async fn move_channel(app: App, actor: Actor, req: MoveChannel) -> Result<MoveCh
         change
             .log(Audience::Member(actor.member), &Event::SectionChannelMoved { channel: req.channel, section: None, order: Vec::new() })
             .await?;
+        let seq = change.position();
         change.commit().await?;
-        return Ok(MoveChannelOutput { section: None, order: Vec::new() });
+        return Ok(MoveChannelOutput { section: None, order: Vec::new(), seq });
     };
 
     let current_order = fetch_section_channels(change.db(), &actor, target_section).await?;
     if current_section == Some(target_section) && req.position.is_none() {
-        return Ok(MoveChannelOutput { section: Some(target_section), order: current_order });
+        let seq = change.position();
+        return Ok(MoveChannelOutput { section: Some(target_section), order: current_order, seq });
     }
 
     let mut next_order: Vec<ChannelId> = current_order.iter().copied().filter(|&id| id != req.channel).collect();
@@ -417,7 +425,8 @@ async fn move_channel(app: App, actor: Actor, req: MoveChannel) -> Result<MoveCh
     next_order.insert(insert_at, req.channel);
 
     if current_section == Some(target_section) && next_order == current_order {
-        return Ok(MoveChannelOutput { section: Some(target_section), order: current_order });
+        let seq = change.position();
+        return Ok(MoveChannelOutput { section: Some(target_section), order: current_order, seq });
     }
 
     if let Some(old_section) = current_section
@@ -455,12 +464,13 @@ async fn move_channel(app: App, actor: Actor, req: MoveChannel) -> Result<MoveCh
             &Event::SectionChannelMoved { channel: req.channel, section: Some(target_section), order: next_order.clone() },
         )
         .await?;
+    let seq = change.position();
     change.commit().await?;
-    Ok(MoveChannelOutput { section: Some(target_section), order: next_order })
+    Ok(MoveChannelOutput { section: Some(target_section), order: next_order, seq })
 }
 
 /// Updates a built-in sidebar group's collapsed state or sort order.
-async fn update_built_in(app: App, actor: Actor, req: UpdateBuiltIn) -> Result<BuiltInSection> {
+async fn update_built_in(app: App, actor: Actor, req: UpdateBuiltIn) -> Result<BuiltInSectionOutput> {
     if req.sort == Some(SectionSort::Manual) {
         return Err(ApiError::invalid("Built-in groups can be sorted A to Z or by most recent.").into());
     }
@@ -481,7 +491,8 @@ async fn update_built_in(app: App, actor: Actor, req: UpdateBuiltIn) -> Result<B
     let next =
         BuiltInSection { group: req.group, collapsed: req.collapsed.unwrap_or(before.collapsed), sort: req.sort.unwrap_or(before.sort) };
     if next == before {
-        return Ok(before);
+        let seq = change.position();
+        return Ok(BuiltInSectionOutput { section: before, seq });
     }
 
     sqlx::query(
@@ -501,6 +512,7 @@ async fn update_built_in(app: App, actor: Actor, req: UpdateBuiltIn) -> Result<B
     .await?;
 
     change.log(Audience::Member(actor.member), &Event::BuiltInSectionUpdated { section: next }).await?;
+    let seq = change.position();
     change.commit().await?;
-    Ok(next)
+    Ok(BuiltInSectionOutput { section: next, seq })
 }
