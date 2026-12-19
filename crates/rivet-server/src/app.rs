@@ -24,7 +24,7 @@ use crate::presence::{Presence, PresenceTimings};
 use crate::rpc::Rpc;
 use crate::storage::Storage;
 use crate::totp::SecretKey;
-use crate::{accounts, bookmarks, channels, files, invites, members, messages, pins, presence, saved, threads, workspaces};
+use crate::{accounts, bookmarks, channels, files, invites, members, messages, pins, presence, saved, search, threads, workspaces};
 
 /// The server's clock. Production uses wall time; tests can advance it without sleeping.
 #[derive(Clone, Debug, Default)]
@@ -104,6 +104,8 @@ pub struct AppOptions {
     pub storage: Storage,
     /// Largest file upload accepted, in bytes.
     pub max_file_bytes: u64,
+    /// Maximum time a search transaction may spend on a single SQL statement.
+    pub search_timeout: Duration,
 }
 
 impl Default for AppOptions {
@@ -119,6 +121,7 @@ impl Default for AppOptions {
             presence: PresenceTimings::default(),
             storage: Storage::memory(),
             max_file_bytes: 1024 * 1024 * 1024,
+            search_timeout: Duration::from_secs(3),
         }
     }
 }
@@ -154,6 +157,8 @@ pub struct App {
     pub thumbnail_slots: Arc<Semaphore>,
     /// How long an upload waits for its thumbnail before answering without it.
     pub thumbnail_wait: Duration,
+    /// Maximum time a search transaction may spend on a single SQL statement.
+    pub search_timeout: Duration,
 }
 
 impl App {
@@ -220,6 +225,7 @@ impl App {
             max_file_bytes: options.max_file_bytes,
             thumbnail_slots: Arc::new(Semaphore::new(files::MAX_THUMBNAIL_JOBS)),
             thumbnail_wait: files::THUMBNAIL_WAIT,
+            search_timeout: options.search_timeout,
         };
         // Clone the cheap shared handles into the spawned task so the future is `Send + 'static`.
         tokio::spawn(members::expire_statuses(app.clone()));
@@ -259,6 +265,7 @@ impl App {
         let rpc = saved::routes(rpc);
         let rpc = files::routes(rpc);
         let rpc = threads::routes(rpc);
+        let rpc = search::routes(rpc);
         Router::new()
             .route("/health", get(health))
             .route("/gateway", get(gateway::connect))

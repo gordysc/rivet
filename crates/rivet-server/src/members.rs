@@ -10,6 +10,9 @@
 //!   replaying stored events.
 //! - [`all_visible`] checks targets before opening a direct message or inviting to a channel.
 //! - [`visible_ids`] filters mention targets when a guest posts a message.
+//! - `push_visible_filter` appends the same SQL predicate inside ranked search queries so
+//!   search name resolution and the quick switcher stay indexed within the 20 ms budget at
+//!   50,000 members.
 //! - [`announce`] logs [`Event::MemberUpdated`] once for [`Audience::Regulars`] (so broadcasting
 //!   stays O(1) for full members) and once per visible guest as [`Audience::Member`].
 //! - [`introduce_on_join`] runs when one or more people are added to a channel: any guest who can
@@ -29,8 +32,8 @@ use rivet_core::member::{
 };
 use rivet_core::workspace::Role;
 use rivet_core::{ApiError, ChannelId, Event, MemberId, WorkspaceId, markup};
-use sqlx::PgConnection;
 use sqlx::types::Json;
+use sqlx::{PgConnection, Postgres, QueryBuilder};
 use tokio::time::{self, MissedTickBehavior};
 
 use crate::auth::Actor;
@@ -159,35 +162,53 @@ impl MemberRow {
     }
 }
 
+/// Appends a SQL `where` predicate restricting `members` table `alias` to members of `workspace`
+/// that `guest` may see: themselves and everyone who shares at least one channel with them.
+fn push_guest_visible_filter(qb: &mut QueryBuilder<Postgres>, workspace: WorkspaceId, guest: MemberId, alias: &'static str) {
+    qb.push(alias)
+        .push(".workspace_id = ")
+        .push_bind(workspace)
+        .push(" and (")
+        .push(alias)
+        .push(".id = ")
+        .push_bind(guest)
+        .push(
+            " or exists (select from channel_members mine \
+             join channel_members theirs on theirs.channel_id = mine.channel_id \
+             where mine.member_id = ",
+        )
+        .push_bind(guest)
+        .push(" and theirs.member_id = ")
+        .push(alias)
+        .push(".id))");
+}
+
+/// Appends a SQL `where` predicate restricting `members` table `alias` to members of
+/// `actor.workspace` that `actor` may see: everyone for full members, and only themselves plus
+/// people sharing at least one channel for guests.
+///
+/// Shared by [`visible`], [`all_visible`], [`visible_ids`] and [`crate::search`]. Search name
+/// resolution and the quick switcher run ranked SQL queries over workspaces with up to 50,000
+/// members and must stay under 20 ms, so they compose this predicate directly into indexed SQL
+/// rather than materialising every visible member in Rust.
+pub(crate) fn push_visible_filter(qb: &mut QueryBuilder<Postgres>, actor: &Actor, alias: &'static str) {
+    if actor.role > Role::Guest {
+        qb.push(alias).push(".workspace_id = ").push_bind(actor.workspace);
+    } else {
+        push_guest_visible_filter(qb, actor.workspace, actor.member, alias);
+    }
+}
+
 /// Every member of the workspace the caller may see at `now`, ordered by when they joined.
 ///
 /// # Errors
 ///
 /// When the database does.
 pub async fn visible(db: &mut PgConnection, actor: &Actor, now: Timestamp) -> Result<Vec<Member>> {
-    let rows: Vec<MemberRow> = if actor.role > Role::Guest {
-        sqlx::query_as(concat!("select ", member_columns!(), " from members where workspace_id = $1 order by joined_at, id"))
-            .bind(actor.workspace)
-            .fetch_all(db)
-            .await?
-    } else {
-        sqlx::query_as(concat!(
-            "select ",
-            member_columns!("m."),
-            " from members m
-              where m.workspace_id = $1
-                and (m.id = $2 or exists (
-                    select from channel_members mine
-                      join channel_members theirs on theirs.channel_id = mine.channel_id
-                     where mine.member_id = $2 and theirs.member_id = m.id
-                ))
-              order by m.joined_at, m.id"
-        ))
-        .bind(actor.workspace)
-        .bind(actor.member)
-        .fetch_all(db)
-        .await?
-    };
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(concat!("select ", member_columns!("m."), " from members m where "));
+    push_visible_filter(&mut qb, actor, "m");
+    qb.push(" order by m.joined_at, m.id");
+    let rows: Vec<MemberRow> = qb.build_query_as().fetch_all(db).await?;
     // `collect()` builds the `Vec<Member>` inferred from the return type.
     Ok(rows.into_iter().map(|row| row.into_member(now)).collect())
 }
@@ -198,28 +219,10 @@ pub async fn visible(db: &mut PgConnection, actor: &Actor, now: Timestamp) -> Re
 ///
 /// When the database does.
 pub async fn all_visible(db: &mut PgConnection, actor: &Actor, ids: &[MemberId]) -> Result<bool> {
-    let found: i64 = if actor.role > Role::Guest {
-        sqlx::query_scalar("select count(*) from members where workspace_id = $1 and id = any($2) and deactivated_at is null")
-            .bind(actor.workspace)
-            .bind(ids)
-            .fetch_one(db)
-            .await?
-    } else {
-        sqlx::query_scalar(
-            "select count(*) from members m
-              where m.workspace_id = $1 and m.id = any($2) and m.deactivated_at is null
-                and (m.id = $3 or exists (
-                    select from channel_members mine
-                      join channel_members theirs on theirs.channel_id = mine.channel_id
-                     where mine.member_id = $3 and theirs.member_id = m.id
-                ))",
-        )
-        .bind(actor.workspace)
-        .bind(ids)
-        .bind(actor.member)
-        .fetch_one(db)
-        .await?
-    };
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("select count(*) from members m where ");
+    push_visible_filter(&mut qb, actor, "m");
+    qb.push(" and m.id = any(").push_bind(ids.to_vec()).push(") and m.deactivated_at is null");
+    let found: i64 = qb.build_query_scalar().fetch_one(db).await?;
     Ok(usize::try_from(found) == Ok(ids.len()))
 }
 
@@ -230,20 +233,9 @@ pub async fn all_visible(db: &mut PgConnection, actor: &Actor, ids: &[MemberId])
 ///
 /// When the database does.
 pub async fn visible_peer_ids(db: &mut PgConnection, workspace: WorkspaceId, guest: MemberId) -> Result<HashSet<MemberId>> {
-    let ids: Vec<MemberId> = sqlx::query_scalar(
-        "select m.id
-           from members m
-          where m.workspace_id = $1
-            and (m.id = $2 or exists (
-                select from channel_members mine
-                  join channel_members theirs on theirs.channel_id = mine.channel_id
-                 where mine.member_id = $2 and theirs.member_id = m.id
-            ))",
-    )
-    .bind(workspace)
-    .bind(guest)
-    .fetch_all(db)
-    .await?;
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("select m.id from members m where ");
+    push_guest_visible_filter(&mut qb, workspace, guest, "m");
+    let ids: Vec<MemberId> = qb.build_query_scalar().fetch_all(db).await?;
     // `collect()` moves each `MemberId` into a `HashSet` for O(1) replay filtering.
     Ok(ids.into_iter().collect())
 }
@@ -254,28 +246,10 @@ pub async fn visible_peer_ids(db: &mut PgConnection, workspace: WorkspaceId, gue
 ///
 /// When the database does.
 pub async fn visible_ids(db: &mut PgConnection, actor: &Actor, ids: &[MemberId]) -> Result<Vec<MemberId>> {
-    if actor.role > Role::Guest {
-        return Ok(sqlx::query_scalar("select id from members where workspace_id = $1 and id = any($2)")
-            .bind(actor.workspace)
-            .bind(ids)
-            .fetch_all(db)
-            .await?);
-    }
-    Ok(sqlx::query_scalar(
-        "select m.id
-           from members m
-          where m.workspace_id = $1 and m.id = any($2)
-            and (m.id = $3 or exists (
-                select from channel_members mine
-                  join channel_members theirs on theirs.channel_id = mine.channel_id
-                 where mine.member_id = $3 and theirs.member_id = m.id
-            ))",
-    )
-    .bind(actor.workspace)
-    .bind(ids)
-    .bind(actor.member)
-    .fetch_all(db)
-    .await?)
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("select m.id from members m where ");
+    push_visible_filter(&mut qb, actor, "m");
+    qb.push(" and m.id = any(").push_bind(ids.to_vec()).push(")");
+    Ok(qb.build_query_scalar().fetch_all(db).await?)
 }
 
 /// Logs [`Event::MemberUpdated`] for everyone who may see `member`.

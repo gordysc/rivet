@@ -16,8 +16,6 @@
 //! Nothing here fails: text that isn't quite markup is shown as it was written. Reading takes time
 //! in proportion to the text's length, whatever the text.
 
-#![allow(clippy::missing_docs_in_private_items, reason = "not documented in full yet: #44")]
-
 use crate::event::Mentions;
 use crate::{ChannelId, MemberId};
 
@@ -172,6 +170,12 @@ pub fn mentions(text: &str) -> Mentions {
     found
 }
 
+/// Whether a message's text holds a web or mail link. Links inside code don't count.
+#[must_use]
+pub fn has_link(text: &str) -> bool {
+    parse(text).iter().flat_map(inlines).any(|inline| matches!(inline, Inline::Link { .. }))
+}
+
 /// A message as one line of plain words, for notifications and previews.
 ///
 /// `member` and `channel` give the names to show.
@@ -229,6 +233,7 @@ fn inlines(block: &Block) -> impl Iterator<Item = &Inline> {
     lines.iter().chain(items.iter().flat_map(|item| &item.content))
 }
 
+/// Emits accumulated lines as a block when non-empty, then clears `lines`.
 fn flush_lines(lines: &mut Vec<&str>, block: fn(Vec<Inline>) -> Block, blocks: &mut Vec<Block>) {
     // Blank lines around a block separate it and aren't part of it.
     let text = lines.join("\n");
@@ -261,6 +266,7 @@ fn code_block<'a>(opening: &str, lines: &mut impl Iterator<Item = &'a str>) -> B
     Block::Code { language: is_language.then(|| opening.to_owned()), text: unescape(&text.join("\n")) }
 }
 
+/// Parses one bullet or numbered list line, returning `None` for ordinary text.
 fn list_item(line: &str) -> Option<ListItem> {
     let trimmed = line.trim_start();
     let depth = u8::try_from((line.len() - trimmed.len()) / 2).unwrap_or(u8::MAX).min(8);
@@ -273,6 +279,7 @@ fn list_item(line: &str) -> Option<ListItem> {
     Some(ListItem { depth, number: Some(number), content: parse_inline(rest) })
 }
 
+/// Parses inline mrkdwn starting from plain style.
 fn parse_inline(text: &str) -> Vec<Inline> {
     let mut out = Vec::new();
     read_inline(text, Style::default(), &mut out);
@@ -342,11 +349,13 @@ fn read_inline(src: &str, style: Style, out: &mut Vec<Inline>) {
 
 /// What [`read_inline`] recognised at one place.
 enum Found<'a> {
+    /// A single finished inline token.
     One(Inline),
     /// Text between two markers, still to be read in the style they give it.
     Styled(&'a str, Style),
 }
 
+/// Appends unescaped plain text in `style` when `text` isn't empty.
 fn push_text(text: &str, style: Style, out: &mut Vec<Inline>) {
     if !text.is_empty() {
         out.push(Inline::Text { text: unescape(text), style });
@@ -439,16 +448,20 @@ fn bare_url(src: &str) -> Option<usize> {
     (url.len() > scheme.len()).then_some(url.len())
 }
 
+/// Unit tests for mrkdwn parsing, mentions, links and escaping.
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Unstyled text style used across tests.
     const PLAIN: Style = Style { bold: false, italic: false, strike: false, code: false };
 
+    /// Shorthand for an [`Inline::Text`] node.
     fn text(text: &str, style: Style) -> Inline {
         Inline::Text { text: text.into(), style }
     }
 
+    /// Parses `src` and asserts it yields one paragraph.
     fn paragraph(src: &str) -> Vec<Inline> {
         match parse(src).as_slice() {
             [Block::Paragraph(content)] => content.clone(),
@@ -456,6 +469,7 @@ mod tests {
         }
     }
 
+    /// Styled spans nest and require word boundaries.
     #[test]
     fn styles_nest_and_need_word_boundaries() {
         assert_eq!(
@@ -473,6 +487,7 @@ mod tests {
         }
     }
 
+    /// Links, mentions and emoji parse into their inline variants.
     #[test]
     fn links_mentions_and_emoji() {
         let (member, channel) = (MemberId::new(), ChannelId::new());
@@ -498,12 +513,19 @@ mod tests {
         assert_eq!(paragraph(":wave::skin-tone-3:"), [Inline::Emoji("wave::skin-tone-3".into())]);
     }
 
+    /// Unsafe URL schemes and links inside code are ignored.
     #[test]
     fn only_safe_links_are_links() {
         assert_eq!(paragraph("<javascript:alert(1)|click>"), [text("<javascript:alert(1)|click>", PLAIN)]);
         assert_eq!(paragraph("<file:///etc/passwd>"), [text("<file:///etc/passwd>", PLAIN)]);
+        assert!(has_link("see https://example.com/docs"));
+        assert!(has_link("<mailto:ada@example.com|Ada>"));
+        assert!(!has_link("`https://example.com`"));
+        assert!(!has_link("```\nhttps://example.com\n```"));
+        assert!(!has_link("<javascript:alert(1)|click>"));
     }
 
+    /// Lists, quotes, fenced code and paragraphs split cleanly into blocks.
     #[test]
     fn blocks() {
         let blocks = parse("Plan:\n- one\n  - two\n1. first\n> said\n> this\n```rust\nlet a = &amp;b;\n```\ndone");
@@ -522,6 +544,7 @@ mod tests {
         assert_eq!(parse(" \n\n"), []);
     }
 
+    /// Mentions inside code or escaped text are not extracted.
     #[test]
     fn mentions_skip_code_and_escaped_text() {
         let (a, b) = (MemberId::new(), MemberId::new());
@@ -530,6 +553,7 @@ mod tests {
         assert_eq!(mentions(&escape(&format!("<@{a}> <!here>"))), Mentions::default());
     }
 
+    /// Plain rendering resolves mentions and strips markup.
     #[test]
     fn plain_text_names_everyone() {
         let id = MemberId::new();
@@ -537,6 +561,7 @@ mod tests {
         assert_eq!(shown, "Hi @Ada, see this <3");
     }
 
+    /// Escaping and unescaping round-trip on angle brackets and ampersands.
     #[test]
     fn escaping_round_trips() {
         for s in ["a < b && c > d", "&lt;", "&amp;amp;"] {

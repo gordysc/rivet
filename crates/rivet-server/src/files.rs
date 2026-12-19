@@ -80,7 +80,7 @@ pub fn http_routes() -> Router<App> {
 
 /// A file row shaped for [`File`].
 #[derive(Debug, sqlx::FromRow)]
-struct FileRow {
+pub(crate) struct FileRow {
     /// File identifier.
     id: FileId,
     /// Display name chosen by the uploader.
