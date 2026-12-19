@@ -6,6 +6,7 @@
 
 pub mod app;
 pub mod backend;
+pub mod compose;
 pub mod demo;
 pub mod icons;
 pub mod launch;

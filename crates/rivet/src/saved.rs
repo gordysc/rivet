@@ -244,4 +244,41 @@ mod tests {
         drop(saver);
         assert_eq!(load(&path).last_server.as_ref().map(Url::as_str), Some("https://final.example.com/"));
     }
+
+    /// Checks that an unreadable draft inside an otherwise valid state file never blocks startup.
+    #[test]
+    fn unreadable_draft_does_not_block_loading_saved_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let account = AccountId::new();
+        let workspace = rivet_core::WorkspaceId::new();
+        let channel = rivet_core::ChannelId::new();
+        let json = format!(
+            r#"{{
+                "version": 1,
+                "last_server": "https://chat.example.com/",
+                "servers": [{{
+                    "url": "https://chat.example.com/",
+                    "last_account": "{account}",
+                    "accounts": [{{
+                        "id": "{account}",
+                        "email": "ada@example.com",
+                        "name": "Ada",
+                        "drafts": {{
+                            "{workspace}": [
+                                {{"bad": true}},
+                                {{"channel": "{channel}", "text": "Still here"}}
+                            ]
+                        }}
+                    }}]
+                }}]
+            }}"#
+        );
+        fs::write(&path, json).unwrap();
+        let loaded = load(&path);
+        assert_eq!(loaded.servers.len(), 1);
+        let drafts = &loaded.servers[0].accounts[0].drafts[&workspace];
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].text, "Still here");
+    }
 }

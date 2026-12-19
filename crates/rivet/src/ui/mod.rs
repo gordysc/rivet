@@ -1,6 +1,7 @@
 //! The window: sidebar, toolbar, page and thread, with dialogs and notices above them.
 
 pub mod avatar;
+pub mod composer;
 pub mod dialogs;
 pub mod emoji;
 pub mod markup;
@@ -55,9 +56,13 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
     // `fold` threads each trailing action through `Toolbar::trailing` without a mutable binding.
     let toolbar = channel::actions(home, ui).into_iter().fold(Toolbar::new().leading(channel::title(home, ui)), Toolbar::trailing);
     // Beside a thread, the conversation may be left too narrow to read. The thread then takes its place.
-    let (page, beside) = match channel::thread(app, home, ui) {
-        Some(thread) if app.thread_hides_channel(cx.window_size().0) => (col().w_full().h_full().min_h(0.0).child(thread), None),
-        thread => (channel::view(app, home, ui), thread),
+    let (page, beside) = if app.thread_hides_channel(cx.window_size().0) {
+        let thread = channel::thread(app, home, ui).unwrap_or_else(|| channel::view(app, home, ui));
+        (col().w_full().h_full().min_h(0.0).child(thread), None)
+    } else {
+        let page = channel::view(app, home, ui);
+        let thread = channel::thread(app, home, ui);
+        (page, thread)
     };
     let page = page.key("page");
     let sidebar = sidebar::view(app, home, ui);
@@ -92,9 +97,15 @@ pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
         app.changed();
         return true;
     }
-    if event.key == Key::Escape && app.home.as_ref().is_some_and(|home| home.thread.is_some()) {
-        app.close_thread();
-        return true;
+    if event.key == Key::Escape {
+        if app.home.as_ref().is_some_and(|home| home.editing.is_some()) {
+            app.cancel_editing(tx);
+            return true;
+        }
+        if app.home.as_ref().is_some_and(|home| home.thread.is_some()) {
+            app.close_thread();
+            return true;
+        }
     }
     false
 }

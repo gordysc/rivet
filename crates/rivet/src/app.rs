@@ -10,25 +10,27 @@ use std::path::PathBuf;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rivet_client::gateway::Update;
-use rivet_client::session::{SavedAccount, SavedState};
-use rivet_client::store::{Applied, Store};
+use rivet_client::session::{SavedAccount, SavedDraft, SavedState};
+use rivet_client::store::{Applied, Item, Store};
 use rivet_core::account::{Account, SignOut};
 use rivet_core::channel::{Channel, ChannelKind, Join, Leave, MarkRead, OpenDirect};
 use rivet_core::event::ClientFrame;
-use rivet_core::message::{Anchor, Delete, Edit, History, HistoryOutput, MAX_PAGE, Message, Post, React};
-use rivet_core::workspace::{Boot, CreateInvite, Member, Role, WorkspaceEntry};
+use rivet_core::member::Member;
+use rivet_core::message::{Anchor, Delete, Edit, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post, React};
+use rivet_core::workspace::{Boot, CreateInvite, Role, WorkspaceEntry};
 use rivet_core::{ApiError, ChannelId, EventSeq, MemberId, MessageId, WorkspaceId};
-use rune::TextEdit;
+use rune::{TextEdit, Tx};
 use rune_kit::shell::PaneState;
 use uuid::Uuid;
 
 use crate::backend::Backend;
+use crate::compose::{self, ComposerState, Editing};
 use crate::pages::browse::Browser;
 use crate::pages::sign_in::SignIn;
 use crate::pages::transcript::Transcript;
 use crate::saved;
 use crate::ui::dialogs::{Confirm, InviteCode};
-use crate::ui::markup::{Editable, Names};
+use crate::ui::markup::Names;
 
 /// Messages asked for at a time: about three screens.
 const PAGE: u16 = 60;
@@ -71,16 +73,6 @@ impl Retry {
     fn ready(self, now: Timestamp) -> bool {
         self.next_at.is_some_and(|at| now >= at)
     }
-}
-
-/// Inline editor state for a message being edited.
-pub struct Editing {
-    /// The message being edited.
-    pub message: MessageId,
-    /// Editable text shown in the inline text area.
-    pub edit: TextEdit,
-    /// Original `mrkdwn` and entity map so mentions, channels, and links survive edits.
-    editable: Editable,
 }
 
 /// Where messages are written and shown: a channel, or a thread in one.
@@ -129,7 +121,13 @@ pub struct Home {
     pub thread: Option<Transcript>,
     /// What's been written and not sent, in each place.
     pub drafts: HashMap<Place, TextEdit>,
-    /// The message being edited, and its readable text and markup map.
+    /// Per-place suggestion popup and inline link form state.
+    pub composers: HashMap<Place, ComposerState>,
+    /// Whether the composer formatting toolbar is shown.
+    pub toolbar_visible: bool,
+    /// Whether any draft changed since the last save to disk.
+    pub(crate) drafts_dirty: bool,
+    /// The message being edited in place, if any.
     pub editing: Option<Editing>,
     /// When the server was last told that the reader is writing, and where.
     typing_told: Option<(Place, Timestamp)>,
@@ -155,6 +153,9 @@ impl Home {
                 .map_or_else(Transcript::nowhere, |(channel, read)| Transcript::new(Place { channel, thread: None }, Some(read))),
             thread: None,
             drafts: HashMap::new(),
+            composers: HashMap::new(),
+            toolbar_visible: true,
+            drafts_dirty: false,
             editing: None,
             typing_told: None,
             read_told: HashMap::new(),
@@ -213,6 +214,12 @@ impl Home {
     /// What's been written in a place and not sent.
     pub fn draft(&mut self, place: Place) -> &mut TextEdit {
         self.drafts.entry(place).or_default()
+    }
+
+    /// Whether `channel` or any thread in it holds unsent draft text.
+    #[must_use]
+    pub fn has_draft(&self, channel: ChannelId) -> bool {
+        self.drafts.iter().any(|(place, draft)| place.channel == channel && !draft.text.trim().is_empty())
     }
 
     /// Puts the caret in a place's field.
@@ -295,7 +302,7 @@ pub struct App {
     /// The menu under the workspace's name is open.
     pub workspace_menu: bool,
     /// What a field edits when what it belonged to went away with its last key on the way.
-    stray: TextEdit,
+    pub(crate) stray: TextEdit,
     /// Monotonic counter assigning a unique ID to each [`Toast`].
     next_id: u64,
     /// Monotonic counter identifying the newest in-flight workspace switch.
@@ -406,6 +413,9 @@ impl App {
         if read_due {
             self.mark_read();
         }
+        if self.home.as_ref().is_some_and(|home| home.drafts_dirty) {
+            self.save();
+        }
     }
 
     // The workspace
@@ -503,10 +513,21 @@ impl App {
         let mut home = Home::new(store, last);
         if let Some(old) = old {
             home.drafts = old.drafts;
+            home.composers = old.composers;
+            home.toolbar_visible = old.toolbar_visible;
+            home.drafts_dirty = old.drafts_dirty;
             home.editing = old.editing;
             let thread = old.thread.as_ref().and_then(Transcript::place);
             if home.transcript.place().is_some_and(|shown| thread.is_some_and(|thread| thread.channel == shown.channel)) {
                 home.thread = thread.map(|place| Transcript::new(place, None));
+            }
+        } else if let Some(saved_drafts) = self.saved_account().and_then(|account| account.drafts.get(&workspace)).cloned() {
+            for saved_draft in saved_drafts {
+                if !saved_draft.text.trim().is_empty() && home.store.channel(saved_draft.channel).is_some() {
+                    let place = Place { channel: saved_draft.channel, thread: saved_draft.thread };
+                    let edit = compose::from_markup(&saved_draft.text, &home);
+                    home.drafts.insert(place, edit);
+                }
             }
         }
         if let Some(place) = home.transcript.place() {
@@ -564,6 +585,7 @@ impl App {
 
     /// Shows the reader's workspaces, to choose or add one.
     pub fn leave_workspace(&mut self) {
+        self.save();
         self.switching = None;
         self.sign_in.busy = false;
         self.backend.unfollow();
@@ -598,6 +620,9 @@ impl App {
         if let Some((server, account)) = self.backend.api().map(|api| api.server().clone()).zip(self.account.take()) {
             if let Some(known) = self.saved.servers.iter_mut().find(|known| known.url == server) {
                 known.last_account = None;
+                if let Some(saved_account) = known.accounts.iter_mut().find(|saved| saved.id == account.id) {
+                    saved_account.drafts.clear();
+                }
             }
             self.backend.background(
                 move || saved::forget_token(&server, account.id),
@@ -608,10 +633,10 @@ impl App {
                 },
             );
         }
+        self.home = None;
         self.save();
         self.backend.unfollow();
         self.backend.set_api(None);
-        self.home = None;
         self.workspaces.clear();
         // `mem::take` moves the typed server field out and leaves a default `TextEdit` in place.
         let server = std::mem::take(&mut self.sign_in.server);
@@ -635,18 +660,42 @@ impl App {
         self.saved.servers.iter_mut().find(|known| known.url == *server)?.accounts.iter_mut().find(|known| known.id == id)
     }
 
-    /// Queues what's kept between runs to be written off the UI thread.
-    pub fn save(&self) {
+    /// Copies the open workspace's non-empty unsent drafts into [`Self::saved`].
+    pub fn sync_saved_drafts(&mut self) {
+        let Some(home) = &mut self.home else { return };
+        let workspace = home.store.workspace().id;
+        let mut entries: Vec<SavedDraft> = home
+            .drafts
+            .iter()
+            .filter_map(|(place, edit)| {
+                let text = compose::to_markup(edit);
+                (!text.trim().is_empty()).then_some(SavedDraft { channel: place.channel, thread: place.thread, text })
+            })
+            .collect();
+        entries.sort_by_key(|draft| (draft.channel, draft.thread));
+        home.drafts_dirty = false;
+        if let Some(account) = self.saved_account_mut() {
+            if entries.is_empty() {
+                account.drafts.remove(&workspace);
+            } else {
+                account.drafts.insert(workspace, entries);
+            }
+        }
+    }
+
+    /// Queues what's kept between runs, including unsent drafts, to be written off the UI thread.
+    pub fn save(&mut self) {
         if !self.saved_loaded {
             return;
         }
+        self.sync_saved_drafts();
         if let Some(saver) = &self.saver {
             saver.save(self.saved.clone());
         }
     }
 
     /// Queues the current saved state and waits for the background writer to finish, for quitting.
-    pub fn flush_save(&self) {
+    pub fn flush_save(&mut self) {
         self.save();
         if let Some(saver) = &self.saver {
             saver.flush();
@@ -670,8 +719,12 @@ impl App {
         }
         home.focus(Place { channel, thread: None });
         let workspace = home.store.workspace().id;
+        let dirty = home.drafts_dirty;
         if let Some(account) = self.saved_account_mut() {
             account.last_channels.insert(workspace, channel);
+        }
+        if dirty {
+            self.save();
         }
         self.changed();
     }
@@ -789,15 +842,16 @@ impl App {
         let now = self.now;
         let Some(home) = &mut self.home else { return };
         let draft = home.draft(place);
-        let text = draft.text.trim();
+        let raw = compose::to_markup(draft);
+        let text = raw.trim().to_owned();
         if text.is_empty() {
             return;
         }
-        // Formatting typed as `*bold*` stays; anything that could pass for a mention or link doesn't.
-        let text = rivet_core::markup::escape(text);
         let focused = draft.focused;
         *draft = TextEdit::default();
         draft.focused = focused;
+        home.composers.remove(&place);
+        home.drafts_dirty = true;
         home.typing_told = None;
         let post = Post { channel: place.channel, text, thread: place.thread, broadcast: false, nonce: Uuid::new_v4(), files: Vec::new() };
         home.store.post_started(&post, now);
@@ -805,6 +859,7 @@ impl App {
             transcript.follow();
         }
         self.post(post);
+        self.save();
         self.changed();
     }
 
@@ -847,23 +902,94 @@ impl App {
         self.home.as_mut().and_then(|home| home.editing.as_mut()).map_or(&mut self.stray, |editing| &mut editing.edit)
     }
 
-    /// Starts editing a message, showing mentions, channels, and links in readable form.
-    pub fn start_editing(&mut self, message: &Message) {
+    /// Starts editing a message in place, restoring its mention pills and unescaped text.
+    pub fn start_editing(&mut self, place: Place, message: &Message) {
         let Some(home) = &mut self.home else { return };
-        let editable = Editable::from_source(&message.text, home);
-        let mut edit = TextEdit::new(editable.text.clone());
+        let mut edit = compose::from_markup(&message.text, home);
+        let original_markup = compose::to_markup(&edit).trim().to_owned();
         edit.focused = true;
-        home.editing = Some(Editing { message: message.id, edit, editable });
+        for draft in home.drafts.values_mut() {
+            draft.focused = false;
+        }
+        home.editing =
+            Some(Editing { message: message.id, place, edit, original_markup, saving: false, error: None, ui: ComposerState::default() });
     }
 
-    /// Saves the message being edited, or does nothing when the text is unchanged.
+    /// Starts editing the reader's most recent non-deleted message in `place`. Returns `true` if
+    /// one was found.
+    pub fn edit_last_message(&mut self, place: Place, tx: &mut Tx) -> bool {
+        let last = self.home.as_ref().and_then(|home| {
+            let me = home.store.me().id;
+            let timeline = place.thread.map_or_else(|| home.store.timeline(place.channel), |t| home.store.thread(t))?;
+            timeline.items().iter().rev().find_map(|item| match item {
+                Item::Message(message) if message.author == me && !message.deleted && message.kind == MessageKind::Text => {
+                    Some(message.clone())
+                }
+                _ => None,
+            })
+        });
+        let Some(message) = last else { return false };
+        self.start_editing(place, &message);
+        tx.focus_when_shown("edit-field", false);
+        true
+    }
+
+    /// Cancels inline message editing and returns focus to the conversation's composer.
+    pub fn cancel_editing(&mut self, tx: &mut Tx) {
+        if let Some(home) = &mut self.home
+            && let Some(editing) = home.editing.take()
+        {
+            home.focus(editing.place);
+            tx.focus(crate::pages::composer::composer_key(editing.place), false);
+        }
+    }
+
+    /// Saves the message being edited, keeping the text in place until the server confirms.
+    ///
+    /// Does nothing and closes the editor when the text is unchanged.
     pub fn finish_editing(&mut self) {
-        let Some(editing) = self.home.as_mut().and_then(|home| home.editing.take()) else { return };
-        if editing.edit.text.trim().is_empty() {
-            self.ask_to_delete(editing.message);
-        } else if !editing.editable.is_unchanged(&editing.edit.text) {
-            let text = editing.editable.to_mrkdwn(&editing.edit.text);
-            self.backend.call(Edit { message: editing.message, text }, |app, answer| app.report(answer));
+        let Some(home) = &mut self.home else { return };
+        let Some(editing) = home.editing.as_mut() else { return };
+        if editing.saving {
+            return;
+        }
+        let message = editing.message;
+        let text = compose::to_markup(&editing.edit).trim().to_owned();
+        if text.is_empty() {
+            self.ask_to_delete(message);
+            return;
+        }
+        if text == editing.original_markup {
+            if let Some(done) = home.editing.take() {
+                home.focus(done.place);
+            }
+            return;
+        }
+        editing.saving = true;
+        editing.error = None;
+        self.backend.call(Edit { message, text }, move |app, answer| app.edit_finished(message, answer));
+    }
+
+    /// Handles the server's answer to an inline edit, closing the editor on success or keeping the
+    /// text and showing the error on failure.
+    pub fn edit_finished(&mut self, message: MessageId, answer: Result<Message, ApiError>) {
+        let Some(home) = &mut self.home else { return };
+        match answer {
+            Ok(_) => {
+                if home.editing.as_ref().is_some_and(|e| e.message == message)
+                    && let Some(editing) = home.editing.take()
+                {
+                    home.focus(editing.place);
+                }
+            }
+            Err(error) => {
+                if let Some(editing) = home.editing.as_mut().filter(|e| e.message == message) {
+                    editing.saving = false;
+                    editing.error = Some(error.message);
+                } else {
+                    self.toast_error(error.message);
+                }
+            }
         }
     }
 
@@ -871,6 +997,11 @@ impl App {
     pub fn ask_to_delete(&mut self, message: MessageId) {
         self.confirm =
             Some(Confirm::new("Delete this message?", "It's deleted for everyone, and can't be brought back.", "Delete", move |app| {
+                if let Some(home) = &mut app.home
+                    && home.editing.as_ref().is_some_and(|e| e.message == message)
+                {
+                    home.editing = None;
+                }
                 app.backend.call(Delete { message }, |app, answer| app.report(answer));
             }));
     }

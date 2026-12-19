@@ -44,6 +44,14 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("second-step", demo::second_step_scene),
     ("workspaces", demo::workspaces_scene),
     ("first-workspace", demo::first_workspace_scene),
+    ("composer-toolbar", demo::composer_toolbar_scene),
+    ("suggest-mention", demo::suggest_mention_scene),
+    ("suggest-channel", demo::suggest_channel_scene),
+    ("suggest-emoji", demo::suggest_emoji_scene),
+    ("composer-long", demo::composer_long_scene),
+    ("editing", demo::editing_scene),
+    ("failed-edit", demo::failed_edit_scene),
+    ("channel-draft", demo::channel_draft_scene),
 ];
 
 /// The app with the demo in it, which is what snapshots and tests draw.

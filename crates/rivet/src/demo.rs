@@ -465,14 +465,14 @@ pub fn offline_scene(app: &mut App) {
 
 /// A message being edited, and one half written.
 pub fn writing_scene(app: &mut App) {
+    let place = Place { channel: channel_id(GENERAL), thread: None };
     let mine = general_messages().into_iter().find(|message| message.author == member_id(MAYA));
     app.open_channel(channel_id(GENERAL));
     if let Some(message) = mine {
-        app.start_editing(&message);
+        app.start_editing(place, &message);
     }
     if let Some(home) = &mut app.home {
-        *home.draft(Place { channel: channel_id(GENERAL), thread: None }) =
-            TextEdit::new("The plans are on the wall by the kitchen.\nBring a pen if you have opinions.");
+        *home.draft(place) = TextEdit::new("The plans are on the wall by the kitchen.\nBring a pen if you have opinions.");
     }
 }
 
@@ -563,4 +563,113 @@ pub fn workspaces_scene(app: &mut App) {
 pub fn first_workspace_scene(app: &mut App) {
     sign_in_scene(app);
     app.account = Some(account());
+}
+
+/// Composer toolbar shown with formatted text, a mention pill, and a channel link.
+pub fn composer_toolbar_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    if let Some(home) = &mut app.home {
+        let mut edit = crate::compose::from_markup(
+            &format!(
+                "Update for <@{}> on <#{}>:\n- *Thermal test* passed at `61 °C`\n- _Proofs_ look good in <https://files.northwind.example/mk2|the deck>\n> Ready to lock the board today.",
+                member_id(TOMAS),
+                channel_id(FIRMWARE),
+            ),
+            home,
+        );
+        edit.focused = true;
+        // Put caret inside `*Thermal test*` so Bold lights up in the toolbar.
+        if let Some(pos) = edit.text.find("Thermal") {
+            edit.set_caret(pos + 2);
+        }
+        home.drafts.insert(place, edit);
+        home.toolbar_visible = true;
+    }
+}
+
+/// Mention suggestion popup open while typing `@`.
+pub fn suggest_mention_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    if let Some(home) = &mut app.home {
+        let mut edit = TextEdit::new("Looping in @");
+        edit.focused = true;
+        home.drafts.insert(place, edit);
+    }
+}
+
+/// Channel suggestion popup open while typing `#`.
+pub fn suggest_channel_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    if let Some(home) = &mut app.home {
+        let mut edit = TextEdit::new("Full notes are over in #");
+        edit.focused = true;
+        home.drafts.insert(place, edit);
+    }
+}
+
+/// Emoji suggestion popup open while typing `:ta`.
+pub fn suggest_emoji_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    if let Some(home) = &mut app.home {
+        let mut edit = TextEdit::new("Ships on schedule :ta");
+        edit.focused = true;
+        home.drafts.insert(place, edit);
+    }
+}
+
+/// A long multi-paragraph draft that reaches the composer height cap and scrolls.
+pub fn composer_long_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    let body = [
+        "*Launch readiness checklist*",
+        "1. Lock Mk II board revision with hardware and quality sign-off.",
+        "2. Freeze firmware `2.4.0-rc2` once the cold-temperature battery gauge drift is calibrated.",
+        "3. Confirm final packaging colour proofs with the printer before Friday noon.",
+        "4. Publish updated spec sheet and press photos to the launch page.",
+        "5. Brief support on the night-dimming status light behaviour and replacement policy.",
+        "",
+        "> Target ship date remains June 24. Flag any supplier delay in #supply-chain right away.",
+        "",
+        "Open questions for tomorrow's review:",
+        "- Do we include the braided USB-C cable in the first 4,000 units?",
+        "- Who owns the live status checklist during the morning rollout?",
+        "- Are the bench logs archived for every unit in the burn-in batch?",
+        "- Should we stage the firmware update service 24 hours ahead of the announcement?",
+    ]
+    .join("\n");
+    if let Some(home) = &mut app.home {
+        let mut edit = TextEdit::new(body);
+        edit.focused = true;
+        home.drafts.insert(place, edit);
+    }
+}
+
+/// Editing your own message in place with the inline composer.
+pub fn editing_scene(app: &mut App) {
+    let place = Place { channel: channel_id(GENERAL), thread: None };
+    let mine = general_messages().into_iter().find(|message| message.author == member_id(MAYA));
+    app.open_channel(channel_id(GENERAL));
+    if let Some(message) = mine {
+        app.start_editing(place, &message);
+    }
+}
+
+/// Inline edit after a failed save: edited text stays intact with the error shown.
+pub fn failed_edit_scene(app: &mut App) {
+    editing_scene(app);
+    if let Some(editing) = app.home.as_mut().and_then(|home| home.editing.as_mut()) {
+        editing.edit = TextEdit::new("We signed the lease for the second floor :tada: Desk plans by *Monday*.");
+        editing.edit.focused = true;
+        editing.error = Some("The server couldn't be reached. Your changes were kept—try saving again.".into());
+    }
+}
+
+/// Sidebar marking channels that hold unsent drafts while reading another channel.
+pub fn channel_draft_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.drafts.insert(Place { channel: channel_id(GENERAL), thread: None }, TextEdit::new("Quick note about Friday's lab hours…"));
+        home.drafts.insert(Place { channel: channel_id(FIRMWARE), thread: None }, TextEdit::new("Checking `2.4.0-rc2` on unit 14."));
+        home.drafts
+            .insert(Place { channel: channel_id(20), thread: None }, TextEdit::new("Free at 11:30 if you want to look at the board."));
+    }
 }
