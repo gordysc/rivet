@@ -129,10 +129,14 @@ language sql immutable parallel safe as $$
 $$;
 
 -- Approximates `rivet_core::markup::has_link` in SQL for backfilling existing messages: removes
--- single-line fenced blocks, closed multi-line fenced blocks (using a leading non-greedy
--- quantifier so PostgreSQL ARE stays non-greedy), unclosed fenced blocks, and matched single-line
--- inline backtick pairs, then checks for an angle-bracket `http`/`https`/`mailto` link or a bare
--- `http`/`https` URL at a word boundary.
+-- single-line fenced blocks, closed multi-line fenced blocks, unclosed fenced blocks, and matched
+-- single-line inline backtick pairs, then checks for an angle-bracket `http`/`https`/`mailto` link
+-- or a bare `http`/`https` URL at a word boundary.
+--
+-- The pattern for closed multi-line blocks must match the shortest text, or it also removes what
+-- stands between two blocks. PostgreSQL takes that choice for the whole pattern from its first part
+-- that has one. So it starts with the non-greedy `*?` and has no `|`, which is always greedy. The
+-- `w` flag lets `^` and `$` match at each line instead.
 --
 -- Live posts and edits always use `rivet_core::markup::has_link` in Rust. This SQL helper can
 -- still differ on rare edge cases: backticks inside an angle-bracket link label, a bare URL
@@ -152,9 +156,9 @@ language sql immutable parallel safe as $$
                           '',
                           'gn'
                       ),
-                      '(^|\n)[ \t]*?```.*?\n[^\n]*?```[ \t]*(?=\n|$)',
-                      E'\n',
-                      'g'
+                      '^[ \t]*?```.*?\n[^\n]*?```[ \t]*$',
+                      '',
+                      'gw'
                   ),
                   '(^|\n)[ \t]*```.*$',
                   E'\n'
