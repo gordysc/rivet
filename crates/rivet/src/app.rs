@@ -2025,6 +2025,8 @@ impl App {
 
     /// Shows an interactive toast with Open, Complete, and Remind me later buttons when a reminder
     /// or saved item reaches its due time while the app is open.
+    ///
+    /// A person who is in another app gets a desktop notification too.
     pub fn push_due_toast(&mut self, notice: ReminderNotice) {
         self.next_id += 1;
         let (text, target) = match notice {
@@ -2059,6 +2061,7 @@ impl App {
                 (summary, DueToastTarget::SavedItem { message: entry.message, channel: entry.channel })
             }
         };
+        self.notify_due(&target, &text);
         let until = self.now.saturating_add(jiff::SignedDuration::from_secs(60)).unwrap_or(Timestamp::MAX);
         self.toasts.push(Toast { id: self.next_id, text, error: false, until, due: Some(target) });
         let excess = self.toasts.len().saturating_sub(4);
