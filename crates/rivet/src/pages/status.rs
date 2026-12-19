@@ -88,6 +88,17 @@ pub fn profile_next_scheduled(app: &App, k: &Kit) -> Option<El> {
         heading = heading.child(Badge::new(format!("+{extra} more")).variant(BadgeVariant::Subtle).build(k));
     }
 
+    // The label keeps the plain summary, because a custom emoji is a picture with no text.
+    let mut summary_row = row().w_full().gap(6.0).center_y();
+    if let Some(home) = &app.home
+        && !next.emoji.is_empty()
+    {
+        summary_row = summary_row.child(emoji::view(k, home, &next.emoji, 15.0));
+    }
+    if !next.text.is_empty() {
+        summary_row = summary_row.child(text(next.text.clone()).font(k.ty.ui_medium).color(k.c.text_base).wrap().grow(1.0).min_w(0.0));
+    }
+
     let mut card = col()
         .key("profile-next-scheduled")
         .w_full()
@@ -106,7 +117,7 @@ pub fn profile_next_scheduled(app: &App, k: &Kit) -> Option<El> {
             s.profile.dialog_return_focus = Some("profile-next-scheduled");
         })
         .child(heading)
-        .child(text(summary).font(k.ty.ui_medium).color(k.c.text_base).wrap())
+        .child(summary_row)
         .child(text(window).font(k.ty.small).color(k.c.text_muted).wrap());
 
     if next.pause_notifications {
@@ -238,10 +249,10 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
                     d.emoji_picker = !d.emoji_picker;
                 }
             });
-        if !dialog.emoji.is_empty()
-            && let Some(glyph) = emoji::glyph(&dialog.emoji)
+        if let Some(home) = &app.home
+            && !dialog.emoji.trim().is_empty()
         {
-            btn = btn.child(text(glyph).font(k.text(TextStyle::new(17.0, 400.0))));
+            btn = btn.child(emoji::view(k, home, &dialog.emoji, 17.0));
         } else {
             btn = btn.child(icon(&icons::SMILE, k.text_size(16.0).min(22.0)).color(k.c.icon_muted).a11y_hidden());
         }
@@ -663,12 +674,13 @@ fn scheduled_list(app: &App, dialog: &StatusDialog, scheduled: &[ScheduledStatus
 fn scheduled_row(app: &App, dialog: &StatusDialog, item: &ScheduledStatus, zone: &TimeZone, k: &Kit) -> El {
     let id = item.id;
     let confirming = dialog.confirm_cancel == Some(id);
-    let glyph = (!item.emoji.is_empty()).then(|| emoji::glyph(&item.emoji).map_or_else(|| format!(":{}:", item.emoji), str::to_owned));
     let window = format_window(item.starts_at, item.ends_at, app.now, zone, &app.zone);
 
     let mut title_row = row().w_full().gap(6.0).center_y().min_w(0.0);
-    if let Some(glyph) = glyph {
-        title_row = title_row.child(text(glyph).font(k.text(TextStyle::new(15.0, 400.0))));
+    if let Some(home) = &app.home
+        && !item.emoji.is_empty()
+    {
+        title_row = title_row.child(emoji::view(k, home, &item.emoji, 15.0));
     }
     let label_text = if item.text.is_empty() { format!(":{}:", item.emoji) } else { item.text.clone() };
     title_row = title_row.child(text(label_text).font(k.ty.ui_medium).color(k.c.text_base).wrap().grow(1.0).min_w(0.0));

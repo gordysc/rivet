@@ -20,8 +20,9 @@ use rune::{El, TextEdit, TextStyle, Tx, icon, row, text};
 use rune_kit::{Kit, MenuEntry, MenuItem};
 use uuid::Uuid;
 
-use crate::app::{App, Home};
+use crate::app::{App, Connection, Home};
 use crate::icons;
+use crate::later::DueToastTarget;
 use crate::link::MessageLink;
 use crate::notifier::{Availability, Notice, Notifier, NullNotifier, ShellState, SystemEvent, Target, window_title};
 use crate::pages::{profile, transcript};
@@ -74,10 +75,10 @@ struct WaitingThreadCheck {
 /// One notification candidate collected while the gateway catches up after a reconnect.
 #[derive(Clone)]
 struct CatchUpEntry {
-    /// The message that qualified for a notification.
+    /// The message that qualified for a notification, with any later edit.
     message: Message,
-    /// Why [`rivet_client::Store::should_notify`] decided to notify.
-    reason: NotifyReason,
+    /// Who the message mentions, kept so the decision can be made again once catch-up ends.
+    mentions: Mentions,
 }
 
 /// Notification delivery state, catch-up buffering, and Preferences > Notifications form fields.
@@ -411,10 +412,10 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 /// Builds the title and body for a single summary notification after reconnecting with multiple
 /// missed messages.
 #[must_use]
-fn format_catch_up_summary(home: &Home, entries: &[CatchUpEntry]) -> (String, String) {
+fn format_catch_up_summary(home: &Home, messages: &[Message]) -> (String, String) {
     let workspace_name = home.store.workspace().name.clone();
-    let channels: HashSet<ChannelId> = entries.iter().map(|entry| entry.message.channel).collect();
-    let count = entries.len();
+    let channels: HashSet<ChannelId> = messages.iter().map(|message| message.channel).collect();
+    let count = messages.len();
     let body = if channels.len() == 1
         && let Some(&channel_id) = channels.iter().next()
         && let Some(entry) = home.store.channel(channel_id)
@@ -608,7 +609,15 @@ impl App {
                 }
             }
             Event::MessageUpdated { message } => {
-                self.notifications.waiting_threads.clear();
+                // A reply also updates its root's reply count, and the server sends that before
+                // `ThreadUpdated`. So only an update of another message ends the wait.
+                self.notifications.waiting_threads.retain(|wait| wait.thread == message.id && !message.deleted);
+                // The store forgets a deleted message, so the queue has to drop it or keep its edit.
+                if message.deleted {
+                    self.notifications.catch_up.retain(|entry| entry.message.id != message.id);
+                } else if let Some(entry) = self.notifications.catch_up.iter_mut().find(|entry| entry.message.id == message.id) {
+                    entry.message = message.clone();
+                }
                 if message.deleted {
                     let key = NoticeKey { workspace, channel: message.channel, thread: message.thread };
                     if self.notifications.active.get(&key) == Some(&message.seq) {
@@ -648,44 +657,36 @@ impl App {
             return;
         }
 
-        // Drop any catch-up messages that were later read, deleted, or opened before catch-up ended.
-        let still_relevant: Vec<CatchUpEntry> = queued
+        // Later events can have read a message, opened its conversation, left its channel or turned
+        // its notifications off, so decide again with the state that catch-up ended in.
+        let still_relevant: Vec<(Message, NotifyReason)> = queued
             .into_iter()
-            .filter(|entry| {
-                let Some(ch) = home.store.channel(entry.message.channel) else { return false };
-                if let Some(root) = entry.message.thread {
-                    if viewing.thread == Some(root) {
-                        return false;
-                    }
-                    if home.store.thread_state(root).is_some_and(|s| s.last_read >= entry.message.seq) {
-                        return false;
-                    }
-                } else {
-                    if viewing.channel == Some(entry.message.channel) {
-                        return false;
-                    }
-                    if ch.membership.last_read >= entry.message.seq {
-                        return false;
-                    }
+            .filter_map(|CatchUpEntry { message, mentions }| {
+                let last_read = match message.thread {
+                    Some(root) => home.store.thread_state(root).map(|state| state.last_read),
+                    None => home.store.channel(message.channel).map(|entry| entry.membership.last_read),
+                };
+                if last_read.is_some_and(|last_read| last_read >= message.seq) {
+                    return None;
                 }
-                !home.store.find_message(entry.message.channel, entry.message.thread, entry.message.id).is_some_and(|m| m.deleted)
+                match home.store.should_notify(&message, &mentions, now, viewing) {
+                    NotifyCheck::Decided(Decision::Notify(reason)) => Some((message, reason)),
+                    NotifyCheck::Decided(Decision::Silent(_)) | NotifyCheck::WaitForThread { .. } => None,
+                }
             })
             .collect();
 
-        if still_relevant.is_empty() {
+        if let [(message, reason)] = still_relevant.as_slice() {
+            self.deliver_single_notice(message, *reason);
             return;
         }
-        if still_relevant.len() == 1 {
-            let entry = &still_relevant[0];
-            self.deliver_single_notice(&entry.message, entry.reason);
-            return;
-        }
+        let messages: Vec<Message> = still_relevant.into_iter().map(|(message, _)| message).collect();
+        let Some(newest) = messages.last() else { return };
 
         // Multiple missed messages: show one calm summary notification pointing to the newest one.
         let workspace = home.store.workspace().id;
         let play_sound = home.store.notifications().sound && !home.store.me().is_paused(now);
-        let (title, body) = format_catch_up_summary(home, &still_relevant);
-        let newest = &still_relevant[still_relevant.len() - 1].message;
+        let (title, body) = format_catch_up_summary(home, &messages);
         let group = conversation_group(workspace, newest.channel, newest.thread);
         let target = Target { workspace, channel: newest.channel, thread: newest.thread, message: newest.id, seq: newest.seq };
         let key = NoticeKey { workspace, channel: newest.channel, thread: newest.thread };
@@ -862,7 +863,7 @@ impl App {
         match check {
             NotifyCheck::Decided(Decision::Notify(reason)) => {
                 if during_catch_up {
-                    self.notifications.catch_up.push(CatchUpEntry { message: message.clone(), reason });
+                    self.notifications.catch_up.push(CatchUpEntry { message: message.clone(), mentions: mentions.clone() });
                 } else {
                     self.deliver_single_notice(message, reason);
                 }
@@ -907,6 +908,39 @@ impl App {
             allow_reply: true,
         });
         if play_sound {
+            self.notifications.notifier.play_sound();
+        }
+    }
+
+    /// Posts a desktop notification for a reminder or saved message that came due, with `summary`
+    /// as its text.
+    ///
+    /// It stays silent while the window has focus, because the toast is enough, and while
+    /// notifications are paused. Reminders missed while offline share one notification, so that a
+    /// reconnect can't post many: the newest replaces the others, and Later lists them all.
+    pub(crate) fn notify_due(&mut self, due: &DueToastTarget, summary: &str) {
+        if self.focused {
+            return;
+        }
+        let Some(home) = &self.home else { return };
+        if home.store.me().is_paused(self.now) {
+            return;
+        }
+        let preferences = home.store.notifications();
+        let (title, hidden) = match due {
+            DueToastTarget::Reminder { .. } => ("Reminder", "A reminder is due"),
+            DueToastTarget::SavedItem { .. } => ("Saved message", "A saved message is due"),
+        };
+        let body = if preferences.show_preview { truncate_chars(summary, MAX_PREVIEW_CHARS) } else { hidden.to_owned() };
+        let item = match due {
+            _ if home.connection != Connection::Online => "missed".to_owned(),
+            DueToastTarget::Reminder { id, .. } => id.to_string(),
+            DueToastTarget::SavedItem { message, .. } => message.to_string(),
+        };
+        let id = format!("rivet:{}:due:{item}", home.store.workspace().id);
+        let sound = preferences.sound;
+        self.notifications.notifier.show(Notice { group: id.clone(), id, title: title.to_owned(), body, target: None, allow_reply: false });
+        if sound {
             self.notifications.notifier.play_sound();
         }
     }

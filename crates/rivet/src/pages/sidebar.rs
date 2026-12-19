@@ -14,6 +14,7 @@ use rune_kit::{
 };
 
 use crate::app::{App, Connection, Home};
+use crate::pages::later;
 use crate::preferences::{Density, Section as PrefSection};
 use crate::shortcuts::{self, ShortcutId};
 use crate::sidebar::{
@@ -150,7 +151,12 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
     if let Some(paused) = crate::notifications::sidebar_paused_banner(app, home, k) {
         bar = bar.header(paused);
     }
-    bar.header(find(ui)).header(controls(home, ui)).body(body).footer(connection(home, ui)).build(k)
+    bar.header(find(ui))
+        .header(later::sidebar_row(app, home, ui))
+        .header(controls(home, ui))
+        .body(body)
+        .footer(connection(home, ui))
+        .build(k)
 }
 
 /// Builds the filter bar below "Find a channel": an "Unread only" toggle and a "New section" button.
@@ -521,8 +527,10 @@ fn custom_section_header(home: &Home, section: &Section, index: usize, total: us
         .on_drag(move |s: &mut App, drag: &mut Drag, tx: &mut Tx| handle_section_drag(s, id, drag, tx))
         .child(icon(chevron, k.text_size(12.0).min(17.0)).color(k.c.icon_muted).a11y_hidden());
 
-    if let Some(glyph) = section.emoji.as_deref().and_then(emoji::glyph) {
-        header = header.child(text(glyph).font(k.text(TextStyle::new(13.0, 400.0))).a11y_hidden());
+    if let Some(code) = section.emoji.as_deref()
+        && !code.is_empty()
+    {
+        header = header.child(emoji::view(k, home, code, 13.0));
     }
 
     header = header
@@ -620,7 +628,7 @@ fn channel(home: &Home, entry: &ChannelEntry, ui: &mut Ui<'_>) -> El {
     let k = ui.k;
     let id = entry.channel.id;
     let unread = home.store.unread(id);
-    let open = home.channel().is_some_and(|shown| shown.id == id);
+    let open = !home.later.open && home.channel().is_some_and(|shown| shown.id == id);
     let loud = unread.has_unread && !entry.membership.muted && !open;
     let row_height = k.text_size(if ui.prefs.density == Density::Compact { COMPACT_ROW_HEIGHT } else { ROW_HEIGHT });
 
@@ -694,9 +702,11 @@ fn channel(home: &Home, entry: &ChannelEntry, ui: &mut Ui<'_>) -> El {
         .avatar(sign(home, entry, ui))
         .trailing(trailing)
         .on_select(move |s: &mut App, tx: &mut Tx| {
-            // Arrow keys select too, so only a real change moves, and keyboard roving keeps focus
-            // in the sidebar rather than jumping to the composer.
-            if s.home.as_ref().and_then(Home::channel).is_none_or(|shown| shown.id != id) {
+            // Arrow keys select too, so only a real change moves (or leaving Later to open a
+            // channel), and keyboard roving keeps focus in the sidebar rather than jumping to the
+            // composer.
+            let already_open = s.home.as_ref().is_some_and(|home| !home.later.open && home.channel().is_some_and(|shown| shown.id == id));
+            if !already_open {
                 if tx.focus_visible() {
                     s.select_channel(id);
                 } else {
@@ -1190,7 +1200,8 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
             },
         ));
     }
-    menu.separator()
+    menu = menu
+        .separator()
         .item(MenuItem::new("Add a workspace…").key("add-workspace").on_select(|s: &mut App| {
             s.workspace_menu = false;
             s.leave_workspace();
@@ -1202,7 +1213,15 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         .item(MenuItem::new("User groups…").key("user-groups").on_select(|s: &mut App| {
             s.open_groups();
         }))
-        .separator()
+        .item(MenuItem::new("Custom emoji…").key("custom-emoji").on_select_tx(|s: &mut App, tx: &mut Tx| {
+            s.open_emoji_manager(tx);
+        }));
+    if home.store.can_manage_apps() {
+        menu = menu.item(MenuItem::new("Apps…").key("workspace-apps").on_select_tx(|s: &mut App, tx: &mut Tx| {
+            s.open_apps(tx);
+        }));
+    }
+    menu.separator()
         .item(
             MenuItem::new("Preferences…")
                 .key("preferences")

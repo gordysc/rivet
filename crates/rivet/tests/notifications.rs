@@ -15,9 +15,10 @@ use rivet_core::event::{Event, Mentions};
 use rivet_core::member::{DndSchedule, Member, SetDnd, Weekday};
 use rivet_core::message::{Message, Post};
 use rivet_core::notify::{ChannelLevel, ChannelOverride, Level, Preferences as NotifyPreferences, Set, SetChannel};
+use rivet_core::reminders::Reminder;
 use rivet_core::thread::ThreadState;
 use rivet_core::workspace::{Boot, BootOutput, Role, Workspace, WorkspaceEntry};
-use rivet_core::{ApiError, ChannelId, ErrorCode, EventSeq, MemberId, MessageId, Method, WorkspaceId, samples};
+use rivet_core::{ApiError, ChannelId, ErrorCode, EventSeq, MemberId, MessageId, Method, ReminderId, WorkspaceId, samples};
 use rune::Tx;
 use uuid::Uuid;
 
@@ -197,8 +198,13 @@ fn thread_reply_waits_for_thread_updated_then_notifies_or_silences() {
     });
     f.fake.inspect(|log| assert!(log.posted.is_empty(), "must wait for ThreadUpdated"));
 
+    // The server updates the root's reply count before it sends the follow state.
+    let root = Message { id: root_followed, channel: f.alerts, seq: EventSeq(4), author: f.me, ..samples::message("Root") };
+    f.app.apply(Update::Event { seq: EventSeq(21), event: Event::MessageUpdated { message: root } });
+    f.fake.inspect(|log| assert!(log.posted.is_empty(), "must still wait after the root's update"));
+
     f.app.apply(Update::Event {
-        seq: EventSeq(21),
+        seq: EventSeq(22),
         event: Event::ThreadUpdated {
             channel: f.alerts,
             thread: root_followed,
@@ -215,13 +221,13 @@ fn thread_reply_waits_for_thread_updated_then_notifies_or_silences() {
     let reply2 = Message {
         id: MessageId(Uuid::from_u128(312)),
         channel: f.alerts,
-        seq: EventSeq(22),
+        seq: EventSeq(23),
         author: f.bob,
         thread: Some(root_unfollowed),
         ..samples::message("Reply in unfollowed thread")
     };
     f.app.apply(Update::Event {
-        seq: EventSeq(22),
+        seq: EventSeq(23),
         event: Event::MessagePosted { message: reply2, mentions: Mentions::default(), nonce: None },
     });
     f.app.tick(now().saturating_add(SignedDuration::from_secs(3)).expect("valid time"));
@@ -336,6 +342,101 @@ fn reconnect_catch_up_shows_one_summary_instead_of_a_flood() {
     });
 }
 
+/// Checks that a message missed while offline stays silent when it was deleted, or when its
+/// notifications were turned off on another device, before catch-up ended. An edit shows the new text.
+#[test]
+fn reconnect_catch_up_decides_again_with_the_final_state() {
+    let mut f = fixture();
+    let mention_me = Mentions { members: vec![f.me], groups: Vec::new(), everyone: false };
+    let alert = |id_num: u128, seq: i64, text: &str, deleted: bool| Message {
+        id: MessageId(Uuid::from_u128(id_num)),
+        channel: f.alerts,
+        seq: EventSeq(seq),
+        author: f.bob,
+        deleted,
+        ..samples::message(text)
+    };
+    let (edited, deleted) = (alert(52, 52, "Corrected alert", false), alert(50, 50, "", true));
+    let online = || Update::Online { active: Vec::new() };
+
+    // Deleted before catch-up ended.
+    f.app.apply(Update::Connecting);
+    f.app.apply(posted_event(50, f.alerts, f.bob, 50, "Missed alert", mention_me.clone()));
+    f.app.apply(Update::Event { seq: EventSeq(51), event: Event::MessageUpdated { message: deleted } });
+    f.app.apply(online());
+    f.fake.inspect(|log| assert!(log.posted.is_empty(), "a deleted message must not notify"));
+
+    // Edited before catch-up ended.
+    f.app.apply(Update::Connecting);
+    f.app.apply(posted_event(52, f.alerts, f.bob, 52, "Missed alert", mention_me.clone()));
+    f.app.apply(Update::Event { seq: EventSeq(53), event: Event::MessageUpdated { message: edited } });
+    f.app.apply(online());
+    f.fake.inspect(|log| {
+        assert_eq!(log.posted.len(), 1);
+        assert_eq!(log.posted[0].body, "Corrected alert");
+    });
+
+    // Notifications turned off on another device before catch-up ended.
+    f.app.apply(Update::Connecting);
+    f.app.apply(posted_event(54, f.alerts, f.bob, 54, "Second alert", mention_me));
+    let preferences = NotifyPreferences { level: Level::Nothing, ..NotifyPreferences::default() };
+    f.app.apply(Update::Event { seq: EventSeq(55), event: Event::NotificationsUpdated { preferences } });
+    f.app.apply(online());
+    f.fake.inspect(|log| assert_eq!(log.posted.len(), 1, "turned-off notifications must stay silent"));
+}
+
+/// Checks that a due reminder posts a desktop notification only to a person who is in another app,
+/// follows pause and preview settings, and that reminders missed while offline share one.
+#[test]
+fn due_reminder_notifies_a_person_who_is_in_another_app() {
+    let mut f = fixture();
+    let due = |id_num: u128, seq: i64, text: &str| Update::Event {
+        seq: EventSeq(seq),
+        event: Event::ReminderDue {
+            reminder: Reminder {
+                id: ReminderId(Uuid::from_u128(id_num)),
+                text: text.into(),
+                channel: None,
+                message: None,
+                due_at: now(),
+                fired_at: Some(now()),
+                completed_at: None,
+                created_at: now(),
+                updated_at: now(),
+            },
+        },
+    };
+
+    f.app.focused = true;
+    f.app.apply(due(400, 10, "Water the plants"));
+    f.fake.inspect(|log| assert!(log.posted.is_empty(), "the toast is enough while the window has focus"));
+
+    f.app.focused = false;
+    f.app.apply(due(401, 11, "Call the supplier"));
+    f.fake.inspect(|log| {
+        assert_eq!(log.posted.len(), 1);
+        assert_eq!((log.posted[0].title.as_str(), log.posted[0].body.as_str()), ("Reminder", "Call the supplier"));
+        assert_eq!(log.sounds_played, 1);
+    });
+
+    f.app.set_notification_show_preview(false);
+    f.app.apply(due(402, 12, "Book the venue"));
+    f.fake.inspect(|log| {
+        assert_eq!(log.posted.len(), 2);
+        assert_eq!(log.posted[1].body, "A reminder is due", "the text must be hidden when previews are off");
+    });
+
+    f.app.apply(Update::Connecting);
+    f.app.apply(due(403, 13, "First missed"));
+    f.app.apply(due(404, 14, "Second missed"));
+    f.fake.inspect(|log| assert_eq!(log.posted[2].id, log.posted[3].id, "missed reminders replace each other"));
+    f.app.apply(Update::Online { active: Vec::new() });
+
+    f.app.pause_notifications_for(SignedDuration::from_mins(30));
+    f.app.apply(due(405, 15, "Stretch"));
+    f.fake.inspect(|log| assert_eq!(log.posted.len(), 4, "paused notifications must stay silent"));
+}
+
 /// Checks optimistic updates and rollback on refusal for workspace preferences, keywords, channel
 /// overrides, Do Not Disturb pauses/schedules, plus tray pause and quit actions.
 #[test]
@@ -434,6 +535,10 @@ fn schedule_channel_overrides_keywords_badge_and_blocking_dialog() {
         assert_eq!(log.posted.len(), 1, "active daily schedule silences DMs");
         assert!(log.shell.paused, "tray/shell reflects scheduled pause");
     });
+
+    // An unread direct message counts towards the badge, even when a pause kept it quiet.
+    f.fake.inspect(|log| assert_eq!(log.shell.unread_mentions, 1));
+    f.app.mark_channel_read_now(f.dm);
 
     // Unread mentions appear in `ShellState` and clear when the channel is marked read.
     f.app.apply(Update::Event {
