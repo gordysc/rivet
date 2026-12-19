@@ -10,15 +10,18 @@ use uuid::Uuid;
 
 use crate::bookmarks::Bookmark;
 use crate::channel::{Channel, ChannelEntry, Membership};
+use crate::drafts::Draft;
 use crate::group::Group;
 use crate::links::LinkPreview;
 use crate::message::Message;
 use crate::pins::Pin;
+use crate::reminders::Reminder;
 use crate::saved::SavedEntry;
+use crate::scheduled::ScheduledMessage;
 use crate::sections::{BuiltInSection, SectionMeta};
 use crate::thread::ThreadState;
 use crate::workspace::{Member, Workspace};
-use crate::{ApiError, BookmarkId, ChannelId, EventSeq, GroupId, MemberId, MessageId, SectionId};
+use crate::{ApiError, BookmarkId, ChannelId, EventSeq, GroupId, MemberId, MessageId, ReminderId, ScheduledMessageId, SectionId};
 
 /// Something that changed for good. It's in the workspace's log, at one position.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -208,6 +211,50 @@ pub enum Event {
     GroupUpdated {
         /// The user group as it is now.
         group: Group,
+    },
+    /// One of the member's own saved items reached its due time.
+    SavedItemDue {
+        /// The item's metadata without the message's text.
+        item: SavedEntry,
+    },
+    /// One of the member's personal reminders was created or changed.
+    ReminderUpdated {
+        /// The reminder as it is now.
+        reminder: Reminder,
+    },
+    /// One of the member's personal reminders reached its due time.
+    ReminderDue {
+        /// The reminder that just fired, with `fired_at` set.
+        reminder: Reminder,
+    },
+    /// One of the member's personal reminders was deleted.
+    ReminderRemoved {
+        /// The removed reminder's ID.
+        reminder: ReminderId,
+    },
+    /// One of the member's scheduled messages was created, edited or failed to send.
+    ScheduledMessageUpdated {
+        /// The scheduled message as it is now.
+        message: ScheduledMessage,
+    },
+    /// One of the member's scheduled messages was cancelled or sent.
+    ScheduledMessageRemoved {
+        /// The removed scheduled message's ID.
+        scheduled: ScheduledMessageId,
+    },
+    /// One of the member's drafts was saved on this or another device.
+    DraftUpdated {
+        /// The draft as it is now.
+        draft: Draft,
+    },
+    /// One of the member's drafts was cleared on this or another device.
+    DraftCleared {
+        /// The channel the draft belonged to.
+        channel: ChannelId,
+        /// The thread root, or `None` for the channel composer.
+        thread: Option<MessageId>,
+        /// The server version recorded for this clear.
+        version: EventSeq,
     },
     /// From a newer server. The position still counts.
     #[serde(other)]

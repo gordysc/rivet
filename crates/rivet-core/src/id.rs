@@ -72,6 +72,10 @@ ids! {
     AuditLogId,
     /// A mentionable group of members in a workspace, such as `@design`.
     GroupId,
+    /// A personal reminder for one member.
+    ReminderId,
+    /// A message scheduled to be posted later.
+    ScheduledMessageId,
 }
 
 /// A position in a workspace's event log.

@@ -15,5 +15,5 @@ mod threads;
 pub use api::{Api, ClientError};
 pub use gateway::{GatewayHandle, Update};
 pub use sections::SectionStore;
-pub use store::{Applied, Item, Notify, SavedRecord, Store, Timeline, Unread};
+pub use store::{Applied, Item, Notify, ReminderNotice, SavedRecord, Store, Timeline, Unread};
 pub use url::Url;

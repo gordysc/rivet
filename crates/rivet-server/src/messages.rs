@@ -141,7 +141,7 @@ pub async fn find(db: &mut PgConnection, actor: &Actor, id: MessageId) -> Result
 }
 
 /// Trims `text` and rejects overlong bodies. Only a message with files may be empty.
-fn check_text(text: &str, allow_empty: bool) -> Result<&str> {
+pub(crate) fn check_text(text: &str, allow_empty: bool) -> Result<&str> {
     let text = text.trim();
     if text.is_empty() && !allow_empty {
         return Err(ApiError::invalid("Write something first.").into());
@@ -150,6 +150,30 @@ fn check_text(text: &str, allow_empty: bool) -> Result<&str> {
         return Err(ApiError::invalid("That's too long for a message. Send it as a file instead.").into());
     }
     Ok(text)
+}
+
+/// Verifies `root` is a valid thread root in `channel` that can still accept replies.
+///
+/// Matches history's visibility rule: a deleted root with no replies is gone and cannot start a
+/// new thread, while one with existing replies keeps its tombstone.
+///
+/// # Errors
+///
+/// Returns `NotFound` when no matching thread root exists.
+pub(crate) async fn check_thread_root(db: &mut PgConnection, channel: ChannelId, root: MessageId) -> Result<()> {
+    let begins: bool = sqlx::query_scalar(
+        "select exists(select from messages
+          where id = $1 and channel_id = $2 and thread_id is null
+            and (deleted_at is null or reply_count > 0))",
+    )
+    .bind(root)
+    .bind(channel)
+    .fetch_one(db)
+    .await?;
+    if !begins {
+        return Err(ApiError::not_found("The message you're replying to doesn't exist any more.").into());
+    }
+    Ok(())
 }
 
 /// Handles `messages.post`, deduplicating retries by `(author, nonce)`.
@@ -183,20 +207,7 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
         return Err(ApiError::forbidden("You aren't allowed to notify everyone in a channel.").into());
     }
     if let Some(root) = req.thread {
-        // Match history's visibility rule (and Slack's): a deleted root with no replies is gone
-        // and can't start a new thread, while one with existing replies keeps its tombstone.
-        let begins: bool = sqlx::query_scalar(
-            "select exists(select from messages
-              where id = $1 and channel_id = $2 and thread_id is null
-                and (deleted_at is null or reply_count > 0))",
-        )
-        .bind(root)
-        .bind(req.channel)
-        .fetch_one(change.db())
-        .await?;
-        if !begins {
-            return Err(ApiError::not_found("The message you're replying to doesn't exist any more.").into());
-        }
+        check_thread_root(change.db(), req.channel, root).await?;
     }
     check_files(change.db(), &actor, &req.files).await?;
     let new = New {
@@ -217,25 +228,44 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
     Ok(message)
 }
 
-/// Verifies every file is in this workspace, uploaded by `actor`, and not yet shared or used as the
-/// workspace icon.
+/// Enforces the workspace's `mention_everyone` setting whenever `mentions.everyone` is set.
+///
+/// # Errors
+///
+/// Returns `Forbidden` when `actor.role` is not permitted to notify everyone in a channel.
+pub(crate) async fn check_mention_everyone(db: &mut PgConnection, actor: &Actor, mentions: &Mentions) -> Result<()> {
+    if !mentions.everyone {
+        return Ok(());
+    }
+    let settings = workspaces::fetch_settings(db, actor.workspace).await?;
+    if !settings.mention_everyone.allows(actor.role) {
+        return Err(ApiError::forbidden("You aren't allowed to notify everyone in a channel.").into());
+    }
+    Ok(())
+}
+
+/// Verifies every file is in this workspace, uploaded by `actor`, and neither shared, used as the
+/// workspace icon, nor reserved by a pending scheduled message.
 async fn check_files(db: &mut PgConnection, actor: &Actor, files: &[FileId]) -> Result<()> {
     if files.is_empty() {
         return Ok(());
     }
-    let rows: Vec<(FileId, MemberId, Option<MessageId>, bool)> = sqlx::query_as(
+    let rows: Vec<(FileId, MemberId, Option<MessageId>, bool, bool)> = sqlx::query_as(
         "select f.id, f.uploaded_by, f.message_id,
-                exists(select from workspaces w where w.id = $2 and w.icon_file_id = f.id)
-           from files f where f.id = any($1) and f.workspace_id = $2 for update",
+                exists(select from workspaces w where w.id = $2 and w.icon_file_id = f.id),
+                exists(select from scheduled_message_files smf where smf.file_id = f.id)
+           from files f
+          where f.id = any($1) and f.workspace_id = $2
+            for update of f",
     )
     .bind(files)
     .bind(actor.workspace)
     .fetch_all(db)
     .await?;
-    if rows.len() != files.len() || rows.iter().any(|(_, uploader, _, _)| *uploader != actor.member) {
+    if rows.len() != files.len() || rows.iter().any(|(_, uploader, _, _, _)| *uploader != actor.member) {
         return Err(ApiError::not_found("One of those files doesn't exist, or isn't yours.").into());
     }
-    if rows.iter().any(|(_, _, message, is_icon)| message.is_some() || *is_icon) {
+    if rows.iter().any(|(_, _, message, is_icon, scheduled)| message.is_some() || *is_icon || *scheduled) {
         return Err(ApiError::conflict("One of those files has already been shared.").into());
     }
     Ok(())
@@ -257,6 +287,44 @@ struct New<'a> {
     client_nonce: Option<Uuid>,
     /// Files to attach to the new message, already checked with `check_files`.
     files: &'a [FileId],
+}
+
+/// Posts a scheduled message inside an existing workspace [`Change`] using the same access,
+/// workspace-setting, thread-root, mention, unread, thread-follow, link-preview and event checks
+/// as `messages.post`.
+///
+/// Returns the posted [`Message`] and whether link-preview jobs were queued so the caller can wake
+/// [`App::links`](crate::App::links) after committing.
+///
+/// # Errors
+///
+/// When the channel is not writable, `mention_everyone` forbids the caller, the thread root is
+/// gone, or the database fails.
+#[expect(clippy::too_many_arguments, reason = "mirrors every field of a scheduled post")]
+pub(crate) async fn post_scheduled(
+    change: &mut Change,
+    actor: &Actor,
+    channel: ChannelId,
+    text: &str,
+    thread: Option<MessageId>,
+    broadcast: bool,
+    nonce: Uuid,
+    files: &[FileId],
+    now: Timestamp,
+) -> Result<(Message, bool)> {
+    writable(change.db(), actor, channel).await?;
+    let settings = workspaces::fetch_settings(change.db(), actor.workspace).await?;
+    let mut mentions = markup::mentions(text);
+    if mentions.everyone && !settings.mention_everyone.allows(actor.role) {
+        return Err(ApiError::forbidden("You aren't allowed to notify everyone in a channel.").into());
+    }
+    if let Some(root) = thread {
+        check_thread_root(change.db(), channel, root).await?;
+    }
+    let new = New { kind: MessageKind::Text, text, thread, broadcast: thread.is_some() && broadcast, nonce, client_nonce: None, files };
+    let message = insert(change, actor, channel, &new, &mut mentions, now).await?;
+    let wake_links = links::sync_on_post(change, message.id, text, settings.link_previews, now).await?;
+    Ok((message, wake_links))
 }
 
 /// Records something that happened in a channel, as a message from whoever did it.

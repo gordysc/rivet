@@ -55,7 +55,7 @@ pub struct SavedEntry {
     pub channel: ChannelId,
     /// Where the item stands in the member's list.
     pub state: SavedState,
-    /// Optional due time. Stored only; nothing acts on it yet.
+    /// Optional due time. Fires once per due time while in progress.
     pub due_at: Option<Timestamp>,
     /// When the member first saved the message.
     pub saved_at: Timestamp,
@@ -70,7 +70,7 @@ pub struct SavedItem {
     pub message: Message,
     /// Where the item stands in the member's list.
     pub state: SavedState,
-    /// Optional due time. Stored only; nothing acts on it yet.
+    /// Optional due time. Fires once per due time while in progress.
     pub due_at: Option<Timestamp>,
     /// When the member first saved the message.
     pub saved_at: Timestamp,
@@ -100,7 +100,7 @@ impl SavedItem {
 pub struct Save {
     /// The message to save.
     pub message: MessageId,
-    /// Optional due time. Stored only; nothing acts on it yet.
+    /// Optional due time. Fires once per due time while in progress.
     #[serde(default)]
     pub due_at: Option<Timestamp>,
 }
