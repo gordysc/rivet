@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::io::Cursor;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -29,10 +30,13 @@ use sqlx::{PgConnection, PgPool};
 use tokio::sync::oneshot;
 use tokio::task;
 use tokio::time::{self, MissedTickBehavior};
+use tracing::Instrument as _;
 
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::channels::access;
+use crate::metrics::{Metrics, Worker};
+use crate::ops::Drain;
 use crate::rpc::Rpc;
 use crate::storage::Storage;
 use crate::{App, Error, Result, messages, reminders, scheduled};
@@ -312,16 +316,33 @@ fn too_large(limit: u64) -> ApiError {
 /// Makes and records the thumbnail of an uploaded image, then sends `done` the updated file, or
 /// `None` when there's no thumbnail.
 async fn generate_thumbnail(app: App, workspace: WorkspaceId, id: FileId, storage_key: String, done: oneshot::Sender<Option<File>>) {
-    // `acquire_owned` takes an owned permit from the `Arc<Semaphore>` so it stays held until this
-    // async task finishes, releasing the slot automatically on drop.
-    let Ok(_permit) = app.thumbnail_slots.clone().acquire_owned().await else {
-        let _ = done.send(None);
-        return;
+    let _worker_guard = app.drain.track_worker();
+    // Do not start queued thumbnail work after shutdown enters `Stopping`; an already-acquired
+    // thumbnail finishes cleanly so owning and forwarded messages receive their update.
+    let permit = tokio::select! {
+        biased;
+        () = app.drain.wait_stopping() => {
+            let _ = done.send(None);
+            return;
+        }
+        acquired = app.thumbnail_slots.clone().acquire_owned() => match acquired {
+            Ok(permit) => permit,
+            Err(_) => {
+                let _ = done.send(None);
+                return;
+            }
+        }
     };
-    let file = match store_thumbnail(&app, workspace, id, &storage_key).await {
-        Ok(file) => file,
+    let _permit = permit;
+    let span = tracing::info_span!("worker.run", worker = Worker::Thumbnails.as_str());
+    let file = match store_thumbnail(&app, workspace, id, &storage_key).instrument(span).await {
+        Ok(file) => {
+            app.metrics.record_worker_run(Worker::Thumbnails, true);
+            file
+        }
         Err(error) => {
-            tracing::warn!(%error, %id, "couldn't make a thumbnail");
+            app.metrics.record_worker_run(Worker::Thumbnails, false);
+            tracing::warn!(%error, "couldn't make a thumbnail");
             None
         }
     };
@@ -820,10 +841,37 @@ pub struct SweepReport {
 ///
 /// When the database fails. Storage failures leave their keys queued for a later sweep.
 pub async fn sweep_once(db: &PgPool, storage: &Storage, unshared_older_than: Duration) -> Result<SweepReport> {
+    sweep_once_inner(db, storage, unshared_older_than, None, None).await
+}
+
+/// Inner implementation of [`sweep_once`] that also updates `files_sweep` backlog age and stops
+/// cleanly between batches when `drain` enters `Stopping`.
+async fn sweep_once_inner(
+    db: &PgPool,
+    storage: &Storage,
+    unshared_older_than: Duration,
+    metrics: Option<&Metrics>,
+    drain: Option<&Drain>,
+) -> Result<SweepReport> {
     let mut report = SweepReport::default();
     let age_secs = unshared_older_than.as_secs_f64();
 
+    if let Some(metrics) = metrics {
+        // Indexed lookup on `storage_deletions_retry` covers pending deletions for files,
+        // thumbnails, and custom emoji without adding load to scrapes.
+        let oldest_due_secs: Option<f64> = sqlx::query_scalar(
+            "select extract(epoch from (now() - min(retry_after)))::float8 from storage_deletions where retry_after <= now()",
+        )
+        .fetch_one(db)
+        .await?;
+        let due_age = oldest_due_secs.filter(|s| s.is_finite() && *s > 0.0).map(Duration::from_secs_f64).unwrap_or(Duration::ZERO);
+        metrics.set_worker_oldest_due_age(Worker::FilesSweep, due_age);
+    }
+
     loop {
+        if drain.is_some_and(Drain::is_stopping) {
+            return Ok(report);
+        }
         // The `files_queue_deletions` trigger queues each deleted row's storage and thumbnail keys.
         let removed: i64 = sqlx::query_scalar(
             "with expired as (
@@ -855,6 +903,9 @@ pub async fn sweep_once(db: &PgPool, storage: &Storage, unshared_older_than: Dur
     }
 
     loop {
+        if drain.is_some_and(Drain::is_stopping) {
+            return Ok(report);
+        }
         let claimed: Vec<String> = sqlx::query_scalar(
             "update storage_deletions
                 set retry_after = now() + interval '5 minutes'
@@ -889,16 +940,32 @@ pub async fn sweep_once(db: &PgPool, storage: &Storage, unshared_older_than: Dur
     Ok(report)
 }
 
-/// Periodically runs [`sweep_once`] in the background.
-pub(crate) async fn run_sweep(db: PgPool, storage: Storage) {
+/// Periodically runs [`sweep_once`] in the background, stopping cleanly between sweeps on drain.
+pub(crate) async fn run_sweep(db: PgPool, storage: Storage, metrics: Arc<Metrics>, drain: Arc<Drain>) {
+    let _worker_guard = drain.track_worker();
     let mut ticks = time::interval(SWEEP_INTERVAL);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // Don't sweep immediately on boot while the server is still warming up.
     ticks.tick().await;
     loop {
-        ticks.tick().await;
-        if let Err(error) = sweep_once(&db, &storage, UNSHARED_TTL).await {
-            tracing::warn!(%error, "file sweep failed");
+        tokio::select! {
+            biased;
+            () = drain.wait_stopping() => return,
+            _ = ticks.tick() => {}
+        }
+        if db.is_closed() || drain.is_stopping() {
+            return;
+        }
+        let span = tracing::info_span!("worker.run", worker = Worker::FilesSweep.as_str());
+        match sweep_once_inner(&db, &storage, UNSHARED_TTL, Some(&metrics), Some(&drain)).instrument(span).await {
+            Ok(_) => metrics.record_worker_run(Worker::FilesSweep, true),
+            Err(error) => {
+                if db.is_closed() {
+                    return;
+                }
+                metrics.record_worker_run(Worker::FilesSweep, false);
+                tracing::warn!(%error, "file sweep failed");
+            }
         }
     }
 }

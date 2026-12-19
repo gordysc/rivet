@@ -39,11 +39,14 @@ use sqlx::{PgConnection, PgPool};
 use tokio::sync::RwLock;
 use tokio::task::AbortHandle;
 use tokio::time::{self, MissedTickBehavior};
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 use crate::auth::Actor;
 use crate::bus::{Bus, Notice, SignalAudience};
 use crate::change::{Audience, Change};
+use crate::metrics::{Metrics, Worker};
+use crate::ops::Drain;
 use crate::rpc::Rpc;
 use crate::{App, Result};
 
@@ -229,6 +232,12 @@ impl Presence {
     /// Starts the heartbeat and sweep tasks for this server. Must be called inside a Tokio runtime.
     #[must_use]
     pub fn start(db: PgPool, bus: Bus, timings: PresenceTimings) -> Self {
+        Self::start_with_ops(db, bus, timings, Arc::default(), Arc::default())
+    }
+
+    /// Starts the heartbeat and sweep tasks wired to shared server `metrics` and graceful `drain`.
+    #[must_use]
+    pub(crate) fn start_with_ops(db: PgPool, bus: Bus, timings: PresenceTimings, metrics: Arc<Metrics>, drain: Arc<Drain>) -> Self {
         let node = Uuid::now_v7();
         let connections = Arc::new(Mutex::new(HashMap::new()));
         let refresh_gate = Arc::new(RwLock::new(()));
@@ -243,9 +252,11 @@ impl Presence {
             Arc::clone(&connections),
             Arc::clone(&refresh_gate),
             Arc::clone(&dirty),
+            Arc::clone(&metrics),
+            Arc::clone(&drain),
         ))
         .abort_handle();
-        let sweep = tokio::spawn(sweep_loop(db.clone(), bus.clone(), timings, Arc::clone(&dirty))).abort_handle();
+        let sweep = tokio::spawn(sweep_loop(db.clone(), bus.clone(), timings, Arc::clone(&dirty), metrics, drain)).abort_handle();
         Self {
             db,
             bus,
@@ -554,6 +565,7 @@ impl Presence {
 
 /// Refreshes `seen_at` for all of this server's connections in one upsert, healing any rows
 /// dropped by a database restart or swept while this server was paused.
+#[expect(clippy::too_many_arguments, reason = "background task owns cloned handles instead of Arc<Presence>")]
 async fn refresh_loop(
     db: PgPool,
     bus: Bus,
@@ -562,19 +574,30 @@ async fn refresh_loop(
     connections: Arc<Mutex<HashMap<Uuid, LocalConnection>>>,
     refresh_gate: Arc<RwLock<()>>,
     dirty: Arc<DirtyQueue>,
+    metrics: Arc<Metrics>,
+    drain: Arc<Drain>,
 ) {
+    let _worker_guard = drain.track_worker();
     let mut tick = time::interval(timings.refresh);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     tick.tick().await;
     loop {
-        tick.tick().await;
-        if db.is_closed() {
+        tokio::select! {
+            biased;
+            () = drain.wait_stopping() => return,
+            _ = tick.tick() => {}
+        }
+        if db.is_closed() || drain.is_stopping() {
             return;
         }
-        match refresh_once(&db, &bus, node, timings, &connections, &refresh_gate, &dirty).await {
-            Ok(()) => {}
+        let span = tracing::info_span!("worker.run", worker = Worker::PresenceRefresh.as_str());
+        match refresh_once(&db, &bus, node, timings, &connections, &refresh_gate, &dirty).instrument(span).await {
+            Ok(()) => metrics.record_worker_run(Worker::PresenceRefresh, true),
             Err(error) if is_pool_closed(&error) => return,
-            Err(error) => tracing::warn!(%error, "couldn't refresh presence heartbeats"),
+            Err(error) => {
+                metrics.record_worker_run(Worker::PresenceRefresh, false);
+                tracing::warn!(%error, "couldn't refresh presence heartbeats");
+            }
         }
     }
 }
@@ -649,19 +672,28 @@ async fn refresh_once(
 
 /// Periodically removes dead connections, finishes abandoned grace periods, and retries any
 /// unfinished member reconciliations.
-async fn sweep_loop(db: PgPool, bus: Bus, timings: PresenceTimings, dirty: Arc<DirtyQueue>) {
+async fn sweep_loop(db: PgPool, bus: Bus, timings: PresenceTimings, dirty: Arc<DirtyQueue>, metrics: Arc<Metrics>, drain: Arc<Drain>) {
+    let _worker_guard = drain.track_worker();
     let mut tick = time::interval(timings.sweep);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     tick.tick().await;
     loop {
-        tick.tick().await;
-        if db.is_closed() {
+        tokio::select! {
+            biased;
+            () = drain.wait_stopping() => return,
+            _ = tick.tick() => {}
+        }
+        if db.is_closed() || drain.is_stopping() {
             return;
         }
-        match sweep_once(&db, &bus, timings, &dirty).await {
-            Ok(()) => {}
+        let span = tracing::info_span!("worker.run", worker = Worker::PresenceSweep.as_str());
+        match sweep_once(&db, &bus, timings, &dirty, &metrics).instrument(span).await {
+            Ok(()) => metrics.record_worker_run(Worker::PresenceSweep, true),
             Err(error) if is_pool_closed(&error) => return,
-            Err(error) => tracing::warn!(%error, "couldn't sweep dead connections"),
+            Err(error) => {
+                metrics.record_worker_run(Worker::PresenceSweep, false);
+                tracing::warn!(%error, "couldn't sweep dead connections");
+            }
         }
     }
 }
@@ -672,7 +704,19 @@ async fn sweep_loop(db: PgPool, bus: Bus, timings: PresenceTimings, dirty: Arc<D
 /// # Errors
 ///
 /// When the database does.
-async fn sweep_once(db: &PgPool, bus: &Bus, timings: PresenceTimings, dirty: &DirtyQueue) -> Result<()> {
+async fn sweep_once(db: &PgPool, bus: &Bus, timings: PresenceTimings, dirty: &DirtyQueue, metrics: &Metrics) -> Result<()> {
+    // Indexed lookup on `connections_seen` reports how long the oldest stale row waited to be swept.
+    let oldest_stale_secs: Option<f64> = sqlx::query_scalar(
+        "select extract(epoch from (now() - make_interval(secs => $1) - min(seen_at)))::float8
+           from connections
+          where seen_at < now() - make_interval(secs => $1)",
+    )
+    .bind(timings.stale.as_secs_f64())
+    .fetch_one(db)
+    .await?;
+    let due_age = oldest_stale_secs.filter(|s| s.is_finite() && *s > 0.0).map(Duration::from_secs_f64).unwrap_or(Duration::ZERO);
+    metrics.set_worker_oldest_due_age(Worker::PresenceSweep, due_age);
+
     // `skip locked` lets several servers sweep at once without blocking or deadlocking.
     let dead: Vec<(WorkspaceId, MemberId)> = sqlx::query_as(
         "with dead as (

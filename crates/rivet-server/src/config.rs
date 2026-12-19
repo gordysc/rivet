@@ -7,6 +7,7 @@ use clap::{Parser, ValueEnum};
 use rivet_core::account::Secret;
 
 use crate::limits::{DEFAULT_MAIL_PER_IP, DEFAULT_SIGN_IN_PER_IP, DEFAULT_SIGN_UP_PER_IP};
+use crate::ops::{DEFAULT_DRAIN_TIMEOUT_SECS, DEFAULT_DRAIN_WAIT_SECS, DEFAULT_GATEWAY_DRAIN_JITTER_SECS, DEFAULT_READINESS_TIMEOUT_SECS};
 
 /// Transport security for outgoing SMTP connections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -34,6 +35,27 @@ pub struct Config {
     /// The address to listen on.
     #[arg(long, env = "RIVET_LISTEN", default_value = "127.0.0.1:7400")]
     pub listen: SocketAddr,
+
+    /// Optional separate address for Prometheus metrics at `/metrics`. Off by default so metrics
+    /// never share the public listener.
+    #[arg(long, env = "RIVET_METRICS_LISTEN")]
+    pub metrics_listen: Option<SocketAddr>,
+
+    /// Timeout in seconds for the database check in `/readyz` and `/health`.
+    #[arg(long, env = "RIVET_READINESS_TIMEOUT_SECS", default_value_t = DEFAULT_READINESS_TIMEOUT_SECS)]
+    pub readiness_timeout_secs: u64,
+
+    /// Seconds to wait after readiness fails on shutdown so load balancers stop sending traffic.
+    #[arg(long, env = "RIVET_DRAIN_WAIT_SECS", default_value_t = DEFAULT_DRAIN_WAIT_SECS)]
+    pub drain_wait_secs: u64,
+
+    /// Hard deadline in seconds after stopping the listener to finish in-flight calls and workers.
+    #[arg(long, env = "RIVET_DRAIN_TIMEOUT_SECS", default_value_t = DEFAULT_DRAIN_TIMEOUT_SECS)]
+    pub drain_timeout_secs: u64,
+
+    /// Seconds over which open gateway connections are told to reconnect with jitter on shutdown.
+    #[arg(long, env = "RIVET_GATEWAY_DRAIN_JITTER_SECS", default_value_t = DEFAULT_GATEWAY_DRAIN_JITTER_SECS)]
+    pub gateway_drain_jitter_secs: u64,
 
     /// The most connections to Postgres to keep open.
     #[arg(long, env = "RIVET_DATABASE_CONNECTIONS", default_value_t = 20)]
@@ -159,5 +181,38 @@ mod tests {
         assert_eq!(custom.limit_sign_in_per_ip, 1200);
         assert_eq!(custom.limit_sign_up_per_ip, 400);
         assert_eq!(custom.limit_mail_per_ip, 300);
+    }
+
+    /// Verifies metrics listener and drain timing flags parse and default safely.
+    #[test]
+    fn observability_and_drain_flags_parse() {
+        let defaults = Config::try_parse_from(["rivet-server", "--database-url", "postgres://u:p@localhost/db"]).unwrap();
+        assert_eq!(defaults.metrics_listen, None);
+        assert_eq!(defaults.readiness_timeout_secs, DEFAULT_READINESS_TIMEOUT_SECS);
+        assert_eq!(defaults.drain_wait_secs, DEFAULT_DRAIN_WAIT_SECS);
+        assert_eq!(defaults.drain_timeout_secs, DEFAULT_DRAIN_TIMEOUT_SECS);
+        assert_eq!(defaults.gateway_drain_jitter_secs, DEFAULT_GATEWAY_DRAIN_JITTER_SECS);
+
+        let custom = Config::try_parse_from([
+            "rivet-server",
+            "--database-url",
+            "postgres://u:p@localhost/db",
+            "--metrics-listen",
+            "127.0.0.1:9100",
+            "--readiness-timeout-secs",
+            "3",
+            "--drain-wait-secs",
+            "8",
+            "--drain-timeout-secs",
+            "45",
+            "--gateway-drain-jitter-secs",
+            "10",
+        ])
+        .unwrap();
+        assert_eq!(custom.metrics_listen, Some("127.0.0.1:9100".parse().unwrap()));
+        assert_eq!(custom.readiness_timeout_secs, 3);
+        assert_eq!(custom.drain_wait_secs, 8);
+        assert_eq!(custom.drain_timeout_secs, 45);
+        assert_eq!(custom.gateway_drain_jitter_secs, 10);
     }
 }

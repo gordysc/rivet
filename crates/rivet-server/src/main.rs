@@ -1,11 +1,10 @@
 //! Starts the server.
 
-use std::net::SocketAddr;
-
 use anyhow::Context as _;
 use clap::Parser as _;
 use rivet_server::App;
 use rivet_server::config::Config;
+use rivet_server::ops;
 use tokio::net::TcpListener;
 use tokio::signal;
 use tracing_subscriber::EnvFilter;
@@ -23,9 +22,16 @@ async fn main() -> anyhow::Result<()> {
 
     let app = App::start(&config).await?;
     let listener = TcpListener::bind(config.listen).await.with_context(|| format!("couldn't listen on {}", config.listen))?;
+    let metrics_listener = match config.metrics_listen {
+        Some(address) => {
+            let bound = TcpListener::bind(address).await.with_context(|| format!("couldn't listen for metrics on {address}"))?;
+            tracing::info!(address = %address, "metrics listening");
+            Some(bound)
+        }
+        None => None,
+    };
     tracing::info!(address = %config.listen, "listening");
-    axum::serve(listener, app.router().into_make_service_with_connect_info::<SocketAddr>()).with_graceful_shutdown(stopped()).await?;
-    Ok(())
+    ops::serve(app, listener, metrics_listener, stopped()).await
 }
 
 /// Waits to be told to stop, by Ctrl+C or by whatever runs the server.

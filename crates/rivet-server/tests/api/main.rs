@@ -21,6 +21,7 @@ mod links;
 mod members;
 mod messages;
 mod notify;
+mod ops;
 mod pins;
 mod presence;
 mod reminders;

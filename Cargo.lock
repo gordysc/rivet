@@ -2645,6 +2645,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "rivet-load"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "futures-util",
+ "rivet-client",
+ "rivet-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "rivet-server"
 version = "0.1.0"
 dependencies = [

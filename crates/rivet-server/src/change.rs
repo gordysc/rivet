@@ -14,6 +14,8 @@
 //! Use [`Change::db`] for every query in between, never `app.db`. Taking a second connection while
 //! holding one can leave every request waiting for a connection that only another could give back.
 
+use std::sync::Arc;
+
 use anyhow::Context as _;
 use rivet_core::{ApiError, ChannelId, Event, EventSeq, MemberId, WorkspaceId};
 use serde::{Deserialize, Serialize};
@@ -22,6 +24,7 @@ use uuid::Uuid;
 
 use crate::auth::Actor;
 use crate::bus::{Bus, Notice};
+use crate::metrics::Metrics;
 use crate::{App, Result};
 
 /// Who may know about an event.
@@ -74,8 +77,12 @@ pub struct Change {
     tx: Transaction<'static, Postgres>,
     /// Tells every server to look at the log, after the commit.
     bus: Bus,
+    /// Records durable events published when this change commits.
+    metrics: Arc<Metrics>,
     /// The workspace that changes.
     workspace: WorkspaceId,
+    /// Log position when this change began, used to count events published on commit.
+    initial_seq: EventSeq,
     /// The position of the last event in the log, counting those logged here.
     seq: EventSeq,
 }
@@ -89,7 +96,7 @@ impl Change {
     ///
     /// When the workspace doesn't exist, or when `actor` is no longer an active member of it.
     pub async fn begin(app: &App, actor: Actor) -> Result<(Self, Actor)> {
-        let mut change = Self::within(app, app.db.begin().await?, actor.workspace).await?;
+        let mut change = Self::within(app, app.begin_db().await?, actor.workspace).await?;
         let actor = actor.refresh(change.db(), app.now()).await?;
         Ok((change, actor))
     }
@@ -101,7 +108,7 @@ impl Change {
     ///
     /// When there's no such workspace.
     pub async fn begin_background(app: &App, workspace: WorkspaceId) -> Result<Self> {
-        Self::within(app, app.db.begin().await?, workspace).await
+        Self::within(app, app.begin_db().await?, workspace).await
     }
 
     /// Starts changing a workspace if no other change holds its lock right now.
@@ -113,12 +120,12 @@ impl Change {
     ///
     /// When the database does.
     pub async fn try_begin(app: &App, workspace: WorkspaceId) -> Result<Option<Self>> {
-        let mut tx = app.db.begin().await?;
+        let mut tx = app.begin_db().await?;
         let seq = sqlx::query_scalar("select event_seq from workspaces where id = $1 for no key update skip locked")
             .bind(workspace)
             .fetch_optional(&mut *tx)
             .await?;
-        Ok(seq.map(|seq| Self { tx, bus: app.bus.clone(), workspace, seq }))
+        Ok(seq.map(|seq| Self { tx, bus: app.bus.clone(), metrics: Arc::clone(&app.metrics), workspace, initial_seq: seq, seq }))
     }
 
     /// Goes on from a transaction that has done something else first, such as adding the workspace.
@@ -134,7 +141,7 @@ impl Change {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| ApiError::not_found("That workspace doesn't exist."))?;
-        Ok(Self { tx, bus: app.bus.clone(), workspace, seq })
+        Ok(Self { tx, bus: app.bus.clone(), metrics: Arc::clone(&app.metrics), workspace, initial_seq: seq, seq })
     }
 
     /// The transaction, to read and write rows with.
@@ -202,6 +209,8 @@ impl Change {
             .execute(&mut *self.tx)
             .await?;
         self.tx.commit().await?;
+        let published = u64::try_from(self.seq.0.saturating_sub(self.initial_seq.0)).unwrap_or(0);
+        self.metrics.record_events_published(published);
         self.bus.publish(Notice::Grew { workspace: self.workspace }).await;
         Ok(())
     }
