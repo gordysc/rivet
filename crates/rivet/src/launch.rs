@@ -10,7 +10,7 @@ use rune::{AppSpec, Chrome};
 
 use crate::app::App;
 use crate::backend::Backend;
-use crate::{demo, saved, ui};
+use crate::{demo, providers, saved, ui};
 
 /// Names the app to the system, for its windows, keychain entries and links.
 pub const APP_ID: &str = "dev.rivet.Rivet";
@@ -56,6 +56,11 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("preferences-appearance", demo::preferences_appearance_scene),
     ("preferences-accessibility", demo::preferences_accessibility_scene),
     ("preferences-shortcuts", demo::preferences_shortcuts_scene),
+    ("preferences-writing", demo::preferences_writing_scene),
+    ("preferences-writing-key", demo::preferences_writing_key_scene),
+    ("preferences-writing-signed-out", demo::preferences_writing_signed_out_scene),
+    ("refining", demo::refining_scene),
+    ("refined", demo::refined_scene),
     ("compact", demo::compact_scene),
     ("large-text", demo::large_text_scene),
     ("theme-forest", demo::theme_forest_scene),
@@ -116,11 +121,17 @@ fn set_icon() {
 }
 
 /// Opens the window, and returns when it's closed.
+///
+/// # Panics
+///
+/// Never in practice: only if a log filter that's fixed in the code couldn't be parsed.
 pub fn run() {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("RIVET_LOG").unwrap_or_else(|_| "warn,rivet=info".into()))
-        .with_writer(std::io::stderr)
-        .init();
+    let filter = tracing_subscriber::EnvFilter::try_from_env("RIVET_LOG")
+        .unwrap_or_else(|_| "warn,rivet=info".into())
+        // Anthropic's SDK can log whole requests, which hold the text of a draft. The longest matching
+        // name wins, so this stays off also with `RIVET_LOG=trace`.
+        .add_directive("anthropic::http::body=off".parse().expect("the directive is fixed and valid"));
+    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
 
     let chrome = Chrome { full_size_content: true, traffic_lights: Some((16.0, 25.0)), drag_regions: true };
     // Snapshots show the demo, so they look the same on every computer.
@@ -186,6 +197,9 @@ pub fn run() {
             clock.update(|s, _| s.tick(Timestamp::now()));
         }
     });
+
+    // A draft must not stay in Antigravity's history because Rivet quit too early the last time.
+    runtime.spawn(providers::clean_up());
 
     app.chrome(chrome).run();
     // Calls may be on their way; nothing they're doing is worth waiting for.
