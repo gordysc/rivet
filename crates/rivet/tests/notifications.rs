@@ -536,6 +536,10 @@ fn schedule_channel_overrides_keywords_badge_and_blocking_dialog() {
         assert!(log.shell.paused, "tray/shell reflects scheduled pause");
     });
 
+    // An unread direct message counts towards the badge, even when a pause kept it quiet.
+    f.fake.inspect(|log| assert_eq!(log.shell.unread_mentions, 1));
+    f.app.mark_channel_read_now(f.dm);
+
     // Unread mentions appear in `ShellState` and clear when the channel is marked read.
     f.app.apply(Update::Event {
         seq: EventSeq(73),
