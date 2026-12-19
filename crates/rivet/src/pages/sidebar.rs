@@ -1193,6 +1193,9 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
             s.workspace_menu = false;
             s.invite();
         }))
+        .item(MenuItem::new("User groups…").key("user-groups").on_select(|s: &mut App| {
+            s.open_groups();
+        }))
         .separator()
         .item(
             MenuItem::new("Preferences…")

@@ -711,6 +711,17 @@ fn suggestion_item(k: &Kit, home: &Home, suggestion: &Suggestion, compact: bool)
             }
             item
         }
+        Suggestion::Group { handle, name, member_count, .. } => {
+            let badge = row()
+                .size(avatar_size, avatar_size)
+                .radius(6.0)
+                .center()
+                .fill(k.c.text_accent.alpha(0.14))
+                .child(icon(&icons::USERS, k.text_size(13.0).min(18.0)).color(k.c.text_accent).a11y_hidden());
+            let members = if *member_count == 1 { "1 member".to_owned() } else { format!("{member_count} members") };
+            let detail = format!("{name} · {members}");
+            PopupItem::new(suggestion.id(), format!("@{handle}")).leading(badge).description(detail).height(row_h(34.0))
+        }
         Suggestion::Special { label, detail, .. } => {
             let badge = row()
                 .size(avatar_size, avatar_size)

@@ -6,10 +6,11 @@ use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::channel::{Channel, ChannelEntry, ChannelKind, Membership};
+use crate::group::Group;
 use crate::member::Member;
 use crate::message::{Message, MessageKind};
 use crate::workspace::{BootOutput, Role, Workspace, WorkspaceSettings};
-use crate::{ChannelId, EventSeq, MemberId, MessageId, OrgId, WorkspaceId};
+use crate::{ChannelId, EventSeq, GroupId, MemberId, MessageId, OrgId, WorkspaceId};
 
 /// The caller in the sample workspace and the author of the sample message.
 const MEMBER: MemberId = MemberId(Uuid::from_u128(1));
@@ -106,6 +107,23 @@ pub fn message(text: &str) -> Message {
         created_at: Timestamp::UNIX_EPOCH,
         edited_at: None,
         deleted: false,
+    }
+}
+
+/// An enabled user group with one member and no default channels.
+#[must_use]
+pub fn group() -> Group {
+    Group {
+        id: GroupId(Uuid::from_u128(6)),
+        name: "Design".into(),
+        handle: "design".into(),
+        description: String::new(),
+        default_channels: Vec::new(),
+        member_count: 1,
+        created_by: Some(MEMBER),
+        created_at: Timestamp::UNIX_EPOCH,
+        updated_at: Timestamp::UNIX_EPOCH,
+        disabled: false,
     }
 }
 

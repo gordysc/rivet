@@ -369,6 +369,9 @@ impl App {
         if self.search.tab != tab {
             self.search.tab = tab;
             self.search.selected = None;
+            if tab == SearchTab::Messages {
+                self.request_preview_images();
+            }
         }
     }
 
@@ -1578,6 +1581,11 @@ fn message_hit_card(app: &App, home: &Home, hit: &MessageHit, style: HitCardStyl
         .child(header)
         .child(author_row)
         .child(excerpt_el);
+    if let Some(previews) =
+        crate::ui::link_preview::compact_cards(app, home, k, &hit.message, &format!("search-hit-preview-{index}"), false)
+    {
+        card = card.child(previews);
+    }
     if active {
         card = card.fill(crate::theme::tokens(k).highlight);
     } else if selected {
