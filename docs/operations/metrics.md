@@ -44,7 +44,7 @@ Tokens, passwords, webhook secrets, webhook IDs, message text, email addresses, 
 - **`method`**: Any registered RPC method name (such as `messages.post`), plus `webhooks.receive` for incoming webhooks.
 - **`outcome`**: `ok`, `invalid`, `unauthenticated`, `forbidden`, `not_found`, `conflict`, `rate_limited`, or `internal`.
 - **`state`**: `in_use` or `idle`.
-- **`worker`**: `files_sweep`, `thumbnails`, `status_expiry`, `reminders_due`, `saved_due`, `scheduled_messages`, `link_previews`, `link_preview_sweep`, `presence_refresh`, `presence_sweep`, `scheduled_statuses`, `message_retention`, `released_holds`, or `event_log_trim`.
+- **`worker`**: `files_sweep`, `thumbnails`, `status_expiry`, `reminders_due`, `saved_due`, `scheduled_messages`, `link_previews`, `link_preview_sweep`, `presence_refresh`, `presence_sweep`, `scheduled_statuses`, `message_retention`, `released_holds`, `event_log_trim`, or `sso_sweep`.
 
 Nine workers publish `rivet_worker_oldest_due_age_seconds`: `files_sweep`, `status_expiry`, `reminders_due`, `saved_due`, `scheduled_messages`, `link_previews`, `presence_sweep`, `scheduled_statuses`, and `event_log_trim`. Each uses an indexed query during its pass so scrapes add no database load.
 

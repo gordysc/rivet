@@ -60,6 +60,7 @@ use crate::config::Config;
 use crate::error::is_duplicate;
 use crate::limits::{self, Bucket};
 use crate::links::build_tls_connector;
+use crate::metrics::Worker;
 use crate::rpc::{Anyone, Rpc};
 use crate::sso::fetch::{OidcFetchConfig, OidcFetchError, get_json, post_form_json, validate_provider_url};
 use crate::sso::jwt::{JwkSet, JwtError, VerifiedIdToken, VerifyExpectations, verify_id_token};
@@ -577,12 +578,16 @@ pub(crate) async fn run_sweep(app: App) {
         if app.db.is_closed() || app.drain.is_stopping() {
             return;
         }
-        let span = tracing::info_span!("worker.run", worker = "sso_sweep");
-        if let Err(error) = sweep_once(&app).instrument(span).await {
-            if app.db.is_closed() {
-                return;
+        let span = tracing::info_span!("worker.run", worker = Worker::SsoSweep.as_str());
+        match sweep_once(&app).instrument(span).await {
+            Ok(_) => app.metrics.record_worker_run(Worker::SsoSweep, true),
+            Err(error) => {
+                if app.db.is_closed() {
+                    return;
+                }
+                app.metrics.record_worker_run(Worker::SsoSweep, false);
+                tracing::warn!(%error, "SSO expiry sweep failed");
             }
-            tracing::warn!(%error, "SSO expiry sweep failed");
         }
     }
 }

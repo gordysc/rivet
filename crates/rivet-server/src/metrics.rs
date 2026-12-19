@@ -115,11 +115,13 @@ pub enum Worker {
     ReleasedHolds = 12,
     /// Trims gateway events older than the configured event log window.
     EventLogTrim = 13,
+    /// Removes expired single sign-on attempts and one-time sign-in codes.
+    SsoSweep = 14,
 }
 
 impl Worker {
     /// Every background worker in fixed display order.
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::FilesSweep,
         Self::Thumbnails,
         Self::StatusExpiry,
@@ -134,6 +136,7 @@ impl Worker {
         Self::MessageRetention,
         Self::ReleasedHolds,
         Self::EventLogTrim,
+        Self::SsoSweep,
     ];
 
     /// Stable lowercase Prometheus label value for this worker.
@@ -154,6 +157,7 @@ impl Worker {
             Self::MessageRetention => "message_retention",
             Self::ReleasedHolds => "released_holds",
             Self::EventLogTrim => "event_log_trim",
+            Self::SsoSweep => "sso_sweep",
         }
     }
 
