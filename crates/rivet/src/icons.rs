@@ -78,6 +78,7 @@ icons! {
     QUOTE = "i-quote", r#"<path d="M4.5 6v12"/><path d="M9.5 7.5h10"/><path d="M9.5 12h10"/><path d="M9.5 16.5h6.5"/>"#;
     CODE = "i-code", r#"<path d="m8 16-4-4 4-4"/><path d="m16 8 4 4-4 4"/><path d="m14 4.5-4 15"/>"#;
     CODE_BLOCK = "i-code-block", r#"<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="m9.5 9.5-2.5 2.5 2.5 2.5"/><path d="m14.5 9.5 2.5 2.5-2.5 2.5"/>"#;
+    MARK_UNREAD = "i-mark-unread", r#"<path d="M12.5 4.5H6a2 2 0 0 0-2 2v11.5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V11.5"/><circle cx="18" cy="6" r="2.5"/>"#;
 }
 
 #[cfg(test)]

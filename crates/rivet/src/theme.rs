@@ -14,6 +14,10 @@ pub struct Tokens {
     pub present: Color,
     /// Behind a message that mentions the reader.
     pub mention: Color,
+    /// Subtle warm wash behind a pinned message.
+    pub pinned: Color,
+    /// Momentary accent wash behind a message just jumped to from a link.
+    pub highlight: Color,
     /// Solid accent deep enough for white ink: counts, the send button, and the app's mark.
     pub copper: Color,
     /// What floats above a conversation, such as the buttons over a message.
@@ -148,6 +152,8 @@ impl KitExt for Tokens {
         Self {
             present: if kit.dark { Color::srgb(0x5fbf7f) } else { Color::srgb(0x23804a) },
             mention: kit.c.text_accent.alpha(if kit.dark { 0.10 } else { 0.08 }),
+            pinned: if kit.dark { Color::srgb(0xd9a24c).alpha(0.07) } else { Color::srgb(0xc88b26).alpha(0.06) },
+            highlight: kit.c.text_accent.alpha(if kit.dark { 0.14 } else { 0.12 }),
             copper: if kit.dark { Color::srgb(0xb84e24) } else { Color::srgb(0xb04a1e) },
             raised: if kit.dark { kit.c.layer_02 } else { Color::WHITE },
             people: avatar_palette(),
@@ -179,18 +185,24 @@ pub fn build(theme: ThemeId, dark: bool, text_scale: f32, underline_links: bool)
         // Keep light layers clean and subtly tinted rather than overly saturated beside white.
         [c.layer_01, c.layer_02, c.layer_03, c.layer_04] = layers.map(Color::srgb);
     }
-    let surfaces = [c.page, c.bg_base, c.layer_01, c.layer_02];
-    // Hold text inks to 4.5:1 across every main surface and elevated card surface.
+    let pinned = if dark { Color::srgb(0xd9a24c).alpha(0.07) } else { Color::srgb(0xc88b26).alpha(0.06) };
+    let pinned_bg = over(pinned, c.bg_base);
+    let surfaces = [c.page, c.bg_base, c.layer_01, c.layer_02, pinned_bg];
+    // Hold text inks to 4.5:1 across every main surface, elevated card surface, and pinned tint.
     c.text_base = legible_on_all(c.text_base, &surfaces, 4.5);
     c.text_muted = legible_on_all(c.text_muted, &surfaces, 4.5);
-    // Composer mention pills and active toolbar controls paint `text_accent` on a 14% tint of
-    // itself over `bg_base` and `layer_01`. Iterating three times converges `text_accent` so those
-    // tinted surfaces also clear 4.5:1.
+    // Composer mention pills, jump highlights, and active toolbar controls paint `text_accent` on
+    // a 14% tint of itself over `bg_base` and `layer_01`. Iterating three times converges
+    // `text_accent` so those tinted surfaces and pinned rows also clear 4.5:1.
     for _ in 0..3 {
         let tint = c.text_accent.alpha(0.14);
-        let accent_surfaces = [c.page, c.bg_base, c.layer_01, c.layer_02, over(tint, c.bg_base), over(tint, c.layer_01)];
+        let accent_surfaces = [c.page, c.bg_base, c.layer_01, c.layer_02, pinned_bg, over(tint, c.bg_base), over(tint, c.layer_01)];
         c.text_accent = legible_on_all(c.text_accent, &accent_surfaces, 4.5);
     }
+    let highlight = c.text_accent.alpha(if dark { 0.14 } else { 0.12 });
+    let highlight_bg = over(highlight, c.bg_base);
+    c.text_base = legible_on_all(c.text_base, &[c.page, c.bg_base, c.layer_01, c.layer_02, pinned_bg, highlight_bg], 4.5);
+    c.text_muted = legible_on_all(c.text_muted, &[c.page, c.bg_base, c.layer_01, c.layer_02, pinned_bg, highlight_bg], 4.5);
     c.danger.fg = legible_on_all(c.danger.fg, &[c.page, c.bg_base, c.layer_01], 4.5);
     // Focus rings need at least 3:1; matching `text_accent` guarantees 4.5:1 across every surface.
     c.border_focus = c.text_accent;
@@ -202,6 +214,8 @@ pub fn build(theme: ThemeId, dark: bool, text_scale: f32, underline_links: bool)
     let tokens = Tokens {
         present: if dark { Color::srgb(0x5fbf7f) } else { Color::srgb(0x23804a) },
         mention: k.c.text_accent.alpha(if dark { 0.10 } else { 0.08 }),
+        pinned,
+        highlight,
         copper: solid,
         raised: if dark { k.c.layer_02 } else { Color::WHITE },
         people: avatar_palette(),
@@ -251,8 +265,11 @@ mod tests {
         for theme in ThemeId::ALL {
             for dark in [true, false] {
                 let k = build(theme, dark, 1.0, false);
+                let t = tokens(&k);
+                let pinned_bg = over(t.pinned, k.c.bg_base);
+                let highlight_bg = over(t.highlight, k.c.bg_base);
                 for (name, ink) in [("base", k.c.text_base), ("muted", k.c.text_muted), ("accent", k.c.text_accent)] {
-                    for surface in [k.c.page, k.c.bg_base, k.c.layer_01, k.c.layer_02] {
+                    for surface in [k.c.page, k.c.bg_base, k.c.layer_01, k.c.layer_02, pinned_bg, highlight_bg] {
                         let ratio = contrast(ink, surface);
                         assert!(ratio >= 4.5, "{theme:?} {name} text is {ratio:.2}:1 (dark: {dark})");
                     }

@@ -10,6 +10,7 @@ pub mod compose;
 pub mod demo;
 pub mod icons;
 pub mod launch;
+pub mod link;
 pub mod pages;
 pub mod preferences;
 pub mod saved;

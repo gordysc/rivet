@@ -4,14 +4,18 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use rivet_client::store::{Item, Store, Timeline};
-use rivet_core::message::{Message, MessageKind};
+use rivet_core::channel::Permissions;
+use rivet_core::message::{Anchor, Message, MessageKind};
+use rivet_core::pins::Pin;
 use rivet_core::{EventSeq, MemberId, MessageId};
-use rune::{El, GrowthSpec, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune::{El, GrowthSpec, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, ScrollBar};
 use uuid::Uuid;
 
 use crate::app::{App, Home, Place};
+use crate::pages::message_actions::{self, ActionContext, MenuAnchor};
 use crate::preferences::Density;
+use crate::shortcuts;
 use crate::ui::{Ui, avatar, composer as ui_composer, emoji, markup, time, widgets};
 use crate::{icons, theme};
 
@@ -21,8 +25,6 @@ const GROUP_WITHIN: SignedDuration = SignedDuration::from_mins(5);
 const GUTTER: f32 = 36.0;
 /// How much of the left edge timestamps take in compact layout.
 const COMPACT_GUTTER: f32 = 58.0;
-/// Offered beside every message.
-const QUICK_REACTIONS: [&str; 3] = ["+1", "heart", "tada"];
 
 /// One line of the conversation's list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,18 +55,28 @@ pub struct Transcript {
     version: Option<u64>,
     /// Where the line for new messages goes: the last message that the reader has seen.
     unread_after: Option<EventSeq>,
+    /// `true` when `unread_after` was explicitly set by "Mark unread", allowing `Row::New` above
+    /// the reader's own message as well.
+    manual_unread: bool,
     /// Scrolled up from the newest message.
     away_from_end: bool,
     /// A `messages.history` page request is currently in flight for this transcript.
     loading: bool,
     /// Why the last page didn't load.
     failed: Option<String>,
-    /// Bumped whenever `loading` or `failed` changes so virtualized `Row::Top` redraws.
+    /// Bumped whenever `loading`, `failed`, or unread-marker state changes so virtualized rows
+    /// recompute keys cleanly.
     load_version: u64,
     /// Message currently under the pointer, which reveals its floating action bar.
     hovered: Option<MessageId>,
-    /// Message currently holding keyboard focus, which also reveals its floating action bar.
-    focused: Option<MessageId>,
+    /// Message currently selected via keyboard navigation while the message list has focus.
+    selected: Option<MessageId>,
+    /// Whether the message list (or an action inside it) currently holds keyboard focus.
+    list_focused: bool,
+    /// Message highlighted temporarily after jumping to it from a `rivet://` link, with expiry.
+    highlight: Option<(MessageId, Timestamp)>,
+    /// Message waiting to be scrolled into view on the next layout pass after its page loads.
+    pending_scroll: Option<MessageId>,
 }
 
 impl Transcript {
@@ -96,7 +108,32 @@ impl Transcript {
     pub fn follow(&mut self) {
         self.away_from_end = false;
         self.unread_after = None;
+        self.manual_unread = false;
         self.version = None;
+        self.load_version = self.load_version.wrapping_add(1);
+    }
+
+    /// Returns the current `(unread_after, manual_unread)` marker state so a failed mark-unread
+    /// call can restore it cleanly.
+    #[must_use]
+    pub fn unread_marker(&self) -> (Option<EventSeq>, bool) {
+        (self.unread_after, self.manual_unread)
+    }
+
+    /// Places the "New" divider right after `after` as an explicit "Mark unread" action.
+    pub fn set_manual_unread(&mut self, after: EventSeq) {
+        self.unread_after = Some(after);
+        self.manual_unread = true;
+        self.version = None;
+        self.load_version = self.load_version.wrapping_add(1);
+    }
+
+    /// Restores a previously saved unread marker after a failed `channels.markUnread` call.
+    pub fn restore_unread_marker(&mut self, (unread_after, manual_unread): (Option<EventSeq>, bool)) {
+        self.unread_after = unread_after;
+        self.manual_unread = manual_unread;
+        self.version = None;
+        self.load_version = self.load_version.wrapping_add(1);
     }
 
     /// Notes that the reader is looking, before [`sync`](Self::sync) adds what just arrived. Messages
@@ -104,7 +141,7 @@ impl Transcript {
     /// it doesn't vanish while they read below it.
     pub fn seen(&mut self, store: &Store) {
         // Without a version nothing has been drawn yet, so nothing has been seen.
-        if self.version.is_none() || self.away_from_end || self.marks_new() {
+        if self.version.is_none() || self.away_from_end || self.marks_new() || self.manual_unread {
             return;
         }
         let Some(timeline) = self.timeline(store).filter(|timeline| !timeline.more_after()) else { return };
@@ -126,6 +163,98 @@ impl Transcript {
     /// Puts the pointer over a message, which shows what can be done to it.
     pub fn hover(&mut self, message: MessageId) {
         self.hovered = Some(message);
+    }
+
+    /// Returns the keyboard-selected message ID, if any.
+    #[must_use]
+    pub fn selected(&self) -> Option<MessageId> {
+        self.selected
+    }
+
+    /// Selects `message` for keyboard navigation (or clears selection when `None`).
+    pub fn select(&mut self, message: Option<MessageId>) {
+        self.selected = message;
+    }
+
+    /// Records whether this transcript's message list holds keyboard focus.
+    pub fn set_list_focused(&mut self, focused: bool) {
+        self.list_focused = focused;
+    }
+
+    /// Whether this transcript's message list currently holds keyboard focus.
+    #[must_use]
+    pub fn is_list_focused(&self) -> bool {
+        self.list_focused
+    }
+
+    /// Temporarily highlights `message` until `until` and selects it for keyboard continuity.
+    pub fn highlight_message(&mut self, message: MessageId, until: Timestamp) {
+        self.highlight = Some((message, until));
+        self.selected = Some(message);
+    }
+
+    /// Returns the currently highlighted message ID at `now`, if still active.
+    #[must_use]
+    pub fn highlighted(&self, now: Timestamp) -> Option<MessageId> {
+        self.highlight.and_then(|(id, until)| (until > now).then_some(id))
+    }
+
+    /// Clears the jump highlight once `now` reaches its expiry time.
+    pub fn clear_expired_highlight(&mut self, now: Timestamp) {
+        if self.highlight.is_some_and(|(_, until)| until <= now) {
+            self.highlight = None;
+        }
+    }
+
+    /// Schedules scrolling to `message` on the next layout pass once its row is present.
+    pub fn request_scroll_to(&mut self, message: MessageId) {
+        self.pending_scroll = Some(message);
+    }
+
+    /// Takes the pending scroll target if its message is loaded in `store`.
+    pub fn take_ready_scroll(&mut self, store: &Store) -> Option<MessageId> {
+        let id = self.pending_scroll?;
+        let exists =
+            self.timeline(store).is_some_and(|tl| tl.items().iter().any(|item| matches!(item, Item::Message(message) if message.id == id)));
+        if exists {
+            self.pending_scroll = None;
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    /// Moves [`Self::selected`] by `delta` (`-1` for previous, `+1` for next) among non-deleted
+    /// text messages currently loaded in `store`.
+    pub fn move_selection(&mut self, store: &Store, delta: isize) -> Option<MessageId> {
+        let actionable = actionable_ids(self.timeline(store)?);
+        if actionable.is_empty() {
+            self.selected = None;
+            return None;
+        }
+        let next = match self.selected.and_then(|cur| actionable.iter().position(|&id| id == cur)) {
+            Some(index) => {
+                let target = index.saturating_add_signed(delta).min(actionable.len() - 1);
+                actionable[target]
+            }
+            None => {
+                if delta < 0 {
+                    actionable[actionable.len() - 1]
+                } else {
+                    actionable[0]
+                }
+            }
+        };
+        self.selected = Some(next);
+        Some(next)
+    }
+
+    /// Selects the first (`end == false`) or last (`end == true`) actionable message in `store`.
+    pub fn select_edge(&mut self, store: &Store, end: bool) -> Option<MessageId> {
+        let actionable = actionable_ids(self.timeline(store)?);
+        let picked = if end { actionable.last().copied() } else { actionable.first().copied() };
+        self.selected = picked;
+        picked
     }
 
     /// Whether nothing has been loaded, asked for or refused.
@@ -170,9 +299,21 @@ impl Transcript {
         if self.version == Some(version) {
             return;
         }
-        self.rows = rows(timeline.items(), self.unread_after, store.me().id, zone);
+        self.rows = rows(timeline.items(), self.unread_after, self.manual_unread, store.me().id, zone);
         self.version = Some(version);
     }
+}
+
+/// Collects the IDs of all confirmed, non-deleted text messages in `timeline`, oldest first.
+fn actionable_ids(timeline: &Timeline) -> Vec<MessageId> {
+    timeline
+        .items()
+        .iter()
+        .filter_map(|item| match item {
+            Item::Message(message) if !message.deleted && message.kind == MessageKind::Text => Some(message.id),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Who wrote an item, and when.
@@ -189,7 +330,7 @@ fn is_words(item: &Item) -> bool {
 }
 
 /// Flattens `items` into display [`Row`]s with day dividers, author grouping, and one `New` line.
-fn rows(items: &[Item], unread_after: Option<EventSeq>, me: MemberId, zone: &TimeZone) -> Vec<Row> {
+fn rows(items: &[Item], unread_after: Option<EventSeq>, manual_unread: bool, me: MemberId, zone: &TimeZone) -> Vec<Row> {
     let mut rows = vec![Row::Top];
     let mut day = None;
     let mut previous: Option<&Item> = None;
@@ -209,7 +350,7 @@ fn rows(items: &[Item], unread_after: Option<EventSeq>, me: MemberId, zone: &Tim
         if !new_shown
             && let (Some(read), Item::Message(message)) = (unread_after, item)
             && message.seq > read
-            && message.author != me
+            && (manual_unread || message.author != me)
             // Someone who joins or leaves isn't news, so it doesn't count as unread either.
             && is_words(item)
         {
@@ -229,31 +370,58 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
     let Some(place) = transcript.place else {
         return widgets::empty(k, &icons::HASH, "You aren't in any channels", "Find one to join, or make your own.", None);
     };
-    if transcript.timeline(&home.store).is_none() {
+    let Some(timeline) = transcript.timeline(&home.store) else {
         return match &transcript.failed {
             Some(reason) => {
-                let retry = widgets::secondary(k, "Try again", move |s: &mut App| s.load(place, rivet_core::message::Anchor::Latest));
+                let retry = widgets::secondary(k, "Try again", move |s: &mut App| {
+                    let _ = s.load(place, Anchor::Latest);
+                });
                 widgets::empty(k, &icons::UNPLUG, "Couldn't load messages", reason, Some(retry))
             }
             None => col().key("loading").w_full().h_full().center().child(widgets::busy(k, "Loading messages…")),
         };
-    }
+    };
+    let more_after = timeline.more_after();
     // Clone `k` so the `'static` `virtual_rows` render closure can own a `Kit` by value.
     let kit = k.clone();
     let window_height = ui.height;
     let compact = ui.prefs.density == Density::Compact;
     let estimated_row = k.text_size(if compact { 32.0 } else { 48.0 });
-    let list_label = if place.thread.is_some() { "Thread messages" } else { "Messages" };
-    let rows = col()
-        .key(format!("{key}-rows"))
+    let list_label = list_a11y_label(home, place);
+    let active_descendant = transcript.selected.map(message_inner_key);
+    let mut rows = col()
+        .key(focus_key(place))
+        .focusable(true)
+        .no_focus_ring()
+        .landmark_entry()
         .role("list")
         .label(list_label)
-        .focus_group()
-        .focus_group_memory(true)
-        .landmark_entry()
+        .selection_group(true)
         .w_full()
         .pb(12.0)
         .growth(GrowthSpec::default())
+        .on_focus_within_change(move |s: &mut App, focused, _| {
+            if let Some(home) = &mut s.home {
+                if focused {
+                    for draft in home.drafts.values_mut() {
+                        draft.focused = false;
+                    }
+                }
+                let store_ref = &home.store;
+                let selected_init = if focused {
+                    home.transcript_ref_at(place).and_then(|tr| tr.timeline(store_ref)).and_then(|tl| actionable_ids(tl).last().copied())
+                } else {
+                    None
+                };
+                if let Some(tr) = home.transcript_at(place) {
+                    tr.list_focused = focused;
+                    if focused && tr.selected.is_none() {
+                        tr.selected = selected_init;
+                    }
+                }
+            }
+        })
+        .on_key(move |s: &mut App, event, tx| handle_list_key(s, place, event, tx))
         .virtual_rows(
             transcript.rows.len(),
             estimated_row,
@@ -262,14 +430,17 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
         )
         // Include appearance, load state, and preference flags so virtual rows redraw immediately.
         .virtual_rows_version((transcript.version, transcript.rows.len(), transcript.load_version, k.dark, ui.prefs));
+    if let Some(active) = active_descendant {
+        rows = rows.active_descendant(active);
+    }
     let list = col()
         .key(list_key(place))
         .w_full()
         .h_full()
         .min_h(0.0)
-        .selection_group(true)
-        .scroll(ScrollSpec { stick_bottom: true })
+        .scroll(ScrollSpec { stick_bottom: !more_after })
         .scroll_anchor()
+        .on_layout_tx(move |s: &mut App, _, tx| drain_pending_scroll(s, place, tx))
         .on_near_top_if(600.0, move |s: &mut App, near| {
             // Do not auto-retry while an older-history error is shown; the reader uses Try again.
             if near && !s.home.as_ref().and_then(|home| home.transcript_ref_at(place)).is_some_and(Transcript::has_failed) {
@@ -281,19 +452,188 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
             if let Some(transcript) = s.home.as_mut().and_then(|home| home.transcript_at(place)) {
                 transcript.away_from_end = away;
             }
+            if !away {
+                s.load_newer(place);
+            }
             s.changed();
             true
         })
         .child(rows);
     let mut pane = el().key(key).w_full().h_full().min_h(0.0).child(ScrollBar::scroll_bar(list, k));
-    if transcript.away_from_end {
-        pane = pane.child(jump_to_end(k, place));
+    if transcript.away_from_end || more_after {
+        pane = pane.child(jump_to_end(k, place, more_after));
     }
     pane
 }
 
+/// Accessible label for the message list container (`role="list"`).
+fn list_a11y_label(home: &Home, place: Place) -> String {
+    if place.thread.is_some() {
+        return "Replies in thread".to_owned();
+    }
+    match home.store.channel(place.channel) {
+        Some(entry) if entry.channel.kind.is_direct() => {
+            format!("Messages with {}", home.channel_title(&entry.channel))
+        }
+        Some(entry) => format!("Messages in #{}", entry.channel.name),
+        None => "Messages".to_owned(),
+    }
+}
+
+/// Handles keyboard navigation and single-key message actions while the message list has focus.
+fn handle_list_key(app: &mut App, place: Place, event: &KeyEvent, tx: &mut Tx) -> bool {
+    // Single-key shortcuts and list navigation must never fire while typing or while an overlay
+    // owns the keyboard.
+    if tx.text_focused()
+        || app.confirm.is_some()
+        || app.invite.is_some()
+        || app.preferences_open.is_some()
+        || app.browser.is_open()
+        || app.workspace_menu
+    {
+        return false;
+    }
+    let overlay_open = app.home.as_ref().is_some_and(|home| {
+        home.editing.is_some()
+            || home.message_menu.is_some()
+            || home.reaction_picker.is_some()
+            || home.sidebar.dialog.is_some()
+            || home.sidebar.menu.is_some()
+    });
+    if overlay_open {
+        return false;
+    }
+
+    if shortcuts::is_message_menu_key(event) {
+        return open_menu_on_selected(app, place);
+    }
+
+    let plain = !event.mods.cmd && !event.mods.ctrl && !event.mods.alt && !event.mods.logo;
+    if plain {
+        match event.key {
+            Key::Up => {
+                return move_list_selection(app, place, -1, tx);
+            }
+            Key::Down => {
+                return move_list_selection(app, place, 1, tx);
+            }
+            Key::Home => {
+                return jump_list_edge(app, place, false, tx);
+            }
+            Key::End => {
+                return jump_list_edge(app, place, true, tx);
+            }
+            Key::Escape => {
+                if app.close_top(tx) {
+                    return true;
+                }
+                if let Some(home) = &mut app.home {
+                    if let Some(tr) = home.transcript_at(place) {
+                        tr.selected = None;
+                        tr.list_focused = false;
+                    }
+                    home.focus(place);
+                }
+                tx.focus(crate::pages::composer::composer_key(place), false);
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    // Single-key message actions (E edit, R react, T thread, A save, P pin, U mark unread, etc.).
+    let Some(spec) = message_actions::action_for_key(event) else {
+        return false;
+    };
+    let target = app.home.as_ref().and_then(|home| {
+        let tr = home.transcript_ref_at(place)?;
+        let selected = tr.selected?;
+        let message = home.store.find_message(place.channel, place.thread, selected)?;
+        let ctx = ActionContext { home, place, message };
+        (spec.available)(&ctx).then(|| message.clone())
+    });
+    let Some(message) = target else {
+        return false;
+    };
+    (spec.run)(app, place, &message, tx);
+    true
+}
+
+/// Moves selection in `place` by `delta` and scrolls the newly selected message into view.
+fn move_list_selection(app: &mut App, place: Place, delta: isize, tx: &mut Tx) -> bool {
+    let picked = app.home.as_mut().and_then(|home| {
+        let store = &home.store;
+        // Borrow `transcript` or `thread` separately from `home.store` via an explicit match.
+        let tr = if home.transcript.place == Some(place) {
+            &mut home.transcript
+        } else {
+            home.thread.as_mut().filter(|t| t.place == Some(place))?
+        };
+        tr.hovered = None;
+        tr.list_focused = true;
+        tr.move_selection(store, delta)
+    });
+    if let Some(id) = picked {
+        tx.scroll_into_view_in(list_key(place), row_dom_key(id));
+        return true;
+    }
+    false
+}
+
+/// Selects the oldest (`end == false`) or newest (`end == true`) actionable message in `place`.
+fn jump_list_edge(app: &mut App, place: Place, end: bool, tx: &mut Tx) -> bool {
+    let picked = app.home.as_mut().and_then(|home| {
+        let store = &home.store;
+        let tr = if home.transcript.place == Some(place) {
+            &mut home.transcript
+        } else {
+            home.thread.as_mut().filter(|t| t.place == Some(place))?
+        };
+        tr.hovered = None;
+        tr.list_focused = true;
+        tr.select_edge(store, end)
+    });
+    if let Some(id) = picked {
+        tx.scroll_into_view_in(list_key(place), row_dom_key(id));
+        return true;
+    }
+    false
+}
+
+/// Opens the message context menu anchored to the currently selected message in `place`.
+fn open_menu_on_selected(app: &mut App, place: Place) -> bool {
+    let selected = app.home.as_ref().and_then(|home| {
+        let tr = home.transcript_ref_at(place)?;
+        let id = tr.selected?;
+        let message = home.store.find_message(place.channel, place.thread, id)?;
+        (!message.deleted && message.kind == MessageKind::Text).then_some(id)
+    });
+    let Some(id) = selected else {
+        return false;
+    };
+    app.open_message_menu(place, id, MenuAnchor::Toolbar);
+    true
+}
+
+/// Drains any pending post-load scroll target for `place`, centering the message in the list.
+fn drain_pending_scroll(app: &mut App, place: Place, tx: &mut Tx) {
+    let target = app.home.as_mut().and_then(|home| {
+        let store = &home.store;
+        let tr = if home.transcript.place == Some(place) {
+            &mut home.transcript
+        } else {
+            home.thread.as_mut().filter(|t| t.place == Some(place))?
+        };
+        tr.take_ready_scroll(store)
+    });
+    match target {
+        Some(id) => tx.scroll_center_in(list_key(place), row_dom_key(id)),
+        None => tx.live_only(),
+    }
+}
+
 /// Draws the floating "Newest messages" button pinned to the bottom-right corner.
-fn jump_to_end(k: &Kit, place: Place) -> El {
+fn jump_to_end(k: &Kit, place: Place, reload_latest: bool) -> El {
     let height = k.text_size(32.0);
     row()
         .key("jump")
@@ -309,20 +649,52 @@ fn jump_to_end(k: &Kit, place: Place) -> El {
         .role("button")
         .label("Jump to newest messages")
         .focusable(true)
-        .on_press(move |s: &mut App, tx: &mut rune::Tx| {
-            tx.scroll_to_bottom(list_key(place));
-            s.changed();
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            if reload_latest {
+                if let Some(tr) = s.home.as_mut().and_then(|home| home.transcript_at(place)) {
+                    tr.follow();
+                }
+                s.load(place, Anchor::Latest);
+            } else {
+                tx.scroll_to_bottom(list_key(place));
+                s.changed();
+            }
         })
         .child(icon(&icons::ARROW_DOWN, k.text_size(14.0)).color(k.c.icon_base).a11y_hidden())
         .child(text("Newest messages").font(k.ty.text_small_medium).color(k.c.text_base))
 }
 
-/// Differs for each conversation, so that each opens at its end.
-fn list_key(place: Place) -> String {
+/// Element key for the focusable message list in `place`.
+///
+/// Stable across channel switches so F6 landmark navigation and menu focus return target the same
+/// list node.
+#[must_use]
+pub(crate) fn focus_key(place: Place) -> &'static str {
+    if place.thread.is_some() { "thread-rows" } else { "transcript-rows" }
+}
+
+/// Element key for the scrollable message list in `place`.
+///
+/// Differs for each conversation so each opens at its end and scroll/focus commands target it
+/// unambiguously.
+#[must_use]
+pub(crate) fn list_key(place: Place) -> String {
     match place.thread {
         Some(thread) => format!("thread-{thread}"),
         None => format!("channel-{}", place.channel),
     }
+}
+
+/// Virtual row key assigned by [`El::virtual_rows`] for confirmed message `id`.
+#[must_use]
+pub(crate) fn row_dom_key(id: MessageId) -> String {
+    format!("m-{id}")
+}
+
+/// Inner element key placed one level below the virtual row for confirmed message `id`.
+#[must_use]
+pub(crate) fn message_inner_key(id: MessageId) -> String {
+    format!("msg-{id}")
 }
 
 /// The conversation in a place and the messages in it, for building one row.
@@ -340,7 +712,7 @@ fn row_key(app: &App, place: Place, i: usize) -> String {
         Some(Row::Day(date)) => format!("day-{date}"),
         Some(Row::New) => "new".into(),
         Some(Row::Item { index, .. }) => match items.get(*index) {
-            Some(Item::Message(message)) => format!("m-{}", message.id),
+            Some(Item::Message(message)) => row_dom_key(message.id),
             Some(Item::Pending { nonce, .. }) => format!("p-{nonce}"),
             None => i.to_string(),
         },
@@ -471,49 +843,75 @@ fn note(app: &App, home: &Home, k: &Kit, message: &Message) -> El {
         .children((!compact).then(|| text(clock).font(k.ty.small).color(k.c.text_faint)))
 }
 
+/// Layout metadata for one message row's avatar, header, and vertical padding in [`frame`].
+struct MessageFrame {
+    /// Author of the message.
+    author: MemberId,
+    /// When the message was posted.
+    at: Timestamp,
+    /// `true` to draw the avatar, display name, and timestamp above the body.
+    lead: bool,
+    /// `true` when eyebrow marks ("Pinned by …" / "Saved for later") appear directly above.
+    has_marks: bool,
+}
+
 /// The face, name and time above someone's words, or a compact timestamp column without avatars.
-fn frame(app: &App, home: &Home, k: &Kit, author: MemberId, at: Timestamp, lead: bool, body: El) -> El {
+fn frame(app: &App, home: &Home, k: &Kit, meta: MessageFrame, body: El) -> El {
     let compact = app.preferences.density == Density::Compact;
-    let clock = time::clock(at, &app.zone);
+    let clock = time::clock(meta.at, &app.zone);
     if compact {
         let gutter = k.text_size(COMPACT_GUTTER);
         let side = row().w(gutter).pt(k.text_size(3.0)).child(text(clock).font(k.ty.small).color(k.c.text_faint).truncate());
         let mut content = col().grow(1.0).min_w(0.0).gap(1.0);
-        if lead {
-            content = content
-                .child(text(home.member_name(author).to_owned()).font(k.text(TextStyle::new(14.0, 650.0))).color(k.c.text_base).truncate());
+        if meta.lead {
+            content = content.child(
+                text(home.member_name(meta.author).to_owned()).font(k.text(TextStyle::new(14.0, 650.0))).color(k.c.text_base).truncate(),
+            );
         }
-        return row()
-            .w_full()
-            .px(20.0)
-            .pt(if lead { 5.0 } else { 1.0 })
-            .pb(1.0)
-            .gap(10.0)
-            .items_start()
-            .child(side)
-            .child(content.child(body));
+        let top_pad = if meta.has_marks {
+            2.0
+        } else if meta.lead {
+            5.0
+        } else {
+            1.0
+        };
+        let bottom_pad = if meta.has_marks { 4.0 } else { 1.0 };
+        return row().w_full().px(20.0).pt(top_pad).pb(bottom_pad).gap(10.0).items_start().child(side).child(content.child(body));
     }
-    let side = if lead {
-        match home.store.member(author) {
+    let side = if meta.lead {
+        match home.store.member(meta.author) {
             Some(member) => avatar::member(k, member, GUTTER),
-            None => avatar::tile(k, author.0, "?", GUTTER),
+            None => avatar::tile(k, meta.author.0, "?", GUTTER),
         }
     } else {
         el().w(GUTTER)
     };
     let mut content = col().grow(1.0).min_w(0.0).gap(2.0);
-    if lead {
+    if meta.lead {
         content = content.child(
             row()
                 .gap(8.0)
                 .flex_wrap()
                 .center_y()
                 .min_w(0.0)
-                .child(text(home.member_name(author).to_owned()).font(k.text(TextStyle::new(15.0, 650.0))).color(k.c.text_base).truncate())
+                .child(
+                    text(home.member_name(meta.author).to_owned())
+                        .font(k.text(TextStyle::new(15.0, 650.0)))
+                        .color(k.c.text_base)
+                        .truncate(),
+                )
                 .child(text(clock).font(k.ty.small).color(k.c.text_faint)),
         );
     }
-    row().w_full().px(20.0).pt(if lead { 10.0 } else { 2.0 }).pb(2.0).gap(12.0).items_start().child(side).child(content.child(body))
+    let top_pad = if meta.has_marks {
+        3.0
+    } else if meta.lead {
+        10.0
+    } else {
+        2.0
+    };
+    let bottom_pad = if meta.has_marks { 6.0 } else { 3.0 };
+    row().w_full().px(20.0).pt(top_pad).pb(bottom_pad).gap(12.0).items_start().child(side).child(content.child(body))
 }
 
 /// Per-row parameters for [`view_message`].
@@ -530,24 +928,130 @@ struct MessageRow<'a> {
     window_height: f32,
 }
 
-/// Builds a concise accessible summary of `message` for screen readers.
-fn message_label(app: &App, home: &Home, message: &Message) -> String {
-    let who = home.member_name(message.author);
-    let clock = time::clock(message.created_at, &app.zone);
-    if message.deleted {
-        return format!("{who}, {clock}: Deleted message");
+/// Chooses the single message in `place` that may display the floating hover toolbar right now, so
+/// toolbar keys such as `"message-menu-trigger"` and `"message-react"` never collide across rows.
+fn active_toolbar_target(home: &Home, transcript: &Transcript, place: Place) -> Option<MessageId> {
+    if home.editing.is_some() {
+        return None;
     }
-    let plain = home.plain(&message.text);
-    let edited = if message.edited_at.is_some() { " (edited)" } else { "" };
-    format!("{who}, {clock}: {plain}{edited}")
+    if let Some(picker) = &home.reaction_picker
+        && picker.place == place
+    {
+        return Some(picker.message);
+    }
+    if let Some(menu) = &home.message_menu
+        && menu.place == place
+    {
+        return Some(menu.message);
+    }
+    if let Some(hovered) = transcript.hovered {
+        return Some(hovered);
+    }
+    if transcript.list_focused {
+        return transcript.selected;
+    }
+    None
 }
 
-/// Draws one confirmed text message, including its editor, reactions, thread summary, and hover bar.
-fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row: MessageRow<'_>) -> El {
-    let MessageRow { place, message, lead, window_height } = row;
+/// Builds a concise accessible summary for screen readers announcing a message row.
+fn accessible_message_label(app: &App, home: &Home, message: &Message, pin: Option<&Pin>, saved: bool) -> String {
+    let author = home.member_name(message.author);
+    let clock = time::clock(message.created_at, &app.zone);
+    let mut parts = Vec::new();
+    if message.deleted {
+        parts.push(format!("{author} at {clock}: This message was deleted."));
+    } else {
+        let edited = if message.edited_at.is_some() { " (edited)" } else { "" };
+        parts.push(format!("{author} at {clock}: {}{edited}", home.plain(&message.text)));
+    }
+    if let Some(pin) = pin {
+        parts.push(format!("Pinned by {}", home.member_name(pin.pinned_by)));
+    }
+    if saved {
+        parts.push("Saved for later".to_owned());
+    }
+    if !message.reactions.is_empty() {
+        let count = message.reactions.len();
+        parts.push(if count == 1 { "1 reaction".to_owned() } else { format!("{count} reactions") });
+    }
+    if let Some(replies) = &message.replies {
+        parts.push(if replies.count == 1 { "1 reply".to_owned() } else { format!("{} replies", replies.count) });
+    }
+    parts.join(". ")
+}
+
+/// Draws the subtle eyebrow marks shown above a pinned, saved, or broadcast-reply message.
+fn status_marks(home: &Home, k: &Kit, place: Place, message: &Message, pin: Option<&Pin>, saved: bool, compact: bool) -> Option<El> {
+    let broadcast_root = (place.thread.is_none() && message.broadcast).then_some(message.thread).flatten();
+    if pin.is_none() && !saved && broadcast_root.is_none() {
+        return None;
+    }
+    let id = message.id;
+    let left_pad = if compact { 20.0 + k.text_size(COMPACT_GUTTER) + 10.0 } else { 20.0 + GUTTER + 12.0 };
+    let icon_size = k.text_size(12.0);
+    let mut marks = row().w_full().pl(left_pad).pr(20.0).pt(if compact { 4.0 } else { 8.0 }).gap(8.0).center_y().flex_wrap();
+    let mut need_dot = false;
+    let dot = || text("·").font(k.ty.small).color(k.c.text_faint).a11y_hidden();
+
+    if let Some(pin) = pin {
+        let pinner = home.member_name(pin.pinned_by);
+        marks = marks.child(
+            row()
+                .key(format!("pin-mark-{id}"))
+                .gap(4.0)
+                .center_y()
+                .child(icon(&icons::PIN, icon_size).color(k.c.text_muted).a11y_hidden())
+                .child(text(format!("Pinned by {pinner}")).font(k.ty.text_small_medium).color(k.c.text_muted)),
+        );
+        need_dot = true;
+    }
+    if saved {
+        if need_dot {
+            marks = marks.child(dot());
+        }
+        marks = marks.child(
+            row()
+                .key(format!("saved-mark-{id}"))
+                .gap(4.0)
+                .center_y()
+                .child(icon(&icons::BOOKMARK, icon_size).color(k.c.text_accent).a11y_hidden())
+                .child(text("Saved for later").font(k.ty.text_small_medium).color(k.c.text_accent)),
+        );
+        need_dot = true;
+    }
+    if let Some(root) = broadcast_root {
+        if need_dot {
+            marks = marks.child(dot());
+        }
+        marks = marks.child(
+            row()
+                .key(format!("broadcast-mark-{id}"))
+                .gap(4.0)
+                .center_y()
+                .radius(k.radius.sm)
+                .hover_fill(k.c.hover)
+                .role("button")
+                .label("View thread for this broadcast reply")
+                .focusable(true)
+                .on_press(move |s: &mut App| s.open_thread(root))
+                .child(icon(&icons::REPLY, icon_size).color(k.c.text_muted).a11y_hidden())
+                .child(text("Replied to a thread").font(k.ty.text_small_medium).color(k.c.text_muted).a11y_hidden()),
+        );
+    }
+    Some(marks)
+}
+
+/// Draws one confirmed text message, including its editor, pinned/saved marks, reactions, thread
+/// summary, keyboard focus indicator, right-click menu trigger, and hover action bar.
+fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row_data: MessageRow<'_>) -> El {
+    let MessageRow { place, message, lead, window_height } = row_data;
     let compact = app.preferences.density == Density::Compact;
     let id = message.id;
     let is_editing = home.editing.as_ref().is_some_and(|editing| editing.message == id);
+    let pin = (!message.deleted).then(|| home.store.pin_for(message.channel, id)).flatten();
+    let is_saved = !message.deleted && home.store.is_saved(id);
+    let actionable = !message.deleted && message.kind == MessageKind::Text;
+
     let mut body = col().w_full().min_w(0.0).gap(if compact { 3.0 } else { 6.0 });
     if let Some(editing) = home.editing.as_ref().filter(|editing| editing.message == id) {
         body = body.child(ui_composer::edit_view(k, home.toolbar_visible, editing, window_height, compact));
@@ -560,143 +1064,136 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row: M
         }
     }
     if !message.reactions.is_empty() {
-        body = body.child(reactions(home, k, message, compact));
+        body = body.child(reactions(home, k, place, message, compact));
     }
     if let Some(replies) = message.replies.as_ref().filter(|_| place.thread.is_none()) {
         body = body.child(thread_summary(app, home, k, id, replies));
     }
+
     let me = home.store.me().id;
-    let calls = rivet_core::markup::mentions(&message.text).includes(me) && message.author != me;
+    let calls = !message.deleted && rivet_core::markup::mentions(&message.text).includes(me) && message.author != me;
     let hovered = transcript.hovered == Some(id);
-    let focused = transcript.focused == Some(id);
-    let mut shown = el()
+    let selected = transcript.selected == Some(id);
+    let highlighted = transcript.highlighted(app.now) == Some(id);
+    let menu_on_row = home.message_menu.as_ref().is_some_and(|menu| menu.place == place && menu.message == id);
+    let picker_on_row = home.reaction_picker.as_ref().is_some_and(|picker| picker.place == place && picker.message == id);
+    let show_bar = actionable && !is_editing && active_toolbar_target(home, transcript, place) == Some(id);
+    let list_selected = selected && transcript.list_focused && home.editing.is_none();
+
+    let mut content = col().w_full();
+    let marks = status_marks(home, k, place, message, pin, is_saved, compact);
+    let has_marks = marks.is_some();
+    if let Some(marks) = marks {
+        content = content.child(marks);
+    }
+    content = content.child(frame(app, home, k, MessageFrame { author: message.author, at: message.created_at, lead, has_marks }, body));
+
+    // Keys on virtual rows must sit one level below the outermost element so the list's own row
+    // key does not overwrite them.
+    let mut inner = el()
+        .key(message_inner_key(id))
         .w_full()
         .role("listitem")
-        .label(message_label(app, home, message))
-        .focusable(true)
-        .keyboard_focus_only()
-        .focus_ring(2.0, -2.0, k.c.border_focus)
-        .child(frame(app, home, k, message.author, message.created_at, lead, body))
-        .on_hover_change(move |s: &mut App, inside, _| {
-            if let Some(transcript) = s.home.as_mut().and_then(|home| home.transcript_at(place))
-                && (inside || transcript.hovered == Some(id))
-            {
-                transcript.hovered = inside.then_some(id);
+        .label(accessible_message_label(app, home, message, pin, is_saved))
+        .child(content);
+
+    if highlighted {
+        inner = inner
+            .child(el().key(format!("highlight-bar-{id}")).pin(Some(0.0), Some(0.0), None, Some(0.0)).w(3.0).fill(theme::tokens(k).copper));
+    } else if list_selected {
+        inner = inner.child(el().key(format!("focus-bar-{id}")).pin(Some(0.0), Some(0.0), None, Some(0.0)).w(2.0).fill(k.c.border_focus));
+    }
+
+    if actionable && !is_editing {
+        inner = inner.on_secondary_press(move |s: &mut App, point, _| {
+            if let Some(tr) = s.home.as_mut().and_then(|home| home.transcript_at(place)) {
+                tr.selected = Some(id);
             }
-        })
-        .on_focus_within_change(move |s: &mut App, within, _| {
-            if let Some(transcript) = s.home.as_mut().and_then(|home| home.transcript_at(place))
-                && (within || transcript.focused == Some(id))
-            {
-                transcript.focused = within.then_some(id);
-            }
+            s.open_message_menu(place, id, MenuAnchor::Point(point.x, point.y));
         });
-    if calls {
+    }
+
+    let mut shown = el().w_full().child(inner).on_hover_change(move |s: &mut App, inside, _| {
+        if let Some(transcript) = s.home.as_mut().and_then(|home| home.transcript_at(place))
+            && (inside || transcript.hovered == Some(id))
+        {
+            transcript.hovered = inside.then_some(id);
+        }
+    });
+
+    if highlighted {
+        shown = shown.fill(theme::tokens(k).highlight);
+    } else if calls {
         shown = shown.fill(theme::tokens(k).mention);
-    } else if hovered || focused {
+    } else if pin.is_some() {
+        shown = shown.fill(theme::tokens(k).pinned);
+    } else if hovered || menu_on_row || picker_on_row || list_selected {
         shown = shown.fill(k.c.layer_01);
     }
-    if (hovered || focused) && !message.deleted && !is_editing {
-        shown = shown.child(actions(home, k, place, message));
+
+    if show_bar {
+        shown = shown.child(message_actions::hover_bar(home, k, place, message));
     }
     shown
 }
 
-/// What can be done to the message under the pointer or keyboard focus.
-fn actions(home: &Home, k: &Kit, place: Place, message: &Message) -> El {
-    // `Box<dyn Fn>` erases each closure's unique type so `button` can take any action closure.
-    let button = |glyph, help: &str, act: Box<dyn Fn(&mut App, &mut Tx)>| {
-        widgets::icon_button(k, glyph, help, move |s: &mut App, tx: &mut Tx| act(s, tx)).focus_group_item(false)
-    };
-    let mut bar = row()
-        .key("actions")
-        .role("toolbar")
-        .label("Message actions")
-        .padding(2.0)
-        .gap(1.0)
-        .center_y()
-        .radius(k.radius.md)
-        .fill(theme::tokens(k).raised)
-        .border(1.0, k.c.border_base)
-        .shadow(2.0, 8.0, k.c.black.alpha(0.10));
-    let btn_size = k.text_size(28.0);
-    for name in QUICK_REACTIONS {
-        let target = message.clone();
-        bar = bar.child(
-            row()
-                .key(name)
-                .size(btn_size, btn_size)
-                .radius(k.radius.sm)
-                .center()
-                .hover_fill(k.c.hover)
-                .role("button")
-                .label(format!("React with {name}"))
-                .help(format!("React with :{name}:"))
-                .focusable(true)
-                .focus_group_item(false)
-                .on_press(move |s: &mut App| s.toggle_reaction(&target, name))
-                .child(text(emoji::glyph(name).unwrap_or(name)).font(k.text(TextStyle::new(15.0, 400.0))).a11y_hidden()),
-        );
-    }
-    let id = message.id;
-    if place.thread.is_none() {
-        bar = bar.child(button(&icons::REPLY, "Reply in thread", Box::new(move |s, _| s.open_thread(id))).key("message-reply"));
-    }
-    if message.author == home.store.me().id {
-        let target = message.clone();
-        bar = bar.child(
-            button(
-                &icons::PENCIL,
-                "Edit",
-                Box::new(move |s, tx| {
-                    s.start_editing(place, &target);
-                    tx.focus_when_shown("edit-field", false);
-                }),
-            )
-            .key("message-edit"),
-        );
-    }
-    if message.author == home.store.me().id || home.store.me().role >= rivet_core::workspace::Role::Admin {
-        bar = bar.child(button(&icons::TRASH, "Delete", Box::new(move |s, _| s.ask_to_delete(id))).key("message-delete"));
-    }
-    bar.pin(None, Some(-14.0), Some(20.0), None)
-}
-
-/// Draws the wrapping row of reaction pills under `message`, highlighting the reader's own.
-fn reactions(home: &Home, k: &Kit, message: &Message, compact: bool) -> El {
-    let me = home.store.me().id;
+/// Draws the wrapping row of reaction pills under `message`, highlighting the reader's own and
+/// formatting tooltips with `"You"` first and `"and N others"` for crowds.
+fn reactions(home: &Home, k: &Kit, place: Place, message: &Message, compact: bool) -> El {
+    let me = home.store.me();
     let pill_h = k.text_size(if compact { 22.0 } else { 26.0 });
-    message.reactions.iter().fold(row().gap(4.0).flex_wrap(), |line, reaction| {
-        let mine = reaction.members.contains(&me);
-        let names: Vec<&str> = reaction.members.iter().map(|id| if *id == me { "You" } else { home.member_name(*id) }).collect();
+    let can_react = !message.deleted
+        && home.store.channel(place.channel).is_some_and(|entry| Permissions::for_channel(me.role, me.id, &entry.channel, true).post);
+    let mut line = message.reactions.iter().fold(row().gap(4.0).flex_wrap().center_y(), |line, reaction| {
+        let mine = reaction.members.contains(&me.id);
+        let tooltip = message_actions::format_reaction_tooltip(home, reaction);
         let shown = emoji::glyph(&reaction.emoji).map_or_else(|| format!(":{}:", reaction.emoji), str::to_owned);
         let (target, name) = (message.clone(), reaction.emoji.clone());
-        line.child(
+        let mut pill = row()
+            .key(format!("r-{}", reaction.emoji))
+            .h(pill_h)
+            .px(8.0)
+            .gap(5.0)
+            .center_y()
+            .radius(pill_h * 0.5)
+            .fill(if mine { k.c.text_accent.alpha(0.14) } else { k.c.layer_02 })
+            .border(1.0, if mine { k.c.text_accent.alpha(0.6) } else { k.c.layer_02 })
+            .role("button")
+            .label(tooltip.clone())
+            .help(tooltip)
+            .child(text(shown).font(k.text(TextStyle::new(14.0, 400.0))).a11y_hidden())
+            .child(
+                text(reaction.members.len().to_string())
+                    .font(k.ty.text_small_medium)
+                    .color(if mine { k.c.text_accent } else { k.c.text_muted })
+                    .a11y_hidden(),
+            );
+        if can_react {
+            pill = pill.hover(k.c.hover).focusable(true).on_press(move |s: &mut App| s.toggle_reaction(&target, &name));
+        }
+        line.child(pill)
+    });
+    if can_react {
+        let id = message.id;
+        let anchor_key = format!("add-reaction-{id}");
+        let anchor_for_press = anchor_key.clone();
+        line = line.child(
             row()
-                .key(format!("r-{}", reaction.emoji))
-                .h(pill_h)
-                .px(8.0)
-                .gap(5.0)
-                .center_y()
+                .key(anchor_key)
+                .size(pill_h, pill_h)
                 .radius(pill_h * 0.5)
-                .fill(if mine { k.c.text_accent.alpha(0.14) } else { k.c.layer_02 })
-                .border(1.0, if mine { k.c.text_accent.alpha(0.6) } else { k.c.layer_02 })
-                .hover(k.c.hover)
+                .center()
+                .fill(k.c.layer_02)
+                .hover_fill(k.c.hover)
                 .role("button")
-                .label(format!("{}, {}", reaction.emoji, names.len()))
-                .help(format!("{} reacted with :{}:", names.join(", "), reaction.emoji))
+                .label("Add reaction")
+                .help("Add reaction")
                 .focusable(true)
-                .focus_group_item(false)
-                .on_press(move |s: &mut App| s.toggle_reaction(&target, &name))
-                .child(text(shown).font(k.text(TextStyle::new(14.0, 400.0))).a11y_hidden())
-                .child(
-                    text(names.len().to_string())
-                        .font(k.ty.text_small_medium)
-                        .color(if mine { k.c.text_accent } else { k.c.text_muted })
-                        .a11y_hidden(),
-                ),
-        )
-    })
+                .on_press(move |s: &mut App, tx: &mut Tx| s.open_reaction_picker(place, id, anchor_for_press.clone(), tx))
+                .child(icon(&icons::SMILE, k.text_size(14.0)).color(k.c.icon_muted).a11y_hidden()),
+        );
+    }
+    line
 }
 
 /// Draws the clickable reply-count bar under a thread root message.
@@ -720,9 +1217,8 @@ fn thread_summary(app: &App, home: &Home, k: &Kit, id: MessageId, replies: &rive
         .radius(k.radius.md)
         .hover_fill(k.c.layer_02)
         .role("button")
-        .label(format!("{count}, {last}"))
+        .label(format!("Open thread, {count}, {last}"))
         .focusable(true)
-        .focus_group_item(false)
         .on_press(move |s: &mut App| s.open_thread(id))
         .child(faces)
         .child(text(count).font(k.ty.ui_medium).color(k.c.text_accent).a11y_hidden())
@@ -766,5 +1262,5 @@ fn pending(app: &App, home: &Home, k: &Kit, place: Place, message: &Pending<'_>)
             );
         }
     }
-    frame(app, home, k, home.store.me().id, message.at, message.lead, body)
+    frame(app, home, k, MessageFrame { author: home.store.me().id, at: message.at, lead: message.lead, has_marks: false }, body)
 }

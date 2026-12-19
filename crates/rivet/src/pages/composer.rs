@@ -1,7 +1,7 @@
 //! Where a message is written.
 
 use rune::{El, TextStyle, col, el, row, text};
-use rune_kit::Kit;
+use rune_kit::{Checkbox, Kit};
 
 use crate::app::{App, Home, Place};
 use crate::compose::ComposerTarget;
@@ -27,12 +27,20 @@ pub fn view(app: &App, home: &Home, place: Place, ui: &mut Ui<'_>) -> El {
     };
     let card = composer::channel_view(home, place, &placeholder, ui);
     let compact = ui.prefs.density == crate::preferences::Density::Compact;
-    col()
-        .key(if place.thread.is_some() { "reply-composer" } else { "composer" })
-        .w_full()
-        .px(20.0)
-        .child(card)
-        .child(typing(app, home, ui.k, place, compact))
+    let mut stack = col().key(if place.thread.is_some() { "reply-composer" } else { "composer" }).w_full().px(20.0).child(card);
+    if place.thread.is_some() {
+        let target_label = if channel.kind.is_direct() { format!("Also send to {title}") } else { format!("Also send to #{title}") };
+        let checked = home.broadcast_places.contains(&place);
+        let broadcast = row().w_full().pt(if compact { 4.0 } else { 8.0 }).px(4.0).center_y().child(
+            Checkbox::new(checked)
+                .label(target_label)
+                .on_toggle(move |s: &mut App| s.toggle_broadcast(place))
+                .build(k)
+                .key("reply-broadcast"),
+        );
+        stack = stack.child(broadcast);
+    }
+    stack.child(typing(app, home, ui.k, place, compact))
 }
 
 /// The key of a place's field, for putting the caret in it.

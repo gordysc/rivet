@@ -11,6 +11,8 @@ use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::group::Group;
 use rivet_core::member::Member;
 use rivet_core::message::{Anchor, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post, Reaction, ThreadSummary};
+use rivet_core::pins::{self, Pin};
+use rivet_core::saved::{self, SavedItem, SavedState as CoreSavedState};
 use rivet_core::sections::{BuiltInGroup, BuiltInSection, Section, SectionSort, SidebarSections};
 use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceEntry, WorkspaceSettings};
 use rivet_core::{AccountId, ApiError, ChannelId, ErrorCode, Event, EventSeq, GroupId, MemberId, MessageId, OrgId, SectionId, WorkspaceId};
@@ -19,6 +21,7 @@ use uuid::Uuid;
 
 use crate::app::{App, Connection, Place};
 use crate::backend::Backend;
+use crate::pages::message_actions::{JUMP_HIGHLIGHT_DURATION, MenuAnchor, ReactionPicker};
 use crate::preferences::{Density, Section as PrefSection, ThemeId};
 use crate::sidebar::{MenuTarget, SectionDialog, SidebarMenu, SidebarSubmenu};
 use crate::ui::dialogs::InviteCode;
@@ -398,6 +401,31 @@ fn store() -> Option<Store> {
             HistoryOutput { messages, more_before: false, more_after: false, seq: EventSeq(1_000), expansions: Vec::new() },
         );
     }
+    let launch_msgs = launch_messages();
+    if let Some(pinned_msg) = launch_msgs.iter().find(|m| m.id == MessageId(id(3, 8))).cloned() {
+        store.set_pins(
+            channel_id(LAUNCH),
+            pins::ListOutput {
+                pins: vec![Pin { channel: channel_id(LAUNCH), message: pinned_msg, pinned_by: member_id(INGRID), pinned_at: ago(25) }],
+                seq: EventSeq(1_000),
+            },
+        );
+    }
+    store.set_pins(channel_id(GENERAL), pins::ListOutput { pins: Vec::new(), seq: EventSeq(1_000) });
+    store.set_pins(channel_id(20), pins::ListOutput { pins: Vec::new(), seq: EventSeq(1_000) });
+    if let Some(saved_msg) = launch_msgs.iter().find(|m| m.id == MessageId(id(3, 9))).cloned() {
+        store.add_saved_page(saved::ListOutput {
+            items: vec![SavedItem {
+                message: saved_msg,
+                state: CoreSavedState::InProgress,
+                due_at: None,
+                saved_at: ago(10),
+                updated_at: ago(10),
+            }],
+            next: None,
+            seq: EventSeq(1_000),
+        });
+    }
     store.set_active([MAYA, TOMAS, DEV, YUKI, NOOR].map(member_id).to_vec());
     Some(store)
 }
@@ -417,6 +445,7 @@ pub fn app(backend: Backend) -> App {
     app.backend.follow(seq);
     if let Some(home) = &mut app.home {
         home.connection = Connection::Online;
+        home.saved_loaded = true;
     }
     app
 }
@@ -894,4 +923,78 @@ pub fn sidebar_new_section_scene(app: &mut App) {
 pub fn sidebar_large_text_scene(app: &mut App) {
     sidebar_new_section_scene(app);
     app.preferences.text_size = 150;
+}
+
+/// Context menu open on one of the reader's own messages, showing every action and its shortcut.
+pub fn message_menu_scene(app: &mut App) {
+    app.open_channel(channel_id(GENERAL));
+    let place = Place { channel: channel_id(GENERAL), thread: None };
+    let mine = general_messages().into_iter().find(|message| message.author == member_id(MAYA));
+    if let Some(message) = mine {
+        app.open_message_menu(place, message.id, MenuAnchor::Toolbar);
+    }
+}
+
+/// Context menu at 150% text size for verifying menu layout in small windows.
+pub fn message_menu_large_text_scene(app: &mut App) {
+    message_menu_scene(app);
+    app.preferences.text_size = 150;
+}
+
+/// Context menu using the Forest theme.
+pub fn message_menu_forest_scene(app: &mut App) {
+    message_menu_scene(app);
+    app.preferences.theme = ThemeId::Forest;
+}
+
+/// Emoji reaction picker popover open on a message.
+pub fn reaction_picker_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    let target = MessageId(id(3, 10));
+    if let Some(home) = &mut app.home {
+        home.transcript.hover(target);
+        home.reaction_picker =
+            Some(ReactionPicker { place, message: target, anchor_key: "message-react".to_owned(), query: TextEdit::default() });
+    }
+}
+
+/// Pinned and saved marks on messages, alongside keyboard focus selection in the message list.
+pub fn pinned_saved_scene(app: &mut App) {
+    let target_both = MessageId(id(3, 9));
+    let selected = MessageId(id(3, 10));
+    if let Some(home) = &mut app.home {
+        for draft in home.drafts.values_mut() {
+            draft.focused = false;
+        }
+        if let Some(msg) = home.store.find_message(channel_id(LAUNCH), None, target_both).cloned() {
+            let next_seq = EventSeq(home.store.seq().0 + 1);
+            home.store.apply(
+                next_seq,
+                rivet_core::Event::PinAdded {
+                    pin: Pin { channel: channel_id(LAUNCH), message: msg, pinned_by: member_id(INGRID), pinned_at: ago(8) },
+                },
+            );
+        }
+        home.transcript.select(Some(selected));
+        home.transcript.set_list_focused(true);
+    }
+}
+
+/// A message momentarily highlighted after jumping to it from a `rivet://` link.
+pub fn jump_highlight_scene(app: &mut App) {
+    let until = app.now.saturating_add(JUMP_HIGHLIGHT_DURATION).unwrap_or(Timestamp::MAX);
+    if let Some(home) = &mut app.home {
+        home.transcript.highlight_message(MessageId(id(3, 8)), until);
+    }
+}
+
+/// Thread pane with "Also send to #launch-mk2" checked and a reply ready to broadcast.
+pub fn thread_broadcast_scene(app: &mut App) {
+    let root = MessageId(id(3, THREAD));
+    app.open_thread(root);
+    let place = Place { channel: channel_id(LAUNCH), thread: Some(root) };
+    app.toggle_broadcast(place);
+    if let Some(home) = &mut app.home {
+        *home.draft(place) = TextEdit::new("Thermal sign-off is complete — locking the board revision today.");
+    }
 }

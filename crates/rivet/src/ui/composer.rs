@@ -347,8 +347,7 @@ fn link_bar(k: &Kit, target: ComposerTarget, keys: Keys, link: &LinkEditor) -> E
         .on_submit(move |s: &mut App, tx| s.composer_apply_link(target, tx))
         .on_key_preview(move |s: &mut App, event, tx| {
             if event.key == Key::Escape {
-                s.composer_close_link(target, tx);
-                return true;
+                return s.close_top(tx);
             }
             false
         })
@@ -364,8 +363,7 @@ fn link_bar(k: &Kit, target: ComposerTarget, keys: Keys, link: &LinkEditor) -> E
         .on_submit(move |s: &mut App, tx| s.composer_apply_link(target, tx))
         .on_key_preview(move |s: &mut App, event, tx| {
             if event.key == Key::Escape {
-                s.composer_close_link(target, tx);
-                return true;
+                return s.close_top(tx);
             }
             false
         })
@@ -766,10 +764,7 @@ impl App {
                     return true;
                 }
                 Key::Escape => {
-                    if let Some(state) = self.composer_state_mut(target) {
-                        state.suggestions.dismiss(&trigger);
-                    }
-                    return true;
+                    return self.close_top(tx);
                 }
                 _ => {}
             }
@@ -800,23 +795,10 @@ impl App {
             }
         }
 
-        // 5. Escape closes link bar, cancels inline edit, or closes the thread pane.
+        // 5. Escape uses the window's single Escape order (confirm -> preferences -> message
+        //    menus/picker -> composer suggestions/link bar -> inline edit -> thread).
         if event.key == Key::Escape {
-            if self.composer_state_mut(target).is_some_and(|s| s.link.is_some()) {
-                self.composer_close_link(target, tx);
-                return true;
-            }
-            match target {
-                ComposerTarget::Edit => {
-                    self.cancel_editing(tx);
-                    return true;
-                }
-                ComposerTarget::Place(place) if place.thread.is_some() => {
-                    self.close_thread();
-                    return true;
-                }
-                ComposerTarget::Place(_) => {}
-            }
+            return self.close_top(tx);
         }
 
         false
@@ -913,6 +895,40 @@ impl App {
             self.apply_suggestion(target, &trigger, choice);
             tx.focus(keys_for(target).field, false);
         }
+    }
+
+    /// Closes any open suggestion popup or inline link bar across visible composers.
+    ///
+    /// Returns `true` if one was open and dismissed. Called by [`App::close_top`] so Escape always
+    /// dismisses suggestions and link bars before cancelling an inline edit or closing a thread.
+    pub(crate) fn close_composer_overlays(&mut self, tx: &mut Tx) -> bool {
+        let mut targets = Vec::with_capacity(3);
+        if let Some(home) = &self.home {
+            if home.editing.is_some() {
+                targets.push(ComposerTarget::Edit);
+            }
+            if let Some(place) = home.thread.as_ref().and_then(|thread| thread.place()) {
+                targets.push(ComposerTarget::Place(place));
+            }
+            if let Some(place) = home.transcript.place() {
+                targets.push(ComposerTarget::Place(place));
+            }
+        }
+        for target in &targets {
+            if let Some((trigger, _)) = self.active_suggestions(*target) {
+                if let Some(state) = self.composer_state_mut(*target) {
+                    state.suggestions.dismiss(&trigger);
+                }
+                return true;
+            }
+        }
+        for target in targets {
+            if self.composer_state_mut(target).is_some_and(|state| state.link.is_some()) {
+                self.composer_close_link(target, tx);
+                return true;
+            }
+        }
+        false
     }
 
     /// Dismisses the open suggestion popup for `target`.

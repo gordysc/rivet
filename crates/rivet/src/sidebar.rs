@@ -749,16 +749,19 @@ impl App {
     /// Stars or unstars `channel` immediately and syncs via `channels.setPreferences`.
     pub fn set_channel_starred(&mut self, channel: ChannelId, starred: bool) {
         let Some(home) = &mut self.home else { return };
-        let Some(previous) = home.store.update_membership_local(channel, |m| m.starred = starred) else { return };
-        if previous.starred == starred {
+        if home.store.channel(channel).is_none_or(|e| e.membership.starred == starred) {
             return;
         }
-        self.backend.call(SetPreferences { channel, muted: None, starred: Some(starred) }, move |app, answer| {
-            if let Err(error) = answer {
-                if let Some(home) = &mut app.home
-                    && home.store.channel(channel).is_some_and(|e| e.membership.starred == starred)
-                {
-                    home.store.update_membership_local(channel, |m| m.starred = previous.starred);
+        let Some(pending_id) = home.store.begin_channel_starred(channel, starred) else { return };
+        self.backend.call(SetPreferences { channel, muted: None, starred: Some(starred) }, move |app, answer| match answer {
+            Ok(_) => {
+                if let Some(home) = &mut app.home {
+                    home.store.finish_channel_starred(pending_id);
+                }
+            }
+            Err(error) => {
+                if let Some(home) = &mut app.home {
+                    home.store.fail_pending(pending_id);
                 }
                 app.toast_error(error.message);
             }
@@ -768,16 +771,19 @@ impl App {
     /// Mutes or unmutes `channel` immediately and syncs via `channels.setPreferences`.
     pub fn set_channel_muted(&mut self, channel: ChannelId, muted: bool) {
         let Some(home) = &mut self.home else { return };
-        let Some(previous) = home.store.update_membership_local(channel, |m| m.muted = muted) else { return };
-        if previous.muted == muted {
+        if home.store.channel(channel).is_none_or(|e| e.membership.muted == muted) {
             return;
         }
-        self.backend.call(SetPreferences { channel, muted: Some(muted), starred: None }, move |app, answer| {
-            if let Err(error) = answer {
-                if let Some(home) = &mut app.home
-                    && home.store.channel(channel).is_some_and(|e| e.membership.muted == muted)
-                {
-                    home.store.update_membership_local(channel, |m| m.muted = previous.muted);
+        let Some(pending_id) = home.store.begin_channel_muted(channel, muted) else { return };
+        self.backend.call(SetPreferences { channel, muted: Some(muted), starred: None }, move |app, answer| match answer {
+            Ok(_) => {
+                if let Some(home) = &mut app.home {
+                    home.store.finish_channel_muted(pending_id);
+                }
+            }
+            Err(error) => {
+                if let Some(home) = &mut app.home {
+                    home.store.fail_pending(pending_id);
                 }
                 app.toast_error(error.message);
             }
@@ -787,25 +793,31 @@ impl App {
     /// Marks `channel` read up to its newest message immediately and syncs via `channels.markRead`.
     pub fn mark_channel_read_now(&mut self, channel: ChannelId) {
         let Some(home) = &mut self.home else { return };
-        let Some(newest) = home.store.channel(channel).map(|e| e.channel.last_seq) else { return };
-        let Some(previous) = home.store.update_membership_local(channel, |m| {
-            m.last_read = newest;
-            m.mentions = 0;
-        }) else {
+        let Some((newest, already_read)) = home
+            .store
+            .channel(channel)
+            .map(|e| (e.channel.last_seq, e.membership.last_read >= e.channel.last_seq && e.membership.mentions == 0))
+        else {
             return;
         };
-        if previous.last_read >= newest && previous.mentions == 0 {
+        if already_read {
             return;
         }
-        self.backend.call(MarkRead { channel, seq: newest }, move |app, answer| {
-            if let Err(error) = answer {
-                if let Some(home) = &mut app.home
-                    && home.store.channel(channel).is_some_and(|e| e.membership.last_read == newest)
-                {
-                    home.store.update_membership_local(channel, |m| {
-                        m.last_read = previous.last_read;
-                        m.mentions = previous.mentions;
-                    });
+        let Some(pending_id) = home.store.begin_mark_read(channel, newest) else { return };
+        home.manual_unread.remove(&channel);
+        home.read_told.insert(channel, newest);
+        self.backend.call(MarkRead { channel, seq: newest }, move |app, answer| match answer {
+            Ok(_) => {
+                if let Some(home) = &mut app.home {
+                    home.store.finish_mark_read(pending_id);
+                }
+            }
+            Err(error) => {
+                if let Some(home) = &mut app.home {
+                    home.store.fail_pending(pending_id);
+                    if home.read_told.get(&channel) == Some(&newest) {
+                        home.read_told.remove(&channel);
+                    }
                 }
                 app.toast_error(error.message);
             }
