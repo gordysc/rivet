@@ -4626,13 +4626,17 @@ impl Store {
             return;
         }
         let purged: HashSet<MessageId> = messages.iter().copied().collect();
-        self.expansions.retain(|source, list| {
-            if purged.contains(source) {
-                return false;
-            }
-            list.retain(|exp| !purged.contains(&exp.message));
-            !list.is_empty()
-        });
+        // Purge the confirmed copies too, or undoing a preview removal would bring a message back.
+        for expansions in [&mut self.expansions, &mut self.confirmed_expansions] {
+            expansions.retain(|source, list| {
+                if purged.contains(source) {
+                    return false;
+                }
+                list.retain(|exp| !purged.contains(&exp.message));
+                !list.is_empty()
+            });
+        }
+        self.expansions_version = self.expansions_version.wrapping_add(1);
         for &id in messages {
             self.dismissed_links.remove(&id);
             self.message_event_seq.insert(id, seq);
@@ -4642,11 +4646,17 @@ impl Store {
                 PendingOp::Reaction { message, .. }
                 | PendingOp::Pin { message, .. }
                 | PendingOp::Saved { message, .. }
+                | PendingOp::RemovePreview { message, .. }
                 | PendingOp::Delete { message, .. } => *message != id,
                 PendingOp::Unread { .. }
                 | PendingOp::MarkRead { .. }
                 | PendingOp::ChannelStarred { .. }
-                | PendingOp::ChannelMuted { .. } => true,
+                | PendingOp::ChannelMuted { .. }
+                | PendingOp::ChannelPatch { .. }
+                | PendingOp::ChannelMemberCount { .. }
+                | PendingOp::MemberPatch { .. }
+                | PendingOp::Away { .. }
+                | PendingOp::GroupDisabled { .. } => true,
             });
             if self.threads.remove(&id).is_some() {
                 applied.thread = Some(id);
