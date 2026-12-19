@@ -243,6 +243,39 @@ pub fn forget_token(server: &Url, account: AccountId) -> Result<(), CredentialEr
     Credentials::system().delete_account(&service(server), &account.to_string()).map(drop)
 }
 
+/// The keychain service that holds keys for AI providers. They belong to the person, not to a server.
+const PROVIDER_SERVICE: &str = "dev.rivet.Rivet writing help";
+/// The keychain account of the Anthropic API key.
+const ANTHROPIC_ACCOUNT: &str = "anthropic";
+
+/// Keeps the person's Anthropic API key. The same warning applies as for [`keep_token`].
+///
+/// # Errors
+///
+/// When the system has no keychain, or the person refuses.
+pub fn keep_anthropic_key(key: &Secret) -> Result<(), CredentialError> {
+    Credentials::system().write_account(PROVIDER_SERVICE, ANTHROPIC_ACCOUNT, key.expose().as_bytes())
+}
+
+/// The Anthropic API key, if one was kept. The same warning applies as for [`keep_token`].
+///
+/// # Errors
+///
+/// When the system has no keychain, or the person refuses.
+pub fn anthropic_key() -> Result<Option<Secret>, CredentialError> {
+    let found = Credentials::system().read_account(PROVIDER_SERVICE, ANTHROPIC_ACCOUNT)?;
+    Ok(found.and_then(|found| String::from_utf8(found.secret().to_vec()).ok()).map(Secret::new))
+}
+
+/// Forgets the Anthropic API key. The same warning applies as for [`keep_token`].
+///
+/// # Errors
+///
+/// When the system has no keychain, or the person refuses.
+pub fn forget_anthropic_key() -> Result<(), CredentialError> {
+    Credentials::system().delete_account(PROVIDER_SERVICE, ANTHROPIC_ACCOUNT).map(drop)
+}
+
 #[cfg(test)]
 mod tests {
     //! Unit tests for reading and writing [`SavedState`] on disk.

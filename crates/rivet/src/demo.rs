@@ -21,8 +21,10 @@ use uuid::Uuid;
 
 use crate::app::{App, Connection, Place};
 use crate::backend::Backend;
+use crate::compose::ComposerTarget;
 use crate::pages::message_actions::{JUMP_HIGHLIGHT_DURATION, MenuAnchor, ReactionPicker};
 use crate::preferences::{Density, Section as PrefSection, ThemeId};
+use crate::providers::{Provider, Readiness};
 use crate::sidebar::{MenuTarget, SectionDialog, SidebarMenu, SidebarSubmenu};
 use crate::ui::dialogs::InviteCode;
 
@@ -801,6 +803,49 @@ pub fn preferences_accessibility_scene(app: &mut App) {
 /// Preferences open to the Keyboard shortcuts section.
 pub fn preferences_shortcuts_scene(app: &mut App) {
     app.open_preferences(PrefSection::Shortcuts);
+}
+
+/// Opens Writing help with `provider` chosen and `readiness` found.
+fn writing_help(app: &mut App, provider: Provider, readiness: Readiness) {
+    app.preferences.refine_with = Some(provider);
+    app.open_preferences(PrefSection::Writing);
+    // Opening starts a check, which never ends in the demo.
+    app.writing.readiness = readiness;
+}
+
+/// Writing help with Claude chosen and a key still to paste.
+pub fn preferences_writing_scene(app: &mut App) {
+    writing_help(app, Provider::Claude, Readiness::NoKey);
+}
+
+/// Writing help with Claude chosen and a key saved.
+pub fn preferences_writing_key_scene(app: &mut App) {
+    writing_help(app, Provider::Claude, Readiness::Ready);
+}
+
+/// Writing help with Codex installed and nobody signed in to it.
+pub fn preferences_writing_signed_out_scene(app: &mut App) {
+    writing_help(app, Provider::Codex, Readiness::SignedOut);
+}
+
+/// A draft that a provider is refining.
+pub fn refining_scene(app: &mut App) {
+    let place = Place { channel: channel_id(GENERAL), thread: None };
+    app.open_channel(place.channel);
+    app.preferences.refine_with = Some(Provider::Claude);
+    *app.draft(place) =
+        TextEdit::new("hey all, lab hours is moved to friday becuase of the fire drill, see <https://wiki.example/lab|the rota>");
+    app.composer_refine(ComposerTarget::Place(place));
+}
+
+/// The same draft after it was refined, with a way to undo it.
+pub fn refined_scene(app: &mut App) {
+    refining_scene(app);
+    let target = ComposerTarget::Place(Place { channel: channel_id(GENERAL), thread: None });
+    let answer = "Hi all, lab hours move to Friday because of the fire drill. See [[1]].";
+    if let Some(id) = app.refining(target) {
+        app.refine_finished(target, id, Ok(answer.to_owned()));
+    }
 }
 
 /// The main channel in compact message layout.

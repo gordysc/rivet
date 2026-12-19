@@ -11,8 +11,12 @@ use rivet_core::channel::ChannelKind;
 use rivet_core::markup::Reach;
 use rivet_core::{ChannelId, GroupId, MemberId, MessageId};
 use rune::{Chord, Color, KeyEvent, KeyPlatform, Span, TextEdit, Tx};
+use tokio::sync::oneshot;
 
 use crate::app::Place;
+use crate::link;
+use crate::providers::Provider;
+use crate::refine::Masked;
 use crate::ui::markup::Names;
 
 /// Maximum number of suggestions shown in the popup at once.
@@ -261,16 +265,37 @@ impl SuggestionState {
 }
 
 /// Per-composer UI state kept alongside each draft or inline editor.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// It isn't `Clone`, because it can own a request to a provider that stops when it's dropped.
+#[derive(Debug, Default)]
 pub struct ComposerState {
     /// Suggestion popup navigation and dismissal state.
     pub suggestions: SuggestionState,
     /// Open inline link editor, if the user clicked Link or pressed its shortcut.
     pub link: Option<LinkEditor>,
+    /// The request that is refining this draft, while one is running.
+    pub refining: Option<Refining>,
+    /// Who refined this draft, until it changes again or the person undoes it.
+    pub refined: Option<Provider>,
+}
+
+/// A request to a provider to refine a draft. Dropping it stops the request.
+#[derive(Debug)]
+pub struct Refining {
+    /// Tells its answer from the answer to an earlier request.
+    pub id: u64,
+    /// Who was asked.
+    pub provider: Provider,
+    /// What the provider's answer is turned back into a draft with.
+    pub masked: Masked,
+    /// The draft's markup when the request started. The answer is used only while it's the same.
+    pub before: String,
+    /// Never sends anything. The request watches the other end, and stops when this is dropped.
+    pub cancel: oneshot::Sender<()>,
 }
 
 /// State of a message being edited in place.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug)]
 pub struct Editing {
     /// Monotonic identifier for this edit session, distinguishing it from earlier saves.
     pub session: u64,
@@ -533,6 +558,47 @@ fn fenced_block_at(text: &str, byte: usize) -> Option<(usize, usize)> {
         pos = end + 1;
     }
     open_start.filter(|&start| at >= start).map(|start| (start, text.len()))
+}
+
+/// Byte ranges of the code and links in `text`, in order and without overlaps: fenced blocks, inline
+/// code spans, `<url>` or `<url|label>` links, and web addresses and `rivet://` message links on their
+/// own.
+///
+/// Uses the parser's own rules, so these cover what a message shows as code or as a link. A fence that
+/// isn't closed runs to the end of the text. A range never includes the line break after it.
+pub(crate) fn literal_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut in_fence = false;
+    let mut start = 0;
+    for line in text.split('\n') {
+        let end = start + line.len();
+        let continues = in_fence;
+        if rivet_core::markup::advance_fence(line, &mut in_fence) {
+            match ranges.last_mut() {
+                // Grow the block that an earlier line opened instead of adding a range for each line.
+                Some(block) if continues => block.end = end,
+                _ => ranges.push(start..end),
+            }
+        } else {
+            let messages = link::find_in_text(line);
+            let mut at = 0;
+            while let Some(found) = line[at..].find(['`', '<', 'h', 'r']) {
+                let rest = &line[at + found..];
+                // Each helper checks the first character, so at most one of them can match.
+                let len = rivet_core::markup::inline_code_len(rest)
+                    .or_else(|| parse_link_entity(rest).map(|(len, _, _)| len))
+                    .or_else(|| rivet_core::markup::bare_url_len(rest))
+                    .or_else(|| messages.iter().find(|(range, _)| range.start == at + found).map(|(range, _)| range.len()));
+                if let Some(len) = len {
+                    ranges.push(start + at + found..start + at + found + len);
+                }
+                // All four characters are one byte long, so stepping over one stays on a boundary.
+                at += found + len.unwrap_or(1);
+            }
+        }
+        start = end + 1;
+    }
+    ranges
 }
 
 /// Finds an enclosing inline `marker...marker` span on the current line containing `pos`, returning

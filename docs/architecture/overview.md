@@ -64,3 +64,19 @@ stickiness, and servers can be replaced one at a time: clients reconnect to anot
 
 Message text is Slack's `mrkdwn`, read by `rivet-core`'s `markup` module. Tools that post to Slack
 already write it, and a Slack export can be imported without converting anything.
+
+## Who refines a draft
+
+A person can ask an AI provider to refine a draft before sending it. This happens between their
+computer and the provider. The server takes no part and doesn't know.
+
+- It's off until the person chooses a provider in Preferences. They use their own account, so Rivet has
+  no key of its own and pools nothing.
+- **Claude** needs an API key. Anthropic doesn't let other apps use a Claude subscription, so Rivet never
+  starts Claude Code and never offers to sign in to claude.ai. The key is kept in the system's keychain.
+- **Codex** and **Antigravity** run as the command-line tools that the person installed and signed in
+  to. Rivet starts them unmodified, through the modes that their makers document, and never reads what
+  they sign in with. Don't call those providers' private APIs with a tool's sign-in: their terms forbid it.
+- Mentions, links and code are replaced with tokens such as `[[1]]` before a draft leaves the computer.
+  An answer that changes a token is refused.
+- The answer replaces the draft, as one step to undo. Rivet never sends it.

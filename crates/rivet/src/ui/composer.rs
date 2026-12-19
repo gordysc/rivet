@@ -1,11 +1,16 @@
 //! Shared rich message composer used by channels, threads and inline message editing.
 
 use rune::{Align, El, Icon, Key, Side, TextEdit, TextStyle, Tx, col, el, icon, row, text};
-use rune_kit::{Kit, PopupItem, PopupList, TextArea, TextInput};
+use rune_kit::{Kit, PopupItem, PopupList, Spinner, TextArea, TextInput};
+use tokio::sync::oneshot;
 
 use crate::app::{App, Home, Place};
-use crate::compose::{self, ComposerState, ComposerTarget, Editing, Format, HighlightColors, LinkEditor, Suggestion, Trigger, TriggerKind};
-use crate::preferences::Density;
+use crate::compose::{
+    self, ComposerState, ComposerTarget, Editing, Format, HighlightColors, LinkEditor, Refining, Suggestion, Trigger, TriggerKind,
+};
+use crate::preferences::{Density, Preferences};
+use crate::providers::{self, Provider};
+use crate::refine::Masked;
 use crate::ui::{Ui, avatar, widgets};
 use crate::{icons, theme};
 
@@ -34,6 +39,10 @@ struct Keys {
     toggle_toolbar: &'static str,
     /// `@` helper button that starts a mention.
     insert_mention: &'static str,
+    /// Button that refines the draft, and stops refining while it runs.
+    refine: &'static str,
+    /// Button that brings back the draft from before it was refined.
+    refine_undo: &'static str,
     /// Send button (channel and thread composers).
     send: &'static str,
     /// Inline link bar container.
@@ -61,6 +70,8 @@ const fn keys_for(target: ComposerTarget) -> Keys {
             toolbar: "format-toolbar",
             toggle_toolbar: "toggle-toolbar",
             insert_mention: "insert-mention",
+            refine: "refine",
+            refine_undo: "refine-undo",
             send: "send",
             link_bar: "link-bar",
             link_label: "link-label",
@@ -76,6 +87,8 @@ const fn keys_for(target: ComposerTarget) -> Keys {
             toolbar: "reply-toolbar",
             toggle_toolbar: "reply-toggle-toolbar",
             insert_mention: "reply-insert-mention",
+            refine: "reply-refine",
+            refine_undo: "reply-refine-undo",
             send: "reply-send",
             link_bar: "reply-link-bar",
             link_label: "reply-link-label",
@@ -91,6 +104,8 @@ const fn keys_for(target: ComposerTarget) -> Keys {
             toolbar: "edit-toolbar",
             toggle_toolbar: "edit-toggle-toolbar",
             insert_mention: "edit-insert-mention",
+            refine: "edit-refine",
+            refine_undo: "edit-refine-undo",
             send: "edit-save",
             link_bar: "edit-link-bar",
             link_label: "edit-link-label",
@@ -158,6 +173,7 @@ pub fn channel_view(home: &Home, place: Place, placeholder: &str, ui: &mut Ui<'_
             active_option,
             error: None,
             saving: false,
+            refine_with: ui.prefs.refine_with,
             show_hint: place.thread.is_none() && ui.width >= 960.0 && ui.k.text_scale() <= 1.25,
         },
     )
@@ -167,7 +183,8 @@ pub fn channel_view(home: &Home, place: Place, placeholder: &str, ui: &mut Ui<'_
 ///
 /// Call [`edit_overlay`] from the enclosing channel or thread view to mount its suggestion popup
 /// in `ui.layer`.
-pub fn edit_view(k: &Kit, toolbar_visible: bool, editing: &Editing, window_height: f32, compact: bool) -> El {
+pub fn edit_view(k: &Kit, toolbar_visible: bool, editing: &Editing, window_height: f32, prefs: &Preferences) -> El {
+    let compact = prefs.density == Density::Compact;
     let max_h = field_max_height(k, window_height, toolbar_visible, editing.ui.link.is_some(), compact).min(220.0);
     composer_card(
         k,
@@ -182,6 +199,7 @@ pub fn edit_view(k: &Kit, toolbar_visible: bool, editing: &Editing, window_heigh
             active_option: None,
             error: editing.error.as_deref(),
             saving: editing.saving,
+            refine_with: prefs.refine_with,
             show_hint: false,
         },
     )
@@ -220,6 +238,8 @@ struct CardSpec<'a> {
     error: Option<&'a str>,
     /// Whether an inline edit save request is in flight.
     saving: bool,
+    /// Who refines drafts, if the reader chose someone.
+    refine_with: Option<Provider>,
     /// Whether to show the subtle keyboard hint beside the Send button.
     show_hint: bool,
 }
@@ -445,7 +465,10 @@ fn footer(k: &Kit, target: ComposerTarget, keys: Keys, spec: &CardSpec<'_>) -> E
         .on_press(move |s: &mut App, tx: &mut Tx| s.composer_insert_trigger(target, '@', tx))
         .child(icon(&icons::AT, icon_side).color(k.c.icon_muted).a11y_hidden());
 
-    let left = row().gap(2.0).center_y().child(toggle).child(mention);
+    let mut left = row().gap(2.0).center_y().shrink().min_w(0.0).child(toggle).child(mention).child(refine_button(k, target, keys, spec));
+    if let Some(note) = refine_note(k, target, keys, spec.state) {
+        left = left.child(note);
+    }
 
     let right = match target {
         ComposerTarget::Place(place) => {
@@ -466,7 +489,8 @@ fn footer(k: &Kit, target: ComposerTarget, keys: Keys, spec: &CardSpec<'_>) -> E
                 send = send.on_press(move |s: &mut App| s.send(place));
             }
             let mut controls = row().gap(10.0).center_y().shrink().min_w(0.0);
-            if spec.show_hint {
+            // A note about refining takes the hint's place, as there isn't room for both.
+            if spec.show_hint && spec.state.refining.is_none() && spec.state.refined.is_none() {
                 controls = controls.child(
                     text("Enter to send · Shift+Enter for new line")
                         .font(k.text(TextStyle::new(11.5, 400.0)))
@@ -499,6 +523,57 @@ fn footer(k: &Kit, target: ComposerTarget, keys: Keys, spec: &CardSpec<'_>) -> E
         .justify_between()
         .child(left)
         .child(right)
+}
+
+/// Draws the button that refines the draft. While a provider is at work it stops it instead.
+fn refine_button(k: &Kit, target: ComposerTarget, keys: Keys, spec: &CardSpec<'_>) -> El {
+    let side = k.text_size(if spec.compact { 24.0 } else { 26.0 });
+    let running = spec.state.refining.is_some();
+    let label = match (running, spec.refine_with) {
+        (true, _) => "Stop refining".to_owned(),
+        (false, Some(provider)) => format!("Refine with {}", provider.label()),
+        (false, None) => "Refine drafts with AI…".to_owned(),
+    };
+    // Without a provider the button leads to Preferences, which needs no draft.
+    let enabled = running || spec.refine_with.is_none() || (!spec.edit.text.trim().is_empty() && !spec.saving);
+    let glyph = if running {
+        Spinner::new().size(k.text_size(14.0)).build(k).a11y_hidden()
+    } else {
+        icon(&icons::SPARKLES, k.text_size(14.0)).color(if enabled { k.c.icon_muted } else { k.c.icon_faint }).a11y_hidden()
+    };
+    let mut button = row()
+        .key(keys.refine)
+        .size(side, side)
+        .radius(k.radius.sm)
+        .center()
+        .preserve_focus_on_press(true)
+        .role("button")
+        .label(label.clone())
+        .help(label)
+        .focusable(true)
+        .keyboard_focus_only()
+        .disabled(!enabled)
+        .child(glyph);
+    if enabled {
+        button = button.hover_fill(k.c.hover).on_press(move |s: &mut App| s.composer_refine(target));
+    }
+    button
+}
+
+/// Says who is refining the draft, or who did and how to undo it. `None` when neither is so.
+fn refine_note(k: &Kit, target: ComposerTarget, keys: Keys, state: &ComposerState) -> Option<El> {
+    let (words, undo) = match (&state.refining, state.refined) {
+        (Some(refining), _) => (format!("Refining with {}…", refining.provider.label()), false),
+        (None, Some(provider)) => (format!("Refined with {}", provider.label()), true),
+        (None, None) => return None,
+    };
+    let words = text(words).font(k.ty.text_small).color(k.c.text_muted).truncate().shrink().min_w(0.0);
+    let mut note = row().pl(6.0).gap(4.0).center_y().shrink().min_w(0.0).role("status").child(words);
+    if undo {
+        note =
+            note.child(widgets::quiet(k, "Undo", move |s: &mut App, tx: &mut Tx| s.composer_undo_refine(target, tx)).key(keys.refine_undo));
+    }
+    Some(note)
 }
 
 /// Pushes the floating `@`, `#`, or `:` suggestion [`PopupList`] into `ui.layer` when active, and
@@ -688,7 +763,9 @@ impl App {
             // Any edit to the underlying text invalidates the byte range saved when the link form
             // opened.
             state.link = None;
+            state.refined = None;
         }
+        self.stop_refining_changed(target);
         self.composer_sync_suggestions(target);
         match target {
             ComposerTarget::Place(place) => {
@@ -702,6 +779,94 @@ impl App {
                     editing.error = None;
                 }
             }
+        }
+    }
+
+    /// Asks the chosen provider to refine `target`'s draft, or stops it when it's already at work.
+    ///
+    /// Opens Preferences when no provider is ready.
+    pub(crate) fn composer_refine(&mut self, target: ComposerTarget) {
+        if let Some(state) = self.composer_state_mut(target)
+            && state.refining.take().is_some()
+        {
+            return;
+        }
+        let Some(provider) = self.preferences.refine_with.filter(|_| !self.writing.readiness.needs_setup()) else {
+            self.open_writing_help();
+            return;
+        };
+        let Some(edit) = self.composer_edit(target) else { return };
+        let before = compose::to_markup(edit);
+        let masked = match Masked::new(edit) {
+            Ok(masked) => masked,
+            Err(refusal) => return self.toast_error(refusal.to_string()),
+        };
+        let prompt = masked.prompt();
+        self.next_refine += 1;
+        let id = self.next_refine;
+        // The request gets `cancelled` and the draft keeps `cancel`, so whatever drops the draft's
+        // state also stops the request: sending, closing the editor, or leaving the workspace.
+        let (cancel, cancelled) = oneshot::channel();
+        let Some(state) = self.composer_state_mut(target) else { return };
+        state.refined = None;
+        state.refining = Some(Refining { id, provider, masked, before, cancel });
+        self.backend.spawn(providers::ask(provider, prompt, cancelled), move |app, answer| app.refine_finished(target, id, answer));
+    }
+
+    /// The ID of the request that is refining `target`'s draft, if one is running.
+    #[must_use]
+    pub fn refining(&self, target: ComposerTarget) -> Option<u64> {
+        let home = self.home.as_ref()?;
+        let state = match target {
+            ComposerTarget::Place(place) => home.composers.get(&place),
+            ComposerTarget::Edit => home.editing.as_ref().map(|editing| &editing.ui),
+        };
+        state?.refining.as_ref().map(|refining| refining.id)
+    }
+
+    /// Takes in a provider's answer to request `id`, and puts it in `target`'s draft as one step that
+    /// can be undone. It never sends the message.
+    ///
+    /// Does nothing when that request was stopped or replaced.
+    pub fn refine_finished(&mut self, target: ComposerTarget, id: u64, answer: Result<String, String>) {
+        let Some(state) = self.composer_state_mut(target) else { return };
+        // `take_if` leaves a newer request where it is.
+        let Some(refining) = state.refining.take_if(|refining| refining.id == id) else { return };
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(reason) => return self.toast_error(reason),
+        };
+        let edit = self.composer_edit_mut(target);
+        if compose::to_markup(edit) != refining.before {
+            return self.toast("Your draft changed, so it wasn't refined.");
+        }
+        if let Err(refusal) = refining.masked.restore(&answer, edit) {
+            return self.toast_error(refusal.to_string());
+        }
+        self.composer_changed(target);
+        // Set last, because `composer_changed` clears it like after any other change.
+        if let Some(state) = self.composer_state_mut(target) {
+            state.refined = Some(refining.provider);
+        }
+    }
+
+    /// Brings back `target`'s draft from before it was refined.
+    pub(crate) fn composer_undo_refine(&mut self, target: ComposerTarget, tx: &mut Tx) {
+        // Any later change clears `refined`, so the newest step in the history is the refinement.
+        if self.composer_state_mut(target).is_some_and(|state| state.refined.is_some()) {
+            self.composer_edit_mut(target).undo();
+            self.composer_changed(target);
+            tx.focus(keys_for(target).field, false);
+        }
+    }
+
+    /// Stops refining `target`'s draft when its text is no longer the text that was sent, since the
+    /// answer couldn't be used.
+    fn stop_refining_changed(&mut self, target: ComposerTarget) {
+        let Some(markup) = self.composer_edit(target).map(compose::to_markup) else { return };
+        let stopped = self.composer_state_mut(target).and_then(|state| state.refining.take_if(|refining| refining.before != markup));
+        if stopped.is_some() {
+            self.toast("Your draft changed, so refining stopped.");
         }
     }
 

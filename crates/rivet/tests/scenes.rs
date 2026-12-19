@@ -4,10 +4,12 @@
 use jiff::SignedDuration;
 use rivet::app::Connection;
 use rivet::backend::Backend;
+use rivet::compose::ComposerTarget;
 use rivet::demo;
 use rivet::launch::{DEFAULT_SIZE, MIN_SIZE, SCENES, spec};
 use rivet::pages::sidebar;
 use rivet::preferences::{Appearance, Density, Section, ThemeId};
+use rivet::providers::{Provider, Readiness};
 use rivet::saved;
 use rivet_client::gateway::Update;
 use rivet_client::session::SavedState;
@@ -1318,4 +1320,95 @@ fn inline_editor_keeps_arrows_and_escape_from_workspace_preview() {
     // Second Escape cancels inline editing.
     key(&mut runtime, Key::Escape);
     assert!(runtime.state.home.as_ref().is_some_and(|h| h.editing.is_none()));
+}
+
+/// The channel's composer in `runtime`, and the text in it.
+fn channel_composer(runtime: &mut Runtime<rivet::app::App>) -> (ComposerTarget, String) {
+    let place = runtime.state.home.as_ref().and_then(|home| home.transcript.place()).expect("a channel is open");
+    (ComposerTarget::Place(place), runtime.state.draft(place).text.clone())
+}
+
+/// Verifies that Refine sends nothing to anyone until a provider is chosen, and leads to the choice.
+#[test]
+fn refining_without_a_provider_opens_writing_help() {
+    let mut runtime = window("writing", DEFAULT_SIZE);
+    press(&mut runtime, "refine");
+    assert_eq!(runtime.state.preferences_open, Some(Section::Writing));
+    let (target, _) = channel_composer(&mut runtime);
+    assert_eq!(runtime.state.refining(target), None);
+
+    press(&mut runtime, "refine-with-codex");
+    assert_eq!(runtime.state.preferences.refine_with, Some(Provider::Codex));
+    assert!(runtime.find("refine-check").is_none(), "the first check is still running");
+    press(&mut runtime, "refine-with-off");
+    assert_eq!(runtime.state.preferences.refine_with, None);
+}
+
+/// Verifies that an answer replaces the draft without sending it, and that Undo brings the draft back.
+#[test]
+fn a_refined_draft_is_not_sent_and_can_be_undone() {
+    let mut runtime = window("refining", DEFAULT_SIZE);
+    let (target, before) = channel_composer(&mut runtime);
+    let id = runtime.state.refining(target).expect("a request is running");
+    runtime.update(|s, _| s.refine_finished(target, id, Ok("Lab hours move to Friday. See [[1]].".into())));
+    settle(&mut runtime);
+    let (_, refined) = channel_composer(&mut runtime);
+    assert_eq!(refined, "Lab hours move to Friday. See <https://wiki.example/lab|the rota>.");
+    assert_eq!(runtime.state.backend.pending_count(Post::NAME), 0);
+
+    press(&mut runtime, "refine-undo");
+    assert_eq!(channel_composer(&mut runtime).1, before);
+    assert!(runtime.find("refine-undo").is_none());
+}
+
+/// Verifies that a failure, and an answer that lost a link, leave the draft alone and say so.
+#[test]
+fn a_failed_or_unusable_answer_keeps_the_draft() {
+    for answer in [Err("Claude is busy at the moment. Try again soon.".to_owned()), Ok("Lab hours move to Friday.".to_owned())] {
+        let mut runtime = window("refining", DEFAULT_SIZE);
+        let (target, before) = channel_composer(&mut runtime);
+        let id = runtime.state.refining(target).expect("a request is running");
+        runtime.update(|s, _| s.refine_finished(target, id, answer));
+        settle(&mut runtime);
+        assert_eq!(channel_composer(&mut runtime).1, before);
+        assert!(runtime.state.toasts.iter().any(|toast| toast.error));
+        assert_eq!(runtime.state.refining(target), None);
+    }
+}
+
+/// Verifies that pressing the button again, changing the draft and sending it each stop refining, and
+/// that an answer which arrives afterwards changes nothing.
+#[test]
+fn refining_stops_when_asked_and_when_the_draft_changes_or_is_sent() {
+    for action in ["refine", "insert-mention", "send"] {
+        let mut runtime = window("refining", DEFAULT_SIZE);
+        let (target, _) = channel_composer(&mut runtime);
+        let id = runtime.state.refining(target).expect("a request is running");
+        press(&mut runtime, action);
+        assert_eq!(runtime.state.refining(target), None, "{action}");
+        let (_, left) = channel_composer(&mut runtime);
+        runtime.update(|s, _| s.refine_finished(target, id, Ok("Too late [[1]]".into())));
+        assert_eq!(channel_composer(&mut runtime).1, left, "{action}");
+    }
+}
+
+/// Verifies that an API key leaves the window's memory when it's saved and when Preferences closes.
+#[test]
+fn a_typed_api_key_is_not_kept() {
+    let mut runtime = window("preferences-writing", DEFAULT_SIZE);
+    runtime.update(|s, _| s.writing.key = TextEdit::new("not-a-real-key"));
+    press(&mut runtime, "refine-key-save");
+    assert!(runtime.state.writing.saving);
+    runtime.update(|s, _| s.anthropic_key_saved(Err("Anthropic didn't accept the API key.".into())));
+    settle(&mut runtime);
+    assert!(runtime.find("problem").is_some());
+    assert_eq!(runtime.state.writing.key.text, "not-a-real-key", "a key that failed stays, to correct it");
+
+    runtime.update(|s, _| s.anthropic_key_saved(Ok(())));
+    assert_eq!(runtime.state.writing.key.text, "");
+    assert_eq!(runtime.state.writing.readiness, Readiness::Checking);
+
+    runtime.update(|s, _| s.writing.key = TextEdit::new("not-a-real-key"));
+    runtime.update(|s, _| s.close_preferences());
+    assert_eq!(runtime.state.writing.key.text, "");
 }

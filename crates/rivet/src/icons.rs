@@ -70,6 +70,7 @@ icons! {
     STAR = "i-star", r#"<path d="m12 3.5 2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9-4.3-4.1 5.9-.8Z"/>"#;
     COMPOSE = "i-compose", r#"<path d="M12 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6"/><path d="M18.4 3.6a1.8 1.8 0 0 1 2.5 2.5L13 14l-3.4.9.9-3.4Z"/>"#;
     LOGOUT = "i-logout", r#"<path d="M10 20.5H6a2 2 0 0 1-2-2v-13a2 2 0 0 1 2-2h4"/><path d="m15.5 16.5 4.5-4.5-4.5-4.5"/><path d="M20 12H9.5"/>"#;
+    SPARKLES = "i-sparkles", r#"<path d="M9.9 15.5a2 2 0 0 0-1.4-1.4l-6.1-1.6a.5.5 0 0 1 0-1l6.1-1.6a2 2 0 0 0 1.4-1.4l1.6-6.1a.5.5 0 0 1 1 0l1.6 6.1a2 2 0 0 0 1.4 1.4l6.1 1.6a.5.5 0 0 1 0 1l-6.1 1.6a2 2 0 0 0-1.4 1.4l-1.6 6.1a.5.5 0 0 1-1 0Z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/>"#;
     BOLD = "i-bold", r#"<path d="M7 5h6a3.5 3.5 0 0 1 0 7H7Z"/><path d="M7 12h7a3.5 3.5 0 0 1 0 7H7Z"/>"#;
     ITALIC = "i-italic", r#"<path d="M19 4.5h-8.5"/><path d="M13.5 19.5H5"/><path d="m14.8 4.5-5.6 15"/>"#;
     STRIKETHROUGH = "i-strikethrough", r#"<path d="M16 4.5H9.5a3.5 3.5 0 0 0-2.5 6"/><path d="M14 12.5a3.5 3.5 0 0 1 0 7H6"/><path d="M4 12h16"/>"#;

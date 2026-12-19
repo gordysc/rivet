@@ -1,9 +1,10 @@
-//! The Preferences dialog: Appearance, Accessibility, and Keyboard shortcuts.
+//! The Preferences dialog: Appearance, Accessibility, Keyboard shortcuts, and Writing help.
 
 use rune::{Cx, El, FocusGroupAxis, Icon, Orientation, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{ControlSize, Dialog, IconButton, IconButtonVariant, Keybind, Kit, SegmentedControl, Switch};
 
 use crate::app::App;
+use crate::pages::writing_help;
 use crate::preferences::{Appearance, Density, Section, ThemeId};
 use crate::shortcuts::{self, Group, SHORTCUTS, ShortcutId};
 use crate::ui::{Ui, settings, widgets};
@@ -28,6 +29,7 @@ pub fn view(app: &App, ui: &mut Ui<'_>, cx: &Cx<App>) {
         Section::Appearance => appearance_section(app, k, cx.system_dark()),
         Section::Accessibility => accessibility_section(app, k, cx.system_reduced_motion()),
         Section::Shortcuts => shortcuts_section(k),
+        Section::Writing => writing_help::view(app, k),
     };
     let pane = el()
         .key(format!("pref-panel-{}", section.slug()))
@@ -66,6 +68,7 @@ fn section_icon(section: Section) -> &'static Icon {
         Section::Appearance => &icons::PALETTE,
         Section::Accessibility => &icons::EYE,
         Section::Shortcuts => &icons::KEYBOARD,
+        Section::Writing => &icons::SPARKLES,
     }
 }
 
@@ -107,7 +110,7 @@ fn rail_tab(k: &Kit, section: Section, active: bool) -> El {
         .focus_selected(active)
         .controls(format!("pref-panel-{}", section.slug()))
         .hover_fill(k.c.hover)
-        .on_press(move |s: &mut App| s.preferences_open = Some(section))
+        .on_press(move |s: &mut App| s.open_preferences(section))
         .child(icon(section_icon(section), k.text_size(16.0)).color(if active { k.c.text_accent } else { k.c.icon_muted }).a11y_hidden())
         .child(
             text(section.label())
@@ -155,7 +158,7 @@ fn top_tabs(k: &Kit, active: Section) -> El {
                 .focus_selected(selected)
                 .controls(format!("pref-panel-{}", section.slug()))
                 .hover_fill(k.c.hover)
-                .on_press(move |s: &mut App| s.preferences_open = Some(section))
+                .on_press(move |s: &mut App| s.open_preferences(section))
                 .child(
                     icon(section_icon(section), k.text_size(15.0))
                         .color(if selected { k.c.text_accent } else { k.c.icon_muted })

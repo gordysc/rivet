@@ -33,6 +33,7 @@ use crate::pages::message_actions::{JumpTarget, MessageMenu, ReactionPicker};
 use crate::pages::sidebar;
 use crate::pages::sign_in::SignIn;
 use crate::pages::transcript::Transcript;
+use crate::pages::writing_help::WritingHelp;
 use crate::preferences::{Appearance, Density, Preferences, Section, ThemeId};
 use crate::saved;
 use crate::sidebar::SidebarOrg;
@@ -420,6 +421,8 @@ pub struct App {
     preferences_saver: Option<saved::Saver<Preferences>>,
     /// The active Preferences section while the Preferences dialog is open.
     pub preferences_open: Option<Section>,
+    /// Setting up the provider that refines drafts.
+    pub writing: WritingHelp,
     /// What a field edits when what it belonged to went away with its last key on the way.
     pub(crate) stray: TextEdit,
     /// Fallback sortable state if a sidebar drag handler ever fires after a workspace closes.
@@ -432,6 +435,8 @@ pub struct App {
     switching: Option<u64>,
     /// Monotonic counter assigning a unique session ID to each inline message edit.
     next_edit_session: u64,
+    /// Monotonic counter assigning a unique ID to each request to refine a draft.
+    pub(crate) next_refine: u64,
 }
 
 impl App {
@@ -462,12 +467,14 @@ impl App {
             preferences: Preferences::default(),
             preferences_saver: None,
             preferences_open: None,
+            writing: WritingHelp::default(),
             stray: TextEdit::default(),
             stray_sort: SortableState::default(),
             next_id: 0,
             switch_id: 0,
             switching: None,
             next_edit_session: 0,
+            next_refine: 0,
         }
     }
 
@@ -1291,6 +1298,8 @@ impl App {
             return;
         }
         editing.saving = true;
+        // What was saved is final, so an answer that's still to come mustn't change it.
+        editing.ui.refining = None;
         editing.submitted = Some(submitted_raw.clone());
         editing.error = None;
         let submitted_trimmed = text.clone();
@@ -1436,11 +1445,18 @@ impl App {
     pub fn open_preferences(&mut self, section: Section) {
         self.workspace_menu = false;
         self.preferences_open = Some(section);
+        if section == Section::Writing {
+            // The person may have installed a tool or signed in to it since the last time.
+            self.check_provider();
+        }
     }
 
     /// Closes the Preferences dialog.
     pub fn close_preferences(&mut self) {
         self.preferences_open = None;
+        // An API key that was typed and not saved doesn't stay in memory.
+        self.writing.key = TextEdit::default();
+        self.writing.error = None;
     }
 
     /// Queues local preferences to be written off the UI thread when persistence is configured.
@@ -1571,7 +1587,8 @@ impl App {
         if self.invite.take().is_some() {
             return true;
         }
-        if self.preferences_open.take().is_some() {
+        if self.preferences_open.is_some() {
+            self.close_preferences();
             return true;
         }
         if self.browser.is_open() {

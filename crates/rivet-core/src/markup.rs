@@ -387,7 +387,7 @@ fn read_inline(src: &str, style: Style, out: &mut Vec<Inline>) {
                 })
             }
             ':' if boundary => emoji(rest).map(|(len, name)| (len, Found::One(Inline::Emoji(name)))),
-            'h' if boundary => bare_url(rest).map(|len| {
+            'h' if boundary => bare_url_len(rest).map(|len| {
                 let url = unescape(&rest[..len]);
                 (len, Found::One(Inline::Link { url, label: None, style }))
             }),
@@ -501,8 +501,11 @@ fn emoji(src: &str) -> Option<(usize, String)> {
     Some((len, name))
 }
 
-/// The length of the web address at the start of `src`, without punctuation that ends a sentence.
-fn bare_url(src: &str) -> Option<usize> {
+/// Byte length of the web address at the start of `src`, without punctuation that ends a sentence.
+///
+/// Returns `None` when `src` doesn't start with `https://` or `http://` and something after it.
+#[must_use]
+pub fn bare_url_len(src: &str) -> Option<usize> {
     let scheme = ["https://", "http://"].into_iter().find(|s| src.starts_with(s))?;
     // An escaped `>` or `<` ends an address too. Looking no further than the end matters: a message
     // can hold thousands of addresses.

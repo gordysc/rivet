@@ -351,6 +351,29 @@ impl Backend {
         }
     }
 
+    /// Runs `work`, which waits for something other than the server, such as another program. `done`
+    /// runs on the UI thread with its result, also after the account or workspace changed.
+    ///
+    /// [`Backend::Null`] drops `work` without running it, so snapshots and tests never start a
+    /// program or use the network. Tests give `App` the result themselves.
+    pub fn spawn<T: Send + 'static>(
+        &mut self,
+        work: impl Future<Output = T> + Send + 'static,
+        done: impl FnOnce(&mut App, T) + Send + 'static,
+    ) {
+        let Self::Live(live) = self else { return };
+        let window = Arc::clone(&live.window);
+        live.runtime.spawn(async move {
+            let result = work.await;
+            if let Some(window) = window.get() {
+                window.update(move |app, _| {
+                    done(app, result);
+                    app.changed();
+                });
+            }
+        });
+    }
+
     /// Method names recorded on [`Backend::Null`], oldest first. Empty for [`Backend::Live`].
     #[must_use]
     pub fn called(&self) -> &[&'static str] {

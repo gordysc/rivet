@@ -7,6 +7,8 @@
 use rune::ColorScheme;
 use serde::{Deserialize, Serialize};
 
+use crate::providers::Provider;
+
 /// The current format version of [`Preferences`].
 pub const VERSION: u32 = 1;
 
@@ -191,11 +193,13 @@ pub enum Section {
     Accessibility,
     /// Complete table of keyboard shortcuts.
     Shortcuts,
+    /// Who refines drafts, and what that needs.
+    Writing,
 }
 
 impl Section {
     /// Every section in navigation order.
-    pub const ALL: [Self; 3] = [Self::Appearance, Self::Accessibility, Self::Shortcuts];
+    pub const ALL: [Self; 4] = [Self::Appearance, Self::Accessibility, Self::Shortcuts, Self::Writing];
 
     /// Plain label shown in the Preferences sidebar and tabs.
     #[must_use]
@@ -204,6 +208,7 @@ impl Section {
             Self::Appearance => "Appearance",
             Self::Accessibility => "Accessibility",
             Self::Shortcuts => "Keyboard shortcuts",
+            Self::Writing => "Writing help",
         }
     }
 
@@ -214,6 +219,7 @@ impl Section {
             Self::Appearance => "appearance",
             Self::Accessibility => "accessibility",
             Self::Shortcuts => "shortcuts",
+            Self::Writing => "writing",
         }
     }
 }
@@ -242,6 +248,10 @@ pub struct Preferences {
     /// Always underline links in messages instead of relying on colour alone.
     #[serde(default)]
     pub underline_links: bool,
+    /// The AI provider that refines drafts. `None` is off, so nothing goes to a provider until the
+    /// person chooses one.
+    #[serde(default)]
+    pub refine_with: Option<Provider>,
 }
 
 /// Returns [`VERSION`] for serde default initialization.
@@ -272,6 +282,7 @@ impl Preferences {
             text_size: DEFAULT_TEXT_SIZE,
             reduced_motion: None,
             underline_links: false,
+            refine_with: None,
         }
     }
 
@@ -382,6 +393,7 @@ mod tests {
             text_size: 130,
             reduced_motion: Some(true),
             underline_links: true,
+            refine_with: Some(Provider::Antigravity),
         };
         let bytes = serde_json::to_vec(&prefs).unwrap();
         assert_eq!(Preferences::from_json(&bytes), Some(prefs));

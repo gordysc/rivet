@@ -13,6 +13,8 @@ pub mod launch;
 pub mod link;
 pub mod pages;
 pub mod preferences;
+pub mod providers;
+pub mod refine;
 pub mod saved;
 pub mod shortcuts;
 pub mod sidebar;
