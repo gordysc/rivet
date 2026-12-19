@@ -983,6 +983,7 @@ mod tests {
             broadcast: false,
             files: Vec::new(),
             previews: Vec::new(),
+            forwarded: None,
             created_at: ts(seq),
             deleted: false,
             ..samples::message(text)

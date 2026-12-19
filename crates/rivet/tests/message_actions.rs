@@ -504,6 +504,7 @@ fn rivet_message_links_jump_load_around_open_threads_and_reject_other_workspaces
     let around_call = calls.into_iter().find(|c| c.request["from"].get("around").is_some());
     assert!(around_call.is_some(), "jumping to unloaded message requests Anchor::Around");
     let loaded_msg = Message {
+        forwarded: None,
         previews: Vec::new(),
         id: older_id,
         channel: firmware,
@@ -1003,6 +1004,7 @@ fn opening_message_link_while_loading_queues_around_load_until_current_ends() {
     // Finish `initial_load` with a page that does not contain `target_id`.
     let me = app.home.as_ref().unwrap().store.me().id;
     let latest_msg = Message {
+        forwarded: None,
         previews: Vec::new(),
         id: MessageId::new(),
         channel: firmware,
@@ -1036,6 +1038,7 @@ fn opening_message_link_while_loading_queues_around_load_until_current_ends() {
     assert_eq!(around_call.request["from"]["around"], 42);
 
     let target_msg = Message {
+        forwarded: None,
         previews: Vec::new(),
         id: target_id,
         channel: firmware,

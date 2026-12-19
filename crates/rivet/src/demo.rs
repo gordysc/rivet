@@ -207,6 +207,7 @@ fn message(n: u128, channel: u128, author: u128, minutes: i64, text: &str) -> Me
         reactions: Vec::new(),
         files: Vec::new(),
         previews: Vec::new(),
+        forwarded: None,
         created_at: ago(minutes),
         edited_at: None,
         deleted: false,

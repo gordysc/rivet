@@ -93,17 +93,18 @@ fn check_file_list(files: &[FileId]) -> Result<()> {
     Ok(())
 }
 
-/// Verifies every file belongs to `actor`, is unshared, is not the workspace icon, and is not
-/// reserved by another scheduled message.
+/// Verifies every file belongs to `actor`, is unshared, is not the workspace icon, is not
+/// reserved by another scheduled message, and is not still shown by a forwarded message.
 async fn check_files(db: &mut PgConnection, actor: &Actor, files: &[FileId], except: Option<ScheduledMessageId>) -> Result<()> {
     if files.is_empty() {
         return Ok(());
     }
-    let rows: Vec<(FileId, MemberId, Option<MessageId>, bool, bool)> = sqlx::query_as(
+    let rows: Vec<(FileId, MemberId, Option<MessageId>, bool, bool, bool)> = sqlx::query_as(
         "select f.id, f.uploaded_by, f.message_id,
                 exists(select from workspaces w where w.id = $2 and w.icon_file_id = f.id),
                 exists(select from scheduled_message_files smf
-                        where smf.file_id = f.id and ($3::uuid is null or smf.scheduled_message_id <> $3))
+                        where smf.file_id = f.id and ($3::uuid is null or smf.scheduled_message_id <> $3)),
+                exists(select from forwarded_files ff where ff.file_id = f.id)
            from files f where f.id = any($1) and f.workspace_id = $2 for update of f",
     )
     .bind(files)
@@ -111,10 +112,10 @@ async fn check_files(db: &mut PgConnection, actor: &Actor, files: &[FileId], exc
     .bind(except)
     .fetch_all(db)
     .await?;
-    if rows.len() != files.len() || rows.iter().any(|(_, uploader, _, _, _)| *uploader != actor.member) {
+    if rows.len() != files.len() || rows.iter().any(|(_, uploader, _, _, _, _)| *uploader != actor.member) {
         return Err(ApiError::not_found("One of those files doesn't exist, or isn't yours.").into());
     }
-    if rows.iter().any(|(_, _, message, is_icon, scheduled)| message.is_some() || *is_icon || *scheduled) {
+    if rows.iter().any(|(_, _, message, is_icon, scheduled, forwarded)| message.is_some() || *is_icon || *scheduled || *forwarded) {
         return Err(ApiError::conflict("One of those files has already been shared.").into());
     }
     Ok(())

@@ -1,0 +1,44 @@
+{
+  "type": "message_posted",
+  "message": {
+    "id": "019ae000-0000-7000-8000-000000000037",
+    "channel": "019ae000-0000-7000-8000-000000000022",
+    "seq": 19,
+    "author": "019ae000-0000-7000-8000-000000000012",
+    "text": "See this update:",
+    "kind": "text",
+    "thread": null,
+    "broadcast": false,
+    "replies": null,
+    "reactions": [],
+    "files": [],
+    "forwarded": {
+      "message": "019ae000-0000-7000-8000-000000000034",
+      "channel": "019ae000-0000-7000-8000-000000000021",
+      "author": "019ae000-0000-7000-8000-000000000011",
+      "created_at": "2026-12-18T10:17:00.901Z",
+      "text": "The moon peas have sprouted!",
+      "files": [
+        {
+          "id": "019ae000-0000-7000-8000-000000000051",
+          "name": "sprouts.jpg",
+          "size": 2481152,
+          "media_type": "image/jpeg",
+          "kind": "image",
+          "width": 4032,
+          "height": 3024,
+          "has_thumbnail": true,
+          "uploaded_by": "019ae000-0000-7000-8000-000000000011",
+          "created_at": "2026-12-18T10:16:40.127Z"
+        }
+      ]
+    },
+    "created_at": "2026-12-18T10:40:00.127Z",
+    "edited_at": null,
+    "deleted": false
+  },
+  "mentions": {
+    "members": [],
+    "everyone": false
+  }
+}

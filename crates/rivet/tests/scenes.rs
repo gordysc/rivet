@@ -386,6 +386,7 @@ fn reloading_same_workspace_carries_pending_and_failed_messages() {
     let confirmed = rivet_core::message::Message {
         files: Vec::new(),
         previews: Vec::new(),
+        forwarded: None,
         id: MessageId::new(),
         channel: place.channel,
         seq: EventSeq(1_006),
