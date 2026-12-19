@@ -984,7 +984,7 @@ async fn unjoined_public_thread_follower_notified_on_tombstone_and_read_reply_pu
     clock.advance(Duration::from_secs(3 * DAY_SECS));
     let report = enforce_retention_once(&app).await.unwrap();
     assert_eq!(report.tombstoned_roots, 1);
-    assert_eq!(report.purged_messages, 0);
+    assert_eq!(report.purged_messages, 1, "only the message that says Bob joined on day 0 expires");
 
     // Bob is outside `#design` and has nothing unread, yet must still receive `ThreadUpdated`.
     let state = loop {
@@ -1032,7 +1032,7 @@ async fn unjoined_public_thread_follower_notified_on_tombstone_and_read_reply_pu
 
     let report = enforce_retention_once(&app).await.unwrap();
     assert_eq!(report.tombstoned_roots, 0);
-    assert_eq!(report.purged_messages, 1);
+    assert_eq!(report.purged_messages, 2, "`r1` and the message that says Bob left on day 3 expire");
 
     let state = loop {
         match bob_gw.event().await.1 {
