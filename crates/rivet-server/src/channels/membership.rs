@@ -15,7 +15,7 @@ use uuid::Uuid;
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::channels::{Access, PAGE, access, add, announce, entry, escape_like, fetch, remove};
-use crate::{App, Error, Result, messages};
+use crate::{App, Error, Result, members, messages};
 
 pub(super) async fn join(app: App, actor: Actor, req: Join) -> Result<ChannelEntry> {
     let mut change = Change::begin(&app, actor.workspace).await?;
@@ -77,13 +77,7 @@ pub(super) async fn invite(app: App, actor: Actor, req: Invite) -> Result<Empty>
         return Ok(Empty {});
     }
 
-    let active: i64 =
-        sqlx::query_scalar("select count(*) from members where workspace_id = $1 and id = any($2) and deactivated_at is null")
-            .bind(actor.workspace)
-            .bind(&members)
-            .fetch_one(change.db())
-            .await?;
-    if usize::try_from(active) != Ok(members.len()) {
+    if !members::all_visible(change.db(), &actor, &members).await? {
         return Err(ApiError::not_found("Someone you chose isn't an active member of this workspace.").into());
     }
 
@@ -114,6 +108,9 @@ pub(super) async fn invite(app: App, actor: Actor, req: Invite) -> Result<Empty>
         .bind(added_count)
         .execute(change.db())
         .await?;
+
+    // Introduce unseen channel peers to newly added and existing guests before `ChannelJoined`.
+    members::introduce_on_join(&mut change, channel.id, &to_add).await?;
 
     let updated = fetch(change.db(), channel.id).await?;
     let membership = Membership { last_read: updated.last_seq, mentions: 0, muted: false, starred: false };

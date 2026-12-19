@@ -277,6 +277,12 @@ async fn insert_mentions(
     message: MessageId,
     members: &[MemberId],
 ) -> Result<Vec<MemberId>> {
+    // Guests may only see people they share a channel with, so mentioning a stranger can't probe them.
+    let visible = if actor.role == Role::Guest { Some(crate::members::visible_ids(db, actor, members).await?) } else { None };
+    let candidates = visible.as_deref().unwrap_or(members);
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
     // Mentioning yourself isn't news to you.
     let added: HashSet<MemberId> = sqlx::query_scalar(
         "insert into mentions (member_id, channel_id, seq, message_id)
@@ -284,7 +290,7 @@ async fn insert_mentions(
          returning member_id",
     )
     .bind(actor.workspace)
-    .bind(members)
+    .bind(candidates)
     .bind(channel)
     .bind(seq)
     .bind(message)
@@ -478,8 +484,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
 
 /// Handles `messages.react`, adding or removing one emoji reaction by the caller.
 async fn react(app: App, actor: Actor, req: React) -> Result<Empty> {
-    let named = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-+':".contains(c);
-    if req.emoji.is_empty() || req.emoji.len() > 100 || !req.emoji.chars().all(named) {
+    if !markup::is_emoji_name(&req.emoji) {
         return Err(ApiError::invalid("That isn't an emoji's name.").into());
     }
     let mut change = Change::begin(&app, actor.workspace).await?;

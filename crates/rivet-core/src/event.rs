@@ -27,6 +27,12 @@ pub enum Event {
         /// The member as they are now.
         member: Member,
     },
+    /// A member is no longer visible to the receiver, such as a guest who lost their last shared
+    /// channel with them.
+    MemberRemoved {
+        /// The member to remove from the local member list.
+        member: MemberId,
+    },
     /// A new channel, or a change to one. Sent to everyone who may see it.
     ChannelUpdated {
         /// The channel as it is now.

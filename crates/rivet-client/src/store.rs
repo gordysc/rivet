@@ -8,8 +8,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use jiff::{SignedDuration, Timestamp};
 use rivet_core::channel::ChannelEntry;
 use rivet_core::event::{Mentions, Presence, Signal};
+use rivet_core::member::Member;
 use rivet_core::message::{Anchor, History, HistoryOutput, Message, MessageKind, Post, Reaction};
-use rivet_core::workspace::{BootOutput, Member, Workspace};
+use rivet_core::workspace::{BootOutput, Workspace};
 use rivet_core::{ApiError, ChannelId, ErrorCode, Event, EventSeq, MemberId, MessageId};
 use uuid::Uuid;
 
@@ -363,8 +364,11 @@ pub struct Store {
     me: Member,
     /// Highest event sequence number applied to this store.
     seq: EventSeq,
-    /// All workspace members indexed by ID for O(1) lookup.
+    /// All workspace members currently visible to the caller, indexed by ID for O(1) lookup.
     members: HashMap<MemberId, Member>,
+    /// Last known display names of members removed via [`Event::MemberRemoved`], so old messages
+    /// and mentions still show who wrote them even after a peer leaves search and pickers.
+    removed_names: HashMap<MemberId, String>,
     /// Channels the current member belongs to, indexed by ID.
     channels: HashMap<ChannelId, ChannelEntry>,
     /// Members currently reported as active by presence updates.
@@ -411,6 +415,7 @@ impl Store {
             me,
             seq: boot.seq,
             members,
+            removed_names: HashMap::new(),
             channels,
             active: HashSet::new(),
             typing: HashMap::new(),
@@ -447,6 +452,13 @@ impl Store {
     #[must_use]
     pub fn member(&self, id: MemberId) -> Option<&Member> {
         self.members.get(&id)
+    }
+
+    /// A member's display name, falling back to the last known name of someone removed via
+    /// [`Event::MemberRemoved`] so old messages still show who wrote them.
+    #[must_use]
+    pub fn member_name(&self, id: MemberId) -> Option<&str> {
+        self.members.get(&id).map(|member| member.display_name.as_str()).or_else(|| self.removed_names.get(&id).map(String::as_str))
     }
 
     /// Every member in the workspace, including deactivated ones.
@@ -564,8 +576,23 @@ impl Store {
                 if id == self.me.id {
                     self.me = member.clone();
                 }
+                self.removed_names.remove(&id);
                 self.members.insert(id, member);
                 applied.member = Some(id);
+            }
+            Event::MemberRemoved { member } => {
+                if member != self.me.id {
+                    // Keep the display name so old messages still show it, while removing the
+                    // profile from `members` so search and people pickers stop offering them.
+                    if let Some(previous) = self.members.remove(&member) {
+                        self.removed_names.insert(member, previous.display_name);
+                    }
+                    self.active.remove(&member);
+                    for typers in self.typing.values_mut() {
+                        typers.retain(|&(id, _)| id != member);
+                    }
+                    applied.member = Some(member);
+                }
             }
             Event::ChannelUpdated { channel } => {
                 if let Some(entry) = self.channels.get_mut(&channel.id) {
@@ -1280,6 +1307,12 @@ mod tests {
             display_name: name.into(),
             full_name: format!("{name} User"),
             title: String::new(),
+            pronouns: String::new(),
+            phone: String::new(),
+            time_zone: None,
+            status: None,
+            paused_until: None,
+            dnd_schedule: None,
             role: Role::Member,
             deactivated: false,
             joined_at: ts(0),
@@ -1981,6 +2014,7 @@ mod tests {
         assert!(!err.message.is_empty());
     }
 
+    /// Ensures a stale page older than `recent_floor` is refused without clobbering newer edits.
     #[test]
     fn stale_page_older_than_buffer_floor_is_refused_without_clobbering_newer_rows() {
         let (mut store, _, bob, general, _) = fixture();
@@ -2008,6 +2042,7 @@ mod tests {
         assert_eq!(first.text, "edited");
     }
 
+    /// Ensures late history cannot revive a left channel while fresh public previews still load.
     #[test]
     fn late_history_does_not_revive_left_or_deleted_channel_but_unjoined_public_works() {
         let (mut store, _, bob, general, _) = fixture();
@@ -2042,6 +2077,7 @@ mod tests {
         assert_eq!(texts(store.timeline(unjoined).unwrap()), ["public preview"]);
     }
 
+    /// Ensures a late HTTP `post_finished` cannot resurrect a deleted message even after many coworker posts.
     #[test]
     fn late_post_finished_does_not_resurrect_deleted_message_after_many_coworker_posts() {
         let (mut store, me, bob, general, _) = fixture();
@@ -2074,6 +2110,7 @@ mod tests {
         assert!(!store.timeline(general).unwrap().has_id(confirmed.id));
     }
 
+    /// Ensures a non-broadcast thread mention in a DM does not bump the channel mention count.
     #[test]
     fn dm_non_broadcast_thread_mention_does_not_bump_mention_count() {
         let (mut store, me, bob, _, dm) = fixture();
@@ -2091,6 +2128,7 @@ mod tests {
         assert_eq!(store.unread(dm).mentions, 0, "live count must match server unread_mentions after boot");
     }
 
+    /// Ensures out-of-order history pages and older live events never roll messages backward.
     #[test]
     fn out_of_order_pages_and_older_live_updates_do_not_roll_back_messages() {
         let (mut store, _, bob, general, _) = fixture();
@@ -2137,6 +2175,7 @@ mod tests {
         assert_eq!(texts(store.timeline(general).unwrap()), ["v3"]);
     }
 
+    /// Ensures own broadcast replies advance `last_read` only when nothing in the channel was unread.
     #[test]
     fn own_broadcast_reply_advances_last_read_only_when_nothing_was_unread() {
         let (mut store, me, bob, general, _) = fixture();
@@ -2185,6 +2224,7 @@ mod tests {
         assert_eq!(store.unread(general), Unread { has_unread: true, mentions: 1 });
     }
 
+    /// Ensures deleting a root without replies drops it from the channel while keeping it emptied in its thread.
     #[test]
     fn deleting_root_without_replies_keeps_it_in_its_own_thread_timeline() {
         let (mut store, _, bob, general, _) = fixture();
@@ -2224,5 +2264,81 @@ mod tests {
         assert_eq!(thread2.items().len(), 1);
         let Item::Message(kept2) = &thread2.items()[0] else { panic!() };
         assert!(kept2.deleted && kept2.text.is_empty());
+    }
+
+    /// Applying `Event::MemberUpdated` updates both `store.member(id)` and `store.me()`.
+    #[test]
+    fn member_updated_changes_profile_and_me() {
+        let (mut store, me, bob, _, _) = fixture();
+
+        let mut bob_updated = bob.clone();
+        bob_updated.display_name = "Robert".into();
+        bob_updated.title = "Staff engineer".into();
+        bob_updated.pronouns = "he/him".into();
+        bob_updated.phone = "+1 555 0100".into();
+        bob_updated.time_zone = Some("America/New_York".into());
+        bob_updated.paused_until = Some(ts(600));
+
+        let applied = store.apply(EventSeq(6), Event::MemberUpdated { member: bob_updated.clone() });
+        assert!(applied.applied);
+        assert_eq!(applied.member, Some(bob.id));
+        assert_eq!(store.member(bob.id), Some(&bob_updated));
+
+        // Updating the signed-in member keeps `store.me()` in sync with `store.member(me.id)`.
+        let mut me_updated = me.clone();
+        me_updated.display_name = "Ada L.".into();
+        me_updated.pronouns = "she/her".into();
+        let applied = store.apply(EventSeq(7), Event::MemberUpdated { member: me_updated.clone() });
+        assert_eq!(applied.member, Some(me.id));
+        assert_eq!(store.me(), &me_updated);
+        assert_eq!(store.member(me.id), Some(&me_updated));
+    }
+
+    /// A status past its `until` timestamp is hidden by `Member::active_status` using the caller's
+    /// clock without the store ever reading the system clock.
+    #[test]
+    fn expired_status_is_hidden_at_the_callers_time() {
+        use rivet_core::member::Status;
+
+        let (mut store, _, mut bob, _, _) = fixture();
+        let status = Status { emoji: "coffee".into(), text: "Break".into(), until: Some(ts(60)) };
+        bob.status = Some(status.clone());
+        store.apply(EventSeq(6), Event::MemberUpdated { member: bob.clone() });
+
+        let stored = store.member(bob.id).unwrap();
+        assert_eq!(stored.active_status(ts(59)), Some(&status));
+        assert_eq!(stored.active_status(ts(60)), None);
+        assert_eq!(stored.active_status(ts(61)), None);
+    }
+
+    /// Applying `Event::MemberRemoved` drops the peer from `members`, `active`, and `typing`
+    /// while preserving their display name for old messages until they are reintroduced.
+    #[test]
+    fn member_removed_drops_from_members_but_keeps_name_until_reintroduced() {
+        let (mut store, me, bob, general, _) = fixture();
+        store.set_active(vec![bob.id]);
+        store.signal(Signal::Typing { channel: general, thread: None, member: bob.id }, ts(10));
+        assert!(store.is_active(bob.id));
+        assert_eq!(store.typing(general, None, ts(10)), vec![bob.id]);
+
+        let applied = store.apply(EventSeq(6), Event::MemberRemoved { member: bob.id });
+        assert!(applied.applied);
+        assert_eq!(applied.member, Some(bob.id));
+        assert!(store.member(bob.id).is_none());
+        assert!(store.members().all(|m| m.id != bob.id));
+        assert!(!store.is_active(bob.id));
+        assert!(store.typing(general, None, ts(10)).is_empty());
+        assert_eq!(store.member_name(bob.id), Some("Bob"));
+
+        // Re-introducing the member restores them with their updated display name.
+        let mut bob_back = bob.clone();
+        bob_back.display_name = "Robert".into();
+        store.apply(EventSeq(7), Event::MemberUpdated { member: bob_back.clone() });
+        assert_eq!(store.member(bob.id), Some(&bob_back));
+        assert_eq!(store.member_name(bob.id), Some("Robert"));
+
+        // The caller's own record is never dropped even if a stray event names it.
+        store.apply(EventSeq(8), Event::MemberRemoved { member: me.id });
+        assert_eq!(store.member(me.id), Some(&me));
     }
 }

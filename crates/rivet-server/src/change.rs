@@ -89,6 +89,23 @@ impl Change {
         Self::within(app, app.db.begin().await?, workspace).await
     }
 
+    /// Starts changing a workspace if no other change holds its lock right now.
+    ///
+    /// Returns `None` when the workspace doesn't exist or another change is already running on it,
+    /// so background tasks never block behind live traffic or collide across servers.
+    ///
+    /// # Errors
+    ///
+    /// When the database does.
+    pub async fn try_begin(app: &App, workspace: WorkspaceId) -> Result<Option<Self>> {
+        let mut tx = app.db.begin().await?;
+        let seq = sqlx::query_scalar("select event_seq from workspaces where id = $1 for no key update skip locked")
+            .bind(workspace)
+            .fetch_optional(&mut *tx)
+            .await?;
+        Ok(seq.map(|seq| Self { tx, bus: app.bus.clone(), workspace, seq }))
+    }
+
     /// Goes on from a transaction that has done something else first, such as adding the workspace.
     /// Everything in it commits together.
     ///

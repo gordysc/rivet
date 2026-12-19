@@ -17,7 +17,7 @@ use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::error::is_duplicate;
 use crate::rpc::Rpc;
-use crate::{App, Result};
+use crate::{App, Result, members};
 
 /// The most people in a group message, the one who starts it included.
 const MAX_GROUP: usize = 9;
@@ -198,6 +198,8 @@ pub async fn add(change: &mut Change, channel: ChannelId, member: MemberId) -> R
         .execute(change.db())
         .await?;
     sqlx::query("update channels set member_count = member_count + 1 where id = $1").bind(channel).execute(change.db()).await?;
+    // Introduce any unseen channel peers to guests before `ChannelJoined` arrives on the gateway.
+    members::introduce_on_join(change, channel, &[member]).await?;
     let entry = entry(change.db(), channel, member).await?;
     change.log(Audience::Member(member), &Event::ChannelJoined { entry: entry.clone() }).await?;
     announce(change, entry.channel.clone()).await?;
@@ -220,8 +222,10 @@ pub async fn remove(change: &mut Change, channel: ChannelId, member: MemberId) -
     }
     sqlx::query("update channels set member_count = member_count - 1 where id = $1").bind(channel).execute(change.db()).await?;
     change.log(Audience::Member(member), &Event::ChannelLeft { channel }).await?;
-    let channel = fetch(change.db(), channel).await?;
-    announce(change, channel).await
+    let updated = fetch(change.db(), channel).await?;
+    announce(change, updated).await?;
+    // Notify any guest who just lost their last shared channel with someone.
+    members::hide_on_leave(change, channel, member).await
 }
 
 /// Tells everyone who may see a channel what it's like now.
@@ -341,12 +345,7 @@ async fn open_direct(app: App, actor: Actor, req: OpenDirect) -> Result<ChannelE
     if let Some(id) = existing {
         return entry(change.db(), id, actor.member).await;
     }
-    let found: i64 = sqlx::query_scalar("select count(*) from members where workspace_id = $1 and id = any($2) and deactivated_at is null")
-        .bind(actor.workspace)
-        .bind(&members)
-        .fetch_one(change.db())
-        .await?;
-    if usize::try_from(found) != Ok(members.len()) {
+    if !members::all_visible(change.db(), &actor, &members).await? {
         return Err(ApiError::not_found("Someone you chose isn't in this workspace any more.").into());
     }
     let id = ChannelId::new();

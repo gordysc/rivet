@@ -26,6 +26,7 @@ macro_rules! stored_events {
 stored_events!(
     WorkspaceUpdated,
     MemberUpdated,
+    MemberRemoved,
     ChannelUpdated,
     ChannelJoined,
     ChannelLeft,

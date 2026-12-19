@@ -13,6 +13,7 @@ pub mod error;
 pub mod event;
 pub mod id;
 pub mod markup;
+pub mod member;
 pub mod message;
 pub mod method;
 pub mod workspace;

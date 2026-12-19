@@ -28,7 +28,7 @@ use uuid::Uuid;
 use crate::auth::Actor;
 use crate::bus::{Bus, Notice};
 use crate::change::Audience;
-use crate::{App, Error, Result, rpc};
+use crate::{App, Error, Result, members, rpc};
 
 /// Events a connection may fall behind by before it reads them from the database instead.
 const BACKLOG: usize = 1024;
@@ -381,7 +381,7 @@ impl Connection {
         let feed = app.hub.feed(self.actor.workspace).await?;
         // Listen before catching up, so there's no gap between the two.
         let mut items = feed.items.subscribe();
-        self.catch_up(&app.db).await?;
+        self.catch_up(app).await?;
         self.send(&ServerFrame::Ready { seq: self.seq, active: Vec::new() }).await?;
 
         let mut check_up = time::interval(CHECK_UP);
@@ -391,7 +391,7 @@ impl Connection {
             tokio::select! {
                 item = items.recv() => match item {
                     Ok(item) => self.pass_on(item).await?,
-                    Err(broadcast::error::RecvError::Lagged(_)) => self.catch_up(&app.db).await?,
+                    Err(broadcast::error::RecvError::Lagged(_)) => self.catch_up(app).await?,
                     Err(broadcast::error::RecvError::Closed) => return Err(Ended::Gone),
                 },
                 frame = self.receive() => {
@@ -409,8 +409,9 @@ impl Connection {
     }
 
     /// Sends every event between the last one handled and now.
-    async fn catch_up(&mut self, db: &PgPool) -> Result<(), Ended> {
-        // One statement, so that the position and the channels are from the same moment.
+    async fn catch_up(&mut self, app: &App) -> Result<(), Ended> {
+        // One snapshot so position, channels, guest-visible peers, and missed events all agree.
+        let mut tx = app.snapshot().await?;
         let (now, role, channels, oldest): (EventSeq, Role, Vec<ChannelId>, Option<EventSeq>) = sqlx::query_as(
             "select w.event_seq, m.role, array(select channel_id from channel_members where member_id = m.id),
                     (select min(seq) from events where workspace_id = w.id)
@@ -419,7 +420,7 @@ impl Connection {
         )
         .bind(self.actor.workspace)
         .bind(self.actor.member)
-        .fetch_one(db)
+        .fetch_one(&mut *tx)
         .await?;
         self.actor.role = role;
         self.channels = channels.into_iter().collect();
@@ -429,6 +430,12 @@ impl Connection {
         if deleted || self.seq > now {
             return Err(Ended::Reload);
         }
+        // Only guests need current peer filtering during replay; regular members see everyone.
+        let visible_peers = if role == Role::Guest {
+            Some(members::visible_peer_ids(&mut tx, self.actor.workspace, self.actor.member).await?)
+        } else {
+            None
+        };
         let missed: Vec<Logged> = sqlx::query_as(
             "select seq, audience, audience_id, payload::text as payload from events
               where workspace_id = $1 and seq > $2 and seq <= $3
@@ -446,12 +453,20 @@ impl Connection {
         .bind(role > Role::Guest)
         .bind(self.actor.member)
         .bind(MAX_REPLAY + 1)
-        .fetch_all(db)
+        .fetch_all(&mut *tx)
         .await?;
+        // Release the database connection before awaiting WebSocket writes to the client.
+        tx.commit().await?;
+
         if missed.len() > MAX_REPLAY as usize {
             return Err(Ended::Reload);
         }
         for event in missed {
+            if let Some(peers) = &visible_peers
+                && is_hidden_member_update(&event, peers)
+            {
+                continue;
+            }
             self.send_text(event.frame()).await?;
         }
         self.seq = now;
@@ -466,7 +481,7 @@ impl Connection {
             ItemKind::Event(..) => true,
             ItemKind::Signal(from) => from != self.actor.member,
         };
-        let visible = self.may_see(item.audience);
+        let visible = self.may_see(item.audience) && !self.is_hidden_workspace_member(&item);
         if wanted && visible {
             self.send_text(item.frame).await?;
         }
@@ -500,6 +515,13 @@ impl Connection {
             Audience::Outsiders(id) => self.actor.role > Role::Guest && !self.channels.contains(&id),
             Audience::Member(id) => id == self.actor.member,
         }
+    }
+
+    /// Suppresses legacy `Audience::Workspace` `MemberUpdated` broadcasts for guests.
+    fn is_hidden_workspace_member(&self, item: &Item) -> bool {
+        self.actor.role == Role::Guest
+            && item.audience == Audience::Workspace
+            && matches!(item.kind, ItemKind::Event(_, Effect::Member { id, .. }) if id != self.actor.member)
     }
 
     /// Processes one inbound [`ClientFrame`] from the WebSocket.
@@ -566,6 +588,16 @@ impl Connection {
             let _ = time::timeout(PATIENCE, self.socket.send(Frame::Close(None))).await;
         }
     }
+}
+
+/// Reports whether a replayed event is a [`Event::MemberUpdated`] for someone outside
+/// `visible_peers` (such as a pre-change `workspace` event or a `member` event logged before the
+/// guest lost their last shared channel with that person).
+fn is_hidden_member_update(event: &Logged, visible_peers: &HashSet<MemberId>) -> bool {
+    if event.audience != "workspace" && event.audience != "member" {
+        return false;
+    }
+    matches!(serde_json::from_str::<Event>(&event.payload), Ok(Event::MemberUpdated { member }) if !visible_peers.contains(&member.id))
 }
 
 /// Serialises a [`ServerFrame`] to a WebSocket UTF-8 text payload.
