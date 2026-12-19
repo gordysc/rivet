@@ -2067,6 +2067,8 @@ mod tests {
                 chan(launch, ChannelKind::Public, "launch-mk2"),
                 chan(dm, ChannelKind::Dm, ""),
             ],
+            unread_threads: 0,
+            followed_threads: Vec::new(),
             seq: EventSeq(1),
         };
         let store = Store::new(boot).expect("valid boot");
