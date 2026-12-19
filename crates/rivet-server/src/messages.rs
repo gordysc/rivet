@@ -137,7 +137,14 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
             return Err(ApiError::not_found("The message you're replying to doesn't exist any more.").into());
         }
     }
-    let new = New { kind: MessageKind::Text, text, thread: req.thread, broadcast: req.thread.is_some() && req.broadcast, nonce: req.nonce };
+    let new = New {
+        kind: MessageKind::Text,
+        text,
+        thread: req.thread,
+        broadcast: req.thread.is_some() && req.broadcast,
+        nonce: req.nonce,
+        client_nonce: Some(req.nonce),
+    };
     let message = insert(&mut change, &actor, req.channel, &new, &mut mentions).await?;
     change.commit().await?;
     Ok(message)
@@ -150,6 +157,8 @@ struct New<'a> {
     thread: Option<MessageId>,
     broadcast: bool,
     nonce: Uuid,
+    /// Present only when a client supplied `nonce`, so the author's devices can match the event.
+    client_nonce: Option<Uuid>,
 }
 
 /// Records something that happened in a channel, as a message from whoever did it.
@@ -158,7 +167,7 @@ struct New<'a> {
 ///
 /// When the database does.
 pub async fn record(change: &mut Change, actor: &Actor, channel: ChannelId, kind: MessageKind, text: &str) -> Result<Message> {
-    let new = New { kind, text, thread: None, broadcast: false, nonce: Uuid::now_v7() };
+    let new = New { kind, text, thread: None, broadcast: false, nonce: Uuid::now_v7(), client_nonce: None };
     insert(change, actor, channel, &new, &mut Mentions::default()).await
 }
 
@@ -201,7 +210,7 @@ async fn insert(change: &mut Change, actor: &Actor, channel: ChannelId, new: &Ne
     }
 
     let message = fetch(change.db(), id).await?;
-    let event = Event::MessagePosted { message: message.clone(), mentions: mentions.clone() };
+    let event = Event::MessagePosted { message: message.clone(), mentions: mentions.clone(), nonce: new.client_nonce };
     change.log_at(seq, Audience::Channel(channel), &event).await?;
     if let Some(root) = new.thread {
         update_thread(change, root).await?;
@@ -338,6 +347,8 @@ async fn react(app: App, actor: Actor, req: React) -> Result<Empty> {
 async fn history(app: App, actor: Actor, req: History) -> Result<HistoryOutput> {
     let mut tx = app.snapshot().await?;
     let channel = access(&mut tx, &actor, req.channel).await?.channel.id;
+    let seq: EventSeq =
+        sqlx::query_scalar("select event_seq from workspaces where id = $1").bind(actor.workspace).fetch_one(&mut *tx).await?;
     let source = Source { channel, thread: req.thread };
     let limit = i64::from(req.limit.clamp(1, MAX_PAGE));
     let (older, newer) = match req.from {
@@ -355,7 +366,7 @@ async fn history(app: App, actor: Actor, req: History) -> Result<HistoryOutput> 
     let mut messages = older.messages;
     messages.reverse();
     messages.extend(newer.messages);
-    Ok(HistoryOutput { messages, more_before: older.more, more_after: newer.more })
+    Ok(HistoryOutput { messages, more_before: older.more, more_after: newer.more, seq })
 }
 
 /// What a page of history is read from: a channel, or one thread in it.

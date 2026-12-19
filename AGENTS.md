@@ -10,12 +10,25 @@ or not.
 | --- | --- | --- |
 | `rivet-core` | What the server and client agree on: types, API methods, gateway events. No IO. | nothing of ours |
 | `rivet-server` | The API, the gateway and the database | core |
+| `rivet-client` | Typed API calls, the live gateway, and an in-memory workspace store. No UI. | core |
 
 A feature has the same name everywhere. Channels are `channel.rs` in core and `channels.rs` in the
 server, so to add a feature, add a module to each and one line where the others are listed.
 
 [docs/architecture](docs/architecture/overview.md) says why it's built this way. Read it before
 changing how the parts fit.
+
+## The client
+
+- `rivet-client` has no UI and does not depend on Rune.
+- **`api.rs`** calls any `Method` with only the headers its scope needs. Plain `http://` is allowed
+  only for loopback unless explicitly opted in with `Api::new_insecure`.
+- **`gateway.rs`** owns the WebSocket connection, resumes from the last sequence number it delivered,
+  pings when quiet, and reconnects with jittered exponential backoff until the handle is dropped, the
+  server asks for a reload, or the session ends.
+- **`store.rs`** is pure: no IO and no clock reads. Callers pass timestamps in, apply `BootOutput` and
+  gateway events, and read timelines, unread counts, typing and presence from hash-backed maps.
+- **`session.rs`** defines the versioned data saved between runs, never tokens.
 
 ## The server
 

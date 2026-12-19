@@ -1,0 +1,33 @@
+# Talks to a Rivet server and keeps a local copy of a workspace. No UI.
+[package]
+name = "rivet-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Rivet's client library: typed API calls, the live gateway, and an in-memory workspace store."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rivet-core.workspace = true
+futures-util.workspace = true
+jiff.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+rivet-server.workspace = true
+sqlx.workspace = true
