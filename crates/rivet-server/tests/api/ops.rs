@@ -24,7 +24,7 @@ use tokio::time::{self, timeout};
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use uuid::Uuid;
 
-use crate::harness::{PATIENCE, Person, wait_for_xact_lock_waiter};
+use crate::harness::{PATIENCE, Person, server_pool, wait_for_xact_lock_waiter};
 
 /// Starts a server using [`ops::serve`] with a separate metrics listener and explicit shutdown trigger.
 async fn start_managed(db: PgPool, drain: DrainConfig) -> (String, String, oneshot::Sender<()>, JoinHandle<anyhow::Result<()>>) {
@@ -38,7 +38,7 @@ async fn start_managed_with(db: PgPool, options: AppOptions) -> (String, String,
     let address = listener.local_addr().unwrap().to_string();
     let metrics_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let metrics_address = metrics_listener.local_addr().unwrap().to_string();
-    let app = App::with_options(db, Bus::local(), options);
+    let app = App::with_options(server_pool(&db), Bus::local(), options);
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let task = tokio::spawn(ops::serve(app, listener, Some(metrics_listener), async move {
         let _ = stop_rx.await;

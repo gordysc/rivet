@@ -43,9 +43,60 @@ pub fn ago(at: Timestamp, now: Timestamp, zone: &TimeZone) -> String {
     }
 }
 
+/// A full calendar date in `zone`, such as `June 10, 2026`.
+#[must_use]
+pub fn date_long(at: Timestamp, zone: &TimeZone) -> String {
+    zone.to_datetime(at).date().strftime("%B %-d, %Y").to_string()
+}
+
+/// When a future status or notification pause ends, phrased for a sentence:
+/// `until 2:00 PM`, `until tomorrow at 9:00 AM`, or `until June 15 at 5:00 PM`.
+#[must_use]
+pub fn until(target: Timestamp, now: Timestamp, zone: &TimeZone) -> String {
+    let dt = zone.to_datetime(target);
+    let today = zone.to_datetime(now).date();
+    let target_date = dt.date();
+    let at_clock = clock(target, zone);
+    if target_date == today {
+        format!("until {at_clock}")
+    } else if today.tomorrow().is_ok_and(|tomorrow| target_date == tomorrow) {
+        format!("until tomorrow at {at_clock}")
+    } else if target_date.year() == today.year() {
+        format!("until {} at {at_clock}", target_date.strftime("%B %-d"))
+    } else {
+        format!("until {}", target_date.strftime("%B %-d, %Y"))
+    }
+}
+
+/// A person's local clock time and how far ahead or behind `my_zone` they are at `now`.
+///
+/// Returns `None` when `their_zone_name` is not a recognised IANA time zone.
+#[must_use]
+pub fn local_with_diff(now: Timestamp, their_zone_name: &str, my_zone: &TimeZone) -> Option<(String, String)> {
+    let their_zone = TimeZone::get(their_zone_name).ok()?;
+    let local_clock = clock(now, &their_zone);
+    let diff_minutes = (their_zone.to_offset(now).seconds() - my_zone.to_offset(now).seconds()) / 60;
+    let diff = if diff_minutes == 0 {
+        "Same time as you".to_owned()
+    } else {
+        let dir = if diff_minutes > 0 { "ahead" } else { "behind" };
+        let abs = diff_minutes.abs();
+        let hours = abs / 60;
+        let mins = abs % 60;
+        match (hours, mins) {
+            (0, m) => format!("{m} min {dir}"),
+            (1, 0) => format!("1 hour {dir}"),
+            (h, 0) => format!("{h} hours {dir}"),
+            (1, m) => format!("1 hour {m} min {dir}"),
+            (h, m) => format!("{h} hours {m} min {dir}"),
+        }
+    };
+    Some((local_clock, diff))
+}
+
 #[cfg(test)]
 mod tests {
-    //! Unit tests for clock, day-header, and relative-age formatting.
+    //! Unit tests for clock, day-header, relative-age, expiry, and time-zone formatting.
 
     use super::*;
 
@@ -68,5 +119,20 @@ mod tests {
             assert_eq!(ago(at, now, &TimeZone::UTC), age);
         }
         assert_eq!(clock("2026-06-10T21:05:00Z".parse().unwrap(), &TimeZone::UTC), "9:05 PM");
+        assert_eq!(date_long(now, &TimeZone::UTC), "June 10, 2026");
+    }
+
+    /// Checks future expiry labels and cross-zone local clock differences.
+    #[test]
+    fn expiry_and_time_zone_differences_format_clearly() {
+        let now: Timestamp = "2026-06-10T10:42:00Z".parse().unwrap();
+        assert_eq!(until("2026-06-10T14:00:00Z".parse().unwrap(), now, &TimeZone::UTC), "until 2:00 PM");
+        assert_eq!(until("2026-06-11T09:00:00Z".parse().unwrap(), now, &TimeZone::UTC), "until tomorrow at 9:00 AM");
+        assert_eq!(until("2026-06-15T17:30:00Z".parse().unwrap(), now, &TimeZone::UTC), "until June 15 at 5:30 PM");
+
+        assert_eq!(local_with_diff(now, "UTC", &TimeZone::UTC), Some(("10:42 AM".into(), "Same time as you".into())));
+        assert_eq!(local_with_diff(now, "America/New_York", &TimeZone::UTC), Some(("6:42 AM".into(), "4 hours behind".into())));
+        assert_eq!(local_with_diff(now, "Asia/Kolkata", &TimeZone::UTC), Some(("4:12 PM".into(), "5 hours 30 min ahead".into())));
+        assert_eq!(local_with_diff(now, "Mars/Olympus", &TimeZone::UTC), None);
     }
 }
