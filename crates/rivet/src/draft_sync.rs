@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use jiff::{SignedDuration, Timestamp};
 use rivet_core::drafts::{Clear, ClearOutput, List, Set, SetOutput};
 use rivet_core::message::MAX_TEXT;
-use rivet_core::{ApiError, EventSeq};
+use rivet_core::{ApiError, ErrorCode, EventSeq};
 use rune::TextEdit;
 
 use crate::app::{App, Place};
@@ -18,6 +18,16 @@ pub const DRAFT_DEBOUNCE: SignedDuration = SignedDuration::from_secs(1);
 /// Maximum automatic retries after a server version conflict for one edit burst.
 const MAX_CONFLICT_RETRIES: u8 = 3;
 
+/// Reports whether a failed `drafts.set` or `drafts.clear` error is transient and should be
+/// retried after a backoff delay or on reconnect.
+///
+/// Permanent refusals (such as no access, missing channel, invalid input, or unauthenticated
+/// sessions) return `false` so the client does not loop forever.
+#[must_use]
+fn is_retryable_draft_error(code: ErrorCode) -> bool {
+    matches!(code, ErrorCode::Unreachable | ErrorCode::RateLimited | ErrorCode::Internal)
+}
+
 /// One `drafts.set` or `drafts.clear` request currently in flight for a [`Place`].
 #[derive(Clone, Debug)]
 struct InFlight {
@@ -25,11 +35,17 @@ struct InFlight {
     request_id: u64,
 }
 
-/// Tracks local draft edits, debounce deadlines, and in-flight sync requests per [`Place`].
+/// Tracks local draft edits, debounce deadlines, failed-sync retries, and in-flight sync requests
+/// per [`Place`].
 #[derive(Debug, Default)]
 pub struct DraftSync {
     /// Places edited locally since the last sync, mapped to the timestamp of the latest keystroke.
     dirty: HashMap<Place, Timestamp>,
+    /// Places whose `drafts.clear` still needs to reach the server (for example after an offline
+    /// send or clear failure).
+    pending_clear: HashSet<Place>,
+    /// Exponential backoff per place after a transient `drafts.set` or `drafts.clear` failure.
+    retry: HashMap<Place, LaterRetry>,
     /// Places where the reader has typed locally and has not yet sent or cleared the draft.
     ///
     /// Incoming drafts or clears from other devices never overwrite a place in this set.
@@ -53,6 +69,8 @@ impl DraftSync {
     /// protecting it from being overwritten by incoming remote drafts.
     pub fn note_edited(&mut self, place: Place, now: Timestamp) {
         self.dirty.insert(place, now);
+        self.pending_clear.remove(&place);
+        self.retry.remove(&place);
         self.locally_edited.insert(place);
         self.remote_filled.remove(&place);
     }
@@ -61,31 +79,55 @@ impl DraftSync {
     /// releasing remote-overwrite protection.
     pub fn note_cleared_locally(&mut self, place: Place) {
         self.dirty.remove(&place);
+        self.pending_clear.remove(&place);
+        self.retry.remove(&place);
         self.locally_edited.remove(&place);
         self.remote_filled.remove(&place);
     }
 
-    /// Returns every dirty place whose debounce delay has elapsed at `now` and has no request
-    /// currently in flight.
+    /// Clears waiting retry delays so queued saves and clears flush immediately on reconnect.
+    pub fn reset_retries(&mut self) {
+        self.retry.retain(|_, retry| retry.is_in_flight());
+    }
+
+    /// Returns every dirty or pending-clear place whose debounce or retry backoff delay has
+    /// elapsed at `now` and has no request currently in flight.
     #[must_use]
     pub fn due_places(&self, now: Timestamp) -> Vec<Place> {
         let mut places: Vec<Place> = self
             .dirty
             .iter()
             .filter(|(place, edited_at)| {
-                !self.in_flight.contains_key(place) && edited_at.saturating_add(DRAFT_DEBOUNCE).unwrap_or(Timestamp::MAX) <= now
+                if self.in_flight.contains_key(place) {
+                    return false;
+                }
+                match self.retry.get(place) {
+                    Some(retry) => retry.ready(now),
+                    None => edited_at.saturating_add(DRAFT_DEBOUNCE).unwrap_or(Timestamp::MAX) <= now,
+                }
             })
             .map(|(&place, _)| place)
             .collect();
+        for &place in &self.pending_clear {
+            if self.in_flight.contains_key(&place) || self.dirty.contains_key(&place) {
+                continue;
+            }
+            let ready = self.retry.get(&place).is_none_or(|retry| retry.ready(now));
+            if ready {
+                places.push(place);
+            }
+        }
         places.sort_by_key(|p| (p.channel, p.thread));
         places
     }
 
-    /// Returns every dirty place that has no request currently in flight, for immediate flush when
-    /// leaving a workspace or reconnecting.
+    /// Returns every dirty or pending-clear place that has no request currently in flight, for
+    /// immediate flush when leaving a workspace or reconnecting.
     #[must_use]
     pub fn all_flushable_places(&self) -> Vec<Place> {
-        let mut places: Vec<Place> = self.dirty.keys().copied().filter(|place| !self.in_flight.contains_key(place)).collect();
+        let mut seen: HashSet<Place> = self.dirty.keys().copied().collect();
+        seen.extend(self.pending_clear.iter().copied());
+        let mut places: Vec<Place> = seen.into_iter().filter(|place| !self.in_flight.contains_key(place)).collect();
         places.sort_by_key(|p| (p.channel, p.thread));
         places
     }
@@ -94,6 +136,12 @@ impl DraftSync {
     #[must_use]
     pub fn is_dirty(&self, place: Place) -> bool {
         self.dirty.contains_key(&place)
+    }
+
+    /// Whether `place` has a failed `drafts.clear` queued to retry.
+    #[must_use]
+    pub fn has_pending_clear(&self, place: Place) -> bool {
+        self.pending_clear.contains(&place)
     }
 
     /// Whether `place` has an active sync request in flight.
@@ -105,6 +153,8 @@ impl DraftSync {
     /// Drops all tracking state for a channel the member left or lost access to.
     pub fn drop_channel(&mut self, channel: rivet_core::ChannelId) {
         self.dirty.retain(|p, _| p.channel != channel);
+        self.pending_clear.retain(|p| p.channel != channel);
+        self.retry.retain(|p, _| p.channel != channel);
         self.locally_edited.retain(|p| p.channel != channel);
         self.remote_filled.retain(|p| p.channel != channel);
         self.in_flight.retain(|p, _| p.channel != channel);
@@ -199,8 +249,10 @@ impl App {
 
         if trimmed.is_empty() {
             home.later.draft_sync.dirty.remove(&place);
+            let had_pending_clear = home.later.draft_sync.pending_clear.remove(&place);
             let server_has_draft = home.store.draft(place.channel, place.thread).is_some();
-            if !server_has_draft {
+            if !server_has_draft && !had_pending_clear {
+                home.later.draft_sync.retry.remove(&place);
                 home.later.draft_sync.locally_edited.remove(&place);
                 home.later.draft_sync.remote_filled.remove(&place);
                 return;
@@ -212,6 +264,8 @@ impl App {
         // Refuse locally without sending if the draft exceeds the server's text limit.
         if trimmed.chars().count() > MAX_TEXT {
             home.later.draft_sync.dirty.remove(&place);
+            home.later.draft_sync.pending_clear.remove(&place);
+            home.later.draft_sync.retry.remove(&place);
             return;
         }
 
@@ -219,12 +273,18 @@ impl App {
         // Skip a redundant network call when the server already holds the exact same text.
         if conflict_retries == 0 && home.store.draft(place.channel, place.thread).is_some_and(|existing| existing.text == text) {
             home.later.draft_sync.dirty.remove(&place);
+            home.later.draft_sync.pending_clear.remove(&place);
+            home.later.draft_sync.retry.remove(&place);
             return;
         }
 
         let base_version = home.store.draft_version(place.channel, place.thread);
         let request_id = home.later.draft_sync.next_id();
         home.later.draft_sync.dirty.remove(&place);
+        home.later.draft_sync.pending_clear.remove(&place);
+        if let Some(retry) = home.later.draft_sync.retry.get_mut(&place) {
+            retry.next_at = None;
+        }
         home.later.draft_sync.in_flight.insert(place, InFlight { request_id });
 
         let request = Set { channel: place.channel, thread: place.thread, text: text.clone(), base_version };
@@ -234,7 +294,7 @@ impl App {
     }
 
     /// Handles the server's answer to `drafts.set` for `place`, retrying on version conflict while
-    /// keeping whatever text the reader has typed.
+    /// keeping whatever text the reader has typed, and backing off on transient failures.
     fn draft_set_finished(
         &mut self,
         place: Place,
@@ -244,6 +304,7 @@ impl App {
         conflict_retries: u8,
         answer: Result<SetOutput, ApiError>,
     ) {
+        let now = self.now;
         let Some(home) = &mut self.home else { return };
         let is_current = home.later.draft_sync.in_flight.get(&place).is_some_and(|f| f.request_id == request_id);
         if is_current {
@@ -257,6 +318,7 @@ impl App {
                 if !is_current {
                     return;
                 }
+                home.later.draft_sync.retry.remove(&place);
 
                 // Inspect what the composer holds right now; the reader may have kept typing or sent it.
                 let current = home.drafts.get(&place).map(compose::to_markup).unwrap_or_default();
@@ -282,19 +344,33 @@ impl App {
                 }
 
                 // If the reader typed more while this save was in flight, ensure it stays scheduled.
-                if current_trimmed != sent_text {
-                    let now = self.now;
-                    if let Some(home) = &mut self.home {
-                        home.later.draft_sync.dirty.entry(place).or_insert(now);
-                    }
+                if current_trimmed != sent_text
+                    && let Some(home) = &mut self.home
+                {
+                    home.later.draft_sync.dirty.entry(place).or_insert(now);
                 }
             }
-            Err(_) => {
-                // Keep the local draft intact; mark it dirty so a future tick or reconnect retries
-                // without spamming error toasts while typing offline.
-                if is_current && !home.drafts.get(&place).is_none_or(|e| e.text.trim().is_empty()) {
-                    // Do not set `dirty` to `now` immediately to avoid a 1s error loop offline;
-                    // the next edit, navigation, or reconnect (`Update::Online`) will retry.
+            Err(error) => {
+                if !is_current {
+                    return;
+                }
+                if !is_retryable_draft_error(error.code) {
+                    home.later.draft_sync.retry.remove(&place);
+                    return;
+                }
+                // Keep the local draft intact and re-queue with exponential backoff so offline
+                // edits retry after a delay and immediately on reconnect.
+                let local_empty = home.drafts.get(&place).is_none_or(|e| e.text.trim().is_empty());
+                if local_empty {
+                    if home.store.draft(place.channel, place.thread).is_some() {
+                        home.later.draft_sync.pending_clear.insert(place);
+                        home.later.draft_sync.retry.entry(place).or_insert_with(LaterRetry::in_flight).failed(now);
+                    } else {
+                        home.later.draft_sync.retry.remove(&place);
+                    }
+                } else {
+                    home.later.draft_sync.dirty.entry(place).or_insert(now);
+                    home.later.draft_sync.retry.entry(place).or_insert_with(LaterRetry::in_flight).failed(now);
                 }
             }
         }
@@ -306,11 +382,12 @@ impl App {
         let Some(home) = &mut self.home else { return };
         let had_in_flight = home.later.draft_sync.in_flight.contains_key(&place);
         let server_has_draft = home.store.draft(place.channel, place.thread).is_some();
+        let had_pending_clear = home.later.draft_sync.pending_clear.contains(&place);
         home.later.draft_sync.note_cleared_locally(place);
         if home.editing.as_ref().is_some_and(|editing| editing.place == place) {
             return;
         }
-        if server_has_draft || had_in_flight {
+        if server_has_draft || had_in_flight || had_pending_clear {
             self.send_draft_clear(place);
         }
     }
@@ -319,33 +396,59 @@ impl App {
     fn send_draft_clear(&mut self, place: Place) {
         let Some(home) = &mut self.home else { return };
         let request_id = home.later.draft_sync.next_id();
+        home.later.draft_sync.pending_clear.remove(&place);
+        if let Some(retry) = home.later.draft_sync.retry.get_mut(&place) {
+            retry.next_at = None;
+        }
         home.later.draft_sync.in_flight.insert(place, InFlight { request_id });
         self.backend.call(Clear { channel: place.channel, thread: place.thread }, move |app, answer| {
             app.draft_clear_finished(place, request_id, answer);
         });
     }
 
-    /// Handles the server's answer to `drafts.clear` for `place`.
+    /// Handles the server's answer to `drafts.clear` for `place`, re-queuing with backoff on
+    /// transient failures and dropping permanent refusals.
     fn draft_clear_finished(&mut self, place: Place, request_id: u64, answer: Result<ClearOutput, ApiError>) {
+        let now = self.now;
         let Some(home) = &mut self.home else { return };
         let is_current = home.later.draft_sync.in_flight.get(&place).is_some_and(|f| f.request_id == request_id);
         if is_current {
             home.later.draft_sync.in_flight.remove(&place);
         }
-        if let Ok(output) = answer {
-            home.store.apply_draft_clear(place.channel, place.thread, output);
-            if !is_current {
-                return;
+        match answer {
+            Ok(output) => {
+                home.store.apply_draft_clear(place.channel, place.thread, output);
+                if !is_current {
+                    return;
+                }
+                home.later.draft_sync.retry.remove(&place);
+                home.later.draft_sync.pending_clear.remove(&place);
+                let local_empty = home.drafts.get(&place).is_none_or(|e| e.text.trim().is_empty());
+                if local_empty {
+                    home.later.draft_sync.locally_edited.remove(&place);
+                    home.later.draft_sync.remote_filled.remove(&place);
+                } else {
+                    // The reader started typing again while the clear ran; save the new text on top
+                    // of the clear version.
+                    home.later.draft_sync.dirty.entry(place).or_insert(now);
+                }
             }
-            let local_empty = home.drafts.get(&place).is_none_or(|e| e.text.trim().is_empty());
-            if local_empty {
-                home.later.draft_sync.locally_edited.remove(&place);
-                home.later.draft_sync.remote_filled.remove(&place);
-            } else {
-                // The reader started typing again while the clear ran; save the new text on top
-                // of the clear version.
-                let now = self.now;
-                home.later.draft_sync.dirty.entry(place).or_insert(now);
+            Err(error) => {
+                if !is_current {
+                    return;
+                }
+                if !is_retryable_draft_error(error.code) {
+                    home.later.draft_sync.pending_clear.remove(&place);
+                    home.later.draft_sync.retry.remove(&place);
+                    return;
+                }
+                let local_empty = home.drafts.get(&place).is_none_or(|e| e.text.trim().is_empty());
+                if local_empty {
+                    home.later.draft_sync.pending_clear.insert(place);
+                } else {
+                    home.later.draft_sync.dirty.entry(place).or_insert(now);
+                }
+                home.later.draft_sync.retry.entry(place).or_insert_with(LaterRetry::in_flight).failed(now);
             }
         }
     }
@@ -366,7 +469,10 @@ impl App {
 
         // 1. Fill untouched composers from remote drafts.
         for (place, remote_text) in &remote {
-            if home.later.draft_sync.locally_edited.contains(place) || home.later.draft_sync.in_flight.contains_key(place) {
+            if home.later.draft_sync.locally_edited.contains(place)
+                || home.later.draft_sync.in_flight.contains_key(place)
+                || home.later.draft_sync.pending_clear.contains(place)
+            {
                 continue;
             }
             let existing_empty = home.drafts.get(place).is_none_or(|e| e.text.trim().is_empty());

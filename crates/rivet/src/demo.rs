@@ -668,7 +668,7 @@ pub fn empty_channel_scene(app: &mut App) {
 pub fn offline_scene(app: &mut App) {
     let now = app.now;
     let place = Place { channel: channel_id(LAUNCH), thread: None };
-    let post = |n, text: &str| Post {
+    let post = |n: u128, text: &str| Post {
         channel: place.channel,
         text: text.into(),
         thread: None,
@@ -682,6 +682,31 @@ pub fn offline_scene(app: &mut App) {
         home.store.post_started(&post(1, "Yes from me on the headline."), now);
         home.store.post_failed(id(4, 1), ApiError::new(ErrorCode::Unreachable, "The server can't be reached."));
         home.store.post_started(&post(2, "Tomás, please go ahead and lock the board."), now);
+    }
+    app.changed();
+}
+
+/// A saved copy opened offline with its calm timestamp notice, a message waiting to go out, and
+/// one refused by the server.
+pub fn offline_cached_scene(app: &mut App) {
+    let now = app.now;
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    let post = |n: u128, text: &str| Post {
+        channel: place.channel,
+        text: text.into(),
+        thread: None,
+        broadcast: false,
+        nonce: id(4, 10 + n),
+        files: Vec::new(),
+    };
+    if let Some(home) = &mut app.home {
+        home.connection = Connection::Offline;
+        home.showing_cached = true;
+        home.synced_at = Some(ago(27));
+        home.store.signal(Signal::Presence { member: member_id(TOMAS), presence: Presence::Away }, now);
+        home.store.post_started(&post(1, "I checked the hinge tolerance on the flight—looks good."), ago(4));
+        home.store.post_started(&post(2, "Let's freeze the silkscreen once I'm back on Wi-Fi."), ago(1));
+        home.store.post_failed(id(4, 11), ApiError::new(ErrorCode::Forbidden, "You can't post in an archived channel."));
     }
     app.changed();
 }

@@ -4,6 +4,7 @@
 //! few methods where time matters (typing indicators and optimistic sends).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 
 use jiff::{SignedDuration, Timestamp};
 use rivet_core::bookmarks::{self, Bookmark};
@@ -165,6 +166,53 @@ pub struct SavedRecord {
 /// or [`Store::fail_pending`] on failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PendingId(u64);
+
+/// Full snapshot of one pending or failed message send tracked by [`Store`], used to persist
+/// offline sends and flush them in creation order when the connection returns.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PendingSendRecord {
+    /// Client-generated nonce for idempotent delivery.
+    pub nonce: Uuid,
+    /// Channel the message is being sent to.
+    pub channel: ChannelId,
+    /// Thread root message if this send is a reply.
+    pub thread: Option<MessageId>,
+    /// Whether a thread reply is also posted to the main channel timeline.
+    pub broadcast: bool,
+    /// Raw markup text originally submitted.
+    pub text: String,
+    /// Uploaded file IDs attached to this send, in tile order.
+    pub files: Vec<FileId>,
+    /// `true` when one or more attached files never finished uploading, so this message must stay
+    /// failed and never be sent without those files.
+    pub missing_files: bool,
+    /// Local wall-clock time when sending started.
+    pub created_at: Timestamp,
+    /// Error from the last failed attempt, or `None` while waiting.
+    pub failed: Option<ApiError>,
+    /// Monotonic local creation order so queued sends go out strictly in order.
+    pub order: u64,
+    /// Store event cursor when sending started, for reload reconciliation.
+    pub started_seq: EventSeq,
+}
+
+// Custom `Debug` omits `text` so message content never appears in logs.
+impl fmt::Debug for PendingSendRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingSendRecord")
+            .field("nonce", &self.nonce)
+            .field("channel", &self.channel)
+            .field("thread", &self.thread)
+            .field("broadcast", &self.broadcast)
+            .field("files", &self.files.len())
+            .field("missing_files", &self.missing_files)
+            .field("created_at", &self.created_at)
+            .field("failed", &self.failed.is_some())
+            .field("order", &self.order)
+            .field("started_seq", &self.started_seq)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Metadata of an in-flight or failed message send tracked by [`Store`], used when retrying it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -965,6 +1013,8 @@ struct PendingPost {
     text: String,
     /// Uploaded file IDs attached to this send, in tile order.
     files: Vec<FileId>,
+    /// `true` when one or more attached files never finished uploading, preventing silent sends.
+    missing_files: bool,
     /// Local timestamp when sending started.
     created_at: Timestamp,
     /// Error from the last failed attempt, if any.
@@ -3041,6 +3091,7 @@ impl Store {
                 broadcast,
                 text: post.text.clone(),
                 files: post.files.clone(),
+                missing_files: false,
                 created_at: now,
                 failed: None,
                 order,
@@ -3220,6 +3271,199 @@ impl Store {
         {
             tl.remove_pending(nonce);
         }
+    }
+
+    /// Exports the current confirmed workspace state as a [`BootOutput`] at [`Self::seq`], for
+    /// writing an on-disk copy without baking in unconfirmed local membership edits.
+    #[must_use]
+    pub fn boot_snapshot(&self) -> BootOutput {
+        let mut members: Vec<Member> = self.members.values().cloned().collect();
+        members.sort_by_key(|member| member.id);
+        let mut channels: Vec<ChannelEntry> = self
+            .channels
+            .values()
+            .map(|entry| {
+                let mut cloned = entry.clone();
+                if let Some(confirmed) = self.confirmed_memberships.get(&entry.channel.id) {
+                    cloned.membership = confirmed.clone();
+                }
+                cloned
+            })
+            .collect();
+        channels.sort_by_key(|entry| entry.channel.id);
+        let mut groups: Vec<Group> = self.groups.values().cloned().collect();
+        groups.sort_by_key(|group| group.id);
+        let mut emoji: Vec<CustomEmoji> = self.emoji.values().cloned().collect();
+        emoji.sort_by(|a, b| a.name.cmp(&b.name));
+        BootOutput {
+            workspace: self.workspace.clone(),
+            me: self.me.id,
+            away: self.away,
+            members,
+            channels,
+            groups,
+            unread_threads: self.followed.unread_threads(),
+            followed_threads: self.followed.snapshot(),
+            sections: self.sections.snapshot(),
+            emoji,
+            notifications: self.notifications.clone(),
+            max_file_bytes: self.max_file_bytes,
+            seq: self.seq,
+        }
+    }
+
+    /// Returns the confirmed messages, `more_before` flag, and `tail_seq` for `(channel, thread)`
+    /// when loaded up to the newest message (`!more_after`), stripping local optimistic overlays.
+    #[must_use]
+    pub fn confirmed_timeline(&self, channel: ChannelId, thread: Option<MessageId>) -> Option<(Vec<Message>, bool, EventSeq)> {
+        let timeline = match thread {
+            None => self.timelines.get(&channel)?,
+            Some(root) => self.threads.get(&root)?,
+        };
+        if timeline.more_after {
+            return None;
+        }
+        // Start from confirmed timeline items, swapping out any message with a local overlay for
+        // its server-confirmed snapshot so optimistic reactions or deletes never persist as truth.
+        let mut by_id: HashMap<MessageId, Message> = timeline
+            .confirmed_messages()
+            .map(|msg| {
+                let confirmed = self.confirmed_messages.get(&msg.id).map_or_else(|| msg.clone(), |cm| cm.message.clone());
+                (confirmed.id, confirmed)
+            })
+            .collect();
+        // Also restore messages temporarily hidden by an in-flight optimistic delete.
+        for cm in self.confirmed_messages.values() {
+            let belongs = match thread {
+                None => cm.channel == channel && cm.in_channel,
+                Some(root) => cm.channel == channel && cm.in_thread == Some(root),
+            };
+            if belongs {
+                by_id.entry(cm.message.id).or_insert_with(|| cm.message.clone());
+            }
+        }
+        let mut messages: Vec<Message> = by_id.into_values().collect();
+        messages.sort_by_key(|msg| (msg.seq, msg.id));
+        Some((messages, timeline.more_before, timeline.tail_seq.max(self.seq)))
+    }
+
+    /// Lists all channel IDs whose timelines are loaded up to the newest message (`!more_after`).
+    #[must_use]
+    pub fn loaded_timelines(&self) -> Vec<ChannelId> {
+        self.timelines.iter().filter(|(_, tl)| !tl.more_after).map(|(&id, _)| id).collect()
+    }
+
+    /// Lists all `(channel, root)` threads loaded up to the newest message (`!more_after`).
+    #[must_use]
+    pub fn loaded_threads(&self) -> Vec<(ChannelId, MessageId)> {
+        self.threads
+            .iter()
+            .filter(|(_, tl)| !tl.more_after)
+            .filter_map(|(&root, tl)| tl.channel_id().map(|channel| (channel, root)))
+            .collect()
+    }
+
+    /// Returns all pending and failed sends tracked by this store, ordered oldest first.
+    #[must_use]
+    pub fn pending_sends(&self) -> Vec<PendingSendRecord> {
+        let mut out: Vec<PendingSendRecord> = self
+            .pending
+            .iter()
+            .map(|(&nonce, post)| PendingSendRecord {
+                nonce,
+                channel: post.channel,
+                thread: post.thread,
+                broadcast: post.broadcast,
+                text: post.text.clone(),
+                files: post.files.clone(),
+                missing_files: post.missing_files,
+                created_at: post.created_at,
+                failed: post.failed.clone(),
+                order: post.order,
+                started_seq: post.started_seq,
+            })
+            .collect();
+        out.sort_by_key(|record| (record.order, record.created_at, record.nonce));
+        out
+    }
+
+    /// Returns the full [`PendingSendRecord`] for `nonce`, if tracked.
+    #[must_use]
+    pub fn pending_send_record(&self, nonce: Uuid) -> Option<PendingSendRecord> {
+        let post = self.pending.get(&nonce)?;
+        Some(PendingSendRecord {
+            nonce,
+            channel: post.channel,
+            thread: post.thread,
+            broadcast: post.broadcast,
+            text: post.text.clone(),
+            files: post.files.clone(),
+            missing_files: post.missing_files,
+            created_at: post.created_at,
+            failed: post.failed.clone(),
+            order: post.order,
+            started_seq: post.started_seq,
+        })
+    }
+
+    /// Whether the pending send for `nonce` is missing one or more unuploaded attachments and
+    /// must not be sent as-is.
+    #[must_use]
+    pub fn pending_missing_files(&self, nonce: Uuid) -> bool {
+        self.pending.get(&nonce).is_some_and(|post| post.missing_files)
+    }
+
+    /// Restores a pending or failed send loaded from the on-disk cache into this store and any
+    /// matching loaded timeline.
+    ///
+    /// Ignores entries targeting a channel the member is not in or whose `nonce` is already tracked.
+    pub fn restore_pending(
+        &mut self,
+        post: &Post,
+        created_at: Timestamp,
+        failed: Option<ApiError>,
+        missing_files: bool,
+        order: u64,
+        started_seq: EventSeq,
+    ) {
+        if !self.channels.contains_key(&post.channel) || self.pending.contains_key(&post.nonce) {
+            return;
+        }
+        let broadcast = post.thread.is_some() && post.broadcast;
+        self.next_pending_order = self.next_pending_order.max(order.wrapping_add(1));
+        self.pending.insert(
+            post.nonce,
+            PendingPost {
+                channel: post.channel,
+                thread: post.thread,
+                broadcast,
+                text: post.text.clone(),
+                files: post.files.clone(),
+                missing_files,
+                created_at,
+                failed: failed.clone(),
+                order,
+                started_seq,
+                carried_until: None,
+            },
+        );
+        if (post.thread.is_none() || broadcast)
+            && let Some(tl) = self.timelines.get_mut(&post.channel)
+        {
+            tl.push_pending(post.nonce, post.text.clone(), created_at, failed.clone());
+        }
+        if let Some(root) = post.thread
+            && let Some(tl) = self.threads.get_mut(&root)
+        {
+            tl.push_pending(post.nonce, post.text.clone(), created_at, failed);
+        }
+    }
+
+    /// Records a message that could not be sent because one or more attached files never finished
+    /// uploading, keeping it visible as failed so it is never sent silently without its files.
+    pub fn post_failed_missing_files(&mut self, post: &Post, now: Timestamp, error: ApiError) {
+        let order = self.next_pending_order;
+        self.restore_pending(post, now, Some(error), true, order, self.seq);
     }
 
     /// Queues an optimistic reaction toggle for `self.me` on `(channel, message)` and projects it

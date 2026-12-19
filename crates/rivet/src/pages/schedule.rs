@@ -479,6 +479,10 @@ impl App {
     /// Toggles the quick-schedule dropdown menu beside Send for `place`.
     pub fn toggle_schedule_menu(&mut self, place: Place) {
         let Some(home) = &mut self.home else { return };
+        if home.later.is_scheduling(place) {
+            home.later.schedule_menu = None;
+            return;
+        }
         home.message_menu = None;
         home.reaction_picker = None;
         if home.later.schedule_menu == Some(place) {
@@ -500,6 +504,10 @@ impl App {
         let default_at = later::default_custom_time(self.now, &self.zone);
         let zone = self.zone.clone();
         let Some(home) = &mut self.home else { return };
+        if home.later.is_scheduling(place) {
+            home.later.schedule_menu = None;
+            return;
+        }
         home.later.schedule_menu = None;
         let id = home.later.next_id();
         home.later.schedule_dialog =
@@ -584,6 +592,9 @@ impl App {
             return;
         }
         let Some(home) = &mut self.home else { return };
+        if home.later.is_scheduling(place) {
+            return;
+        }
         let raw = home.drafts.get(&place).map(compose::to_markup).unwrap_or_default();
         let text = raw.trim().to_owned();
         let has_files = home.attach.has_files(place);
@@ -625,6 +636,10 @@ impl App {
         let since = home.store.seq();
         let when_text = later::format_when_inline(send_at, now, &zone);
 
+        let req_id = home.later.next_id();
+        home.later.scheduling_places.insert(place, req_id);
+        home.later.schedule_menu = None;
+
         if let Some(did) = dialog_id
             && let Some(d) = home.later.schedule_dialog.as_mut().filter(|d| d.id == did)
         {
@@ -636,6 +651,11 @@ impl App {
         let submitted_files = file_ids.clone();
         let req = Create { channel: place.channel, text, thread: place.thread, broadcast, files: file_ids, send_at };
         self.backend.call(req, move |app, answer| {
+            if let Some(home) = &mut app.home
+                && home.later.scheduling_places.get(&place) == Some(&req_id)
+            {
+                home.later.scheduling_places.remove(&place);
+            }
             let same_dialog =
                 dialog_id.is_some_and(|did| app.home.as_ref().and_then(|h| h.later.schedule_dialog.as_ref()).is_some_and(|d| d.id == did));
             match answer {
