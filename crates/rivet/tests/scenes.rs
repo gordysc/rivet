@@ -1051,6 +1051,9 @@ fn preferences_opens_with_shortcut_switches_sections_and_closes_on_escape() {
     assert!(runtime.find("pref-tab-appearance").is_some());
 
     key(&mut runtime, Key::Down);
+    assert_eq!(runtime.state.preferences_open, Some(Section::Notifications));
+
+    key(&mut runtime, Key::Down);
     assert_eq!(runtime.state.preferences_open, Some(Section::Accessibility));
 
     key(&mut runtime, Key::Down);
