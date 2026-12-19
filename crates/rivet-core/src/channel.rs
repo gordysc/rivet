@@ -49,6 +49,8 @@ pub struct Channel {
     /// It's kept for reading, and takes no new messages.
     pub archived: bool,
     /// New members join it automatically. It can't be archived, deleted, made private or left.
+    // Events logged before this field existed omit it.
+    #[serde(default)]
     pub is_default: bool,
     /// How many people are in it.
     pub member_count: i64,
@@ -355,6 +357,28 @@ mod tests {
         for bad in ["", "  #  ", "a/b", "hello!", &"x".repeat(MAX_NAME + 1)] {
             assert!(normalize_name(bad).is_err(), "{bad:?} should be refused");
         }
+    }
+
+    #[test]
+    fn channel_without_is_default_deserializes_for_older_events() {
+        let payload = serde_json::json!({
+            "type": "channel_updated",
+            "channel": {
+                "id": ChannelId::new(),
+                "kind": "public",
+                "name": "general",
+                "topic": "",
+                "purpose": "",
+                "created_by": null,
+                "created_at": "2026-12-19T12:00:00Z",
+                "archived": false,
+                "member_count": 1,
+                "dm_members": [],
+                "last_seq": 0
+            }
+        });
+        let event: crate::Event = serde_json::from_value(payload).unwrap();
+        assert!(matches!(event, crate::Event::ChannelUpdated { channel } if !channel.is_default));
     }
 
     #[test]

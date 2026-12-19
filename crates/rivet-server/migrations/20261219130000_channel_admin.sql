@@ -21,6 +21,14 @@ language sql stable as $$
     end
 $$;
 
+-- Recompute `last_seq` so channels whose position was moved by earlier notices are no longer unread.
+update channels c
+   set last_seq = coalesce(
+           (select max(seq) from messages
+             where channel_id = c.id and kind = 'text' and (thread_id is null or broadcast)),
+           0
+       );
+
 -- Paging and searching a channel's members by display name or full name.
 create index members_name on members (workspace_id, lower(display_name), id);
 create index members_display_search on members using gin (display_name gin_trgm_ops);

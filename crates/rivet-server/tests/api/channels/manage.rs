@@ -202,20 +202,9 @@ async fn make_private_hides_channel_from_outsiders_and_keeps_members(db: PgPool)
         assert_eq!(ws.message().await.text, "top secret");
     }
 
-    // Cleo (regular outside) gets ChannelDeleted and nothing else.
+    // Cleo (regular outside) gets ChannelDeleted.
     let (_, event) = cleos.event().await;
     assert_eq!(event, Event::ChannelDeleted { channel: open });
-    cleos.assert_quiet().await;
-
-    // Guests outside and other workspaces hear nothing.
-    gus_ws.assert_quiet().await;
-    eves.assert_quiet().await;
-
-    // Outsiders can no longer find, read, join or inspect it.
-    assert!(cleo.call(Browse { query: "launches".into(), after: None }).await.unwrap().channels.is_empty());
-    assert_eq!(cleo.refused(Join { channel: open }).await, ErrorCode::NotFound);
-    assert_eq!(cleo.refused(History { channel: open, thread: None, from: Anchor::Latest, limit: 10 }).await, ErrorCode::NotFound);
-    assert_eq!(cleo.refused(Members { channel: open, query: String::new(), after: None }).await, ErrorCode::NotFound);
 
     // Reconnecting across makePrivate delivers the exact same split.
     let mut cleo_replay = cleo.connect(seq_before).await;
@@ -230,6 +219,17 @@ async fn make_private_hides_channel_from_outsiders_and_keeps_members(db: PgPool)
     assert_eq!(bob_replay.message().await.kind, MessageKind::Notice);
     assert_eq!(bob_replay.message().await.text, "top secret");
     assert!(matches!(bob_replay.next().await, ServerFrame::Ready { .. }));
+
+    // Nobody got extra events: Cleo heard nothing after ChannelDeleted, guests outside and other workspaces heard nothing.
+    for ws in [&mut bobs, &mut ginny_ws, &mut cleos, &mut gus_ws, &mut eves] {
+        ws.assert_quiet().await;
+    }
+
+    // Outsiders can no longer find, read, join or inspect it.
+    assert!(cleo.call(Browse { query: "launches".into(), after: None }).await.unwrap().channels.is_empty());
+    assert_eq!(cleo.refused(Join { channel: open }).await, ErrorCode::NotFound);
+    assert_eq!(cleo.refused(History { channel: open, thread: None, from: Anchor::Latest, limit: 10 }).await, ErrorCode::NotFound);
+    assert_eq!(cleo.refused(Members { channel: open, query: String::new(), after: None }).await, ErrorCode::NotFound);
 }
 
 #[sqlx::test]
@@ -262,13 +262,10 @@ async fn delete_cascades_data_and_reaches_the_right_audience_live_and_on_reconne
 
     admin.call(Delete { channel: pub_id }).await.unwrap();
 
-    // Regulars (in or out) and guests who were in it get ChannelDeleted; guest outside and other workspace don't.
+    // Regulars (in or out) and guests who were in it get ChannelDeleted.
     for ws in [&mut bobs, &mut cleos, &mut ginny_ws] {
         assert_eq!(ws.event().await.1, Event::ChannelDeleted { channel: pub_id });
-        ws.assert_quiet().await;
     }
-    gus_ws.assert_quiet().await;
-    eves.assert_quiet().await;
 
     // Messages, mentions and reactions are all gone from Postgres.
     for query in [
@@ -293,6 +290,11 @@ async fn delete_cascades_data_and_reaches_the_right_audience_live_and_on_reconne
     let mut gus_replay = guest_out.connect(seq_before_pub_delete).await;
     assert!(matches!(gus_replay.next().await, ServerFrame::Ready { .. }));
 
+    // No duplicate deletions for those who saw it; guest outside and other workspace heard nothing.
+    for ws in [&mut bobs, &mut cleos, &mut ginny_ws, &mut gus_ws, &mut eves] {
+        ws.assert_quiet().await;
+    }
+
     // Private channel delete: admin outside gets NotFound; once invited, only members in it get ChannelDeleted.
     let priv_id = bob.call(channel("hush", true)).await.unwrap().channel.id;
     assert_eq!(admin.refused(Delete { channel: priv_id }).await, ErrorCode::NotFound);
@@ -305,8 +307,6 @@ async fn delete_cascades_data_and_reaches_the_right_audience_live_and_on_reconne
     admin.call(Delete { channel: priv_id }).await.unwrap();
 
     assert_eq!(bobs2.event().await.1, Event::ChannelDeleted { channel: priv_id });
-    cleos2.assert_quiet().await;
-    gus2.assert_quiet().await;
 
     // Reconnecting across private delete: member gets ChannelDeleted (not the orphaned message); outsiders get nothing.
     let mut bob_priv_replay = bob.connect(seq_before_priv_delete).await;
@@ -315,4 +315,85 @@ async fn delete_cascades_data_and_reaches_the_right_audience_live_and_on_reconne
 
     let mut cleo_priv_replay = cleo.connect(seq_before_priv_delete).await;
     assert!(matches!(cleo_priv_replay.next().await, ServerFrame::Ready { .. }));
+
+    for ws in [&mut bobs2, &mut cleos2, &mut gus2] {
+        ws.assert_quiet().await;
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn channel_admin_migration_recomputes_last_seq_from_text_messages(db: PgPool) {
+    use sqlx::Executor as _;
+
+    db.execute(include_str!("../../../migrations/0001_foundation.sql")).await.unwrap();
+
+    // Seed a workspace, member, and three channels whose `last_seq` was advanced by notices.
+    let (org, ws, acc, member, with_text, with_broadcast, only_notice) =
+        (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query("insert into organizations (id, name) values ($1, 'Acme')").bind(org).execute(&db).await.unwrap();
+    sqlx::query("insert into workspaces (id, org_id, name, slug) values ($1, $2, 'Acme', 'acme')")
+        .bind(ws)
+        .bind(org)
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("insert into accounts (id, email, name) values ($1, 'ada@example.com', 'Ada')").bind(acc).execute(&db).await.unwrap();
+    sqlx::query(
+        "insert into members (id, workspace_id, account_id, role, display_name, full_name) values ($1, $2, $3, 'owner', 'Ada', 'Ada')",
+    )
+    .bind(member)
+    .bind(ws)
+    .bind(acc)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    for (id, name, stale_seq) in [(with_text, "a", 15_i64), (with_broadcast, "b", 25_i64), (only_notice, "c", 35_i64)] {
+        sqlx::query("insert into channels (id, workspace_id, kind, name, last_seq) values ($1, $2, 'public', $3, $4)")
+            .bind(id)
+            .bind(ws)
+            .bind(name)
+            .bind(stale_seq)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+
+    let root = Uuid::now_v7();
+    let b_root = Uuid::now_v7();
+    for (id, channel, seq, kind, thread, broadcast) in [
+        (root, with_text, 10_i64, "text", None, false),
+        (Uuid::now_v7(), with_text, 12, "text", Some(root), false),
+        (Uuid::now_v7(), with_text, 15, "joined", None, false),
+        (b_root, with_broadcast, 20, "text", None, false),
+        (Uuid::now_v7(), with_broadcast, 22, "text", Some(b_root), true),
+        (Uuid::now_v7(), with_broadcast, 25, "notice", None, false),
+        (Uuid::now_v7(), only_notice, 35, "joined", None, false),
+    ] {
+        sqlx::query(
+            "insert into messages (id, workspace_id, channel_id, seq, author_id, kind, text, thread_id, broadcast, nonce)
+             values ($1, $2, $3, $4, $5, $6, 'x', $7, $8, $9)",
+        )
+        .bind(id)
+        .bind(ws)
+        .bind(channel)
+        .bind(seq)
+        .bind(member)
+        .bind(kind)
+        .bind(thread)
+        .bind(broadcast)
+        .bind(Uuid::now_v7())
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    db.execute(include_str!("../../../migrations/20261219130000_channel_admin.sql")).await.unwrap();
+
+    let seq = async |channel: Uuid| -> i64 {
+        sqlx::query_scalar("select last_seq from channels where id = $1").bind(channel).fetch_one(&db).await.unwrap()
+    };
+    assert_eq!(seq(with_text).await, 10, "non-broadcast reply and joined notice don't count");
+    assert_eq!(seq(with_broadcast).await, 22, "broadcast reply counts, notice after it doesn't");
+    assert_eq!(seq(only_notice).await, 0, "channel with only notices resets to 0");
 }

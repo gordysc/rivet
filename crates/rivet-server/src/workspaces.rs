@@ -179,8 +179,7 @@ pub async fn add_member(change: &mut Change, workspace: WorkspaceId, account: Ac
 
 async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
     // One view of the database for all of it, so that it matches the position it's given with.
-    let mut tx = app.db.begin().await?;
-    sqlx::query("set transaction isolation level repeatable read, read only").execute(&mut *tx).await?;
+    let mut tx = app.snapshot().await?;
     let seq: EventSeq =
         sqlx::query_scalar("select event_seq from workspaces where id = $1").bind(actor.workspace).fetch_one(&mut *tx).await?;
     let workspace = fetch_workspace(&mut tx, actor.workspace).await?;

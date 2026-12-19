@@ -24,9 +24,11 @@ changing how the parts fit.
   `.on(create)` in that module's `routes`. The caller is `Anyone`, `SignedIn` or `Actor`.
 - **Every write** to a workspace goes through a `Change`: `begin`, change rows with `change.db()`, `log`
   an event for whoever should know, `commit`. Inside one, never use `app.db` and never do anything
-  slow. `change.rs` says why.
+  slow. `change.rs` says why. Events in the log are kept, so a field added to anything inside one
+  needs `#[serde(default)]`.
 - **Every read and write is limited** to `actor.workspace`, and to channels that `channels::access` or
-  `channels::writable` allows. Answer "not found" for what the caller may not know exists.
+  `channels::writable` allows. Answer "not found" for what the caller may not know exists. A read that
+  checks access and queries in separate statements uses `app.snapshot()` so both see one moment.
 - **Schema changes** are a new file in `migrations/`, named with the date and time, such as
   `20270105093000_pins.sql`. Never edit one that's been merged.
 - **Queries** use `sqlx::query_as` with `bind`. Never build SQL from text.

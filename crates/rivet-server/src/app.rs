@@ -6,8 +6,8 @@ use std::time::Duration;
 use anyhow::Context as _;
 use axum::Router;
 use axum::routing::get;
-use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgPool, Postgres, Transaction};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
@@ -56,6 +56,18 @@ impl App {
         let hub = Arc::new(Hub::new(db.clone()));
         tokio::spawn(gateway::listen(bus.clone(), Arc::clone(&hub)));
         Self { db, bus, hub }
+    }
+
+    /// Starts a read-only, repeatable-read transaction so an access check and the reads that follow
+    /// see one moment of the database.
+    ///
+    /// # Errors
+    ///
+    /// When Postgres can't start the transaction.
+    pub async fn snapshot(&self) -> crate::Result<Transaction<'static, Postgres>> {
+        let mut tx = self.db.begin().await?;
+        sqlx::query("set transaction isolation level repeatable read, read only").execute(&mut *tx).await?;
+        Ok(tx)
     }
 
     /// Everything the server answers.

@@ -178,7 +178,8 @@ fn parse_cursor(after: Option<&str>) -> Result<(String, MemberId)> {
 
 pub(super) async fn members(app: App, actor: Actor, req: Members) -> Result<MembersOutput> {
     let (after_name, after_id) = parse_cursor(req.after.as_deref())?;
-    access(&mut *app.db.acquire().await?, &actor, req.channel).await?;
+    let mut tx = app.snapshot().await?;
+    access(&mut tx, &actor, req.channel).await?;
 
     #[derive(sqlx::FromRow)]
     struct Row {
@@ -199,7 +200,7 @@ pub(super) async fn members(app: App, actor: Actor, req: Members) -> Result<Memb
         .bind(&after_name)
         .bind(after_id)
         .bind(limit)
-        .fetch_all(&app.db)
+        .fetch_all(&mut *tx)
         .await?
     } else {
         let escaped = escape_like(query);
@@ -216,9 +217,10 @@ pub(super) async fn members(app: App, actor: Actor, req: Members) -> Result<Memb
         .bind(after_id)
         .bind(escaped)
         .bind(limit)
-        .fetch_all(&app.db)
+        .fetch_all(&mut *tx)
         .await?
     };
+    tx.commit().await?;
     let more = rows.len() > PAGE;
     rows.truncate(PAGE);
     let next = rows.last().filter(|_| more).map(|r| format!("{}:{}", r.id, r.sort_name));
