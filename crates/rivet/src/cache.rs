@@ -587,6 +587,12 @@ impl App {
                 });
                 self.cache_boot(false);
             }
+            Event::MessagesPurged { channel, messages, .. } => {
+                // Saving only the new `seq` would leave the expired text on this computer, and the
+                // server never sends the purge again.
+                writer.push(CacheOp::PurgeMessages { channel: *channel, messages: messages.clone(), seq, touched_at: now });
+                self.cache_boot(false);
+            }
             Event::Unknown => {
                 // An unknown event from a newer server may have altered cached messages; clear
                 // cached timelines so saved content never lags behind the saved `seq`.
