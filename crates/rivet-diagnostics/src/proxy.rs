@@ -151,6 +151,12 @@ struct Exchange {
 }
 
 impl Exchange {
+    /// Keeps the status from the headers when the rest of the response fails.
+    fn interrupted(&mut self) {
+        self.row.problem = true;
+        self.row.kind = "Partial";
+    }
+
     /// Returns an empty failure without leaking the underlying transport error.
     fn fail(mut self, status: StatusCode) -> Response {
         self.row.status = Some(status.as_u16());
@@ -187,6 +193,12 @@ impl HttpBody for Meter {
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let frame = Pin::new(&mut self.body).poll_frame(cx);
+        // A terminal error can also set is_end_stream, so Drop alone cannot detect it.
+        if let Poll::Ready(Some(Err(_))) = &frame
+            && let Some(exchange) = &mut self.response
+        {
+            exchange.interrupted();
+        }
         if let Poll::Ready(Some(Ok(data))) = &frame
             && let Some(bytes) = data.data_ref()
         {
@@ -215,8 +227,7 @@ impl Drop for Meter {
         if let Some(exchange) = &mut self.response
             && !self.body.is_end_stream()
         {
-            exchange.row.problem = true;
-            exchange.row.kind = "Partial";
+            exchange.interrupted();
         }
     }
 }
@@ -232,6 +243,55 @@ mod tests {
 
     use super::*;
     use crate::capture::Source;
+
+    /// A body can have no more frames left because the last frame was an error.
+    struct BrokenDownload {
+        /// True after the consumer has received the error.
+        ended: bool,
+    }
+
+    impl HttpBody for BrokenDownload {
+        type Data = Bytes;
+        type Error = std::io::Error;
+
+        fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            if self.ended {
+                return Poll::Ready(None);
+            }
+            self.ended = true;
+            Poll::Ready(Some(Err(std::io::ErrorKind::UnexpectedEof.into())))
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.ended
+        }
+    }
+
+    /// An error after the headers must appear in Problems even when the body reports completion.
+    #[tokio::test]
+    async fn terminal_body_error_marks_a_successful_status_as_partial() {
+        let monitor = Monitor::new();
+        monitor.lock().active = 1;
+        let exchange = Exchange {
+            start: Instant::now(),
+            monitor: monitor.clone(),
+            sent: Arc::default(),
+            row: Record { status: Some(200), headers_us: Some(1), ..Record::default() },
+        };
+        let meter = Meter {
+            body: Body::new(BrokenDownload { ended: false }),
+            monitor: monitor.clone(),
+            sent: exchange.sent.clone(),
+            response: Some(exchange),
+        };
+        assert!(axum::body::to_bytes(Body::new(meter), 1024).await.is_err());
+        let capture = monitor.lock();
+        let row = capture.records[0];
+        assert_eq!(row.status, Some(200));
+        assert!(row.problem);
+        assert_eq!(row.kind, "Partial");
+        assert_eq!(capture.active, 0);
+    }
 
     /// Gives each test a fresh real TCP listener.
     async fn serve(app: Router) -> SocketAddr {
