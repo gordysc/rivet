@@ -1,0 +1,18 @@
+{
+  "type": "member_updated",
+  "member": {
+    "id": "019ae000-0000-7000-8000-000000000012",
+    "display_name": "Pip",
+    "full_name": "Pip Parsnip",
+    "title": "Lunar gardener",
+    "status": {
+      "emoji": "palm_tree",
+      "text": "On holiday",
+      "until": "2026-12-25T17:00:00Z",
+      "pause_notifications": true
+    },
+    "role": "member",
+    "deactivated": false,
+    "joined_at": "2026-12-18T10:01:00.123456Z"
+  }
+}

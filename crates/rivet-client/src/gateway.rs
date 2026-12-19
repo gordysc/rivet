@@ -367,7 +367,9 @@ async fn run_once(
                             return AttemptEnd::Reload;
                         }
                         ServerFrame::Pong => {
-                            awaiting_pong = None;
+                            if let Some(sent) = awaiting_pong.take() {
+                                tracing::debug!(elapsed_us = sent.elapsed().as_micros() as u64, "gateway round trip");
+                            }
                             next_ping = Instant::now() + timings.ping_interval;
                         }
                         ServerFrame::Closing { error } => {
