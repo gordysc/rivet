@@ -149,10 +149,11 @@ jobs:
       - run: scripts/check-desktop-packages.sh
 
   # One name for branch protection to require, however the jobs change.
+  # Let GitHub cancel this check so a superseded run doesn't report a failure.
   ci:
     name: CI
     needs: [changes, lint, test, server-image, desktop-packages]
-    if: always()
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - env:

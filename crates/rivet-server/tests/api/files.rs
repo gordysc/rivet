@@ -18,7 +18,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use uuid::Uuid;
 
-use crate::harness::{Person, serve_temp};
+use crate::harness::{Person, serve_temp, server_pool};
 
 /// Builds a [`Post`] carrying `files` with a fresh random nonce.
 fn post_with_files(channel: ChannelId, text: &str, files: Vec<FileId>) -> Post {
@@ -552,7 +552,7 @@ async fn late_thumbnail_updates_shared_message_over_gateway(db: PgPool) {
     let dir = tempfile::tempdir().unwrap();
     let storage = rivet_server::storage::Storage::local(dir.path()).unwrap();
     let options = rivet_server::app::AppOptions { storage, ..Default::default() };
-    let mut app = rivet_server::App::with_options(db, rivet_server::bus::Bus::local(), options);
+    let mut app = rivet_server::App::with_options(server_pool(&db), rivet_server::bus::Bus::local(), options);
     app.thumbnail_wait = Duration::from_millis(20);
     let slots = app.thumbnail_slots.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -595,7 +595,7 @@ async fn late_thumbnail_leaves_an_archived_channel_alone(db: PgPool) {
     let dir = tempfile::tempdir().unwrap();
     let storage = rivet_server::storage::Storage::local(dir.path()).unwrap();
     let options = rivet_server::app::AppOptions { storage: storage.clone(), ..Default::default() };
-    let mut app = rivet_server::App::with_options(db.clone(), rivet_server::bus::Bus::local(), options);
+    let mut app = rivet_server::App::with_options(server_pool(&db), rivet_server::bus::Bus::local(), options);
     app.thumbnail_wait = Duration::from_millis(20);
     let slots = app.thumbnail_slots.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

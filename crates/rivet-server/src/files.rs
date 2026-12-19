@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::io::Cursor;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -29,13 +30,16 @@ use sqlx::{PgConnection, PgPool};
 use tokio::sync::oneshot;
 use tokio::task;
 use tokio::time::{self, MissedTickBehavior};
+use tracing::Instrument as _;
 
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::channels::access;
+use crate::metrics::{Metrics, Worker};
+use crate::ops::Drain;
 use crate::rpc::Rpc;
 use crate::storage::Storage;
-use crate::{App, Error, Result, messages, reminders, scheduled};
+use crate::{App, Error, Result, compliance, messages, reminders, scheduled};
 
 /// Files returned on one page of `files.list`.
 const PAGE: usize = 50;
@@ -312,16 +316,33 @@ fn too_large(limit: u64) -> ApiError {
 /// Makes and records the thumbnail of an uploaded image, then sends `done` the updated file, or
 /// `None` when there's no thumbnail.
 async fn generate_thumbnail(app: App, workspace: WorkspaceId, id: FileId, storage_key: String, done: oneshot::Sender<Option<File>>) {
-    // `acquire_owned` takes an owned permit from the `Arc<Semaphore>` so it stays held until this
-    // async task finishes, releasing the slot automatically on drop.
-    let Ok(_permit) = app.thumbnail_slots.clone().acquire_owned().await else {
-        let _ = done.send(None);
-        return;
+    let _worker_guard = app.drain.track_worker();
+    // Do not start queued thumbnail work after shutdown enters `Stopping`; an already-acquired
+    // thumbnail finishes cleanly so owning and forwarded messages receive their update.
+    let permit = tokio::select! {
+        biased;
+        () = app.drain.wait_stopping() => {
+            let _ = done.send(None);
+            return;
+        }
+        acquired = app.thumbnail_slots.clone().acquire_owned() => match acquired {
+            Ok(permit) => permit,
+            Err(_) => {
+                let _ = done.send(None);
+                return;
+            }
+        }
     };
-    let file = match store_thumbnail(&app, workspace, id, &storage_key).await {
-        Ok(file) => file,
+    let _permit = permit;
+    let span = tracing::info_span!("worker.run", worker = Worker::Thumbnails.as_str());
+    let file = match store_thumbnail(&app, workspace, id, &storage_key).instrument(span).await {
+        Ok(file) => {
+            app.metrics.record_worker_run(Worker::Thumbnails, true);
+            file
+        }
         Err(error) => {
-            tracing::warn!(%error, %id, "couldn't make a thumbnail");
+            app.metrics.record_worker_run(Worker::Thumbnails, false);
+            tracing::warn!(%error, "couldn't make a thumbnail");
             None
         }
     };
@@ -792,6 +813,10 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     }
     refuse_if_archived(change.db(), &file).await?;
     let affected_scheduled = scheduled::ids_using_file(change.db(), actor.workspace, file.id).await?;
+    // Preserve the file in the hold vault before deleting its row when an active hold covers it,
+    // so `files_queue_deletions` keeps the stored bytes intact.
+    compliance::preserve_file_on_delete(&mut change, actor.workspace, file.id, app.now()).await?;
+
     // Collect forwarded messages before deleting `file` cascades their `forwarded_files` rows.
     let forwarded_msgs: Vec<MessageId> =
         sqlx::query_scalar("select distinct message_id from forwarded_files where file_id = $1 order by message_id")
@@ -806,6 +831,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     if let Some(thumb) = thumbnail_key {
         keys.push(thumb);
     }
+    let keys = compliance::unheld_storage_keys(change.db(), keys).await?;
 
     notify_file_messages(&mut change, file.message_id, &forwarded_msgs).await?;
     if !affected_scheduled.is_empty() {
@@ -881,34 +907,93 @@ pub struct SweepReport {
 ///
 /// When the database fails. Storage failures leave their keys queued for a later sweep.
 pub async fn sweep_once(db: &PgPool, storage: &Storage, unshared_older_than: Duration) -> Result<SweepReport> {
+    sweep_once_inner(db, storage, unshared_older_than, None, None).await
+}
+
+/// Inner implementation of [`sweep_once`] that also updates `files_sweep` backlog age and stops
+/// cleanly between batches when `drain` enters `Stopping`.
+async fn sweep_once_inner(
+    db: &PgPool,
+    storage: &Storage,
+    unshared_older_than: Duration,
+    metrics: Option<&Metrics>,
+    drain: Option<&Drain>,
+) -> Result<SweepReport> {
     let mut report = SweepReport::default();
     let age_secs = unshared_older_than.as_secs_f64();
 
+    if let Some(metrics) = metrics {
+        // Indexed lookup on `storage_deletions_retry` covers pending deletions for files,
+        // thumbnails, and custom emoji without adding load to scrapes.
+        let oldest_due_secs: Option<f64> = sqlx::query_scalar(
+            "select extract(epoch from (now() - min(retry_after)))::float8 from storage_deletions where retry_after <= now()",
+        )
+        .fetch_one(db)
+        .await?;
+        let due_age = oldest_due_secs.filter(|s| s.is_finite() && *s > 0.0).map(Duration::from_secs_f64).unwrap_or(Duration::ZERO);
+        metrics.set_worker_oldest_due_age(Worker::FilesSweep, due_age);
+    }
+
     loop {
-        // The `files_queue_deletions` trigger queues each deleted row's storage and thumbnail keys.
-        let removed: i64 = sqlx::query_scalar(
-            "with expired as (
-                 select id
-                   from files
-                  where message_id is null
-                    and not exists (select from scheduled_message_files smf where smf.file_id = files.id)
-                    and not exists (select from forwarded_files ff where ff.file_id = files.id)
-                    and created_at <= now() - make_interval(secs => $1)
-                    and not exists (select from workspaces w where w.icon_file_id = files.id)
-                  order by created_at
-                  limit $2
-                  for update skip locked
-             ),
-             removed as (
-                 delete from files where id in (select id from expired)
-                 returning 1
-             )
-             select count(*) from removed",
+        if drain.is_some_and(Drain::is_stopping) {
+            return Ok(report);
+        }
+        // Run preservation and deletion in one transaction across two statements so the
+        // `files_queue_deletions` trigger sees any newly inserted `preserved_files` rows.
+        let mut tx = db.begin().await?;
+        let expired: Vec<FileId> = sqlx::query_scalar(
+            "select id
+               from files
+              where message_id is null
+                and not exists (select from scheduled_message_files smf where smf.file_id = files.id)
+                and not exists (select from forwarded_files ff where ff.file_id = files.id)
+                and created_at <= now() - make_interval(secs => $1)
+                and not exists (select from workspaces w where w.icon_file_id = files.id)
+              order by created_at
+              limit $2
+              for update skip locked",
         )
         .bind(age_secs)
         .bind(SWEEP_BATCH)
-        .fetch_one(db)
+        .fetch_all(&mut *tx)
         .await?;
+        if expired.is_empty() {
+            tx.rollback().await?;
+            break;
+        }
+        // Generate UUIDv7 snapshot IDs in Rust so `preserved_files` stays time-ordered for paging.
+        let snapshot_ids: Vec<rivet_core::PreservedFileId> = (0..expired.len()).map(|_| rivet_core::PreservedFileId::new()).collect();
+        sqlx::query(
+            "insert into preserved_files (
+                 id, workspace_id, file_id, message_id, channel_id, author_id, uploaded_by,
+                 name, size, media_type, kind, width, height,
+                 storage_key, thumbnail_key, thumbnail_media_type, thumbnail_size,
+                 file_created_at, reason, captured_at
+             )
+             select batch.snapshot_id, f.workspace_id, f.id, null, null, f.uploaded_by, f.uploaded_by,
+                    f.name, f.size, f.media_type, f.kind, f.width, f.height,
+                    f.storage_key, f.thumbnail_key, f.thumbnail_media_type, f.thumbnail_size,
+                    f.created_at, 'expired', now()
+               from unnest($1::uuid[], $2::uuid[]) as batch(file_id, snapshot_id)
+               join files f on f.id = batch.file_id
+              where exists (
+                    select 1 from legal_holds h
+                     where h.workspace_id = f.workspace_id
+                       and h.released_at is null
+                       and h.target_kind = 'member'
+                       and h.target_id = f.uploaded_by
+                )",
+        )
+        .bind(&expired)
+        .bind(&snapshot_ids)
+        .execute(&mut *tx)
+        .await?;
+        let removed: i64 =
+            sqlx::query_scalar("with removed as (delete from files where id = any($1) returning 1) select count(*) from removed")
+                .bind(&expired)
+                .fetch_one(&mut *tx)
+                .await?;
+        tx.commit().await?;
         report.expired_files += u64::try_from(removed).unwrap_or_default();
         if removed < SWEEP_BATCH {
             break;
@@ -916,14 +1001,25 @@ pub async fn sweep_once(db: &PgPool, storage: &Storage, unshared_older_than: Dur
     }
 
     loop {
+        if drain.is_some_and(Drain::is_stopping) {
+            return Ok(report);
+        }
         let claimed: Vec<String> = sqlx::query_scalar(
             "update storage_deletions
                 set retry_after = now() + interval '5 minutes'
               where storage_key in (
                   select storage_key
-                    from storage_deletions
-                   where retry_after <= now()
-                   order by created_at
+                    from storage_deletions sd
+                   where sd.retry_after <= now()
+                     and not exists (
+                         select 1 from files f
+                          where f.storage_key = sd.storage_key or f.thumbnail_key = sd.storage_key
+                     )
+                     and not exists (
+                         select 1 from preserved_files pf
+                          where pf.storage_key = sd.storage_key or pf.thumbnail_key = sd.storage_key
+                     )
+                   order by sd.created_at
                    limit $1
                    for update skip locked
               )
@@ -950,16 +1046,32 @@ pub async fn sweep_once(db: &PgPool, storage: &Storage, unshared_older_than: Dur
     Ok(report)
 }
 
-/// Periodically runs [`sweep_once`] in the background.
-pub(crate) async fn run_sweep(db: PgPool, storage: Storage) {
+/// Periodically runs [`sweep_once`] in the background, stopping cleanly between sweeps on drain.
+pub(crate) async fn run_sweep(db: PgPool, storage: Storage, metrics: Arc<Metrics>, drain: Arc<Drain>) {
+    let _worker_guard = drain.track_worker();
     let mut ticks = time::interval(SWEEP_INTERVAL);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // Don't sweep immediately on boot while the server is still warming up.
     ticks.tick().await;
     loop {
-        ticks.tick().await;
-        if let Err(error) = sweep_once(&db, &storage, UNSHARED_TTL).await {
-            tracing::warn!(%error, "file sweep failed");
+        tokio::select! {
+            biased;
+            () = drain.wait_stopping() => return,
+            _ = ticks.tick() => {}
+        }
+        if db.is_closed() || drain.is_stopping() {
+            return;
+        }
+        let span = tracing::info_span!("worker.run", worker = Worker::FilesSweep.as_str());
+        match sweep_once_inner(&db, &storage, UNSHARED_TTL, Some(&metrics), Some(&drain)).instrument(span).await {
+            Ok(_) => metrics.record_worker_run(Worker::FilesSweep, true),
+            Err(error) => {
+                if db.is_closed() {
+                    return;
+                }
+                metrics.record_worker_run(Worker::FilesSweep, false);
+                tracing::warn!(%error, "file sweep failed");
+            }
         }
     }
 }
@@ -1007,7 +1119,7 @@ fn classify_mime(mime: &str) -> FileKind {
 }
 
 /// Whether `media_type` is safe to show inline in a browser. Never SVG or HTML.
-fn is_inline_safe(media_type: &str) -> bool {
+pub(crate) fn is_inline_safe(media_type: &str) -> bool {
     matches!(media_type, "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/avif" | "application/pdf")
         || media_type.starts_with("video/")
         || media_type.starts_with("audio/")
@@ -1063,7 +1175,7 @@ fn is_rfc5987_attr_char(byte: u8) -> bool {
 
 /// A quoted ETag derived from the file's ID and display name, so renaming busts caches while
 /// keeping internal storage keys out of responses.
-fn file_etag(id: FileId, name: &str, thumb: bool) -> String {
+pub(crate) fn file_etag(id: FileId, name: &str, thumb: bool) -> String {
     let mut hasher = Sha256::new();
     hasher.update(id.0.as_bytes());
     hasher.update([u8::from(thumb)]);

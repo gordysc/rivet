@@ -23,7 +23,7 @@ use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::channels::{access, writable};
 use crate::rpc::Rpc;
-use crate::{App, Result, files, links, workspaces};
+use crate::{App, Result, compliance, files, links, workspaces};
 
 /// The most different emoji one message can have.
 const MAX_REACTIONS: i64 = 50;
@@ -458,8 +458,9 @@ pub(crate) async fn post_scheduled(
 ///
 /// When the database does.
 pub async fn record(change: &mut Change, actor: &Actor, channel: ChannelId, kind: MessageKind, text: &str) -> Result<Message> {
+    let now = change.now();
     let new = New { kind, text, thread: None, broadcast: false, nonce: Uuid::now_v7(), client_nonce: None, files: &[], forwarded: None };
-    insert(change, actor, channel, &new, &mut Mentions::default(), Timestamp::now()).await
+    insert(change, actor, channel, &new, &mut Mentions::default(), now).await
 }
 
 /// Posts a text message inside an existing [`Change`] on behalf of an incoming webhook's bot.
@@ -837,6 +838,9 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
     let old_mentions: Vec<MemberId> =
         sqlx::query_scalar("select member_id from mentions where message_id = $1").bind(before.id).fetch_all(change.db()).await?;
 
+    // Preserve the pre-edit text in the legal hold vault when an active hold covers this message.
+    compliance::preserve_message_on_edit(&mut change, &before, now).await?;
+
     let has_link = markup::has_link(text) || before.forwarded.as_deref().is_some_and(|fwd| markup::has_link(&fwd.text));
     sqlx::query("update messages set text = $2, edited_at = $4, mentions_everyone = $3, has_link = $5 where id = $1")
         .bind(before.id)
@@ -921,6 +925,10 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     let old_mentions: Vec<MemberId> =
         sqlx::query_scalar("select member_id from mentions where message_id = $1").bind(before.id).fetch_all(change.db()).await?;
 
+    // Preserve content and attached files in the hold vault BEFORE modifying or deleting any rows,
+    // so `files_queue_deletions` sees the preserved keys and keeps the stored bytes intact.
+    compliance::preserve_message_on_delete(&mut change, &before, now).await?;
+
     // Delete files attached only to this message; detach files still shown by forwarded messages so
     // readers of those forwards keep access and the sweep never removes them.
     let mut removed_files: Vec<(String, Option<String>)> = sqlx::query_as(
@@ -962,6 +970,14 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
             keys.push(thumb);
         }
     }
+    // Keep bytes in object storage whenever a legal hold preserved them.
+    let keys = compliance::unheld_storage_keys(change.db(), keys).await?;
+    // Scrub prior events carrying this message's text before logging the empty deletion update.
+    // When this message is a thread root with replies, the `MessageUpdated` logged below carries
+    // the empty tombstone so clients reconnecting from before the post recreate the kept thread
+    // without forcing a full reload or exposing deleted text.
+    compliance::scrub_message_events(change.db(), actor.workspace, &[before.id]).await?;
+    compliance::purge_sent_scheduled(change.db(), actor.workspace, &[before.id]).await?;
     // The row stays, emptied, because a thread may hang from it.
     sqlx::query(
         "update messages
@@ -973,10 +989,11 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
                 forwarded_text = null,
                 mentions_everyone = false,
                 has_link = false,
-                deleted_at = now()
+                deleted_at = $2
           where id = $1",
     )
     .bind(before.id)
+    .bind(jiff_sqlx::Timestamp::from(now))
     .execute(change.db())
     .await?;
     sqlx::query("delete from mentions where message_id = $1").bind(before.id).execute(change.db()).await?;

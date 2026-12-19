@@ -806,6 +806,7 @@ mod tests {
                 "audit.",
                 "drafts.",
                 "groups.",
+                "holds.",
                 "invites.",
                 "links.",
                 "notifications.",

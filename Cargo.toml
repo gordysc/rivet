@@ -19,6 +19,8 @@ rivet-server = { path = "crates/rivet-server" }
 anthropic = { version = "0.3", default-features = false, features = ["reqwest", "rt-tokio", "rustls"] }
 anyhow = "1"
 argon2 = "0.6"
+# Asymmetric JWT signature verification (RS/PS/ES/EdDSA) for OpenID Connect, reusing the AWS-LC library rustls already links.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23"
 # Authenticated encryption (XChaCha20-Poly1305) for two-factor secrets at rest.

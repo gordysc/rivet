@@ -1,6 +1,6 @@
 //! Pure in-memory state for followed threads and the workspace unread-threads badge.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use rivet_core::channel::{Channel, ChannelEntry};
 use rivet_core::event::Mentions;
@@ -42,6 +42,8 @@ enum RecentThreadEvent {
         thread: MessageId,
         /// Updated subscription and read state.
         state: ThreadState,
+        /// Whether the member was joined to the thread's channel when this event arrived.
+        in_channel: bool,
     },
     /// A text reply was posted in a thread.
     ReplyPosted {
@@ -76,6 +78,13 @@ enum RecentThreadEvent {
         message: MessageId,
         /// New previews list.
         previews: Vec<LinkPreview>,
+    },
+    /// Messages were permanently removed from `channel` by retention.
+    MessagesPurged {
+        /// Channel holding the removed messages.
+        channel: ChannelId,
+        /// Removed message IDs.
+        messages: Vec<MessageId>,
     },
 }
 
@@ -234,7 +243,7 @@ impl ThreadStore {
         unread_threads: i64,
         in_channel: bool,
     ) -> (bool, bool) {
-        self.record(seq, RecentThreadEvent::StateUpdated { thread, state });
+        self.record(seq, RecentThreadEvent::StateUpdated { thread, state, in_channel });
         if seq > self.unread_at {
             self.unread_threads = unread_threads.max(0);
             self.unread_at = seq;
@@ -247,18 +256,21 @@ impl ThreadStore {
                 }
                 tracked.state = state;
                 tracked.state_at = seq;
-                if !state.following {
+                if !state.following || !in_channel {
+                    // Unjoined public followers do not receive channel `MessageUpdated` or
+                    // `MessagesPurged` events. Drop any cached preview immediately so expired or
+                    // deleted text disappears before `threads.get` finishes reloading.
                     tracked.entry = None;
+                    tracked.entry_at = tracked.entry_at.max(seq);
                 } else if let Some(entry) = tracked.entry.as_mut() {
                     sync_entry_state(entry, state);
                 }
                 tracked.entry.is_some()
             }
             None => {
-                self.threads.insert(
-                    thread,
-                    TrackedThread { channel, state, entry: None, state_at: seq, entry_at: EventSeq::ZERO, channel_at: EventSeq::ZERO },
-                );
+                let entry_at = if in_channel { EventSeq::ZERO } else { seq };
+                self.threads
+                    .insert(thread, TrackedThread { channel, state, entry: None, state_at: seq, entry_at, channel_at: EventSeq::ZERO });
                 false
             }
         };
@@ -331,6 +343,45 @@ impl ThreadStore {
             self.last_unread_change = self.last_unread_change.max(seq);
         }
         self.unread_threads = self.unread_threads.max(self.loaded_unread_count());
+        changed
+    }
+
+    /// Drops any tracked thread roots and preview replies purged by retention.
+    pub(crate) fn on_messages_purged(&mut self, seq: EventSeq, channel: ChannelId, messages: &[MessageId]) -> bool {
+        if messages.is_empty() {
+            return false;
+        }
+        self.record(seq, RecentThreadEvent::MessagesPurged { channel, messages: messages.to_vec() });
+        let purged: HashSet<MessageId> = messages.iter().copied().collect();
+        let mut changed = false;
+        let mut removed_unread = 0_i64;
+        self.threads.retain(|root, tracked| {
+            if purged.contains(root) {
+                changed = true;
+                if tracked.state.following && tracked.state.unread > 0 {
+                    removed_unread += 1;
+                }
+                return false;
+            }
+            if tracked.channel == channel
+                && let Some(entry) = tracked.entry.as_mut()
+            {
+                let before = entry.replies.len();
+                entry.replies.retain(|reply| !purged.contains(&reply.id));
+                if entry.replies.len() != before {
+                    tracked.entry_at = tracked.entry_at.max(seq);
+                    changed = true;
+                }
+            }
+            true
+        });
+        for &id in messages {
+            self.stale_threads.remove(&id);
+        }
+        if removed_unread > 0 {
+            self.unread_threads = (self.unread_threads - removed_unread).max(0);
+            self.last_unread_change = self.last_unread_change.max(seq);
+        }
         changed
     }
 
@@ -633,7 +684,9 @@ impl ThreadStore {
                 sync_entry_state(&mut incoming, tracked.state);
             }
 
-            if tracked.entry.is_none() || page_seq > tracked.entry_at {
+            // Allow a fresh reload at `page_seq == entry_at` to repopulate an invalidated preview
+            // while rejecting older in-flight pages snapshotted before the drop (`page_seq < entry_at`).
+            if (tracked.entry.is_none() && page_seq >= tracked.entry_at) || page_seq > tracked.entry_at {
                 tracked.entry = Some(incoming);
                 tracked.entry_at = page_seq;
                 tracked.channel_at = tracked.channel_at.max(incoming_channel_at);
@@ -897,12 +950,13 @@ fn replay_recent_for_thread(
             continue;
         }
         match event {
-            RecentThreadEvent::StateUpdated { thread, state } if *thread == root => {
+            RecentThreadEvent::StateUpdated { thread, state, in_channel } if *thread == root => {
                 if seq > tracked.state_at {
                     tracked.state = *state;
                     tracked.state_at = seq;
-                    if !state.following {
+                    if !state.following || !*in_channel {
                         tracked.entry = None;
+                        tracked.entry_at = tracked.entry_at.max(seq);
                     } else if let Some(entry) = tracked.entry.as_mut() {
                         sync_entry_state(entry, *state);
                     }
@@ -936,6 +990,21 @@ fn replay_recent_for_thread(
                     && apply_previews_to_entry(entry, *message, previews)
                 {
                     tracked.entry_at = seq;
+                }
+            }
+            RecentThreadEvent::MessagesPurged { channel, messages } if *channel == tracked.channel => {
+                if messages.contains(&root) {
+                    tracked.state.following = false;
+                    tracked.state.unread = 0;
+                    tracked.state.has_mention = false;
+                    tracked.state_at = tracked.state_at.max(seq);
+                    tracked.entry = None;
+                } else if let Some(entry) = tracked.entry.as_mut() {
+                    let before = entry.replies.len();
+                    entry.replies.retain(|reply| !messages.contains(&reply.id));
+                    if entry.replies.len() != before {
+                        tracked.entry_at = tracked.entry_at.max(seq);
+                    }
                 }
             }
             _ => {}
@@ -1586,5 +1655,65 @@ mod tests {
         assert!(left.threads);
         assert!(store.followed_thread(gen_root.id).is_none());
         assert_eq!(store.unread_threads(), 0);
+    }
+
+    /// Checks that an unjoined public `ThreadUpdated` (even with zero unread) immediately drops
+    /// cached preview text, rejects stale pre-event pages, and reloads fresh tombstoned previews.
+    #[test]
+    fn unjoined_public_thread_updated_drops_cached_preview_immediately() {
+        let (mut store, _, bob, _, _) = fixture(Role::Member, 0);
+        let design = channel_entry(ChannelKind::Public, "design").channel;
+        let root = msg(design.id, bob.id, 1, "expired root secret", None);
+        let old_reply = msg(design.id, bob.id, 2, "expired reply secret", Some(root.id));
+        let fresh_reply = msg(design.id, bob.id, 3, "kept reply", Some(root.id));
+        let old_entry = thread_entry(&design, root.clone(), vec![old_reply, fresh_reply.clone()], 3, 0, false);
+
+        assert!(store.add_threads_page(
+            List::default(),
+            ListOutput { threads: vec![old_entry.clone()], next: None, unread_threads: 0, seq: EventSeq(5) },
+        ));
+        assert!(store.followed_thread(root.id).is_some());
+
+        // `#design` is not in `store.channels`. Retention tombstones `root` and purges `old_reply`,
+        // emitting `ThreadUpdated` with `unread: 0` because the member had already read the thread.
+        let applied = store.apply(
+            EventSeq(6),
+            Event::ThreadUpdated {
+                channel: design.id,
+                thread: root.id,
+                state: ThreadState { following: true, last_read: EventSeq(3), unread: 0, has_mention: false },
+                unread_threads: 0,
+            },
+        );
+        assert!(applied.threads);
+        assert_eq!(applied.reload_thread, Some((design.id, root.id)));
+        assert_eq!(store.stale_threads(), vec![(design.id, root.id)]);
+        // Cached preview text is dropped right away, before `threads.get` completes.
+        assert!(store.followed_thread(root.id).is_none());
+        assert!(store.followed_threads().is_empty());
+
+        // Late in-flight `threads.get` and `threads.list` answers snapshotted before seq 6 must
+        // not put the expired root or reply text back into the store.
+        assert!(store.add_thread(design.id, root.id, GetOutput { thread: Some(old_entry.clone()), unread_threads: 0, seq: EventSeq(5) },));
+        assert!(store.followed_thread(root.id).is_none());
+        assert!(
+            store.add_threads_page(
+                List::default(),
+                ListOutput { threads: vec![old_entry], next: None, unread_threads: 0, seq: EventSeq(5) },
+            )
+        );
+        assert!(store.followed_thread(root.id).is_none());
+
+        // A fresh `threads.get` at seq 6 populates the tombstoned root and remaining reply only.
+        let mut tombstoned_root = root.clone();
+        tombstoned_root.text.clear();
+        tombstoned_root.deleted = true;
+        let fresh_entry = thread_entry(&design, tombstoned_root, vec![fresh_reply], 3, 0, false);
+        assert!(store.add_thread(design.id, root.id, GetOutput { thread: Some(fresh_entry), unread_threads: 0, seq: EventSeq(6) },));
+        assert!(store.stale_threads().is_empty());
+        let reloaded = store.followed_thread(root.id).unwrap();
+        assert!(reloaded.root.deleted);
+        assert!(reloaded.root.text.is_empty());
+        assert_eq!(reloaded.replies.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["kept reply"]);
     }
 }

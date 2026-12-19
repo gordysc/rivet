@@ -2,17 +2,20 @@
 
 use std::future::Future;
 use std::net::IpAddr;
+use std::time::Instant;
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, FromRequestParts, State};
+use axum::extract::{DefaultBodyLimit, FromRequest as _, FromRequestParts, Request, State};
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use rivet_core::apps::BotScope;
 use rivet_core::method::Scope;
 use rivet_core::{ApiError, Method};
+use tracing::Instrument as _;
 
+use crate::metrics::Outcome;
 use crate::{App, Error, Result, limits};
 
 /// The largest request a method takes. Files have routes of their own.
@@ -114,15 +117,51 @@ impl Rpc {
             assert!(M::BOT_SCOPE.is_none() || matches!(M::SCOPE, Scope::Workspace), "only workspace methods may declare a bot scope");
         };
         self.methods.push(RouteMeta { name: M::NAME, scope: M::SCOPE, bot_scope: M::BOT_SCOPE });
-        let route = move |State(app): State<App>, mut caller: C, body: Bytes| async move {
-            let response: Result<Response> = async {
-                caller.check_bot_scope(M::NAME, M::BOT_SCOPE)?;
-                let request = serde_json::from_slice(&body)
-                    .map_err(|e| ApiError::invalid(format!("{} didn't understand the request: {}", M::NAME, explain(&e))))?;
-                Ok(Json(handler(app, caller, request).await?).into_response())
+        let route = move |State(app): State<App>, req: Request| async move {
+            // Start timing before authentication and body reading so latency covers the whole call.
+            let started = Instant::now();
+            // `M::NAME` comes from the registered `Method` type, never from the raw request path.
+            let span = tracing::info_span!("api.call", method = M::NAME, outcome = tracing::field::Empty);
+            let (outcome, response) = async {
+                // Split headers from the unconsumed body so rejected callers fail at once without
+                // reading a single byte of a slow or unfinished request body.
+                let (mut parts, body) = req.into_parts();
+                let mut caller = match C::from_request_parts(&mut parts, &app).await {
+                    Ok(caller) => caller,
+                    Err(error) => {
+                        let outcome = outcome_for_error(&error);
+                        return (outcome, error.into_response());
+                    }
+                };
+                // Enforce bot scope before reading or parsing the body so denied bots fail fast
+                // and count under `outcome="forbidden"`.
+                if let Err(error) = caller.check_bot_scope(M::NAME, M::BOT_SCOPE) {
+                    let outcome = outcome_for_error(&error);
+                    return (outcome, error.into_response());
+                }
+                // Reassemble the request so `DefaultBodyLimit::max(MAX_BODY)` on the router still
+                // caps the body read here.
+                let body = match Bytes::from_request(Request::from_parts(parts, body), &app).await {
+                    Ok(body) => body,
+                    Err(rejection) => return (Outcome::Invalid, rejection.into_response()),
+                };
+                let result: Result<Response> = async {
+                    let request = serde_json::from_slice(&body)
+                        .map_err(|e| ApiError::invalid(format!("{} didn't understand the request: {}", M::NAME, explain(&e))))?;
+                    Ok(Json(handler(app.clone(), caller, request).await?).into_response())
+                }
+                .await;
+                let outcome = match &result {
+                    Ok(_) => Outcome::Ok,
+                    Err(error) => outcome_for_error(error),
+                };
+                (outcome, result.into_response())
             }
+            .instrument(span.clone())
             .await;
-            response.into_response()
+            span.record("outcome", outcome.as_str());
+            app.metrics.record_api_call(M::NAME, outcome, started.elapsed());
+            response
         };
         self.router = self.router.route(&format!("/api/{}", M::NAME), post(route));
         self
@@ -137,5 +176,13 @@ impl Rpc {
     /// The finished routes.
     pub fn into_router(self) -> Router<App> {
         self.router.layer(DefaultBodyLimit::max(MAX_BODY))
+    }
+}
+
+/// Maps an API handler or extractor [`Error`] into its bounded metric [`Outcome`].
+fn outcome_for_error(error: &Error) -> Outcome {
+    match error {
+        Error::Api(api_error) => Outcome::from_error_code(api_error.code),
+        Error::Internal(_) => Outcome::Internal,
     }
 }

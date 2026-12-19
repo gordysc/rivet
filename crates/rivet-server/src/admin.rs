@@ -17,13 +17,14 @@ use sqlx::PgConnection;
 use sqlx::types::Json;
 use uuid::Uuid;
 
+use crate::accounts::lock_account;
 use crate::auth::Actor;
 use crate::bus::Notice;
 use crate::change::{Audience, Change};
 use crate::channels::access;
 use crate::members::{MemberRow, member_columns, pg_timestamp};
 use crate::rpc::Rpc;
-use crate::{App, Result, invites, members, workspaces};
+use crate::{App, Result, invites, members, scim, workspaces};
 
 /// The administrative methods of [`rivet_core::admin`] other than invites.
 #[must_use]
@@ -74,9 +75,21 @@ pub(crate) async fn record_audit(
     Ok(())
 }
 
-/// Locks all active owner rows in `workspace` and ensures removing or demoting `losing` still
-/// leaves at least one active owner.
-async fn require_another_owner(db: &mut PgConnection, workspace: WorkspaceId, losing: MemberId) -> Result<()> {
+/// Outcome of [`deactivate_member_in_change`].
+#[derive(Debug)]
+pub(crate) enum DeactivateOutcome {
+    /// The member was deactivated in this change; the caller must publish [`Notice::MemberEnded`]
+    /// after committing the transaction.
+    Deactivated(Member),
+    /// The member was already deactivated by an admin or SCIM, so no rows changed.
+    AlreadyDeactivated(Member),
+    /// Refused because this member is the last active owner of the workspace.
+    LastOwner,
+}
+
+/// Locks all active owner rows in `workspace` and reports whether removing or demoting `losing`
+/// leaves at least one other active owner.
+pub(crate) async fn has_another_owner(db: &mut PgConnection, workspace: WorkspaceId, losing: MemberId) -> Result<bool> {
     // Ordering by `id` avoids lock inversion if anything else locks multiple member rows.
     let owners: Vec<MemberId> = sqlx::query_scalar(
         "select id from members
@@ -87,10 +100,121 @@ async fn require_another_owner(db: &mut PgConnection, workspace: WorkspaceId, lo
     .bind(workspace)
     .fetch_all(db)
     .await?;
-    if !owners.iter().any(|&id| id != losing) {
+    Ok(owners.iter().any(|&id| id != losing))
+}
+
+/// Locks all active owner rows in `workspace` and ensures removing or demoting `losing` still
+/// leaves at least one active owner.
+async fn require_another_owner(db: &mut PgConnection, workspace: WorkspaceId, losing: MemberId) -> Result<()> {
+    if !has_another_owner(db, workspace, losing).await? {
         return Err(ApiError::forbidden("A workspace must have at least one owner.").into());
     }
     Ok(())
+}
+
+/// Deactivates a non-bot member inside an open [`Change`], announcing [`Event::MemberUpdated`],
+/// recording `member.deactivated` in the audit log, and revoking open invites they created.
+///
+/// Shared by `members.deactivate` and SCIM provisioning (`active: false` / `DELETE`) so both paths
+/// enforce the exact same last-owner check, event emission, audit logging, and invite cleanup.
+///
+/// # Errors
+///
+/// When Postgres fails.
+pub(crate) async fn deactivate_member_in_change(
+    change: &mut Change,
+    workspace: WorkspaceId,
+    before: MemberRow,
+    deactivated_by: Option<MemberId>,
+    audit_actor: Option<MemberId>,
+    via: Option<&str>,
+    now: Timestamp,
+) -> Result<DeactivateOutcome> {
+    // An already admin/SCIM-deactivated member is a no-op; someone who left voluntarily can still
+    // be explicitly deactivated so they cannot return via link or domain.
+    if before.deactivated_at.is_some() && !before.left_voluntarily {
+        return Ok(DeactivateOutcome::AlreadyDeactivated(before.into_member(now)));
+    }
+    let member_id = before.id;
+    let role = before.role;
+    if role == Role::Owner && before.deactivated_at.is_none() && !has_another_owner(change.db(), workspace, member_id).await? {
+        return Ok(DeactivateOutcome::LastOwner);
+    }
+
+    let updated: MemberRow = sqlx::query_as(concat!(
+        "update members set deactivated_at = $2, deactivated_by = $3, left_voluntarily = false where id = $1 returning ",
+        member_columns!()
+    ))
+    .bind(member_id)
+    .bind(jiff_sqlx::Timestamp::from(now))
+    .bind(deactivated_by)
+    .fetch_one(change.db())
+    .await?;
+
+    let member = updated.into_member(now);
+    members::announce(change, member.clone()).await?;
+    let mut details = json!({ "role": role });
+    if let Some(source) = via
+        && let Some(obj) = details.as_object_mut()
+    {
+        obj.insert("via".into(), json!(source));
+    }
+    if let Some(actor_id) = audit_actor {
+        record_audit(change, workspace, actor_id, "member.deactivated", "member", Some(member_id.0), details, now).await?;
+        invites::revoke_for_member(change, workspace, actor_id, member_id, None, "deactivated", now).await?;
+    } else {
+        invites::revoke_for_member_without_audit(change, workspace, member_id, now).await?;
+    }
+    Ok(DeactivateOutcome::Deactivated(member))
+}
+
+/// Reactivates an inactive non-bot member inside an open [`Change`], announcing
+/// [`Event::MemberUpdated`] and recording `member.reactivated` in the audit log.
+///
+/// # Errors
+///
+/// When Postgres fails.
+pub(crate) async fn reactivate_member_in_change(
+    change: &mut Change,
+    workspace: WorkspaceId,
+    before: MemberRow,
+    guest_expires_at: Option<Timestamp>,
+    audit_actor: Option<MemberId>,
+    via: Option<&str>,
+    now: Timestamp,
+) -> Result<(Member, bool)> {
+    if !before.is_inactive(now) {
+        return Ok((before.into_member(now), false));
+    }
+    let member_id = before.id;
+    let role = before.role;
+    let next_expires = if role == Role::Guest { guest_expires_at } else { None };
+    let updated: MemberRow = sqlx::query_as(concat!(
+        "update members set deactivated_at = null, deactivated_by = null, left_voluntarily = false, guest_expires_at = $2 where id = $1 returning ",
+        member_columns!()
+    ))
+    .bind(member_id)
+    .bind(next_expires.map(jiff_sqlx::Timestamp::from))
+    .fetch_one(change.db())
+    .await?;
+
+    let member = updated.into_member(now);
+    members::announce(change, member.clone()).await?;
+    let mut details = json!({ "role": role });
+    if let Some(until) = next_expires
+        && let Some(obj) = details.as_object_mut()
+    {
+        obj.insert("guest_expires_at".into(), json!(until));
+    }
+    if let Some(source) = via
+        && let Some(obj) = details.as_object_mut()
+    {
+        obj.insert("via".into(), json!(source));
+    }
+    if let Some(actor_id) = audit_actor {
+        record_audit(change, workspace, actor_id, "member.reactivated", "member", Some(member_id.0), details, now).await?;
+    }
+    Ok((member, true))
 }
 
 /// Validates and deduplicates guest channel IDs, ensuring each is a non-archived public or private
@@ -219,51 +343,50 @@ async fn deactivate(app: App, actor: Actor, req: Deactivate) -> Result<Member> {
     if before.role == Role::Owner && actor.role < Role::Owner {
         return Err(ApiError::forbidden("Only an owner can deactivate an owner.").into());
     }
-    // An already admin-deactivated member is a no-op; someone who left voluntarily can still be
-    // explicitly deactivated by an admin so they cannot return via link or domain.
-    if before.deactivated_at.is_some() && !before.left_voluntarily {
-        return Ok(before.into_member(now));
+    match deactivate_member_in_change(&mut change, actor.workspace, before, Some(actor.member), Some(actor.member), None, now).await? {
+        DeactivateOutcome::AlreadyDeactivated(member) => Ok(member),
+        DeactivateOutcome::LastOwner => Err(ApiError::forbidden("A workspace must have at least one owner.").into()),
+        DeactivateOutcome::Deactivated(member) => {
+            change.commit().await?;
+            // Close only this member's open gateways in this workspace; their other workspaces stay active.
+            app.bus.publish(Notice::MemberEnded { workspace: actor.workspace, member: req.member }).await;
+            Ok(member)
+        }
     }
-    if before.role == Role::Owner && before.deactivated_at.is_none() {
-        require_another_owner(change.db(), actor.workspace, req.member).await?;
-    }
-
-    let updated: MemberRow = sqlx::query_as(concat!(
-        "update members set deactivated_at = $2, deactivated_by = $3, left_voluntarily = false where id = $1 returning ",
-        member_columns!()
-    ))
-    .bind(req.member)
-    .bind(jiff_sqlx::Timestamp::from(now))
-    .bind(actor.member)
-    .fetch_one(change.db())
-    .await?;
-
-    let member = updated.into_member(now);
-    members::announce(&mut change, member.clone()).await?;
-    record_audit(
-        &mut change,
-        actor.workspace,
-        actor.member,
-        "member.deactivated",
-        "member",
-        Some(req.member.0),
-        json!({ "role": before.role }),
-        now,
-    )
-    .await?;
-    invites::revoke_for_member(&mut change, actor.workspace, actor.member, req.member, None, "deactivated", now).await?;
-    change.commit().await?;
-    // Close only this member's open gateways in this workspace; their other workspaces stay active.
-    app.bus.publish(Notice::MemberEnded { workspace: actor.workspace, member: req.member }).await;
-    Ok(member)
 }
 
 /// Handles `members.reactivate`.
 async fn reactivate(app: App, actor: Actor, req: Reactivate) -> Result<Member> {
     let now = app.now();
     let guest_expires_at = check_future_expiry(req.guest_expires_at, now)?;
+    actor.require(Role::Admin, "reactivate members")?;
 
-    let (mut change, actor) = Change::begin(&app, actor).await?;
+    // Look up the target member's account before locking so we can follow global lock order:
+    // Tier 3 (`accounts ... for update`) before Tier 5 (`Change` workspace lock).
+    let target_account: Option<(rivet_core::OrgId, Option<rivet_core::AccountId>)> = sqlx::query_as(
+        "select w.org_id, m.account_id
+           from members m
+           join workspaces w on w.id = m.workspace_id
+          where m.workspace_id = $1 and m.id = $2",
+    )
+    .bind(actor.workspace)
+    .bind(req.member)
+    .fetch_optional(&app.db)
+    .await?;
+
+    let (mut change, actor, target_org_and_account) = match target_account {
+        Some((org_id, Some(account_id))) => {
+            let mut tx = app.begin_db().await?;
+            lock_account(&mut tx, account_id).await?;
+            let mut change = Change::within(&app, tx, actor.workspace).await?;
+            let actor = actor.refresh(change.db(), now).await?;
+            (change, actor, Some((org_id, account_id)))
+        }
+        _ => {
+            let (change, actor) = Change::begin(&app, actor).await?;
+            (change, actor, None)
+        }
+    };
     actor.require(Role::Admin, "reactivate members")?;
 
     let before = members::fetch_member(change.db(), actor.workspace, req.member)
@@ -278,33 +401,19 @@ async fn reactivate(app: App, actor: Actor, req: Reactivate) -> Result<Member> {
     if before.role != Role::Guest && guest_expires_at.is_some() {
         return Err(ApiError::invalid("End dates apply only to guests.").into());
     }
-    if !before.is_inactive(now) {
-        return Ok(before.into_member(now));
-    }
-
-    // Follow `Reactivate`'s contract: use the supplied future date for guests, or clear any old
-    // end date when omitted so reactivated access has no end date.
-    let next_expires = if before.role == Role::Guest { guest_expires_at } else { None };
-
-    let updated: MemberRow = sqlx::query_as(concat!(
-        "update members set deactivated_at = null, deactivated_by = null, left_voluntarily = false, guest_expires_at = $2 where id = $1 returning ",
-        member_columns!()
-    ))
-    .bind(req.member)
-    .bind(next_expires.map(jiff_sqlx::Timestamp::from))
-    .fetch_one(change.db())
-    .await?;
-
-    let member = updated.into_member(now);
-    members::announce(&mut change, member.clone()).await?;
-    let mut details = json!({ "role": before.role });
-    if let Some(until) = next_expires
-        && let Some(obj) = details.as_object_mut()
+    if let Some((org_id, account_id)) = target_org_and_account
+        && scim::is_deactivated_in_org(change.db(), org_id, account_id).await?
     {
-        obj.insert("guest_expires_at".into(), json!(until));
+        return Err(ApiError::forbidden(
+            "This member is deactivated by SCIM provisioning. Reactivate them in your identity provider instead.",
+        )
+        .into());
     }
-    record_audit(&mut change, actor.workspace, actor.member, "member.reactivated", "member", Some(req.member.0), details, now).await?;
-    change.commit().await?;
+    let (member, changed) =
+        reactivate_member_in_change(&mut change, actor.workspace, before, guest_expires_at, Some(actor.member), None, now).await?;
+    if changed {
+        change.commit().await?;
+    }
     Ok(member)
 }
 
@@ -553,6 +662,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     let name = req.name.as_deref().map(check_workspace_name).transpose()?;
     let edit_window = req.message_edit_window.map(check_edit_window).transpose()?;
     let allowed_domains = req.allowed_domains.as_deref().map(check_allowed_domains).transpose()?;
+    let message_retention = req.message_retention.map(rivet_core::compliance::RetentionPolicy::validate).transpose()?;
 
     let (mut change, actor) = Change::begin(&app, actor).await?;
     actor.require(Role::Admin, "change workspace settings")?;
@@ -576,6 +686,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     let next_edit_window = edit_window.unwrap_or(before.settings.message_edit_window);
     let next_domains = allowed_domains.unwrap_or_else(|| before.settings.allowed_domains.clone());
     let next_link_previews = req.link_previews.unwrap_or(before.settings.link_previews);
+    let next_retention = message_retention.unwrap_or(before.settings.message_retention);
 
     // Prevent admins from lowering an owner-only restriction or locking themselves out with one.
     let touches_owner_policy = [
@@ -626,6 +737,9 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     if next_link_previews != before.settings.link_previews {
         details.insert("link_previews".into(), json!({ "from": before.settings.link_previews, "to": next_link_previews }));
     }
+    if next_retention != before.settings.message_retention {
+        details.insert("message_retention".into(), json!({ "from": before.settings.message_retention, "to": next_retention }));
+    }
     if details.is_empty() {
         return Ok(before);
     }
@@ -642,7 +756,8 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
                 who_can_manage_apps = $9,
                 message_edit_window_secs = $10,
                 allowed_domains = $11,
-                link_previews = $12
+                link_previews = $12,
+                message_retention_days = $13
           where id = $1",
     )
     .bind(actor.workspace)
@@ -657,6 +772,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     .bind(next_edit_window.to_db_secs())
     .bind(&next_domains)
     .bind(next_link_previews)
+    .bind(next_retention.to_workspace_db())
     .execute(change.db())
     .await?;
 
