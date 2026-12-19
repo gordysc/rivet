@@ -1,29 +1,45 @@
 //! Channels, direct messages, and who's in them.
 
+mod manage;
+mod membership;
+
 use rivet_core::channel::{
-    Browse, BrowseEntry, BrowseOutput, Channel, ChannelEntry, ChannelKind, Create, Join, Leave, MarkRead, Membership, OpenDirect,
+    Browse, BrowseEntry, BrowseOutput, Channel, ChannelEntry, ChannelKind, Create, MAX_PURPOSE, Membership, OpenDirect, Permissions,
     normalize_name,
 };
-use rivet_core::message::MessageKind;
 use rivet_core::workspace::Role;
-use rivet_core::{ApiError, ChannelId, Empty, Event, EventSeq, MemberId};
+use rivet_core::{ApiError, ChannelId, Event, EventSeq, MemberId};
 use sqlx::PgConnection;
 
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::error::is_duplicate;
 use crate::rpc::Rpc;
-use crate::{App, Error, Result, messages};
+use crate::{App, Result};
 
 /// The most people in a group message, the one who starts it included.
 const MAX_GROUP: usize = 9;
-/// Channels on one page of results.
+/// Channels or members on one page of results.
 const PAGE: usize = 50;
 
 /// The methods of [`rivet_core::channel`].
 #[must_use]
 pub fn routes(rpc: Rpc) -> Rpc {
-    rpc.on(create).on(browse).on(join).on(leave).on(open_direct).on(mark_read)
+    rpc.on(create)
+        .on(browse)
+        .on(open_direct)
+        .on(manage::update)
+        .on(manage::archive)
+        .on(manage::unarchive)
+        .on(manage::make_private)
+        .on(manage::delete)
+        .on(membership::join)
+        .on(membership::leave)
+        .on(membership::invite)
+        .on(membership::remove_member)
+        .on(membership::members)
+        .on(membership::mark_read)
+        .on(membership::set_preferences)
 }
 
 /// A row of `channel_view`.
@@ -37,6 +53,7 @@ struct ChannelRow {
     created_by: Option<MemberId>,
     created_at: jiff_sqlx::Timestamp,
     archived: bool,
+    auto_join: bool,
     member_count: i64,
     dm_members: Vec<MemberId>,
     last_seq: EventSeq,
@@ -53,6 +70,7 @@ impl From<ChannelRow> for Channel {
             created_by: row.created_by,
             created_at: row.created_at.to_jiff(),
             archived: row.archived,
+            is_default: row.auto_join,
             member_count: row.member_count,
             dm_members: row.dm_members,
             last_seq: row.last_seq,
@@ -120,10 +138,11 @@ pub async fn access(db: &mut PgConnection, actor: &Actor, channel: ChannelId) ->
 /// When they can't, saying why.
 pub async fn writable(db: &mut PgConnection, actor: &Actor, channel: ChannelId) -> Result<Channel> {
     let Access { channel, joined } = access(db, actor, channel).await?;
-    if !joined {
-        return Err(ApiError::forbidden("Join the channel first.").into());
-    }
-    if channel.archived {
+    let perms = Permissions::for_channel(actor.role, actor.member, &channel, joined);
+    if !perms.post {
+        if !joined {
+            return Err(ApiError::forbidden("Join the channel first.").into());
+        }
         return Err(ApiError::forbidden("That channel is archived, so nothing can be added to it.").into());
     }
     Ok(channel)
@@ -159,6 +178,11 @@ async fn entry(db: &mut PgConnection, channel: ChannelId, member: MemberId) -> R
     Ok(row.into())
 }
 
+async fn fetch(db: &mut PgConnection, channel: ChannelId) -> Result<Channel> {
+    let row: ChannelRow = sqlx::query_as("select * from channel_view where id = $1").bind(channel).fetch_one(db).await?;
+    Ok(row.into())
+}
+
 /// Puts a member in a channel they aren't in, and tells everyone concerned. What's already there
 /// counts as read.
 ///
@@ -176,6 +200,26 @@ pub async fn add(change: &mut Change, channel: ChannelId, member: MemberId) -> R
     change.log(Audience::Member(member), &Event::ChannelJoined { entry: entry.clone() }).await?;
     announce(change, entry.channel.clone()).await?;
     Ok(entry)
+}
+
+/// Takes a member who's in a channel out of it, and tells everyone concerned.
+///
+/// # Errors
+///
+/// When they aren't in the channel, or the database fails.
+pub async fn remove(change: &mut Change, channel: ChannelId, member: MemberId) -> Result<()> {
+    let deleted = sqlx::query("delete from channel_members where channel_id = $1 and member_id = $2")
+        .bind(channel)
+        .bind(member)
+        .execute(change.db())
+        .await?;
+    if deleted.rows_affected() == 0 {
+        return Err(ApiError::not_found("That person isn't in this channel.").into());
+    }
+    sqlx::query("update channels set member_count = member_count - 1 where id = $1").bind(channel).execute(change.db()).await?;
+    change.log(Audience::Member(member), &Event::ChannelLeft { channel }).await?;
+    let channel = fetch(change.db(), channel).await?;
+    announce(change, channel).await
 }
 
 /// Tells everyone who may see a channel what it's like now.
@@ -201,9 +245,23 @@ pub async fn announce(change: &mut Change, channel: Channel) -> Result<()> {
     change.log(audience, &Event::ChannelUpdated { channel }).await
 }
 
+/// Escapes SQL `ilike` wildcards so people search for what they type.
+fn escape_like(input: &str) -> String {
+    input.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
+fn check_purpose(input: &str) -> Result<&str> {
+    let purpose = input.trim();
+    if purpose.chars().count() > MAX_PURPOSE {
+        return Err(ApiError::invalid(format!("Channel purposes can be up to {MAX_PURPOSE} characters.")).into());
+    }
+    Ok(purpose)
+}
+
 async fn create(app: App, actor: Actor, req: Create) -> Result<ChannelEntry> {
     actor.require(Role::Member, "make channels")?;
     let name = normalize_name(&req.name)?;
+    let purpose = check_purpose(&req.purpose)?;
     let id = ChannelId::new();
     let kind = if req.private { ChannelKind::Private } else { ChannelKind::Public };
 
@@ -213,7 +271,7 @@ async fn create(app: App, actor: Actor, req: Create) -> Result<ChannelEntry> {
         .bind(actor.workspace)
         .bind(kind)
         .bind(&name)
-        .bind(req.purpose.trim())
+        .bind(purpose)
         .bind(actor.member)
         .execute(change.db())
         .await;
@@ -237,8 +295,7 @@ async fn browse(app: App, actor: Actor, req: Browse) -> Result<BrowseOutput> {
         channel: ChannelRow,
         joined: bool,
     }
-    // `%` and `_` mean something to `ilike`, and people search for what they type.
-    let query = req.query.trim().trim_start_matches('#').replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    let query = escape_like(req.query.trim().trim_start_matches('#'));
     let mut rows: Vec<Row> = sqlx::query_as(
         "select * from (
             select c.*, exists(select from channel_members where channel_id = c.id and member_id = $2) as joined
@@ -260,53 +317,6 @@ async fn browse(app: App, actor: Actor, req: Browse) -> Result<BrowseOutput> {
     let next = rows.last().filter(|_| more).map(|r| r.channel.name.clone());
     let channels = rows.into_iter().map(|r| BrowseEntry { channel: r.channel.into(), joined: r.joined }).collect();
     Ok(BrowseOutput { channels, next })
-}
-
-async fn join(app: App, actor: Actor, req: Join) -> Result<ChannelEntry> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
-    if joined {
-        return entry(change.db(), channel.id, actor.member).await;
-    }
-    if channel.archived {
-        return Err(ApiError::forbidden("That channel is archived, so nobody can join it.").into());
-    }
-    let entry = add(&mut change, channel.id, actor.member).await?;
-    messages::record(&mut change, &actor, channel.id, MessageKind::Joined, "").await?;
-    change.commit().await?;
-    Ok(entry)
-}
-
-async fn leave(app: App, actor: Actor, req: Leave) -> Result<Empty> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
-    if channel.kind.is_direct() {
-        return Err(ApiError::invalid("Direct messages can't be left.").into());
-    }
-    if !joined {
-        return Ok(Empty {});
-    }
-    messages::record(&mut change, &actor, channel.id, MessageKind::Left, "").await?;
-    remove(&mut change, channel.id, actor.member).await?;
-    change.commit().await?;
-    Ok(Empty {})
-}
-
-/// Takes a member who's in a channel out of it, and tells everyone concerned.
-///
-/// # Errors
-///
-/// When the database does.
-pub async fn remove(change: &mut Change, channel: ChannelId, member: MemberId) -> Result<()> {
-    sqlx::query("delete from channel_members where channel_id = $1 and member_id = $2")
-        .bind(channel)
-        .bind(member)
-        .execute(change.db())
-        .await?;
-    sqlx::query("update channels set member_count = member_count - 1 where id = $1").bind(channel).execute(change.db()).await?;
-    change.log(Audience::Member(member), &Event::ChannelLeft { channel }).await?;
-    let row: ChannelRow = sqlx::query_as("select * from channel_view where id = $1").bind(channel).fetch_one(change.db()).await?;
-    announce(change, row.into()).await
 }
 
 async fn open_direct(app: App, actor: Actor, req: OpenDirect) -> Result<ChannelEntry> {
@@ -352,24 +362,4 @@ async fn open_direct(app: App, actor: Actor, req: OpenDirect) -> Result<ChannelE
     let entry = entry(change.db(), id, actor.member).await?;
     change.commit().await?;
     Ok(entry)
-}
-
-async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<Membership> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    // Reading ahead of the log would hide messages nobody has written yet.
-    let read = req.seq.clamp(EventSeq::ZERO, change.position());
-    let updated = sqlx::query("update channel_members set last_read = $3 where channel_id = $1 and member_id = $2")
-        .bind(req.channel)
-        .bind(actor.member)
-        .bind(read)
-        .execute(change.db())
-        .await?;
-    if updated.rows_affected() == 0 {
-        return Err(Error::from(ApiError::not_found("You aren't in that channel.")));
-    }
-    let membership = entry(change.db(), req.channel, actor.member).await?.membership;
-    let event = Event::MembershipUpdated { channel: req.channel, membership: membership.clone() };
-    change.log(Audience::Member(actor.member), &event).await?;
-    change.commit().await?;
-    Ok(membership)
 }

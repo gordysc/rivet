@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use rivet_core::account::{Secret, Session, SignUp};
+use rivet_core::channel::{MarkRead, OpenDirect};
 use rivet_core::event::{ClientFrame, ServerFrame};
 use rivet_core::message::{Message, Post};
 use rivet_core::method::WORKSPACE_HEADER;
@@ -117,7 +118,7 @@ impl Person {
         headers.insert("authorization", format!("Bearer {}", self.token.as_ref().unwrap().expose()).parse().unwrap());
         headers.insert(WORKSPACE_HEADER, self.workspace.as_ref().unwrap().workspace.id.to_string().parse().unwrap());
         let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-        let mut gateway = Gateway { socket };
+        let mut gateway = Gateway { socket, person: self.clone() };
         gateway.send(&ClientFrame::Hello { seq }).await;
         gateway
     }
@@ -133,6 +134,7 @@ impl Person {
 /// An open gateway connection.
 pub struct Gateway {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    person: Person,
 }
 
 impl Gateway {
@@ -164,6 +166,24 @@ impl Gateway {
         loop {
             if let (_, Event::MessagePosted { message, .. }) = self.event().await {
                 return message;
+            }
+        }
+    }
+
+    /// Waits until this connection's feed has passed the current log position, failing if any
+    /// unexpected frame arrives before then.
+    pub async fn assert_quiet(&mut self) {
+        // Marking a self-DM read logs a member-only event strictly after everything already
+        // committed, without sending anything to other connections in the workspace.
+        let dm = self.person.call(OpenDirect { members: Vec::new() }).await.unwrap().channel.id;
+        let before = self.person.boot().await.seq;
+        self.person.call(MarkRead { channel: dm, seq: EventSeq::ZERO }).await.unwrap();
+        loop {
+            match self.next().await {
+                ServerFrame::Event { seq, event: Event::MembershipUpdated { channel, .. } } if channel == dm && seq > before => return,
+                ServerFrame::Event { event: Event::ChannelJoined { entry }, .. } if entry.channel.id == dm => {}
+                ServerFrame::Event { event: Event::ChannelUpdated { channel }, .. } if channel.id == dm => {}
+                other => panic!("expected no events, got {other:?}"),
             }
         }
     }

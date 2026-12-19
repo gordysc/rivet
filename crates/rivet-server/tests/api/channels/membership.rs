@@ -1,0 +1,250 @@
+//! Inviting, removing, listing members, and personal channel preferences.
+
+use std::time::Instant;
+
+use rivet_core::account::{Secret, SignIn};
+use rivet_core::channel::{Invite, Members, Remove, SetPreferences};
+use rivet_core::message::MessageKind;
+use rivet_core::workspace::Role;
+use rivet_core::{ErrorCode, Event, MemberId};
+use rivet_server::bus::Bus;
+use sqlx::PgPool;
+
+use super::{channel, history};
+use crate::harness::{PASSWORD, Person, serve};
+
+#[sqlx::test]
+async fn invite_adds_many_with_one_notice_and_refuses_bad_targets(db: PgPool) {
+    let address = serve(db.clone(), Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let admin = ada.invite("Al", Role::Admin).await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let cleo = ada.invite("Cleo", Role::Member).await;
+    let deactivated = ada.invite("Dan", Role::Member).await;
+    let guest = ada.invite("Gus", Role::Guest).await;
+    let outsider_guest = ada.invite("Gail", Role::Guest).await;
+    let eve = Person::founder(&address, "Eve").await;
+
+    sqlx::query("update members set deactivated_at = now() where id = $1").bind(deactivated.member()).execute(&db).await.unwrap();
+
+    let open = bob.call(channel("team", false)).await.unwrap().channel.id;
+    let secret = bob.call(channel("vault", true)).await.unwrap().channel.id;
+
+    // Permissions: unjoined member can't invite; guest can't invite; non-member of private gets NotFound.
+    assert_eq!(cleo.refused(Invite { channel: open, members: vec![guest.member()] }).await, ErrorCode::Forbidden);
+    assert_eq!(admin.refused(Invite { channel: secret, members: vec![cleo.member()] }).await, ErrorCode::NotFound);
+    assert_eq!(eve.refused(Invite { channel: open, members: vec![eve.member()] }).await, ErrorCode::NotFound);
+
+    // Unknown, other-workspace or deactivated members refuse the entire batch (adding nobody).
+    for bad in [MemberId::new(), eve.member(), deactivated.member()] {
+        assert_eq!(bob.refused(Invite { channel: open, members: vec![cleo.member(), bad] }).await, ErrorCode::NotFound);
+    }
+    assert_eq!(bob.call(Members { channel: open, query: String::new(), after: None }).await.unwrap().members.len(), 1);
+
+    // Admin not in a public channel CAN invite others; invited member gets ChannelJoined while uninvited guests hear nothing.
+    let (mut guest_ws, mut gail_ws, mut eve_ws) = (guest.listen().await, outsider_guest.listen().await, eve.listen().await);
+    admin.call(Invite { channel: open, members: vec![bob.member(), cleo.member(), guest.member(), guest.member()] }).await.unwrap();
+
+    let (_, joined) = guest_ws.event().await;
+    assert!(matches!(joined, Event::ChannelJoined { entry } if entry.channel.id == open && entry.channel.member_count == 3));
+    let notice = guest_ws.message().await;
+    assert_eq!((notice.author, notice.kind), (admin.member(), MessageKind::Notice));
+    assert!(notice.text.contains(&format!("<@{}>", cleo.member())) && notice.text.contains(&format!("<@{}>", guest.member())));
+    assert!(!notice.text.contains(&format!("<@{}>", bob.member())), "Bob was already in the channel");
+    gail_ws.assert_quiet().await;
+    eve_ws.assert_quiet().await;
+
+    // Guest in channel still can't invite; re-inviting people already in is a no-op with no new notice.
+    assert_eq!(guest.refused(Invite { channel: open, members: vec![outsider_guest.member()] }).await, ErrorCode::Forbidden);
+    let before = history(&bob, open).await.len();
+    bob.call(Invite { channel: open, members: vec![cleo.member(), guest.member()] }).await.unwrap();
+    assert_eq!(history(&bob, open).await.len(), before);
+
+    // Adding 50 people in one call creates ONE notice, not 50, and doesn't advance last_seq or mentions.
+    let workspace = ada.workspace.as_ref().unwrap().workspace.id;
+    let fifty: Vec<MemberId> = sqlx::query_scalar(
+        "with acc as (
+            insert into accounts (id, email, name)
+            select gen_random_uuid(), 'bulk' || i || '@example.com', 'Bulk ' || i
+              from generate_series(1, 50) i
+            returning id, name
+         )
+         insert into members (id, workspace_id, account_id, role, display_name, full_name)
+         select gen_random_uuid(), $1, id, 'member', name, name from acc
+         returning id",
+    )
+    .bind(workspace)
+    .fetch_all(&db)
+    .await
+    .unwrap();
+
+    let before_bulk = history(&bob, open).await.len();
+    bob.call(Invite { channel: open, members: fifty }).await.unwrap();
+    let after_bulk = history(&bob, open).await;
+    assert_eq!(after_bulk.len(), before_bulk + 1, "50 invitees must produce exactly one notice");
+    assert_eq!(after_bulk.last().unwrap().kind, MessageKind::Notice);
+    let entry = bob.boot().await.channels.into_iter().find(|c| c.channel.id == open).unwrap();
+    assert_eq!((entry.channel.member_count, entry.channel.last_seq.0, entry.membership.mentions), (53, 0, 0));
+}
+
+#[sqlx::test]
+async fn remove_sends_channel_left_and_posts_notice(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let cleo = ada.invite("Cleo", Role::Member).await;
+    let dan = ada.invite("Dan", Role::Member).await;
+    let guest = ada.invite("Gus", Role::Guest).await;
+    let eve = Person::founder(&address, "Eve").await;
+
+    let room = bob.call(channel("ops", true)).await.unwrap().channel.id;
+    bob.call(Invite { channel: room, members: vec![cleo.member(), dan.member(), guest.member()] }).await.unwrap();
+
+    // Non-creator member and guest can't remove; removing self is invalid; missing target is NotFound.
+    assert_eq!(cleo.refused(Remove { channel: room, member: dan.member() }).await, ErrorCode::Forbidden);
+    assert_eq!(guest.refused(Remove { channel: room, member: dan.member() }).await, ErrorCode::Forbidden);
+    assert_eq!(bob.refused(Remove { channel: room, member: bob.member() }).await, ErrorCode::Invalid);
+    assert_eq!(bob.refused(Remove { channel: room, member: ada.member() }).await, ErrorCode::NotFound);
+    assert_eq!(bob.refused(Remove { channel: room, member: eve.member() }).await, ErrorCode::NotFound);
+
+    let (mut cleo_ws, mut dan_ws, mut eve_ws) = (cleo.listen().await, dan.listen().await, eve.listen().await);
+    bob.call(Remove { channel: room, member: dan.member() }).await.unwrap();
+    bob.post(room, "after Dan left").await;
+
+    // Dan gets ChannelLeft and hears neither the removal notice nor subsequent messages.
+    assert_eq!(dan_ws.event().await.1, Event::ChannelLeft { channel: room });
+    dan_ws.assert_quiet().await;
+
+    // Cleo (still in room) gets ChannelUpdated, the removal notice, and the next message.
+    let (_, updated) = cleo_ws.event().await;
+    assert!(matches!(updated, Event::ChannelUpdated { channel } if channel.id == room && channel.member_count == 3));
+    let notice = cleo_ws.message().await;
+    assert_eq!(
+        (notice.author, notice.kind, notice.text.as_str()),
+        (bob.member(), MessageKind::Notice, format!("removed <@{}>.", dan.member()).as_str())
+    );
+    assert_eq!(cleo_ws.message().await.text, "after Dan left");
+    eve_ws.assert_quiet().await;
+}
+
+#[sqlx::test]
+async fn members_pages_sorts_searches_and_scales_to_5000(db: PgPool) {
+    let address = serve(db.clone(), Bus::local()).await;
+    let ada = Person::founder(&address, "Ada Lovelace").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let guest = ada.invite("Gus", Role::Guest).await;
+    let eve = Person::founder(&address, "Eve").await;
+    let workspace = ada.workspace.as_ref().unwrap().workspace.id;
+
+    let room = ada.call(channel("big-room", false)).await.unwrap().channel.id;
+    let secret = ada.call(channel("secret-room", true)).await.unwrap().channel.id;
+
+    // Access control and bad cursor.
+    assert_eq!(guest.refused(Members { channel: room, query: String::new(), after: None }).await, ErrorCode::NotFound);
+    assert_eq!(bob.refused(Members { channel: secret, query: String::new(), after: None }).await, ErrorCode::NotFound);
+    assert_eq!(eve.refused(Members { channel: room, query: String::new(), after: None }).await, ErrorCode::NotFound);
+    assert_eq!(ada.refused(Members { channel: room, query: String::new(), after: Some("not-a-cursor".into()) }).await, ErrorCode::Invalid);
+
+    // Insert 5,000 members: 60 duplicate "Alex"es spanning a page boundary, one "Zara_100%", and 4,939 numbered members.
+    sqlx::query(
+        "with spec as (
+            select i,
+                   case
+                       when i <= 60 then 'Alex'
+                       when i = 61 then 'Zara_100%'
+                       else 'Member ' || lpad(i::text, 4, '0')
+                   end as display_name,
+                   case
+                       when i = 61 then 'Zara Special Fullname'
+                       else 'Person ' || i
+                   end as full_name
+              from generate_series(1, 5000) i
+         ),
+         acc as (
+            insert into accounts (id, email, name)
+            select gen_random_uuid(), 'scale' || i || '@example.com', full_name from spec
+            returning id, name
+         ),
+         paired as (
+            select a.id as account_id, s.display_name, s.full_name
+              from acc a join spec s on a.name = s.full_name
+         ),
+         inserted as (
+            insert into members (id, workspace_id, account_id, role, display_name, full_name)
+            select gen_random_uuid(), $1, account_id, 'member', display_name, full_name from paired
+            returning id
+         )
+         insert into channel_members (channel_id, member_id)
+         select $2, id from inserted",
+    )
+    .bind(workspace)
+    .bind(room)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    // Page across the 60 duplicate "Alex"es (plus Ada first): every single Alex appears once, none skipped.
+    let started = Instant::now();
+    let page1 = ada.call(Members { channel: room, query: String::new(), after: None }).await.unwrap();
+    let page2 = ada.call(Members { channel: room, query: String::new(), after: page1.next.clone() }).await.unwrap();
+    let search_alex = ada.call(Members { channel: room, query: "alex".into(), after: None }).await.unwrap();
+    let search_alex_p2 = ada.call(Members { channel: room, query: "alex".into(), after: search_alex.next.clone() }).await.unwrap();
+    let search_literal = ada.call(Members { channel: room, query: "_100%".into(), after: None }).await.unwrap();
+    let search_full = ada.call(Members { channel: room, query: "Special Fullname".into(), after: None }).await.unwrap();
+    assert!(started.elapsed().as_secs() < 2, "paging/searching 5,000 members took {:?}", started.elapsed());
+
+    assert_eq!(page1.members[0], ada.member(), "Ada sorts before Alex");
+    assert_eq!(page1.members.len(), 50);
+    assert!(page1.next.is_some());
+    assert_eq!(page2.members.len(), 50);
+    assert!(page1.members.iter().all(|id| !page2.members.contains(id)), "pages must not overlap");
+
+    assert_eq!(search_alex.members.len(), 50);
+    assert_eq!(search_alex_p2.members.len(), 10);
+    assert!(search_alex_p2.next.is_none());
+    assert!(search_alex.members.iter().all(|id| !search_alex_p2.members.contains(id)));
+
+    // Wildcard escaping (`_` and `%`) and full-name search both match only Zara.
+    assert_eq!(search_literal.members.len(), 1);
+    assert_eq!(search_full.members, search_literal.members);
+}
+
+#[sqlx::test]
+async fn set_preferences_reaches_only_callers_own_devices_and_keeps_mentions(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let guest = ada.invite("Gus", Role::Guest).await;
+    let eve = Person::founder(&address, "Eve").await;
+    let general = ada.channel("general").await;
+    let open = ada.call(channel("news", false)).await.unwrap().channel.id;
+    ada.call(Invite { channel: open, members: vec![guest.member()] }).await.unwrap();
+
+    // Must be in the channel to star or mute it.
+    assert_eq!(bob.refused(SetPreferences { channel: open, muted: Some(true), starred: None }).await, ErrorCode::NotFound);
+    assert_eq!(eve.refused(SetPreferences { channel: general, muted: Some(true), starred: None }).await, ErrorCode::NotFound);
+
+    // Guests can star and mute channels they're in.
+    let g_pref = guest.call(SetPreferences { channel: open, muted: Some(true), starred: Some(true) }).await.unwrap();
+    assert!((g_pref.muted, g_pref.starred) == (true, true));
+    let g_pref2 = guest.call(SetPreferences { channel: open, muted: None, starred: Some(false) }).await.unwrap();
+    assert!((g_pref2.muted, g_pref2.starred) == (true, false), "None leaves muted untouched");
+
+    // Sign Bob in on a second device, and verify MembershipUpdated reaches Bob's phone but NOT Ada.
+    let phone_session =
+        Person::stranger(&address).call(SignIn { email: "bob@example.com".into(), password: Secret::new(PASSWORD) }).await.unwrap();
+    let bobs_phone = Person { token: Some(phone_session.token), ..bob.clone() };
+    let (mut phone_ws, mut ada_ws) = (bobs_phone.listen().await, ada.listen().await);
+
+    let muted = bob.call(SetPreferences { channel: general, muted: Some(true), starred: Some(true) }).await.unwrap();
+    assert!((muted.muted, muted.starred) == (true, true));
+
+    let (_, event) = phone_ws.event().await;
+    assert_eq!(event, Event::MembershipUpdated { channel: general, membership: muted });
+    ada_ws.assert_quiet().await;
+
+    // A muted channel still counts mentions.
+    ada.post(general, &format!("<@{}> ping", bob.member())).await;
+    let bobs_general = bob.boot().await.channels.into_iter().find(|c| c.channel.id == general).unwrap();
+    assert!((bobs_general.membership.muted, bobs_general.membership.mentions) == (true, 1));
+}

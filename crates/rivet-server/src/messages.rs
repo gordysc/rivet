@@ -8,8 +8,8 @@ use rivet_core::message::{
 };
 use rivet_core::workspace::Role;
 use rivet_core::{ApiError, ChannelId, Empty, Event, EventSeq, MemberId, MessageId, markup};
+use sqlx::PgConnection;
 use sqlx::types::Json;
-use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::auth::Actor;
@@ -184,7 +184,8 @@ async fn insert(change: &mut Change, actor: &Actor, channel: ChannelId, new: &Ne
     if !mentions.members.is_empty() {
         mentions.members = insert_mentions(change.db(), actor, channel, seq, id, &mentions.members).await?;
     }
-    if new.thread.is_none() || new.broadcast {
+    // Notices stay in history without marking the channel unread.
+    if new.kind == MessageKind::Text && (new.thread.is_none() || new.broadcast) {
         sqlx::query("update channels set last_seq = $2 where id = $1").bind(channel).bind(seq).execute(change.db()).await?;
     }
     // Writing in a channel means having read it. Their devices work this out for themselves.
@@ -279,6 +280,9 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
 async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     let mut change = Change::begin(&app, actor.workspace).await?;
     let before = find(change.db(), &actor, req.message).await?;
+    if access(change.db(), &actor, before.channel).await?.channel.archived {
+        return Err(ApiError::forbidden("That channel is archived, so its messages can't be deleted.").into());
+    }
     if before.author != actor.member && actor.role < Role::Admin {
         return Err(ApiError::forbidden("You can only delete your own messages.").into());
     }
@@ -330,20 +334,22 @@ async fn react(app: App, actor: Actor, req: React) -> Result<Empty> {
 }
 
 async fn history(app: App, actor: Actor, req: History) -> Result<HistoryOutput> {
-    let channel = access(&mut *app.db.acquire().await?, &actor, req.channel).await?.channel.id;
-    let source = Source { db: &app.db, channel, thread: req.thread };
+    let mut tx = app.snapshot().await?;
+    let channel = access(&mut tx, &actor, req.channel).await?.channel.id;
+    let source = Source { channel, thread: req.thread };
     let limit = i64::from(req.limit.clamp(1, MAX_PAGE));
     let (older, newer) = match req.from {
-        Anchor::Latest => (source.older(EventSeq(i64::MAX), limit).await?, Page::default()),
-        Anchor::Before(seq) => (source.older(seq, limit).await?, Page { messages: Vec::new(), more: true }),
-        Anchor::After(seq) => (Page { messages: Vec::new(), more: true }, source.newer(seq, limit).await?),
+        Anchor::Latest => (source.older(&mut tx, EventSeq(i64::MAX), limit).await?, Page::default()),
+        Anchor::Before(seq) => (source.older(&mut tx, seq, limit).await?, Page { messages: Vec::new(), more: true }),
+        Anchor::After(seq) => (Page { messages: Vec::new(), more: true }, source.newer(&mut tx, seq, limit).await?),
         Anchor::Around(seq) => {
             // The message itself is the first of the newer half, which is never empty.
             let before = limit / 2;
             let from = EventSeq(seq.0.saturating_sub(1));
-            (source.older(seq, before).await?, source.newer(from, limit - before).await?)
+            (source.older(&mut tx, seq, before).await?, source.newer(&mut tx, from, limit - before).await?)
         }
     };
+    tx.commit().await?;
     let mut messages = older.messages;
     messages.reverse();
     messages.extend(newer.messages);
@@ -351,8 +357,7 @@ async fn history(app: App, actor: Actor, req: History) -> Result<HistoryOutput> 
 }
 
 /// What a page of history is read from: a channel, or one thread in it.
-struct Source<'a> {
-    db: &'a PgPool,
+struct Source {
     channel: ChannelId,
     thread: Option<MessageId>,
 }
@@ -364,9 +369,9 @@ struct Page {
     more: bool,
 }
 
-impl Source<'_> {
+impl Source {
     /// Messages before `seq`, the newest first.
-    async fn older(&self, seq: EventSeq, limit: i64) -> Result<Page> {
+    async fn older(&self, db: &mut PgConnection, seq: EventSeq, limit: i64) -> Result<Page> {
         let query = match self.thread {
             None => sqlx::query_as(
                 "select * from message_view
@@ -378,11 +383,11 @@ impl Source<'_> {
                   order by seq desc limit $3",
             ),
         };
-        self.page(query, seq, limit).await
+        self.page(db, query, seq, limit).await
     }
 
     /// Messages after `seq`, the oldest first.
-    async fn newer(&self, seq: EventSeq, limit: i64) -> Result<Page> {
+    async fn newer(&self, db: &mut PgConnection, seq: EventSeq, limit: i64) -> Result<Page> {
         let query = match self.thread {
             None => sqlx::query_as(
                 "select * from message_view
@@ -394,11 +399,12 @@ impl Source<'_> {
                   order by seq limit $3",
             ),
         };
-        self.page(query, seq, limit).await
+        self.page(db, query, seq, limit).await
     }
 
     async fn page(
         &self,
+        db: &mut PgConnection,
         query: sqlx::query::QueryAs<'static, sqlx::Postgres, MessageRow, sqlx::postgres::PgArguments>,
         seq: EventSeq,
         limit: i64,
@@ -408,7 +414,7 @@ impl Source<'_> {
         if let Some(thread) = self.thread {
             query = query.bind(thread);
         }
-        let mut rows = query.fetch_all(self.db).await?;
+        let mut rows = query.fetch_all(db).await?;
         let wanted = usize::try_from(limit).unwrap_or_default();
         let more = rows.len() > wanted;
         rows.truncate(wanted);
