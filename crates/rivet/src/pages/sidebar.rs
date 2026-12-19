@@ -151,8 +151,25 @@ fn channel(home: &Home, entry: &ChannelEntry, ui: &Ui<'_>) -> El {
                 s.open_channel(id);
             }
         });
-    if unread.mentions > 0 && !entry.membership.muted {
-        item = item.trailing(widgets::badge(k, unread.mentions));
+    let has_draft = home.has_draft(id);
+    let has_badge = unread.mentions > 0 && !entry.membership.muted;
+    if has_draft || has_badge {
+        let mut trailing = row().gap(6.0).center_y();
+        if has_draft {
+            trailing = trailing.child(
+                row()
+                    .key(format!("draft-{id}"))
+                    .size(16.0, 16.0)
+                    .center()
+                    .label("Draft")
+                    .help("Draft")
+                    .child(icon(&icons::PENCIL, 12.0).color(k.c.icon_muted)),
+            );
+        }
+        if has_badge {
+            trailing = trailing.child(widgets::badge(k, unread.mentions));
+        }
+        item = item.trailing(trailing);
     }
     // A row takes its ink from the kit, which is quieter than a name with something new should be.
     let item = if loud {

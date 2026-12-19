@@ -5,7 +5,7 @@ use rune::{El, TextStyle, col, icon, row, text};
 use crate::app::{App, Home};
 use crate::icons;
 use crate::pages::{composer, transcript};
-use crate::ui::{Ui, avatar, dialogs::Confirm, widgets};
+use crate::ui::{Ui, avatar, composer as ui_composer, dialogs::Confirm, widgets};
 
 /// The channel's name and topic, for the toolbar.
 pub fn title(home: &Home, ui: &Ui<'_>) -> El {
@@ -51,7 +51,7 @@ pub fn actions(home: &Home, ui: &Ui<'_>) -> Vec<El> {
 }
 
 /// The conversation and its composer.
-pub fn view(app: &App, home: &Home, ui: &Ui<'_>) -> El {
+pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
     let mut page = col()
         .key("channel")
         .w_full()
@@ -62,13 +62,14 @@ pub fn view(app: &App, home: &Home, ui: &Ui<'_>) -> El {
         .on_layout(|s: &mut App, _| s.changed());
     page = page.child(transcript::view(home, &home.transcript, ui, "transcript").grow(1.0).min_h(0.0));
     if let Some(place) = home.transcript.place() {
+        ui_composer::edit_overlay(home, place, ui);
         page = page.child(composer::view(app, home, place, ui));
     }
     page
 }
 
 /// The open thread, for the pane on the right.
-pub fn thread(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
+pub fn thread(app: &App, home: &Home, ui: &mut Ui<'_>) -> Option<El> {
     let k = ui.k;
     let thread = home.thread.as_ref()?;
     let place = thread.place()?;
@@ -84,6 +85,9 @@ pub fn thread(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
         .child(text("Thread").font(TextStyle::new(16.0, 650.0)).color(k.c.text_base))
         .child(text(channel).font(k.ty.ui).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0))
         .child(widgets::icon_button(k, &icons::CLOSE, "Close thread", |s: &mut App| s.close_thread()).key("close-thread"));
+    let list = transcript::view(home, thread, ui, "thread").grow(1.0).min_h(0.0);
+    ui_composer::edit_overlay(home, place, ui);
+    let compose = composer::view(app, home, place, ui);
     Some(
         col()
             .w_full()
@@ -92,7 +96,7 @@ pub fn thread(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
             // Keeps its composer level with the channel's, whose panel ends above the window's edge.
             .pb(8.0)
             .child(head)
-            .child(transcript::view(home, thread, ui, "thread").grow(1.0).min_h(0.0))
-            .child(composer::view(app, home, place, ui)),
+            .child(list)
+            .child(compose),
     )
 }

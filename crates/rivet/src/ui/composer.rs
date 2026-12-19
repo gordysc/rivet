@@ -1,0 +1,892 @@
+//! Shared rich message composer used by channels, threads and inline message editing.
+
+use rune::{Align, El, Icon, Key, Side, TextEdit, TextStyle, Tx, col, el, icon, row, text};
+use rune_kit::{Kit, PopupItem, PopupList, TextArea, TextInput};
+
+use crate::app::{App, Home, Place};
+use crate::compose::{self, ComposerState, ComposerTarget, Editing, Format, HighlightColors, LinkEditor, Suggestion, Trigger, TriggerKind};
+use crate::ui::{Ui, avatar, widgets};
+use crate::{icons, theme};
+
+/// Maximum rows allowed in `auto_grow` before the explicit `max_height` cap takes over.
+const MAX_GROW_ROWS: usize = 32;
+/// Minimum editable area height in points so the field stays comfortable even in short windows.
+const MIN_FIELD_HEIGHT: f32 = 72.0;
+/// Maximum editable area height in points so a tall window never lets the composer dominate.
+const MAX_FIELD_HEIGHT: f32 = 260.0;
+/// Default popup width in points for `@`, `#`, and `:` suggestions.
+const SUGGESTION_WIDTH: f32 = 320.0;
+/// Maximum popup height in points before the suggestion list scrolls.
+const SUGGESTION_MAX_HEIGHT: f32 = 240.0;
+
+/// Stable element keys for one composer instance so channel, thread, and inline-edit composers
+/// never collide when mounted together.
+#[derive(Clone, Copy)]
+struct Keys {
+    /// Outer composer card, used as the suggestion popup anchor.
+    box_anchor: &'static str,
+    /// Multi-line text field.
+    field: &'static str,
+    /// Formatting toolbar strip. Not `toolbar`: that is the key of the window's own bar.
+    toolbar: &'static str,
+    /// `Aa` toggle button for showing or hiding the toolbar.
+    toggle_toolbar: &'static str,
+    /// `@` helper button that starts a mention.
+    insert_mention: &'static str,
+    /// Send button (channel and thread composers).
+    send: &'static str,
+    /// Inline link bar container.
+    link_bar: &'static str,
+    /// Link label field.
+    link_label: &'static str,
+    /// Link URL field.
+    link_url: &'static str,
+    /// Link apply button.
+    link_apply: &'static str,
+    /// Link cancel button.
+    link_cancel: &'static str,
+    /// Suggestion popup list key.
+    suggestions: &'static str,
+    /// Prefix for formatting toolbar button keys.
+    fmt_prefix: &'static str,
+}
+
+/// Returns the non-colliding element [`Keys`] for `target`.
+const fn keys_for(target: ComposerTarget) -> Keys {
+    match target {
+        ComposerTarget::Place(Place { thread: None, .. }) => Keys {
+            box_anchor: "composer-box",
+            field: "message-field",
+            toolbar: "format-toolbar",
+            toggle_toolbar: "toggle-toolbar",
+            insert_mention: "insert-mention",
+            send: "send",
+            link_bar: "link-bar",
+            link_label: "link-label",
+            link_url: "link-url",
+            link_apply: "link-apply",
+            link_cancel: "link-cancel",
+            suggestions: "suggestions",
+            fmt_prefix: "fmt-",
+        },
+        ComposerTarget::Place(Place { thread: Some(_), .. }) => Keys {
+            box_anchor: "reply-composer-box",
+            field: "reply-field",
+            toolbar: "reply-toolbar",
+            toggle_toolbar: "reply-toggle-toolbar",
+            insert_mention: "reply-insert-mention",
+            send: "reply-send",
+            link_bar: "reply-link-bar",
+            link_label: "reply-link-label",
+            link_url: "reply-link-url",
+            link_apply: "reply-link-apply",
+            link_cancel: "reply-link-cancel",
+            suggestions: "reply-suggestions",
+            fmt_prefix: "reply-fmt-",
+        },
+        ComposerTarget::Edit => Keys {
+            box_anchor: "edit-box",
+            field: "edit-field",
+            toolbar: "edit-toolbar",
+            toggle_toolbar: "edit-toggle-toolbar",
+            insert_mention: "edit-insert-mention",
+            send: "edit-save",
+            link_bar: "edit-link-bar",
+            link_label: "edit-link-label",
+            link_url: "edit-link-url",
+            link_apply: "edit-link-apply",
+            link_cancel: "edit-link-cancel",
+            suggestions: "edit-suggestions",
+            fmt_prefix: "edit-fmt-",
+        },
+    }
+}
+
+/// Returns the key of the multi-line text field for `target`.
+#[must_use]
+pub const fn field_key(target: ComposerTarget) -> &'static str {
+    keys_for(target).field
+}
+
+/// Returns the Lucide icon for formatting action `format`.
+fn format_icon(format: Format) -> &'static Icon {
+    match format {
+        Format::Bold => &icons::BOLD,
+        Format::Italic => &icons::ITALIC,
+        Format::Strike => &icons::STRIKETHROUGH,
+        Format::Link => &icons::LINK,
+        Format::OrderedList => &icons::LIST_ORDERED,
+        Format::BulletedList => &icons::LIST_BULLETED,
+        Format::Quote => &icons::QUOTE,
+        Format::Code => &icons::CODE,
+        Format::CodeBlock => &icons::CODE_BLOCK,
+    }
+}
+
+/// Computes the editable area's max height so the whole composer grows to roughly one third of the
+/// window height and then scrolls.
+fn field_max_height(window_height: f32, toolbar_open: bool, link_open: bool) -> f32 {
+    let chrome = if toolbar_open { 34.0 } else { 0.0 } + if link_open { 44.0 } else { 0.0 } + 36.0;
+    (window_height / 3.0 - chrome).clamp(MIN_FIELD_HEIGHT, MAX_FIELD_HEIGHT)
+}
+
+/// Draws a channel or thread composer card and pushes its suggestion popup into `ui.layer` when
+/// open.
+pub fn channel_view(home: &Home, place: Place, placeholder: &str, ui: &mut Ui<'_>) -> El {
+    let target = ComposerTarget::Place(place);
+    let empty_edit = TextEdit::default();
+    let empty_state = ComposerState::default();
+    let edit = home.drafts.get(&place).unwrap_or(&empty_edit);
+    let state = home.composers.get(&place).unwrap_or(&empty_state);
+    let max_h = field_max_height(ui.height, home.toolbar_visible, state.link.is_some());
+    let active_option = mount_suggestions(home, target, edit, state, ui);
+    composer_card(
+        ui.k,
+        CardSpec {
+            toolbar_visible: home.toolbar_visible,
+            target,
+            edit,
+            state,
+            placeholder,
+            max_h,
+            active_option,
+            error: None,
+            saving: false,
+            show_hint: place.thread.is_none(),
+        },
+    )
+}
+
+/// Draws the inline message editor card for `editing` inside a transcript row.
+///
+/// Call [`edit_overlay`] from the enclosing channel or thread view to mount its suggestion popup
+/// in `ui.layer`.
+pub fn edit_view(k: &Kit, toolbar_visible: bool, editing: &Editing, window_height: f32) -> El {
+    let max_h = field_max_height(window_height, toolbar_visible, editing.ui.link.is_some()).min(220.0);
+    composer_card(
+        k,
+        CardSpec {
+            toolbar_visible,
+            target: ComposerTarget::Edit,
+            edit: &editing.edit,
+            state: &editing.ui,
+            placeholder: "Edit message",
+            max_h,
+            active_option: None,
+            error: editing.error.as_deref(),
+            saving: editing.saving,
+            show_hint: false,
+        },
+    )
+}
+
+/// Mounts the floating suggestion popup for [`Home::editing`] when the edited message lives in
+/// `place`.
+pub fn edit_overlay(home: &Home, place: Place, ui: &mut Ui<'_>) {
+    if let Some(editing) = home.editing.as_ref().filter(|e| e.place == place) {
+        let _ = mount_suggestions(home, ComposerTarget::Edit, &editing.edit, &editing.ui, ui);
+    }
+}
+
+/// Configuration for rendering one [`composer_card`].
+///
+/// Borrows strings and editor state for lifetime `'a` to avoid cloning on every frame.
+struct CardSpec<'a> {
+    /// Whether the top formatting toolbar is shown.
+    toolbar_visible: bool,
+    /// Which draft or inline editor this card edits.
+    target: ComposerTarget,
+    /// Current text, selection, focus, and pills.
+    edit: &'a TextEdit,
+    /// Suggestion popup and inline link editor state.
+    state: &'a ComposerState,
+    /// Placeholder text shown when `edit` is empty.
+    placeholder: &'a str,
+    /// Maximum editable height in points before scrolling.
+    max_h: f32,
+    /// Active suggestion option key for screen readers, when suggestions are open.
+    active_option: Option<String>,
+    /// Inline error message shown when saving an edit failed.
+    error: Option<&'a str>,
+    /// Whether an inline edit save request is in flight.
+    saving: bool,
+    /// Whether to show the subtle keyboard hint beside the Send button.
+    show_hint: bool,
+}
+
+/// Builds the full composer card: optional toolbar, optional link bar, auto-growing text area,
+/// optional inline error, and footer bar.
+fn composer_card(k: &Kit, spec: CardSpec<'_>) -> El {
+    let target = spec.target;
+    let keys = keys_for(target);
+    let focused = spec.edit.focused || spec.state.link.as_ref().is_some_and(|link| link.url.focused || link.label.focused);
+    let active = compose::active_formats(spec.edit);
+    let colors = HighlightColors { marker: k.c.text_faint, accent: k.c.text_accent, code_bg: k.c.layer_02 };
+    let spans = compose::highlight_spans(spec.edit, colors);
+
+    let field = TextArea::new(spec.edit)
+        .label(spec.placeholder)
+        .placeholder(spec.placeholder)
+        .width(None)
+        .plain()
+        .auto_grow(1, MAX_GROW_ROWS)
+        .max_height(spec.max_h)
+        .scroll_bar(true)
+        .scroll_fade(rune::ScrollFade::strength(10.0))
+        .spans(spans)
+        .pill_colors(k.c.text_accent.alpha(0.14), Some(k.c.text_accent))
+        .active_descendant(spec.active_option)
+        .on_edit(move |s: &mut App| s.composer_edit_mut(target))
+        .on_change(move |s: &mut App, _| s.composer_changed(target))
+        .on_input_selection(move |s: &mut App, _| s.composer_sync_suggestions(target))
+        .on_submit(move |s: &mut App, tx| s.composer_submit(target, tx))
+        .on_input_paste(move |s: &mut App, clipboard, _| s.composer_paste(target, clipboard))
+        .on_key_preview(move |s: &mut App, event, tx| s.composer_key_preview(target, event, tx))
+        .build(k)
+        .key(keys.field);
+
+    let mut inner = col().w_full().clip_rounded((k.radius.lg - 1.0).max(0.0));
+    if spec.toolbar_visible {
+        inner = inner.child(toolbar(k, target, keys, active));
+    }
+    if let Some(link) = &spec.state.link {
+        inner = inner.child(link_bar(k, target, keys, link));
+    }
+    inner = inner.child(col().w_full().px(4.0).py(2.0).child(field));
+    if let Some(reason) = spec.error {
+        inner = inner.child(col().key("edit-error").w_full().px(10.0).pb(6.0).child(widgets::problem(k, reason)));
+    }
+    inner = inner.child(footer(k, target, keys, spec.toolbar_visible, !spec.edit.text.trim().is_empty(), spec.saving, spec.show_hint));
+
+    // Inset `inner` by 1 pt so the toolbar's fill never paints over the outer 1 pt border, and
+    // keep `.clip_rounded` on `inner` so the outer focus ring stays unclipped.
+    el().key(keys.box_anchor)
+        .w_full()
+        .padding(1.0)
+        .radius(k.radius.lg)
+        .fill(k.c.bg_base)
+        .border(1.0, if focused { k.c.border_focus } else { k.c.border_strong })
+        .focus_within_ring(1.5, 0.0, k.c.text_accent.alpha(0.28))
+        .child(inner)
+}
+
+/// Draws the hideable formatting toolbar strip across the top of the composer card.
+fn toolbar(k: &Kit, target: ComposerTarget, keys: Keys, active: compose::ActiveFormats) -> El {
+    let sep = |id: &str| el().key(format!("{}{id}", keys.fmt_prefix)).w(1.0).h(16.0).mx(4.0).fill(k.c.border_weak);
+    let btn = |format: Format| {
+        let on = active.is_active(format);
+        let help = format.tooltip();
+        let mut button = row()
+            .key(format!("{}{}", keys.fmt_prefix, format.id()))
+            .size(26.0, 26.0)
+            .radius(k.radius.sm)
+            .center()
+            .preserve_focus_on_press(true)
+            .role("button")
+            .label(format.label())
+            .help(help)
+            .on_press(move |s: &mut App, tx: &mut Tx| s.composer_format(target, format, tx))
+            .child(icon(format_icon(format), 14.0).color(if on { k.c.text_accent } else { k.c.icon_muted }));
+        if on {
+            button = button.fill(k.c.text_accent.alpha(0.14));
+        } else {
+            button = button.hover_fill(k.c.hover);
+        }
+        button
+    };
+
+    row()
+        .key(keys.toolbar)
+        .w_full()
+        .min_h(34.0)
+        .px(6.0)
+        .py(4.0)
+        .gap(2.0)
+        .flex_wrap()
+        .center_y()
+        .fill(k.c.layer_01)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(btn(Format::Bold))
+        .child(btn(Format::Italic))
+        .child(btn(Format::Strike))
+        .child(sep("sep-1"))
+        .child(btn(Format::Link))
+        .child(sep("sep-2"))
+        .child(btn(Format::OrderedList))
+        .child(btn(Format::BulletedList))
+        .child(sep("sep-3"))
+        .child(btn(Format::Quote))
+        .child(sep("sep-4"))
+        .child(btn(Format::Code))
+        .child(btn(Format::CodeBlock))
+}
+
+/// Draws the inline link form for adding a `<url|label>` link inside the composer.
+fn link_bar(k: &Kit, target: ComposerTarget, keys: Keys, link: &LinkEditor) -> El {
+    let label_field = TextInput::new(&link.label)
+        .label("Link text")
+        .placeholder("Text (optional)")
+        .width(None)
+        .on_edit(move |s: &mut App| s.composer_link_label_mut(target))
+        .on_submit(move |s: &mut App, tx| s.composer_apply_link(target, tx))
+        .on_key_preview(move |s: &mut App, event, tx| {
+            if event.key == Key::Escape {
+                s.composer_close_link(target, tx);
+                return true;
+            }
+            false
+        })
+        .build(k)
+        .key(keys.link_label);
+
+    let url_field = TextInput::new(&link.url)
+        .label("Link address")
+        .placeholder("https://example.com")
+        .width(None)
+        .invalid(link.error.is_some())
+        .on_edit(move |s: &mut App| s.composer_link_url_mut(target))
+        .on_submit(move |s: &mut App, tx| s.composer_apply_link(target, tx))
+        .on_key_preview(move |s: &mut App, event, tx| {
+            if event.key == Key::Escape {
+                s.composer_close_link(target, tx);
+                return true;
+            }
+            false
+        })
+        .build(k)
+        .key(keys.link_url);
+
+    let cancel = widgets::quiet(k, "Cancel", move |s: &mut App, tx: &mut Tx| s.composer_close_link(target, tx)).key(keys.link_cancel);
+    let apply = widgets::primary(k, "Apply", move |s: &mut App, tx: &mut Tx| s.composer_apply_link(target, tx)).key(keys.link_apply);
+
+    let mut bar = col()
+        .key(keys.link_bar)
+        .w_full()
+        .px(8.0)
+        .py(8.0)
+        .gap(6.0)
+        .fill(k.c.layer_01)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(label_field.grow(1.0).min_w(0.0))
+                .child(url_field.grow(1.4).min_w(0.0))
+                .child(cancel)
+                .child(apply),
+        );
+    if let Some(error) = &link.error {
+        bar = bar.child(widgets::problem(k, error));
+    }
+    bar
+}
+
+/// Draws the bottom strip of the composer card: formatting toggle, mention trigger, optional
+/// keyboard hint, and either the Send button or Save/Cancel buttons.
+fn footer(k: &Kit, target: ComposerTarget, keys: Keys, toolbar_visible: bool, ready: bool, saving: bool, show_hint: bool) -> El {
+    let mut toggle = row()
+        .key(keys.toggle_toolbar)
+        .h(26.0)
+        .px(7.0)
+        .radius(k.radius.sm)
+        .center()
+        .preserve_focus_on_press(true)
+        .role("button")
+        .label(if toolbar_visible { "Hide formatting" } else { "Show formatting" })
+        .help(if toolbar_visible { "Hide formatting" } else { "Show formatting" })
+        .on_press(|s: &mut App| s.toggle_toolbar())
+        .child(text("Aa").font(TextStyle::new(12.5, 600.0)).color(if toolbar_visible { k.c.text_accent } else { k.c.icon_muted }));
+    if toolbar_visible {
+        toggle = toggle.fill(k.c.text_accent.alpha(0.12));
+    } else {
+        toggle = toggle.hover_fill(k.c.hover);
+    }
+
+    let mention = row()
+        .key(keys.insert_mention)
+        .size(26.0, 26.0)
+        .radius(k.radius.sm)
+        .center()
+        .preserve_focus_on_press(true)
+        .hover_fill(k.c.hover)
+        .role("button")
+        .label("Mention someone")
+        .help("Mention someone (@)")
+        .on_press(move |s: &mut App, tx: &mut Tx| s.composer_insert_trigger(target, '@', tx))
+        .child(icon(&icons::AT, 14.0).color(k.c.icon_muted));
+
+    let left = row().gap(2.0).center_y().child(toggle).child(mention);
+
+    let right = match target {
+        ComposerTarget::Place(place) => {
+            let mut send = row()
+                .key(keys.send)
+                .size(30.0, 28.0)
+                .radius(k.radius.md)
+                .center()
+                .fill(if ready { theme::tokens(k).copper } else { k.c.layer_02 })
+                .role("button")
+                .label("Send")
+                .help("Send (Enter)")
+                .disabled(!ready)
+                .child(icon(&icons::SEND, 14.0).color(if ready { k.c.white } else { k.c.icon_faint }));
+            if ready {
+                send = send.on_press(move |s: &mut App| s.send(place));
+            }
+            let mut controls = row().gap(10.0).center_y();
+            if show_hint {
+                controls = controls
+                    .child(text("Enter to send · Shift+Enter for new line").font(TextStyle::new(11.5, 400.0)).color(k.c.text_faint));
+            }
+            controls.child(send)
+        }
+        ComposerTarget::Edit => {
+            let cancel = widgets::quiet(k, "Cancel", |s: &mut App, tx: &mut Tx| s.cancel_editing(tx)).key("edit-cancel");
+            let save = if saving {
+                widgets::busy(k, "Saving…").key("edit-saving")
+            } else {
+                widgets::primary(k, "Save", |s: &mut App| s.finish_editing()).key("edit-save")
+            };
+            row().gap(6.0).center_y().child(cancel).child(save)
+        }
+    };
+
+    row().w_full().h(36.0).px(8.0).gap(8.0).center_y().justify_between().child(left).child(right)
+}
+
+/// Pushes the floating `@`, `#`, or `:` suggestion [`PopupList`] into `ui.layer` when active, and
+/// returns the active option's accessibility key for `aria-activedescendant`.
+fn mount_suggestions(home: &Home, target: ComposerTarget, edit: &TextEdit, state: &ComposerState, ui: &mut Ui<'_>) -> Option<String> {
+    if state.link.is_some() {
+        return None;
+    }
+    let trigger = compose::detect_trigger(edit)?;
+    if state.suggestions.is_dismissed(&trigger) {
+        return None;
+    }
+    let candidates = compose::suggestions_for(&home.store, &trigger);
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let k = ui.k;
+    let keys = keys_for(target);
+    let active_idx = state.suggestions.active.min(candidates.len() - 1);
+    let active_option_key = format!("{}-option-{}", keys.suggestions, candidates[active_idx].id());
+
+    let heading = match trigger.kind {
+        TriggerKind::Mention => "People & groups",
+        TriggerKind::Channel => "Channels",
+        TriggerKind::Emoji => "Emoji",
+    };
+    let header = row().w_full().px(10.0).py(5.0).child(text(heading).font(k.ty.text_small_medium).color(k.c.text_muted));
+
+    let items: Vec<PopupItem> = candidates.iter().map(|item| suggestion_item(k, home, item)).collect();
+    let list_label = format!("{heading} suggestions");
+
+    PopupList::new(keys.suggestions, keys.box_anchor)
+        .side(Side::Top)
+        .align(Align::Start)
+        .gutter(6.0)
+        .width(SUGGESTION_WIDTH)
+        .max_height(SUGGESTION_MAX_HEIGHT)
+        .surface_fill(theme::tokens(k).raised)
+        .label(list_label)
+        .header(header)
+        .open(true)
+        .active(Some(active_idx))
+        .non_blocking_dismiss(true)
+        .exclude_anchor_press(true)
+        .items(items)
+        .on_active(move |s: &mut App, idx| s.composer_set_suggestion(target, idx))
+        .on_choose(move |s: &mut App, chosen_id, tx| s.composer_choose_suggestion_id(target, chosen_id, tx))
+        .on_close(move |s: &mut App| s.composer_dismiss_suggestions(target))
+        .build(k, &mut ui.layer);
+
+    Some(active_option_key)
+}
+
+/// Converts one [`Suggestion`] into a styled [`PopupItem`] row.
+fn suggestion_item(k: &Kit, home: &Home, suggestion: &Suggestion) -> PopupItem {
+    match suggestion {
+        Suggestion::Member { id, display_name, detail, active } => {
+            let face = match home.store.member(*id) {
+                Some(member) => avatar::member(k, member, 22.0),
+                None => avatar::tile(k, id.0, display_name, 22.0),
+            };
+            let leading = row().size(22.0, 22.0).center().child(face).child(
+                el().pin(None, None, Some(-2.0), Some(-2.0))
+                    .padding(1.5)
+                    .radius(6.0)
+                    .fill(theme::tokens(k).raised)
+                    .child(avatar::presence(k, *active)),
+            );
+            let mut item = PopupItem::new(suggestion.id(), display_name.clone()).leading(leading).height(34.0);
+            if !detail.is_empty() {
+                item = item.description(detail.clone());
+            }
+            item
+        }
+        Suggestion::Special { label, detail, .. } => {
+            let badge = row()
+                .size(22.0, 22.0)
+                .radius(6.0)
+                .center()
+                .fill(k.c.text_accent.alpha(0.14))
+                .child(icon(&icons::AT, 13.0).color(k.c.text_accent));
+            PopupItem::new(suggestion.id(), format!("@{label}")).leading(badge).description(*detail).height(34.0)
+        }
+        Suggestion::Channel { name, kind, detail, .. } => {
+            let sign = row().size(20.0, 20.0).center().child(icon(widgets::channel_icon(*kind), 15.0).color(k.c.icon_muted));
+            let mut item = PopupItem::new(suggestion.id(), name.clone()).leading(sign).height(32.0);
+            if !detail.is_empty() {
+                item = item.description(detail.clone());
+            }
+            item
+        }
+        Suggestion::Emoji { shortcode, glyph } => {
+            let leading = row().size(22.0, 22.0).center().child(text(*glyph).font(TextStyle::new(16.0, 400.0)));
+            PopupItem::new(suggestion.id(), format!(":{shortcode}:")).leading(leading).height(30.0)
+        }
+    }
+}
+
+/// Interactive composer actions on [`App`], shared by channels, threads, and inline editing.
+impl App {
+    /// Shows or hides the formatting toolbar across composers.
+    pub fn toggle_toolbar(&mut self) {
+        if let Some(home) = &mut self.home {
+            home.toolbar_visible = !home.toolbar_visible;
+        }
+    }
+
+    /// Mutable access to the [`TextEdit`] owned by `target`, falling back to `stray` if gone.
+    pub(crate) fn composer_edit_mut(&mut self, target: ComposerTarget) -> &mut TextEdit {
+        match target {
+            ComposerTarget::Place(place) => self.draft(place),
+            ComposerTarget::Edit => self.editing(),
+        }
+    }
+
+    /// Returns the immutable [`TextEdit`] for `target`, if mounted.
+    fn composer_edit(&self, target: ComposerTarget) -> Option<&TextEdit> {
+        let home = self.home.as_ref()?;
+        match target {
+            ComposerTarget::Place(place) => home.drafts.get(&place),
+            ComposerTarget::Edit => home.editing.as_ref().map(|e| &e.edit),
+        }
+    }
+
+    /// Returns the mutable [`ComposerState`] for `target`, if mounted.
+    fn composer_state_mut(&mut self, target: ComposerTarget) -> Option<&mut ComposerState> {
+        let home = self.home.as_mut()?;
+        match target {
+            ComposerTarget::Place(place) => Some(home.composers.entry(place).or_default()),
+            ComposerTarget::Edit => home.editing.as_mut().map(|e| &mut e.ui),
+        }
+    }
+
+    /// Mutable access to the link label field of `target`.
+    pub(crate) fn composer_link_label_mut(&mut self, target: ComposerTarget) -> &mut TextEdit {
+        match target {
+            ComposerTarget::Place(place) => self
+                .home
+                .as_mut()
+                .and_then(|h| h.composers.get_mut(&place))
+                .and_then(|c| c.link.as_mut())
+                .map_or(&mut self.stray, |l| &mut l.label),
+            ComposerTarget::Edit => self
+                .home
+                .as_mut()
+                .and_then(|h| h.editing.as_mut())
+                .and_then(|e| e.ui.link.as_mut())
+                .map_or(&mut self.stray, |l| &mut l.label),
+        }
+    }
+
+    /// Mutable access to the link URL field of `target`.
+    pub(crate) fn composer_link_url_mut(&mut self, target: ComposerTarget) -> &mut TextEdit {
+        match target {
+            ComposerTarget::Place(place) => self
+                .home
+                .as_mut()
+                .and_then(|h| h.composers.get_mut(&place))
+                .and_then(|c| c.link.as_mut())
+                .map_or(&mut self.stray, |l| &mut l.url),
+            ComposerTarget::Edit => {
+                self.home.as_mut().and_then(|h| h.editing.as_mut()).and_then(|e| e.ui.link.as_mut()).map_or(&mut self.stray, |l| &mut l.url)
+            }
+        }
+    }
+
+    /// Called after `target`'s text changes: closes any stale link form, syncs suggestions, marks
+    /// drafts dirty, and sends typing signals for channel and thread composers.
+    pub(crate) fn composer_changed(&mut self, target: ComposerTarget) {
+        if let Some(state) = self.composer_state_mut(target) {
+            // Any edit to the underlying text invalidates the byte range saved when the link form
+            // opened.
+            state.link = None;
+        }
+        self.composer_sync_suggestions(target);
+        match target {
+            ComposerTarget::Place(place) => {
+                if let Some(home) = &mut self.home {
+                    home.drafts_dirty = true;
+                }
+                self.typed(place);
+            }
+            ComposerTarget::Edit => {
+                if let Some(editing) = self.home.as_mut().and_then(|h| h.editing.as_mut()) {
+                    editing.error = None;
+                }
+            }
+        }
+    }
+
+    /// Updates suggestion highlight and dismissal state after text or caret changes.
+    pub(crate) fn composer_sync_suggestions(&mut self, target: ComposerTarget) {
+        let Some(home) = &self.home else { return };
+        let Some(edit) = self.composer_edit(target) else { return };
+        let trigger = compose::detect_trigger(edit);
+        let count = trigger.as_ref().map_or(0, |t| compose::suggestions_for(&home.store, t).len());
+        if let Some(state) = self.composer_state_mut(target) {
+            state.suggestions.sync(trigger.as_ref(), count);
+        }
+    }
+
+    /// Handles `on_submit` from `target`'s text area.
+    pub(crate) fn composer_submit(&mut self, target: ComposerTarget, _tx: &mut Tx) {
+        match target {
+            ComposerTarget::Place(place) => self.send(place),
+            ComposerTarget::Edit => self.finish_editing(),
+        }
+    }
+
+    /// Handles clipboard paste into `target`, keeping plain text and normalized line breaks.
+    pub(crate) fn composer_paste(&mut self, target: ComposerTarget, clipboard: &rune::ClipboardContent) -> bool {
+        let raw = clipboard.text();
+        if !raw.is_empty() {
+            let clean = compose::clean_paste(raw);
+            self.composer_edit_mut(target).paste(&clean);
+            self.composer_changed(target);
+            return true;
+        }
+        // Let Rune extract plain text if only HTML is on the clipboard; ignore files and images.
+        clipboard.html().is_none()
+    }
+
+    /// Intercepts composer shortcuts, suggestion navigation, list continuation, Up-to-edit, and
+    /// Escape before Rune's default editor handling runs.
+    pub(crate) fn composer_key_preview(&mut self, target: ComposerTarget, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+        // 1. Suggestion popup keys take priority while suggestions are open.
+        if let Some((trigger, candidates)) = self.active_suggestions(target) {
+            let no_mods = event.mods.is_empty();
+            match event.key {
+                Key::Down if no_mods => {
+                    if let Some(state) = self.composer_state_mut(target) {
+                        state.suggestions.step(1, candidates.len());
+                    }
+                    return true;
+                }
+                Key::Up if no_mods => {
+                    if let Some(state) = self.composer_state_mut(target) {
+                        state.suggestions.step(-1, candidates.len());
+                    }
+                    return true;
+                }
+                Key::Enter | Key::Tab if no_mods => {
+                    let active = self.composer_state_mut(target).map_or(0, |s| s.suggestions.active);
+                    if let Some(choice) = candidates.get(active.min(candidates.len() - 1)) {
+                        self.apply_suggestion(target, &trigger, choice);
+                    }
+                    return true;
+                }
+                Key::Escape => {
+                    if let Some(state) = self.composer_state_mut(target) {
+                        state.suggestions.dismiss(&trigger);
+                    }
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Slack formatting shortcuts.
+        if let Some(format) = Format::from_key_event(event, tx) {
+            self.composer_format(target, format, tx);
+            return true;
+        }
+
+        // 3. Up in an empty channel or thread composer edits the reader's last message there.
+        if event.key == Key::Up
+            && event.mods.is_empty()
+            && let ComposerTarget::Place(place) = target
+            && self.composer_edit(target).is_none_or(|e| e.text.is_empty())
+            && self.edit_last_message(place, tx)
+        {
+            return true;
+        }
+
+        // 4. Plain Enter continues lists/quotes, ends empty items, or adds newlines in code blocks.
+        if event.key == Key::Enter && event.mods.is_empty() {
+            let handled = compose::continue_on_enter(self.composer_edit_mut(target));
+            if handled {
+                self.composer_changed(target);
+                return true;
+            }
+        }
+
+        // 5. Escape closes link bar, cancels inline edit, or closes the thread pane.
+        if event.key == Key::Escape {
+            if self.composer_state_mut(target).is_some_and(|s| s.link.is_some()) {
+                self.composer_close_link(target, tx);
+                return true;
+            }
+            match target {
+                ComposerTarget::Edit => {
+                    self.cancel_editing(tx);
+                    return true;
+                }
+                ComposerTarget::Place(place) if place.thread.is_some() => {
+                    self.close_thread();
+                    return true;
+                }
+                ComposerTarget::Place(_) => {}
+            }
+        }
+
+        false
+    }
+
+    /// Applies `format` to `target`, opening or removing an inline link bar for [`Format::Link`].
+    pub fn composer_format(&mut self, target: ComposerTarget, format: Format, tx: &mut Tx) {
+        if format == Format::Link {
+            let removed = compose::remove_link(self.composer_edit_mut(target));
+            if removed {
+                self.composer_changed(target);
+                return;
+            }
+            let edit = self.composer_edit_mut(target);
+            let (a, b) = edit.range();
+            let snapshot = edit.text.clone();
+            let selected = edit.text[a..b].to_owned();
+            let (label_text, url_text) =
+                if selected.starts_with("https://") || selected.starts_with("http://") || selected.starts_with("mailto:") {
+                    (String::new(), selected)
+                } else {
+                    (selected, String::new())
+                };
+            let mut url = TextEdit::new(url_text);
+            url.focused = true;
+            if let Some(state) = self.composer_state_mut(target) {
+                state.link = Some(LinkEditor { range: a..b, snapshot, label: TextEdit::new(label_text), url, error: None });
+            }
+            tx.focus_when_shown(keys_for(target).link_url, false);
+            return;
+        }
+        compose::toggle_format(self.composer_edit_mut(target), format);
+        self.composer_changed(target);
+    }
+
+    /// Validates and inserts the inline link form's URL and label into `target`.
+    pub(crate) fn composer_apply_link(&mut self, target: ComposerTarget, tx: &mut Tx) {
+        let Some(link) = self.composer_state_mut(target).and_then(|s| s.link.as_ref()).cloned() else { return };
+        // Close the form without modifying text if the composer changed since the link form opened.
+        if self.composer_edit(target).is_none_or(|edit| edit.text != link.snapshot) {
+            self.composer_close_link(target, tx);
+            return;
+        }
+        let url = match compose::normalize_link_url(&link.url.text) {
+            Ok(url) => url,
+            Err(message) => {
+                if let Some(open) = self.composer_state_mut(target).and_then(|s| s.link.as_mut()) {
+                    open.error = Some(message.to_owned());
+                }
+                return;
+            }
+        };
+        if let Some(state) = self.composer_state_mut(target) {
+            state.link = None;
+        }
+        compose::apply_link(self.composer_edit_mut(target), link.range, &url, &link.label.text);
+        self.composer_changed(target);
+        tx.focus(keys_for(target).field, false);
+    }
+
+    /// Closes the inline link form without modifying the message text and returns focus to the
+    /// composer field.
+    pub(crate) fn composer_close_link(&mut self, target: ComposerTarget, tx: &mut Tx) {
+        if let Some(state) = self.composer_state_mut(target) {
+            state.link = None;
+        }
+        tx.focus(keys_for(target).field, false);
+    }
+
+    /// Inserts a suggestion trigger character (such as `@`) at the caret, adding a leading space when
+    /// needed so the suggestion popup opens immediately.
+    pub(crate) fn composer_insert_trigger(&mut self, target: ComposerTarget, ch: char, tx: &mut Tx) {
+        let edit = self.composer_edit_mut(target);
+        let (a, _) = edit.range();
+        let needs_space = a > 0 && edit.text[..a].chars().next_back().is_some_and(|prev| !prev.is_whitespace());
+        let insert = if needs_space { format!(" {ch}") } else { ch.to_string() };
+        edit.insert(&insert);
+        self.composer_changed(target);
+        tx.focus(keys_for(target).field, false);
+    }
+
+    /// Updates the hovered or highlighted suggestion row index.
+    pub(crate) fn composer_set_suggestion(&mut self, target: ComposerTarget, index: usize) {
+        if let Some(state) = self.composer_state_mut(target) {
+            state.suggestions.active = index;
+        }
+    }
+
+    /// Accepts a suggestion clicked by row `chosen_id` in the popup list.
+    pub(crate) fn composer_choose_suggestion_id(&mut self, target: ComposerTarget, chosen_id: &str, tx: &mut Tx) {
+        if let Some((trigger, candidates)) = self.active_suggestions(target)
+            && let Some(choice) = candidates.iter().find(|item| item.id() == chosen_id)
+        {
+            self.apply_suggestion(target, &trigger, choice);
+            tx.focus(keys_for(target).field, false);
+        }
+    }
+
+    /// Dismisses the open suggestion popup for `target`.
+    pub(crate) fn composer_dismiss_suggestions(&mut self, target: ComposerTarget) {
+        let trigger = self.composer_edit(target).and_then(compose::detect_trigger);
+        if let (Some(trigger), Some(state)) = (trigger, self.composer_state_mut(target)) {
+            state.suggestions.dismiss(&trigger);
+        }
+    }
+
+    /// Returns the active trigger and non-empty candidate list for `target` when its suggestion
+    /// popup is open.
+    fn active_suggestions(&self, target: ComposerTarget) -> Option<(Trigger, Vec<Suggestion>)> {
+        let home = self.home.as_ref()?;
+        let edit = self.composer_edit(target)?;
+        let state = match target {
+            ComposerTarget::Place(place) => home.composers.get(&place),
+            ComposerTarget::Edit => home.editing.as_ref().map(|e| &e.ui),
+        };
+        if state.is_some_and(|s| s.link.is_some()) {
+            return None;
+        }
+        let trigger = compose::detect_trigger(edit)?;
+        if state.is_some_and(|s| s.suggestions.is_dismissed(&trigger)) {
+            return None;
+        }
+        let candidates = compose::suggestions_for(&home.store, &trigger);
+        (!candidates.is_empty()).then_some((trigger, candidates))
+    }
+
+    /// Applies `choice` to `target`, clears suggestion state, and marks the draft changed.
+    fn apply_suggestion(&mut self, target: ComposerTarget, trigger: &Trigger, choice: &Suggestion) {
+        compose::accept_suggestion(self.composer_edit_mut(target), trigger, choice);
+        if let Some(state) = self.composer_state_mut(target) {
+            state.suggestions = compose::SuggestionState::default();
+        }
+        self.composer_changed(target);
+    }
+}

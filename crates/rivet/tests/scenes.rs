@@ -12,7 +12,7 @@ use rivet_client::session::SavedState;
 use rivet_client::store::Item;
 use rivet_core::channel::{Browse, BrowseEntry, BrowseOutput, Channel, ChannelKind, MarkRead, Membership};
 use rivet_core::event::{Event, Mentions};
-use rivet_core::message::{Edit, History, HistoryOutput, MessageKind, Post};
+use rivet_core::message::{Edit, History, HistoryOutput, Message, MessageKind, Post};
 use rivet_core::workspace::{Boot, BootOutput, CreateInvite, Invite};
 use rivet_core::{ApiError, ChannelId, ErrorCode, EventSeq, InviteId, MessageId, Method, WorkspaceId};
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
@@ -557,15 +557,16 @@ fn editing_preserves_mentions_channels_links_and_skips_unchanged_saves() {
     app.backend.clear_pending();
 
     // Unchanged save sends nothing.
-    app.start_editing(with_mention);
+    app.start_editing(place, with_mention);
     assert!(app.editing().text.contains("@Maya"));
     assert!(!app.editing().text.contains("<@"));
     app.finish_editing();
     assert_eq!(app.backend.pending_count(Edit::NAME), 0, "unchanged save must not send an edit");
+    assert!(app.home.as_ref().is_some_and(|home| home.editing.is_none()), "unchanged save closes the editor");
 
     // Edited message keeps the original mention intact instead of escaping it.
-    app.start_editing(with_mention);
-    app.editing().text.push_str(" Please confirm.");
+    app.start_editing(place, with_mention);
+    app.editing().insert(" Please confirm.");
     app.finish_editing();
     let edit_call = app.backend.take_call(Edit::NAME).expect("edit sent");
     let sent = edit_call.request["text"].as_str().expect("text string");
@@ -574,10 +575,11 @@ fn editing_preserves_mentions_channels_links_and_skips_unchanged_saves() {
     assert!(!sent.contains("&lt;@"), "mention must not be escaped: {sent}");
     assert!(sent.ends_with("Please confirm."));
 
-    // Named links display as markdown links and save back as `mrkdwn` links.
-    app.start_editing(with_link);
-    assert!(app.editing().text.contains("[proof photos](https://files.northwind.example/mk2/proofs)"));
-    app.editing().text = app.editing().text.replace("proof photos", "updated proofs");
+    // Named links stay editable and save back as `mrkdwn` links with their updated label.
+    app.start_editing(place, with_link);
+    assert!(app.editing().text.contains("<https://files.northwind.example/mk2/proofs|proof photos>"));
+    let updated = app.editing().text.replace("proof photos", "updated proofs");
+    *app.editing() = TextEdit::new(updated);
     app.finish_editing();
     let link_edit = app.backend.take_call(Edit::NAME).expect("link edit sent");
     assert!(link_edit.request["text"].as_str().unwrap().contains("<https://files.northwind.example/mk2/proofs|updated proofs>"));
@@ -646,4 +648,348 @@ fn channel_search_loads_next_pages_and_ignores_stale_searches() {
     assert_eq!(runtime.state.browser.found()[0].channel.id, ch_ops.channel.id);
     assert!(!runtime.state.browser.has_more());
     assert!(runtime.find("load-more-channels").is_none());
+}
+
+/// Sends `key` with explicit modifier flags and settles animations.
+fn key_mods(runtime: &mut Runtime<rivet::app::App>, key: Key, mods: Mods) {
+    runtime.key(KeyEvent { key, mods });
+    settle(runtime);
+}
+
+/// Verifies toggling the formatting toolbar and applying bold via toolbar click and shortcut.
+#[test]
+fn formatting_toolbar_hides_and_toggles_bold() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    let place = runtime.state.home.as_ref().and_then(|home| home.transcript.place()).expect("channel open");
+    assert!(runtime.find("format-toolbar").is_some());
+    press(&mut runtime, "toggle-toolbar");
+    assert!(runtime.find("format-toolbar").is_none());
+    press(&mut runtime, "toggle-toolbar");
+    assert!(runtime.find("format-toolbar").is_some());
+
+    runtime.update(|s, _| {
+        let edit = s.draft(place);
+        *edit = TextEdit::new("hello world");
+        edit.set_selection(6, 11);
+    });
+    settle(&mut runtime);
+    press(&mut runtime, "fmt-bold");
+    assert_eq!(runtime.state.draft(place).text, "hello *world*");
+    press(&mut runtime, "fmt-bold");
+    assert_eq!(runtime.state.draft(place).text, "hello world");
+
+    // Keyboard shortcut (Ctrl/Cmd+B) toggles bold too.
+    press(&mut runtime, "message-field");
+    runtime.update(|s, _| s.draft(place).set_selection(0, 5));
+    settle(&mut runtime);
+    let primary =
+        if cfg!(target_os = "macos") { Mods { cmd: true, logo: true, ..Mods::NONE } } else { Mods { cmd: true, ctrl: true, ..Mods::NONE } };
+    key_mods(&mut runtime, Key::Command('b'), primary);
+    assert_eq!(runtime.state.draft(place).text, "*hello* world");
+}
+
+/// Verifies Enter continues a bulleted list and a second Enter on an empty item ends it.
+#[test]
+fn enter_continues_and_ends_a_list() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    let place = runtime.state.home.as_ref().and_then(|home| home.transcript.place()).expect("channel open");
+    runtime.update(|s, _| *s.draft(place) = TextEdit::new("- first"));
+    settle(&mut runtime);
+    press(&mut runtime, "message-field");
+    key(&mut runtime, Key::Enter);
+    assert_eq!(runtime.state.draft(place).text, "- first\n- ");
+    key(&mut runtime, Key::Enter);
+    assert_eq!(runtime.state.draft(place).text, "- first\n");
+}
+
+/// Verifies `@` suggestions navigate with arrows, accept with Tab, send IDs, and close with Escape.
+#[test]
+fn mention_suggestions_navigate_accept_and_send_ids() {
+    let mut runtime = window("suggest-mention", DEFAULT_SIZE);
+    let place = runtime.state.home.as_ref().and_then(|home| home.transcript.place()).expect("channel open");
+    press(&mut runtime, "message-field");
+    // Move to the second suggestion and accept with Tab.
+    key(&mut runtime, Key::Down);
+    key(&mut runtime, Key::Tab);
+    let text_after = runtime.state.draft(place).text.clone();
+    assert!(text_after.starts_with("Looping in @"), "{text_after:?}");
+    assert_eq!(runtime.state.draft(place).pills().count(), 1);
+    key(&mut runtime, Key::Enter);
+    let home = runtime.state.home.as_ref().expect("signed in");
+    let last = home.store.timeline(place.channel).and_then(|t| t.items().last());
+    assert!(matches!(last, Some(Item::Pending { text, .. }) if text.contains("<@")), "{last:?}");
+
+    // Escape dismisses suggestions without clearing what was typed.
+    let mut esc = window("suggest-emoji", DEFAULT_SIZE);
+    press(&mut esc, "message-field");
+    assert!(esc.find("suggestions-option-emoji-tada").is_some());
+    key(&mut esc, Key::Escape);
+    assert!(esc.find("suggestions-option-emoji-tada").is_none());
+}
+
+/// Verifies clicking a channel suggestion inserts a channel pill.
+#[test]
+fn clicking_a_channel_suggestion_inserts_it() {
+    let mut runtime = window("suggest-channel", DEFAULT_SIZE);
+    let place = runtime.state.home.as_ref().and_then(|home| home.transcript.place()).expect("channel open");
+    let firmware_id = runtime
+        .state
+        .home
+        .as_ref()
+        .and_then(|home| home.store.channels().find(|entry| entry.channel.name == "firmware"))
+        .map(|entry| entry.channel.id)
+        .expect("firmware channel exists");
+    press(&mut runtime, &format!("suggestions-option-channel-{firmware_id}"));
+    assert_eq!(runtime.state.draft(place).text, "Full notes are over in #firmware ");
+    assert_eq!(runtime.state.draft(place).pills().count(), 1);
+}
+
+/// Verifies Up arrow in an empty composer opens inline editing for the reader's last message, and a
+/// failed edit preserves the edited text and shows the error.
+#[test]
+fn up_arrow_edits_last_message_and_failed_save_keeps_text() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    let general = runtime
+        .state
+        .home
+        .as_ref()
+        .and_then(|home| home.store.channels().find(|entry| entry.channel.name == "general"))
+        .map(|entry| entry.channel.id)
+        .expect("general exists");
+    runtime.update(|s, _| s.open_channel(general));
+    settle(&mut runtime);
+    press(&mut runtime, "message-field");
+    key(&mut runtime, Key::Up);
+    assert!(runtime.state.home.as_ref().is_some_and(|home| home.editing.is_some()));
+
+    runtime.update(|s, _| {
+        s.backend.clear_pending();
+        *s.editing() = TextEdit::new("Updated lease note.");
+        s.finish_editing();
+        let call = s.backend.take_call(Edit::NAME).expect("edit sent");
+        call.deliver_err(s, ApiError::new(ErrorCode::Unreachable, "No connection."));
+    });
+    settle(&mut runtime);
+    let editing = runtime.state.home.as_ref().and_then(|h| h.editing.as_ref()).expect("still editing after failure");
+    assert_eq!(editing.edit.text, "Updated lease note.");
+    assert_eq!(editing.error.as_deref(), Some("No connection."));
+    assert!(runtime.find("edit-error").is_some());
+}
+
+/// Verifies drafts stay intact when switching channels and show a draft marker in the sidebar.
+#[test]
+fn drafts_persist_across_channels_and_mark_the_sidebar() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    let (launch, general) = {
+        let home = runtime.state.home.as_ref().expect("signed in");
+        let launch = home.transcript.place().expect("launch open").channel;
+        let general = home.store.channels().find(|e| e.channel.name == "general").expect("general").channel.id;
+        (launch, general)
+    };
+    let launch_place = rivet::app::Place { channel: launch, thread: None };
+    runtime.update(|s, _| {
+        *s.draft(launch_place) = TextEdit::new("Draft for launch");
+        s.open_channel(general);
+    });
+    settle(&mut runtime);
+    assert!(runtime.find(&format!("draft-{launch}")).is_some(), "sidebar marks channel with draft");
+    assert_eq!(runtime.state.draft(launch_place).text, "Draft for launch");
+}
+
+/// Verifies saving an inline edit keeps text added while Save runs, and ignores a stale reply
+/// after the reader cancels and opens a fresh edit on the same message.
+#[test]
+fn in_flight_edit_save_keeps_newer_edits_and_ignores_stale_session() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    let (place, original) = {
+        let home = runtime.state.home.as_ref().expect("signed in");
+        let general = home.store.channels().find(|e| e.channel.name == "general").expect("general").channel.id;
+        let place = rivet::app::Place { channel: general, thread: None };
+        let me = home.store.me().id;
+        let msg = home
+            .store
+            .timeline(general)
+            .expect("general timeline")
+            .items()
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                Item::Message(m) if m.author == me && !m.deleted => Some(m.clone()),
+                _ => None,
+            })
+            .expect("own message in general");
+        (place, msg)
+    };
+    runtime.update(|s, _| {
+        s.open_channel(place.channel);
+        s.backend.clear_pending();
+        s.start_editing(place, &original);
+        *s.editing() = TextEdit::new("First revision");
+        s.finish_editing();
+    });
+    let first_call = runtime.state.backend.take_call(Edit::NAME).expect("first edit sent");
+    assert_eq!(first_call.request["text"], "First revision");
+
+    // Keep typing while the first Save is still in flight.
+    runtime.update(|s, _| {
+        s.editing().insert(" plus more");
+    });
+    let mut first_reply = original.clone();
+    first_reply.text = "First revision".into();
+    runtime.update(|s, _| {
+        first_call.deliver(s, Ok(first_reply));
+    });
+    let editing = runtime.state.home.as_ref().and_then(|h| h.editing.as_ref()).expect("newer edit must stay open");
+    assert_eq!(editing.edit.text, "First revision plus more");
+    assert!(!editing.saving);
+    assert_eq!(editing.original_markup, "First revision");
+
+    // Saving again sends the newer text and closes once confirmed.
+    runtime.update(|s, _| s.finish_editing());
+    let second_call = runtime.state.backend.take_call(Edit::NAME).expect("second edit sent");
+    assert_eq!(second_call.request["text"], "First revision plus more");
+    let mut second_reply = original.clone();
+    second_reply.text = "First revision plus more".into();
+    runtime.update(|s, _| {
+        second_call.deliver(s, Ok(second_reply));
+    });
+    assert!(runtime.state.home.as_ref().is_some_and(|h| h.editing.is_none()), "matching save closes the editor");
+
+    // Start an edit, click Save, cancel, then open a fresh edit on the same message.
+    runtime.update(|s, tx| {
+        s.start_editing(place, &original);
+        *s.editing() = TextEdit::new("Cancelled edit");
+        s.finish_editing();
+        s.cancel_editing(tx);
+        s.start_editing(place, &original);
+        *s.editing() = TextEdit::new("Fresh edit");
+    });
+    let stale_call = runtime.state.backend.take_call(Edit::NAME).expect("stale edit sent");
+    let mut stale_reply = original.clone();
+    stale_reply.text = "Cancelled edit".into();
+    runtime.update(|s, _| {
+        stale_call.deliver(s, Ok(stale_reply));
+    });
+    let fresh = runtime.state.home.as_ref().and_then(|h| h.editing.as_ref()).expect("stale reply must not close fresh edit");
+    assert_eq!(fresh.edit.text, "Fresh edit");
+
+    // A failed save still says so after its editor was replaced.
+    runtime.update(|s, tx| {
+        s.toasts.clear();
+        s.finish_editing();
+        s.cancel_editing(tx);
+        s.start_editing(place, &original);
+    });
+    let failed_call = runtime.state.backend.take_call(Edit::NAME).expect("failing edit sent");
+    runtime.update(|s, _| {
+        failed_call.deliver::<Message>(s, Err(ApiError::new(ErrorCode::Internal, "Couldn't save the message.")));
+    });
+    assert!(runtime.state.toasts.iter().any(|toast| toast.error), "the error must show as a notice");
+    let open = runtime.state.home.as_ref().and_then(|h| h.editing.as_ref()).expect("the open editor stays");
+    assert_eq!(open.error, None);
+}
+
+/// Verifies editing composer text while the link bar is open closes the stale link form instead of
+/// replacing the wrong words, even when text shrinks across a multi-byte UTF-8 boundary.
+#[test]
+fn editing_composer_text_closes_stale_link_form() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    let place = runtime.state.home.as_ref().and_then(|home| home.transcript.place()).expect("channel open");
+    runtime.update(|s, _| {
+        let edit = s.draft(place);
+        *edit = TextEdit::new("check the docs now");
+        edit.set_selection(10, 14);
+    });
+    settle(&mut runtime);
+
+    // Open the link bar for `"docs"`.
+    press(&mut runtime, "fmt-link");
+    assert!(runtime.find("link-bar").is_some(), "link bar opens");
+
+    // Click back into the message field and type before applying; the stale link bar must close.
+    press(&mut runtime, "message-field");
+    key(&mut runtime, Key::Text("!".into()));
+    assert!(runtime.find("link-bar").is_none(), "typing in the composer closes the stale link bar");
+    assert!(!runtime.state.draft(place).text.contains("<https://"), "no link replaces the wrong words");
+
+    // Reopen the link bar on multi-byte text, fill a URL, then shrink the text past the saved range
+    // before pressing Apply: the snapshot guard must close the form without altering text or panicking.
+    runtime.update(|s, _| {
+        let edit = s.draft(place);
+        *edit = TextEdit::new("🎉 café docs");
+        let start = edit.text.find("docs").expect("docs offset");
+        edit.set_selection(start, start + 4);
+    });
+    settle(&mut runtime);
+    press(&mut runtime, "fmt-link");
+    assert!(runtime.find("link-bar").is_some());
+    runtime.update(|s, _| {
+        if let Some(link) = s.home.as_mut().and_then(|h| h.composers.get_mut(&place)).and_then(|c| c.link.as_mut()) {
+            link.url = TextEdit::new("https://example.com");
+        }
+        *s.draft(place) = TextEdit::new("🎉");
+    });
+    settle(&mut runtime);
+    press(&mut runtime, "link-apply");
+    assert!(runtime.find("link-bar").is_none(), "stale link form closes on apply");
+    assert_eq!(runtime.state.draft(place).text, "🎉");
+}
+
+/// Verifies tricky stored messages (unmatched backticks before mentions, links with escaped
+/// brackets, inline code, and quotes) open for editing and save unchanged with zero API calls.
+#[test]
+fn tricky_stored_messages_save_unchanged_without_sending() {
+    let mut app = demo::app(Backend::null());
+    let (place, template, member, channel) = {
+        let home = app.home.as_ref().expect("signed in");
+        let place = home.transcript.place().expect("launch open");
+        let member = home.store.me().id;
+        let channel = place.channel;
+        let template = home
+            .store
+            .timeline(channel)
+            .expect("timeline")
+            .items()
+            .iter()
+            .find_map(|item| match item {
+                Item::Message(m) => Some(m.clone()),
+                Item::Pending { .. } => None,
+            })
+            .expect("demo message");
+        (place, template, member, channel)
+    };
+    app.backend.clear_pending();
+
+    let tricky = [
+        format!("Check `foo with <@{member}> and <#{channel}>"),
+        "See <https://example.com|a &gt; b &lt; c &amp; d>".to_owned(),
+        format!("Code `&lt;@{member}&gt;` then ` and <@{member}>"),
+        "&gt; quote with &lt;brackets&gt; &amp; <https://example.com|x &gt; y>".to_owned(),
+    ];
+    for stored in tricky {
+        let mut msg = template.clone();
+        msg.text = stored.clone();
+        app.start_editing(place, &msg);
+        assert_eq!(rivet::compose::to_markup(app.editing()), stored, "round-trip mismatch for {stored:?}");
+        app.finish_editing();
+        assert_eq!(app.backend.pending_count(Edit::NAME), 0, "unchanged save must send nothing for {stored:?}");
+        assert!(app.home.as_ref().is_some_and(|h| h.editing.is_none()), "unchanged save closes editor");
+    }
+}
+
+/// Verifies Enter continues a `* ` bulleted list without sending early, and a second Enter ends it.
+#[test]
+fn enter_continues_and_ends_a_star_list() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    let place = runtime.state.home.as_ref().and_then(|home| home.transcript.place()).expect("channel open");
+    runtime.state.backend.clear_pending();
+    runtime.update(|s, _| *s.draft(place) = TextEdit::new("* first"));
+    settle(&mut runtime);
+    press(&mut runtime, "message-field");
+    key(&mut runtime, Key::Enter);
+    assert_eq!(runtime.state.draft(place).text, "* first\n* ");
+    assert_eq!(runtime.state.backend.pending_count(Post::NAME), 0, "star list must not send on first Enter");
+    key(&mut runtime, Key::Enter);
+    assert_eq!(runtime.state.draft(place).text, "* first\n");
+    assert_eq!(runtime.state.backend.pending_count(Post::NAME), 0, "ending empty star item must not send");
 }

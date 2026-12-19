@@ -5,8 +5,8 @@
 
 use std::collections::BTreeMap;
 
-use rivet_core::{AccountId, ChannelId, WorkspaceId};
-use serde::{Deserialize, Serialize};
+use rivet_core::{AccountId, ChannelId, MessageId, WorkspaceId};
+use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
 
 /// The current format version of [`SavedState`].
@@ -54,6 +54,18 @@ pub struct SavedServer {
     pub last_account: Option<AccountId>,
 }
 
+/// One unsent message draft kept between runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedDraft {
+    /// The channel this draft belongs to.
+    pub channel: ChannelId,
+    /// The message that began the thread, when this draft is a thread reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<MessageId>,
+    /// What was written, in [`rivet_core::markup`] form.
+    pub text: String,
+}
+
 /// One account on a server, and where the person left off.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedAccount {
@@ -69,6 +81,46 @@ pub struct SavedAccount {
     /// The channel that was open last in each workspace.
     #[serde(default)]
     pub last_channels: BTreeMap<WorkspaceId, ChannelId>,
+    /// Unsent channel and thread drafts in each workspace.
+    ///
+    /// Unreadable or malformed draft entries are skipped so a bad draft never stops the app from
+    /// starting.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "deserialize_drafts")]
+    pub drafts: BTreeMap<WorkspaceId, Vec<SavedDraft>>,
+}
+
+/// Reads saved drafts leniently, skipping any malformed workspace key or draft entry.
+///
+/// Never returns an error for bad draft shapes, so a corrupted draft cannot break startup or discard
+/// the rest of [`SavedState`].
+fn deserialize_drafts<'de, D>(deserializer: D) -> Result<BTreeMap<WorkspaceId, Vec<SavedDraft>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    // Read into a dynamic JSON value first so a malformed entry only skips itself instead of failing
+    // the outer `SavedAccount` deserialization.
+    let Ok(value) = serde_json::Value::deserialize(deserializer) else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(map) = value.as_object() else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for (workspace_key, entries) in map {
+        let Ok(workspace) = workspace_key.parse::<WorkspaceId>() else { continue };
+        let Some(items) = entries.as_array() else { continue };
+        let mut drafts = Vec::new();
+        for item in items {
+            let Ok(draft) = serde_json::from_value::<SavedDraft>(item.clone()) else { continue };
+            if !draft.text.trim().is_empty() {
+                drafts.push(draft);
+            }
+        }
+        if !drafts.is_empty() {
+            out.insert(workspace, drafts);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -82,6 +134,7 @@ mod tests {
     fn saved_state_round_trips_as_json() {
         let workspace = WorkspaceId::new();
         let channel = ChannelId::new();
+        let thread = MessageId::new();
         let account = AccountId::new();
         let url = Url::parse("https://chat.example.com").unwrap();
         let state = SavedState {
@@ -94,6 +147,13 @@ mod tests {
                     name: "Ada Lovelace".into(),
                     last_workspace: Some(workspace),
                     last_channels: BTreeMap::from([(workspace, channel)]),
+                    drafts: BTreeMap::from([(
+                        workspace,
+                        vec![
+                            SavedDraft { channel, thread: None, text: "Channel draft".into() },
+                            SavedDraft { channel, thread: Some(thread), text: "Thread draft".into() },
+                        ],
+                    )]),
                 }],
                 last_account: Some(account),
             }],
@@ -103,5 +163,60 @@ mod tests {
         let decoded: SavedState = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, state);
         assert_eq!(decoded.version, VERSION);
+    }
+
+    /// Verifies that malformed or unreadable drafts are skipped without losing valid drafts or
+    /// breaking [`SavedState`] loading.
+    #[test]
+    fn broken_drafts_are_skipped_without_failing_load() {
+        let workspace = WorkspaceId::new();
+        let channel = ChannelId::new();
+        let account = AccountId::new();
+        let json = format!(
+            r#"{{
+                "version": 1,
+                "last_server": "https://chat.example.com/",
+                "servers": [{{
+                    "url": "https://chat.example.com/",
+                    "last_account": "{account}",
+                    "accounts": [{{
+                        "id": "{account}",
+                        "email": "ada@example.com",
+                        "name": "Ada",
+                        "drafts": {{
+                            "not-a-workspace-id": [{{"channel": "{channel}", "text": "skip"}}],
+                            "{workspace}": [
+                                {{"channel": "bad-id", "text": "skip"}},
+                                {{"channel": "{channel}", "text": 42}},
+                                {{"channel": "{channel}", "text": "   "}},
+                                {{"channel": "{channel}", "text": "Kept draft"}}
+                            ]
+                        }}
+                    }}]
+                }}]
+            }}"#
+        );
+        let decoded: SavedState = serde_json::from_str(&json).unwrap();
+        let kept = &decoded.servers[0].accounts[0].drafts;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[&workspace], vec![SavedDraft { channel, thread: None, text: "Kept draft".into() }]);
+
+        // A drafts field with a completely wrong JSON type still loads the account cleanly.
+        let wrong_type = format!(
+            r#"{{
+                "version": 1,
+                "servers": [{{
+                    "url": "https://chat.example.com/",
+                    "accounts": [{{
+                        "id": "{account}",
+                        "email": "ada@example.com",
+                        "name": "Ada",
+                        "drafts": "corrupt"
+                    }}]
+                }}]
+            }}"#
+        );
+        let decoded: SavedState = serde_json::from_str(&wrong_type).unwrap();
+        assert!(decoded.servers[0].accounts[0].drafts.is_empty());
     }
 }

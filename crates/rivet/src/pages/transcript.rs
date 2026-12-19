@@ -6,12 +6,12 @@ use jiff::{SignedDuration, Timestamp};
 use rivet_client::store::{Item, Store, Timeline};
 use rivet_core::message::{Message, MessageKind};
 use rivet_core::{EventSeq, MemberId, MessageId};
-use rune::{El, GrowthSpec, ScrollSpec, TextStyle, col, el, icon, row, text};
-use rune_kit::{Kit, ScrollBar, TextArea};
+use rune::{El, GrowthSpec, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
+use rune_kit::{Kit, ScrollBar};
 use uuid::Uuid;
 
 use crate::app::{App, Home, Place};
-use crate::ui::{Ui, avatar, emoji, markup, time, widgets};
+use crate::ui::{Ui, avatar, composer as ui_composer, emoji, markup, time, widgets};
 use crate::{icons, theme};
 
 /// Messages from one person this close together share one face and name.
@@ -235,6 +235,7 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
     }
     // Clone `k` so the `'static` `virtual_rows` render closure can own a `Kit` by value.
     let kit = k.clone();
+    let window_height = ui.height;
     let rows = col()
         .key(format!("{key}-rows"))
         .w_full()
@@ -244,7 +245,7 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
             transcript.rows.len(),
             48.0,
             move |s: &App, i| row_key(s, place, i).into(),
-            move |s: &App, i| row_at(s, &kit, place, i),
+            move |s: &App, i| row_at(s, &kit, place, i, window_height),
         )
         .virtual_rows_version((transcript.version, transcript.rows.len(), transcript.load_version));
     let list = col()
@@ -331,7 +332,7 @@ fn row_key(app: &App, place: Place, i: usize) -> String {
 }
 
 /// Renders the virtualized row at index `i` for `place`.
-fn row_at(app: &App, k: &Kit, place: Place, i: usize) -> El {
+fn row_at(app: &App, k: &Kit, place: Place, i: usize, window_height: f32) -> El {
     let Some((home, transcript, items)) = at(app, place) else { return el() };
     match transcript.rows.get(i) {
         Some(Row::Top) => top(home, transcript, k, place),
@@ -339,7 +340,9 @@ fn row_at(app: &App, k: &Kit, place: Place, i: usize) -> El {
         Some(Row::New) => divider(k, "New", theme::tokens(k).copper, theme::tokens(k).copper.alpha(0.5)),
         Some(Row::Item { index, lead }) => match items.get(*index) {
             Some(Item::Message(message)) if message.kind != MessageKind::Text => note(app, home, k, message),
-            Some(Item::Message(message)) => view_message(app, home, transcript, k, place, message, *lead),
+            Some(Item::Message(message)) => {
+                view_message(app, home, transcript, k, MessageRow { place, message, lead: *lead, window_height })
+            }
             Some(Item::Pending { nonce, text, created_at, failed }) => {
                 let failed = failed.as_ref().map(|error| error.message.as_str());
                 pending(app, home, k, place, &Pending { nonce: *nonce, text, at: *created_at, failed, lead: *lead })
@@ -465,12 +468,28 @@ fn frame(app: &App, home: &Home, k: &Kit, author: MemberId, at: Timestamp, lead:
     row().w_full().px(20.0).pt(if lead { 10.0 } else { 2.0 }).pb(2.0).gap(12.0).items_start().child(side).child(content.child(body))
 }
 
+/// Per-row parameters for [`view_message`].
+///
+/// Borrows `message` for lifetime `'a` to avoid cloning inside virtual row rendering.
+struct MessageRow<'a> {
+    /// Channel or thread containing this message.
+    place: Place,
+    /// Confirmed message to draw.
+    message: &'a Message,
+    /// Whether to show author avatar, name, and timestamp above the body.
+    lead: bool,
+    /// Current window height, used to size the inline editor when editing this message.
+    window_height: f32,
+}
+
 /// Draws one confirmed text message, including its editor, reactions, thread summary, and hover bar.
-fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, place: Place, message: &Message, lead: bool) -> El {
+fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row: MessageRow<'_>) -> El {
+    let MessageRow { place, message, lead, window_height } = row;
     let id = message.id;
+    let is_editing = home.editing.as_ref().is_some_and(|editing| editing.message == id);
     let mut body = col().w_full().min_w(0.0).gap(6.0);
     if let Some(editing) = home.editing.as_ref().filter(|editing| editing.message == id) {
-        body = body.child(editor(k, &editing.edit));
+        body = body.child(ui_composer::edit_view(k, home.toolbar_visible, editing, window_height));
     } else if message.deleted {
         body = body.child(text("This message was deleted.").font(k.ty.body).color(k.c.text_faint));
     } else {
@@ -502,7 +521,7 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, place:
     } else if hovered {
         shown = shown.fill(k.c.layer_01);
     }
-    if hovered && !message.deleted {
+    if hovered && !message.deleted && !is_editing {
         shown = shown.child(actions(home, k, place, message));
     }
     shown
@@ -511,7 +530,9 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, place:
 /// What can be done to the message under the pointer.
 fn actions(home: &Home, k: &Kit, place: Place, message: &Message) -> El {
     // `Box<dyn Fn>` erases each closure's unique type so `button` can take any action closure.
-    let button = |glyph, help: &str, act: Box<dyn Fn(&mut App)>| widgets::icon_button(k, glyph, help, move |s: &mut App| act(s));
+    let button = |glyph, help: &str, act: Box<dyn Fn(&mut App, &mut Tx)>| {
+        widgets::icon_button(k, glyph, help, move |s: &mut App, tx: &mut Tx| act(s, tx))
+    };
     let mut bar = row()
         .key("actions")
         .padding(2.0)
@@ -539,48 +560,26 @@ fn actions(home: &Home, k: &Kit, place: Place, message: &Message) -> El {
     }
     let id = message.id;
     if place.thread.is_none() {
-        bar = bar.child(button(&icons::REPLY, "Reply in thread", Box::new(move |s| s.open_thread(id))).key("message-reply"));
+        bar = bar.child(button(&icons::REPLY, "Reply in thread", Box::new(move |s, _| s.open_thread(id))).key("message-reply"));
     }
     if message.author == home.store.me().id {
         let target = message.clone();
-        bar = bar.child(button(&icons::PENCIL, "Edit", Box::new(move |s| s.start_editing(&target))).key("message-edit"));
+        bar = bar.child(
+            button(
+                &icons::PENCIL,
+                "Edit",
+                Box::new(move |s, tx| {
+                    s.start_editing(place, &target);
+                    tx.focus_when_shown("edit-field", false);
+                }),
+            )
+            .key("message-edit"),
+        );
     }
     if message.author == home.store.me().id || home.store.me().role >= rivet_core::workspace::Role::Admin {
-        bar = bar.child(button(&icons::TRASH, "Delete", Box::new(move |s| s.ask_to_delete(id))).key("message-delete"));
+        bar = bar.child(button(&icons::TRASH, "Delete", Box::new(move |s, _| s.ask_to_delete(id))).key("message-delete"));
     }
     bar.pin(None, Some(-14.0), Some(20.0), None)
-}
-
-/// Draws the inline edit box with Save and Cancel buttons over a message being edited.
-fn editor(k: &Kit, edit: &rune::TextEdit) -> El {
-    col()
-        .w_full()
-        .gap(8.0)
-        .child(
-            TextArea::new(edit)
-                .label("Edit message")
-                .width(None)
-                .auto_grow(1, 12)
-                .on_edit(App::editing)
-                .on_submit(|s: &mut App, _| s.finish_editing())
-                .on_key_preview(|s: &mut App, event, _| {
-                    let cancel = event.key == rune::Key::Escape;
-                    if cancel && let Some(home) = &mut s.home {
-                        home.editing = None;
-                    }
-                    cancel
-                })
-                .build(k),
-        )
-        .child(row().gap(8.0).child(widgets::primary(k, "Save", |s: &mut App| s.finish_editing())).child(widgets::quiet(
-            k,
-            "Cancel",
-            |s: &mut App| {
-                if let Some(home) = &mut s.home {
-                    home.editing = None;
-                }
-            },
-        )))
 }
 
 /// Draws the wrapping row of reaction pills under `message`, highlighting the reader's own.

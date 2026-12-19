@@ -313,6 +313,7 @@ impl App {
                 name: account.name.clone(),
                 last_workspace: None,
                 last_channels: std::collections::BTreeMap::new(),
+                drafts: std::collections::BTreeMap::new(),
             }),
         }
         self.saved.last_server = Some(server.clone());
