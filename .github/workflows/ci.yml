@@ -103,7 +103,8 @@ jobs:
           # FAST_BUILD's dependencies differ from the default profile's. Change this with it.
           key: fast-build
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test $FAST_BUILD --workspace --locked
+      # One run shows every failure, not only those of the first crate that fails.
+      - run: cargo test $FAST_BUILD --workspace --locked --no-fail-fast
 
   server-image:
     name: Server image (Linux)
