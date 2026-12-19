@@ -155,6 +155,7 @@ fn channel(n: u128, kind: ChannelKind, name: &str, about: (&str, &str), standing
             member_count: i64::try_from(PEOPLE.len()).unwrap_or_default(),
             dm_members: Vec::new(),
             last_seq,
+            retention: None,
         },
         membership: Membership {
             last_read,

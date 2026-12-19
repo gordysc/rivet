@@ -9,6 +9,7 @@ mod admin;
 mod apps;
 mod bookmarks;
 mod channels;
+mod compliance;
 mod drafts;
 mod emoji;
 mod files;

@@ -68,6 +68,7 @@ pub fn channel() -> Channel {
         member_count: 1,
         dm_members: Vec::new(),
         last_seq: EventSeq(1),
+        retention: None,
     }
 }
 

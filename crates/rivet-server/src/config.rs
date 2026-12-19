@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use clap::{Parser, ValueEnum};
 use rivet_core::account::Secret;
 
+use crate::compliance::DEFAULT_EVENT_LOG_DAYS;
 use crate::limits::{DEFAULT_MAIL_PER_IP, DEFAULT_SIGN_IN_PER_IP, DEFAULT_SIGN_UP_PER_IP};
 use crate::ops::{DEFAULT_DRAIN_TIMEOUT_SECS, DEFAULT_DRAIN_WAIT_SECS, DEFAULT_GATEWAY_DRAIN_JITTER_SECS, DEFAULT_READINESS_TIMEOUT_SECS};
 
@@ -161,6 +162,10 @@ pub struct Config {
     /// Use path-style S3 URLs instead of virtual-hosted bucket subdomains.
     #[arg(long, env = "RIVET_S3_PATH_STYLE")]
     pub s3_path_style: bool,
+
+    /// How many days to keep gateway events in Postgres before trimming them (at least 1).
+    #[arg(long, env = "RIVET_EVENT_LOG_DAYS", default_value_t = DEFAULT_EVENT_LOG_DAYS)]
+    pub event_log_days: u32,
 }
 
 /// Wraps a raw command-line or environment string in [`Secret`] so clap never prints it.

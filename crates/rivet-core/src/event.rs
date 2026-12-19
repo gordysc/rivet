@@ -295,9 +295,36 @@ pub enum Event {
         /// The short name that was removed.
         name: String,
     },
+    /// Expired messages were removed from a channel by its retention policy.
+    MessagesPurged {
+        /// The channel the messages were removed from.
+        channel: ChannelId,
+        /// The IDs of the messages removed for good.
+        messages: Vec<MessageId>,
+        /// The channel's updated `last_seq` after removing those messages.
+        last_seq: EventSeq,
+    },
+    /// A stored event whose payload was scrubbed when its message was removed.
+    Redacted,
     /// From a newer server. The position still counts.
     #[serde(other)]
     Unknown,
+}
+
+impl Event {
+    /// Returns the message ID whose content this event carries, if any.
+    ///
+    /// The server stores this ID on the `events` table so removing a message can scrub every
+    /// stored event carrying its text, previews, or files in one indexed update.
+    #[must_use]
+    pub const fn message_id(&self) -> Option<MessageId> {
+        match self {
+            Self::MessagePosted { message, .. } | Self::MessageUpdated { message } => Some(message.id),
+            Self::PinAdded { pin } => Some(pin.message.id),
+            Self::LinkPreviewsUpdated { message, .. } => Some(*message),
+            _ => None,
+        }
+    }
 }
 
 /// Whom a message calls for.

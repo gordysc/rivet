@@ -10,6 +10,7 @@ use rivet_core::channel::{
     Browse, BrowseEntry, BrowseOutput, Channel, ChannelEntry, ChannelKind, Create, MAX_PURPOSE, Membership, OpenDirect, Permissions,
     normalize_name,
 };
+use rivet_core::compliance::RetentionPolicy;
 use rivet_core::notify::{ChannelLevel, ChannelOverride};
 use rivet_core::workspace::{Role, WhoCan};
 use rivet_core::{ApiError, ChannelId, Event, EventSeq, MemberId};
@@ -74,6 +75,8 @@ pub(crate) struct ChannelRow {
     dm_members: Vec<MemberId>,
     /// Sequence position of the newest visible message.
     last_seq: EventSeq,
+    /// Per-channel retention override (`None` = inherit, `Some(0)` = forever, `Some(n)` = N days).
+    retention_days: Option<i32>,
 }
 
 impl From<ChannelRow> for Channel {
@@ -91,6 +94,7 @@ impl From<ChannelRow> for Channel {
             member_count: row.member_count,
             dm_members: row.dm_members,
             last_seq: row.last_seq,
+            retention: RetentionPolicy::from_channel_db(row.retention_days),
         }
     }
 }
@@ -217,7 +221,11 @@ pub(crate) async fn entry(db: &mut PgConnection, channel: ChannelId, member: Mem
 }
 
 /// Loads one [`Channel`] by ID from `channel_view`.
-async fn fetch(db: &mut PgConnection, channel: ChannelId) -> Result<Channel> {
+///
+/// # Errors
+///
+/// When the channel does not exist or the database fails.
+pub(crate) async fn fetch(db: &mut PgConnection, channel: ChannelId) -> Result<Channel> {
     let row: ChannelRow = sqlx::query_as("select * from channel_view where id = $1").bind(channel).fetch_one(db).await?;
     Ok(row.into())
 }

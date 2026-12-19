@@ -563,6 +563,7 @@ fn bot_scope_for_event_tag(tag: &str) -> Option<BotScope> {
     match tag {
         "message_posted"
         | "message_updated"
+        | "messages_purged"
         | "link_previews_updated"
         | "reaction_updated"
         | "pin_added"
