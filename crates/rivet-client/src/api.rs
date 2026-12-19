@@ -36,20 +36,37 @@ pub enum ClientError {
 
 /// A client for one Rivet server, optionally carrying a session token and a workspace.
 ///
-/// Cheap to clone: clones share the connection pool and server address.
+/// Cheap to clone: clones share the connection pool, server address, and token.
+///
+/// # Examples
+///
+/// ```
+/// use rivet_client::{Api, Url};
+///
+/// let url = Url::parse("https://chat.example.com").unwrap();
+/// let api = Api::new(url).unwrap();
+/// assert_eq!(api.server().as_str(), "https://chat.example.com/");
+/// ```
 #[derive(Clone)]
 pub struct Api {
+    /// Pooled HTTP client. `reqwest::Client` wraps an `Arc`, so cloning shares connections.
     http: reqwest::Client,
+    /// Normalized server base address, wrapped in `Arc` so clones share one allocation.
     server: Arc<Url>,
+    /// Optional bearer token, wrapped in `Arc` so clones share it without copying secret bytes.
     token: Option<Arc<Secret>>,
+    /// Optional workspace sent in [`WORKSPACE_HEADER`] on workspace-scoped calls.
     workspace: Option<WorkspaceId>,
+    /// Maximum time to wait for each HTTP call to finish.
     timeout: Duration,
 }
 
+// Custom `Debug` replaces the bearer token with a placeholder so logs never print secrets.
 impl fmt::Debug for Api {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Api")
             .field("server", &self.server.as_str())
+            // `as_ref()` borrows the `Option`'s inner value instead of moving it out of `self`.
             .field("token", &self.token.as_ref().map(|_| "Secret(…)"))
             .field("workspace", &self.workspace)
             .field("timeout", &self.timeout)
@@ -81,8 +98,17 @@ impl Api {
         Self::build(server, true)
     }
 
+    /// Validates `server` and creates the pooled HTTP client.
+    ///
+    /// Allows plain `http://` to non-loopback hosts only when `allow_insecure` is `true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError`] when `server` fails validation or `reqwest` cannot initialize.
     fn build(server: Url, allow_insecure: bool) -> Result<Self, ClientError> {
         let server = validate_server(server, allow_insecure)?;
+        // Reject redirects so bearer tokens are never forwarded to another host.
+        // `?` converts `reqwest::Error` into `ClientError::Http` through `#[from]`.
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .connect_timeout(CONNECT_TIMEOUT)
@@ -112,6 +138,7 @@ impl Api {
     /// A copy that authenticates with `token`.
     #[must_use]
     pub fn with_token(&self, token: Secret) -> Self {
+        // Struct update syntax (`..self.clone()`) reuses the other fields by bumping `Arc` counts.
         Self { token: Some(Arc::new(token)), ..self.clone() }
     }
 
@@ -141,6 +168,9 @@ impl Api {
 
     /// Calls one API method and decodes its JSON answer.
     ///
+    /// The generic `M` selects the endpoint name, required auth scope, and decoded output type
+    /// at compile time.
+    ///
     /// # Errors
     ///
     /// Returns the server's [`ApiError`], or an [`ApiError`] with [`ErrorCode::Unreachable`] when
@@ -151,6 +181,8 @@ impl Api {
         match M::SCOPE {
             Scope::Public => {}
             Scope::Account => {
+                // `as_deref()` turns `&Option<Arc<Secret>>` into `Option<&Secret>` without cloning.
+                // `ok_or_else` takes a closure so the error is only allocated when `token` is `None`.
                 let token = self.token.as_deref().ok_or_else(|| ApiError::new(ErrorCode::Unauthenticated, "Sign in first."))?;
                 req = req.bearer_auth(token.expose());
             }
@@ -161,6 +193,7 @@ impl Api {
             }
         }
 
+        // `map_err` translates `reqwest::Error` into `ApiError` before `?` returns early.
         let response = req.send().await.map_err(transport_error)?;
         let status = response.status();
         let body = response.bytes().await.map_err(|_| {
@@ -191,12 +224,14 @@ impl Api {
     pub(crate) fn gateway_url(&self) -> Url {
         let mut url = self.endpoint(&["gateway"]);
         let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+        // `set_scheme` only fails for non-HTTP schemes, which `validate_server` already rejects.
         let _ = url.set_scheme(scheme);
         url
     }
 
     /// Appends path segments to the normalized server base URL.
     fn endpoint(&self, segments: &[&str]) -> Url {
+        // Dereference `Arc<Url>` so we clone the `Url` itself into an owned, mutable copy.
         let mut url = (*self.server).clone();
         if let Ok(mut path) = url.path_segments_mut() {
             path.pop_if_empty();
@@ -208,6 +243,15 @@ impl Api {
     }
 }
 
+/// Checks that `server` is a clean HTTP(S) base address and strips any trailing slash.
+///
+/// Rejects plain `http://` for non-loopback hosts unless `allow_insecure` is `true`.
+///
+/// # Errors
+///
+/// Returns [`ClientError::InsecureUrl`] for disallowed plain HTTP, or
+/// [`ClientError::InvalidServer`] for unsupported schemes, missing hosts, credentials, queries,
+/// or fragments.
 fn validate_server(mut server: Url, allow_insecure: bool) -> Result<Url, ClientError> {
     match server.scheme() {
         "https" => {}
@@ -236,6 +280,7 @@ fn validate_server(mut server: Url, allow_insecure: bool) -> Result<Url, ClientE
     Ok(server)
 }
 
+/// Returns `true` when `url` points to localhost or a loopback IP address (`127.0.0.0/8`, `::1`).
 fn is_loopback(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost"),
@@ -245,6 +290,7 @@ fn is_loopback(url: &Url) -> bool {
     }
 }
 
+/// Turns a network-level `reqwest::Error` into a user-facing [`ErrorCode::Unreachable`] error.
 fn transport_error(error: reqwest::Error) -> ApiError {
     if error.is_timeout() {
         ApiError::new(ErrorCode::Unreachable, "The server took too long to answer. Try again.")
@@ -257,8 +303,11 @@ fn transport_error(error: reqwest::Error) -> ApiError {
 
 #[cfg(test)]
 mod tests {
+    //! Unit tests for URL validation, header scoping, and transport errors.
+
     use super::*;
 
+    /// Checks loopback plain-HTTP rules and invalid URL rejections.
     #[test]
     fn plain_http_is_allowed_only_for_loopback_unless_explicit() {
         for ok in [
@@ -278,6 +327,7 @@ mod tests {
         assert!(matches!(Api::new(Url::parse("https://chat.example.com?a=1").unwrap()), Err(ClientError::InvalidServer(_))));
     }
 
+    /// Confirms the custom `Debug` output redacts the bearer token.
     #[test]
     fn debug_never_reveals_the_token() {
         let api = Api::new(Url::parse("https://chat.example.com").unwrap())
@@ -289,6 +339,7 @@ mod tests {
         assert!(shown.contains("Secret"));
     }
 
+    /// Confirms base path segments stay intact and HTTP schemes switch to WebSocket schemes.
     #[test]
     fn endpoints_preserve_base_path_and_switch_ws_scheme() {
         let tls = Api::new(Url::parse("https://chat.example.com/rivet/").unwrap()).unwrap();
@@ -300,6 +351,7 @@ mod tests {
         assert_eq!(local.gateway_url().as_str(), "ws://127.0.0.1:7400/gateway");
     }
 
+    /// Checks local auth checks, public header omission, bad bodies, and timeouts.
     #[tokio::test]
     async fn scope_headers_and_transport_errors() {
         use rivet_core::account::{Me, SignIn};

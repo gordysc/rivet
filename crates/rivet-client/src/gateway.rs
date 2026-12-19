@@ -1,8 +1,8 @@
 //! The live WebSocket connection to a workspace's event log.
 //!
 //! [`connect`] spawns a background task that opens `/gateway`, resumes from the last sequence
-//! number it delivered, pings when quiet, and reconnects with growing, jittered waits if the
-//! connection drops. Dropping [`GatewayHandle`] closes the connection and stops retries.
+//! number it delivered, pings on a fixed schedule, and reconnects with growing, jittered waits if
+//! the connection drops. Dropping [`GatewayHandle`] closes the connection and stops retries.
 
 use std::time::Duration;
 
@@ -74,6 +74,7 @@ pub enum Update {
 /// Controls a running gateway task. Dropping it closes the connection and stops retries.
 #[derive(Debug)]
 pub struct GatewayHandle {
+    /// Bounded sender into the gateway task. Dropping it closes the channel and stops the task.
     outbound: mpsc::Sender<ClientFrame>,
 }
 
@@ -88,12 +89,19 @@ impl GatewayHandle {
 /// Timings for the gateway loop, separated so tests can exercise timeouts quickly.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Timings {
+    /// Shortest wait before the first reconnect attempt.
     pub initial_backoff: Duration,
+    /// Upper bound on the wait between reconnect attempts.
     pub max_backoff: Duration,
+    /// How long a session must stay online before reconnect backoff resets.
     pub stable_after: Duration,
+    /// How often to send a [`ClientFrame::Ping`] regardless of incoming traffic.
     pub ping_interval: Duration,
+    /// How long to wait for [`ServerFrame::Pong`] before treating the socket as dead.
     pub pong_timeout: Duration,
+    /// Timeout for the WebSocket upgrade and initial `Hello` handshake.
     pub handshake_timeout: Duration,
+    /// Timeout for writing an individual live frame to the socket.
     pub send_timeout: Duration,
 }
 
@@ -124,9 +132,14 @@ pub fn connect(api: Api, from: EventSeq) -> (GatewayHandle, mpsc::Receiver<Updat
     connect_with_timings(api, from, Timings::default())
 }
 
+/// Spawns the gateway task using custom `timings`, resuming from `from`.
+///
+/// Tests use this entry point to run short timeouts without waiting seconds.
 pub(crate) fn connect_with_timings(api: Api, from: EventSeq, timings: Timings) -> (GatewayHandle, mpsc::Receiver<Update>) {
     let (updates_tx, updates_rx) = mpsc::channel(UPDATE_BUFFER);
     let (outbound_tx, outbound_rx) = mpsc::channel(OUTBOUND_BUFFER);
+    // `tokio::spawn` requires a `Send + 'static` future so the runtime can move it across threads,
+    // so `run` takes ownership of `api` and both channel ends by value.
     tokio::spawn(run(api, from, timings, outbound_rx, updates_tx));
     (GatewayHandle { outbound: outbound_tx }, updates_rx)
 }
@@ -140,9 +153,15 @@ enum AttemptEnd {
     /// The session ended or the member is no longer in the workspace.
     SignedOut(ApiError),
     /// A network, protocol, or transient server failure.
-    Lost { online_since: Option<Instant> },
+    Lost {
+        /// When the connection reached [`ServerFrame::Ready`], if it did.
+        online_since: Option<Instant>,
+    },
 }
 
+/// Runs the reconnect loop until stopped, asked to reload, or signed out.
+///
+/// Updates `last_seq` as events are delivered so each reconnect resumes where the last stopped.
 async fn run(api: Api, mut last_seq: EventSeq, timings: Timings, mut outbound: mpsc::Receiver<ClientFrame>, updates: mpsc::Sender<Update>) {
     // Check credentials before entering the retry loop.
     if api.token().is_none() {
@@ -156,6 +175,7 @@ async fn run(api: Api, mut last_seq: EventSeq, timings: Timings, mut outbound: m
 
     let mut attempt: u32 = 0;
     loop {
+        // `deliver` returns `false` when the receiver or handle is dropped, meaning the app shut down.
         if !deliver(&updates, &mut outbound, Update::Connecting).await {
             return;
         }
@@ -174,6 +194,7 @@ async fn run(api: Api, mut last_seq: EventSeq, timings: Timings, mut outbound: m
                     attempt = 0;
                 }
                 let retry_in = backoff_delay(attempt, timings.initial_backoff, timings.max_backoff);
+                // `saturating_add` clamps at `u32::MAX` instead of wrapping during long outages.
                 attempt = attempt.saturating_add(1);
                 if !deliver(&updates, &mut outbound, Update::Offline { retry_in }).await {
                     return;
@@ -186,6 +207,9 @@ async fn run(api: Api, mut last_seq: EventSeq, timings: Timings, mut outbound: m
     }
 }
 
+/// Drives one WebSocket connection from handshake until disconnect, reload, or shutdown.
+///
+/// Advances `last_seq` only after delivering each event to `updates` so reconnects never skip one.
 async fn run_once(
     api: &Api,
     last_seq: &mut EventSeq,
@@ -199,6 +223,7 @@ async fn run_once(
     };
 
     let connect_fut = time::timeout(timings.handshake_timeout, tokio_tungstenite::connect_async(request));
+    // `tokio::select!` races the branches and cancels the rest as soon as one finishes.
     let mut socket = tokio::select! {
         res = connect_fut => match res {
             Ok(Ok((socket, _))) => socket,
@@ -254,6 +279,7 @@ async fn run_once(
             None => next_ping,
         };
         let keepalive = time::sleep_until(deadline);
+        // `Sleep` cannot move once polled (`!Unpin`); pinning it on the stack lets `select!` poll `&mut keepalive`.
         tokio::pin!(keepalive);
 
         tokio::select! {
@@ -288,6 +314,7 @@ async fn run_once(
                     close_quietly(&mut socket).await;
                     return AttemptEnd::Lost { online_since };
                 }
+                // `let ... else` binds `ping` in this scope and returns early if encoding fails.
                 let Ok(ping) = encode_frame(&ClientFrame::Ping) else {
                     return AttemptEnd::Lost { online_since };
                 };
@@ -381,11 +408,17 @@ async fn run_once(
 
 /// Outcome of writing a single WebSocket frame while watching for shutdown.
 enum SendResult {
+    /// The frame was written before `timeout`.
     Sent,
+    /// The caller dropped the handle or update receiver while the write was pending.
     Stopped,
+    /// The write timed out or the socket errored.
     Failed,
 }
 
+/// Writes `frame` within `timeout`, aborting immediately if the handle or update receiver closes.
+///
+/// The `Unpin` bound on `S` lets `socket.send` take `&mut socket` without pinning the stream.
 async fn send_or_stop<S>(
     socket: &mut tokio_tungstenite::WebSocketStream<S>,
     frame: Frame,
@@ -407,6 +440,9 @@ where
 }
 
 /// Sends `update`, stopping immediately if the update receiver closes or the handle is dropped.
+///
+/// Tries `try_send` first so an open buffer never touches `outbound`; only falls back to racing
+/// `send` against handle drop when the update buffer is full.
 async fn deliver(updates: &mpsc::Sender<Update>, outbound: &mut mpsc::Receiver<ClientFrame>, update: Update) -> bool {
     match updates.try_send(update) {
         Ok(()) => true,
@@ -418,6 +454,11 @@ async fn deliver(updates: &mpsc::Sender<Update>, outbound: &mut mpsc::Receiver<C
     }
 }
 
+/// Builds the WebSocket upgrade request for `/gateway` with auth and workspace headers.
+///
+/// # Errors
+///
+/// Returns an [`ApiError`] if the token or workspace is missing, or if any header value is invalid.
 fn build_request(api: &Api) -> Result<tungstenite::http::Request<()>, ApiError> {
     let token = api.token().ok_or_else(|| ApiError::new(ErrorCode::Unauthenticated, "Sign in first."))?;
     let workspace = api.workspace().ok_or_else(|| ApiError::invalid("Choose a workspace first."))?;
@@ -435,6 +476,9 @@ fn build_request(api: &Api) -> Result<tungstenite::http::Request<()>, ApiError> 
     Ok(request)
 }
 
+/// Returns a terminal [`ApiError`] when the WebSocket handshake fails with HTTP 401 or 403.
+///
+/// Returns `None` for other failures so the caller retries them as transient disconnects.
 fn signed_out_from_connect_error(error: &tungstenite::Error) -> Option<ApiError> {
     let tungstenite::Error::Http(response) = error else { return None };
     let status = response.status();
@@ -454,14 +498,24 @@ fn signed_out_from_connect_error(error: &tungstenite::Error) -> Option<ApiError>
     Some(fallback)
 }
 
+/// Returns `true` when `code` means retrying with the same credentials cannot succeed.
 fn is_terminal_auth_error(code: ErrorCode) -> bool {
     matches!(code, ErrorCode::Unauthenticated | ErrorCode::Forbidden)
 }
 
+/// Serializes `frame` into a JSON WebSocket text frame.
+///
+/// # Errors
+///
+/// Returns a [`serde_json::Error`] if serialization fails.
 fn encode_frame(frame: &ClientFrame) -> Result<Frame, serde_json::Error> {
     serde_json::to_string(frame).map(Frame::text)
 }
 
+/// Sends a WebSocket close frame with a short timeout, ignoring errors.
+///
+/// Generic over any stream `S` so both plain TCP and TLS WebSockets use the same helper.
+/// The `Unpin` bound allows `SinkExt::send` to poll `&mut socket`.
 async fn close_quietly<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -501,8 +555,11 @@ fn backoff_delay(attempt: u32, initial: Duration, max: Duration) -> Duration {
 
 #[cfg(test)]
 mod tests {
+    //! Unit tests for backoff timing, ping/pong reconnects, and terminal close frames.
+
     use super::*;
 
+    /// Checks exponential backoff bounds and ±25% jitter across attempts.
     #[test]
     fn backoff_grows_and_caps_with_jitter() {
         for _ in 0..50 {
@@ -513,6 +570,7 @@ mod tests {
         }
     }
 
+    /// Verifies missing pongs trigger reconnect from the last sequence and dropping stops the task.
     #[tokio::test]
     async fn missing_pong_drops_and_reconnects_and_drop_stops_task() {
         use rivet_core::WorkspaceId;
@@ -579,6 +637,7 @@ mod tests {
         time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
     }
 
+    /// Verifies a `Closing` frame with an auth error ends the gateway without retrying.
     #[tokio::test]
     async fn closing_with_auth_error_stops_retrying() {
         use rivet_core::WorkspaceId;

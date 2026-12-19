@@ -33,21 +33,37 @@ pub fn routes(rpc: Rpc) -> Rpc {
 /// A row of `message_view`.
 #[derive(Debug, sqlx::FromRow)]
 struct MessageRow {
+    /// Message ID.
     id: MessageId,
+    /// Channel holding the message.
     channel_id: ChannelId,
+    /// Workspace event position that posted the message.
     seq: EventSeq,
+    /// Member who posted the message.
     author_id: MemberId,
+    /// Whether this is user text or a system record.
     kind: MessageKind,
+    /// Message body in mrkdwn; empty once deleted.
     text: String,
+    /// Root message ID when this is a thread reply.
     thread_id: Option<MessageId>,
+    /// Whether a reply also shows in the channel timeline.
     broadcast: bool,
+    /// Number of non-deleted replies on this message.
     reply_count: i64,
+    /// Position of the latest non-deleted reply, if any.
     last_reply_seq: Option<EventSeq>,
+    /// Timestamp of the latest non-deleted reply, if any.
     last_reply_at: Option<jiff_sqlx::Timestamp>,
+    /// Most recent repliers, newest first.
     repliers: Vec<MemberId>,
+    /// Grouped reactions decoded from the view's JSON aggregate.
     reactions: Json<Vec<Reaction>>,
+    /// When the message was posted.
     created_at: jiff_sqlx::Timestamp,
+    /// When the message was last edited, if ever.
     edited_at: Option<jiff_sqlx::Timestamp>,
+    /// Whether the message has been soft-deleted.
     deleted: bool,
 }
 
@@ -77,6 +93,7 @@ impl From<MessageRow> for Message {
     }
 }
 
+/// Loads one message from `message_view` by ID.
 async fn fetch(db: &mut PgConnection, id: MessageId) -> Result<Message> {
     let row: MessageRow = sqlx::query_as("select * from message_view where id = $1").bind(id).fetch_one(db).await?;
     Ok(row.into())
@@ -99,6 +116,7 @@ pub async fn find(db: &mut PgConnection, actor: &Actor, id: MessageId) -> Result
     Ok(message)
 }
 
+/// Trims `text` and rejects empty or overlong bodies.
 fn check_text(text: &str) -> Result<&str> {
     let text = text.trim();
     if text.is_empty() {
@@ -110,6 +128,7 @@ fn check_text(text: &str) -> Result<&str> {
     Ok(text)
 }
 
+/// Handles `messages.post`, deduplicating retries by `(author, nonce)`.
 async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
     let text = check_text(&req.text)?;
     let mut mentions = markup::mentions(text);
@@ -158,10 +177,15 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
 
 /// A message to insert.
 struct New<'a> {
+    /// Whether this is user text or a system record.
     kind: MessageKind,
+    /// Validated message body.
     text: &'a str,
+    /// Root message ID for a thread reply, or `None` for a top-level message.
     thread: Option<MessageId>,
+    /// Whether a reply also appears in the channel timeline.
     broadcast: bool,
+    /// Database deduplication key stored on the `messages` row.
     nonce: Uuid,
     /// Present only when a client supplied `nonce`, so the author's devices can match the event.
     client_nonce: Option<Uuid>,
@@ -269,10 +293,15 @@ async fn update_thread(change: &mut Change, root: MessageId) -> Result<()> {
 /// One affected member's refreshed channel membership, read inside the write transaction.
 #[derive(Debug, sqlx::FromRow)]
 struct MemberMembershipRow {
+    /// Member whose unread mention count may have changed.
     member_id: MemberId,
+    /// Member's read cursor in the channel.
     last_read: EventSeq,
+    /// Fresh unread mention count from `unread_mentions`.
     mentions: i64,
+    /// Whether the member muted the channel.
     muted: bool,
+    /// Whether the member starred the channel.
     starred: bool,
 }
 
@@ -330,6 +359,7 @@ async fn notify_mention_changes(
     Ok(())
 }
 
+/// Handles `messages.edit`, refreshing mention counts for affected unread members.
 async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
     let text = check_text(&req.text)?;
     let mentions = markup::mentions(text);
@@ -371,6 +401,8 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
                 notify_mention_changes(&mut change, before.channel, before.seq, before.author, true, &new_mentions).await?;
             }
             (false, false) => {
+                // `into_iter().collect()` moves the vectors into `HashSet`s so `symmetric_difference`
+                // yields members added or removed from mentions without scanning per element.
                 let old_set: HashSet<MemberId> = old_mentions.into_iter().collect();
                 let new_set: HashSet<MemberId> = new_mentions.into_iter().collect();
                 let changed: Vec<MemberId> = old_set.symmetric_difference(&new_set).copied().collect();
@@ -383,6 +415,7 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
     Ok(message)
 }
 
+/// Handles `messages.delete`, soft-deleting the row and refreshing affected members' mention counts.
 async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     let mut change = Change::begin(&app, actor.workspace).await?;
     let before = find(change.db(), &actor, req.message).await?;
@@ -423,6 +456,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     Ok(Empty {})
 }
 
+/// Handles `messages.react`, adding or removing one emoji reaction by the caller.
 async fn react(app: App, actor: Actor, req: React) -> Result<Empty> {
     let named = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-+':".contains(c);
     if req.emoji.is_empty() || req.emoji.len() > 100 || !req.emoji.chars().all(named) {
@@ -454,6 +488,7 @@ async fn react(app: App, actor: Actor, req: React) -> Result<Empty> {
     Ok(Empty {})
 }
 
+/// Handles `messages.history`, reading the log position and messages in one repeatable-read snapshot.
 async fn history(app: App, actor: Actor, req: History) -> Result<HistoryOutput> {
     let mut tx = app.snapshot().await?;
     let channel = access(&mut tx, &actor, req.channel).await?.channel.id;
@@ -481,14 +516,18 @@ async fn history(app: App, actor: Actor, req: History) -> Result<HistoryOutput> 
 
 /// What a page of history is read from: a channel, or one thread in it.
 struct Source {
+    /// Channel being read.
     channel: ChannelId,
+    /// Root message when paging a thread, or `None` for the channel timeline.
     thread: Option<MessageId>,
 }
 
 /// Messages in one direction, and whether there are more that way.
 #[derive(Default)]
 struct Page {
+    /// Rows fetched for this direction.
     messages: Vec<Message>,
+    /// `true` when at least one more row exists past `limit`.
     more: bool,
 }
 
@@ -525,6 +564,7 @@ impl Source {
         self.page(db, query, seq, limit).await
     }
 
+    /// Executes a direction query with `limit + 1` to detect whether more rows remain.
     async fn page(
         &self,
         db: &mut PgConnection,

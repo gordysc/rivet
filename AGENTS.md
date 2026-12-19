@@ -24,8 +24,8 @@ changing how the parts fit.
 - **`api.rs`** calls any `Method` with only the headers its scope needs. Plain `http://` is allowed
   only for loopback unless explicitly opted in with `Api::new_insecure`.
 - **`gateway.rs`** owns the WebSocket connection, resumes from the last sequence number it delivered,
-  pings when quiet, and reconnects with jittered exponential backoff until the handle is dropped, the
-  server asks for a reload, or the session ends.
+  pings on a fixed schedule, and reconnects with jittered exponential backoff until the handle is
+  dropped, the server asks for a reload, or the session ends.
 - **`store.rs`** is pure: no IO and no clock reads. Callers pass timestamps in, apply `BootOutput` and
   gateway events, and read timelines, unread counts, typing and presence from hash-backed maps.
 - **`session.rs`** defines the versioned data saved between runs, never tokens.

@@ -12,7 +12,9 @@ use url::Url;
 /// The current format version of [`SavedState`].
 pub const VERSION: u32 = 1;
 
-/// Everything the app remembers between runs, without tokens.
+/// Plain data the app saves between runs, without tokens.
+///
+/// Missing optional fields default to empty values when reading older JSON files.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedState {
     /// Format version. Currently [`VERSION`].
@@ -71,8 +73,11 @@ pub struct SavedAccount {
 
 #[cfg(test)]
 mod tests {
+    //! Unit tests for serializing [`SavedState`].
+
     use super::*;
 
+    /// Verifies that [`SavedState`] survives a JSON encode and decode unchanged.
     #[test]
     fn saved_state_round_trips_as_json() {
         let workspace = WorkspaceId::new();

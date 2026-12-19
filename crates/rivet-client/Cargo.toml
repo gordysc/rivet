@@ -12,22 +12,43 @@ publish = false
 [lints]
 workspace = true
 
+# Crates required to build the library. Each `.workspace = true` entry inherits
+# its version and feature flags from the root `Cargo.toml`.
 [dependencies]
+# Shared API methods, IDs, events, and errors agreed between client and server.
 rivet-core.workspace = true
+# `SinkExt` and `StreamExt` traits for reading and writing WebSocket frames.
 futures-util.workspace = true
+# Timestamps and durations for typing expiry and pending sends (`serde` for JSON).
 jiff.workspace = true
+# Random jitter on reconnect delays so clients do not reconnect in lockstep.
 rand.workspace = true
+# Async HTTP client for API calls (`json` bodies, `stream`, and `rustls` TLS).
 reqwest.workspace = true
+# Serialization traits for saved session data (`derive` for `Serialize`/`Deserialize`).
 serde.workspace = true
+# JSON encoding and decoding for HTTP bodies and WebSocket frames.
 serde_json.workspace = true
+# Derive macro that generates `Display` and `Error` for `ClientError`.
 thiserror.workspace = true
+# Async runtime, channels, and timers (`rt-multi-thread`, `macros`, `sync`, `time`,
+# `net`, `signal`, `fs`, and `io-util`).
 tokio.workspace = true
+# Async WebSocket client for `/gateway` (`rustls-tls-webpki-roots` for TLS).
 tokio-tungstenite.workspace = true
+# Structured debug and warning logs for gateway failures.
 tracing.workspace = true
+# Parsed and validated server base URLs (`serde` for saved state).
 url.workspace = true
+# Client-generated nonces for optimistic sends (`v4`, `v7`, and `serde`).
 uuid.workspace = true
 
+# Crates compiled only for tests and examples, never linked into the library.
 [dev-dependencies]
+# Serves the in-process test server router (`ws` for WebSocket upgrades).
 axum.workspace = true
+# Real server implementation exercised end-to-end in `tests/sync.rs`.
 rivet-server.workspace = true
+# Isolated Postgres test databases via `#[sqlx::test]` (`runtime-tokio`,
+# `tls-rustls`, `postgres`, `uuid`, `macros`, `migrate`, and `json`).
 sqlx.workspace = true

@@ -23,6 +23,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
 use uuid::Uuid;
 
+/// Shared password used by test accounts in this file.
 const PASSWORD: &str = "correct horse battery";
 
 /// Starts a real `rivet-server` on an ephemeral localhost port.
@@ -34,24 +35,30 @@ async fn serve(db: PgPool) -> SocketAddr {
     addr
 }
 
+/// Builds an [`Api`] client pointing at the local test server `addr`.
 fn api_for(addr: SocketAddr) -> Api {
     Api::new(Url::parse(&format!("http://{addr}")).unwrap()).unwrap()
 }
 
 /// A small TCP proxy whose connections can be severed and re-enabled on demand.
 struct CuttableProxy {
+    /// Local address that test clients connect to.
     addr: SocketAddr,
+    /// Atomic flag controlling whether new connections are accepted (`Arc` shares it with tasks).
     open: Arc<AtomicBool>,
+    /// Notification broadcast to abort active proxied connections when [`Self::cut`] runs.
     cut_signal: Arc<Notify>,
 }
 
 impl CuttableProxy {
+    /// Starts forwarding TCP connections from an ephemeral local port to `upstream`.
     async fn start(upstream: SocketAddr) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let open = Arc::new(AtomicBool::new(true));
         let cut_signal = Arc::new(Notify::new());
 
+        // Clone `Arc` handles before `move` so the spawned accept loop owns its own references.
         let accept_open = Arc::clone(&open);
         let accept_cut = Arc::clone(&cut_signal);
         tokio::spawn(async move {
@@ -79,17 +86,21 @@ impl CuttableProxy {
         Self { addr, open, cut_signal }
     }
 
+    /// Rejects new connections and terminates all currently open proxied sockets.
     fn cut(&self) {
         self.open.store(false, Ordering::SeqCst);
         self.cut_signal.notify_waiters();
     }
 
+    /// Allows new connections to reach `upstream` again.
     fn resume(&self) {
         self.open.store(true, Ordering::SeqCst);
     }
 }
 
-/// Drives a `Store` from gateway updates until `pred` returns `true`.
+/// Drives a [`Store`] from gateway updates until `pred` returns `true`, returning that update.
+///
+/// `pred` takes `impl FnMut` so callers can mutate local flags across multiple updates.
 async fn drive_until(
     updates: &mut mpsc::Receiver<Update>,
     store: &mut Store,
@@ -116,6 +127,7 @@ async fn drive_until(
     .expect("timed out waiting for gateway update")
 }
 
+/// Signs up Ada and Bob in one workspace, boots both stores, and connects both gateways.
 async fn sign_up_and_boot(
     server: SocketAddr,
 ) -> (Api, Store, GatewayHandle, mpsc::Receiver<Update>, ChannelId, Api, Store, GatewayHandle, mpsc::Receiver<Update>) {
@@ -154,6 +166,7 @@ async fn sign_up_and_boot(
     (ada_api, ada_store, ada_gw, ada_rx, general, bob_api, bob_store, bob_gw, bob_rx)
 }
 
+/// Returns the display texts of every item currently loaded in `channel`.
 fn channel_texts(store: &Store, channel: ChannelId) -> Vec<String> {
     store
         .timeline(channel)
@@ -167,6 +180,7 @@ fn channel_texts(store: &Store, channel: ChannelId) -> Vec<String> {
         .collect()
 }
 
+/// Exercises live chat, optimistic sends, threads, reactions, edits, deletes, typing, and unreads.
 #[sqlx::test(migrations = "../rivet-server/migrations")]
 async fn two_people_chat_with_threads_reactions_typing_and_unreads(db: PgPool) {
     let server = serve(db).await;
@@ -269,6 +283,7 @@ async fn two_people_chat_with_threads_reactions_typing_and_unreads(db: PgPool) {
     drop(bob_gw);
 }
 
+/// Exercises dropping a live TCP connection, posting while offline, and catching up on reconnect.
 #[sqlx::test(migrations = "../rivet-server/migrations")]
 async fn cutting_the_connection_loses_and_doubles_nothing(db: PgPool) {
     let server = serve(db).await;
@@ -334,6 +349,7 @@ async fn cutting_the_connection_loses_and_doubles_nothing(db: PgPool) {
     drop(bob_gw);
 }
 
+/// Exercises `Update::Reload` on a pruned log and `Update::SignedOut` after signing out.
 #[sqlx::test(migrations = "../rivet-server/migrations")]
 async fn sign_out_and_pruned_log_stop_the_gateway(db: PgPool) {
     let server = serve(db.clone()).await;
@@ -365,6 +381,7 @@ async fn sign_out_and_pruned_log_stop_the_gateway(db: PgPool) {
     assert_eq!(timeout(Duration::from_secs(5), rx.recv()).await.unwrap(), None);
 }
 
+/// Exercises delivering a stale `messages.history` page after live edits and posts have arrived.
 #[sqlx::test(migrations = "../rivet-server/migrations")]
 async fn history_arriving_after_live_events_replays_them(db: PgPool) {
     let server = serve(db).await;

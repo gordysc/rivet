@@ -79,9 +79,13 @@ pub enum Item {
 /// only when [`Timeline::more_after`] is `false`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Timeline {
+    /// Confirmed messages ordered by [`EventSeq`], followed by any trailing pending items.
     items: Vec<Item>,
+    /// Whether older messages exist before the first item in `items`.
     more_before: bool,
+    /// Whether newer messages exist after the last item in `items`.
     more_after: bool,
+    /// Monotonic counter incremented on every change so UI views can detect updates cheaply.
     version: u64,
     /// Highest event position at which each loaded confirmed message was observed.
     known_at: HashMap<MessageId, EventSeq>,
@@ -141,6 +145,7 @@ impl Timeline {
         })
     }
 
+    /// Returns the channel ID of the first confirmed message in this timeline, if any.
     fn channel_id(&self) -> Option<ChannelId> {
         self.items.iter().find_map(|item| match item {
             Item::Message(msg) => Some(msg.channel),
@@ -148,6 +153,9 @@ impl Timeline {
         })
     }
 
+    /// Iterates lazily over confirmed messages, skipping any [`Item::Pending`] entries.
+    ///
+    /// Returning `impl Iterator` avoids allocating a `Vec` and uses static dispatch.
     fn confirmed_messages(&self) -> impl Iterator<Item = &Message> {
         self.items.iter().filter_map(|item| match item {
             Item::Message(msg) => Some(msg),
@@ -178,6 +186,7 @@ impl Timeline {
         self.bump();
     }
 
+    /// Updates the failure error on the pending item matching `nonce`, bumping `version` if it changed.
     fn set_pending_failed(&mut self, nonce: Uuid, error: Option<ApiError>) {
         for item in &mut self.items {
             if let Item::Pending { nonce: n, failed, .. } = item
@@ -253,6 +262,7 @@ impl Timeline {
             return false;
         }
         self.known_at.remove(&id);
+        // `entry().or_insert(at)` inserts `at` when absent and returns a `&mut EventSeq` to the stored value.
         let entry = self.deleted_at.entry(id).or_insert(at);
         if at > *entry {
             *entry = at;
@@ -283,6 +293,7 @@ impl Timeline {
         changed
     }
 
+    /// Increments `version` with wrapping arithmetic so callers see the timeline changed.
     fn bump(&mut self) {
         self.version = self.version.wrapping_add(1);
     }
@@ -291,11 +302,17 @@ impl Timeline {
 /// An optimistic message waiting for confirmation from the server.
 #[derive(Clone, Debug)]
 struct PendingPost {
+    /// Channel the message is being posted to.
     channel: ChannelId,
+    /// Thread root message if this is a reply.
     thread: Option<MessageId>,
+    /// Whether this thread reply is also posted to the main channel timeline.
     broadcast: bool,
+    /// Raw text the person typed.
     text: String,
+    /// Local timestamp when sending started.
     created_at: Timestamp,
+    /// Error from the last failed attempt, if any.
     failed: Option<ApiError>,
     /// Monotonic insertion order so pending items keep a stable order even with equal timestamps.
     order: u64,
@@ -304,10 +321,15 @@ struct PendingPost {
 /// One reaction toggle on a message, shared between live handling and the replay buffer.
 #[derive(Clone, Debug)]
 struct ReactionChange {
+    /// Channel containing the message.
     channel: ChannelId,
+    /// Target message ID.
     message: MessageId,
+    /// Reaction emoji name.
     emoji: String,
+    /// Member who toggled the reaction.
     member: MemberId,
+    /// `true` when the reaction was added, `false` when removed.
     on: bool,
 }
 
@@ -315,8 +337,17 @@ struct ReactionChange {
 /// `messages.history` request was in flight.
 #[derive(Clone, Debug)]
 enum RecentEvent {
-    Posted { message: Message },
-    Updated { message: Message },
+    /// A new message was posted.
+    Posted {
+        /// Confirmed message from the event.
+        message: Message,
+    },
+    /// An existing message was edited, deleted, or had its thread summary updated.
+    Updated {
+        /// Updated message snapshot.
+        message: Message,
+    },
+    /// A member added or removed a reaction on a message.
     Reaction(ReactionChange),
 }
 
@@ -326,19 +357,29 @@ enum RecentEvent {
 /// members and 2,000 channels stay fast.
 #[derive(Clone, Debug)]
 pub struct Store {
+    /// Metadata for the open workspace.
     workspace: Workspace,
+    /// The signed-in member's own record.
     me: Member,
+    /// Highest event sequence number applied to this store.
     seq: EventSeq,
+    /// All workspace members indexed by ID for O(1) lookup.
     members: HashMap<MemberId, Member>,
+    /// Channels the current member belongs to, indexed by ID.
     channels: HashMap<ChannelId, ChannelEntry>,
+    /// Members currently reported as active by presence updates.
     active: HashSet<MemberId>,
+    /// Active typing entries keyed by `(channel, thread)`, storing `(member, last_seen)`.
     typing: HashMap<(ChannelId, Option<MessageId>), Vec<(MemberId, Timestamp)>>,
+    /// Loaded message timelines per channel.
     timelines: HashMap<ChannelId, Timeline>,
+    /// Loaded message timelines per thread root message.
     threads: HashMap<MessageId, Timeline>,
     /// Maps a reply's ID to its thread root when that thread is loaded, for O(1) reaction routing.
     message_threads: HashMap<MessageId, MessageId>,
     /// This device's own outstanding sends, keyed by client nonce.
     pending: HashMap<Uuid, PendingPost>,
+    /// Next monotonic sequence value assigned to a new [`PendingPost`].
     next_pending_order: u64,
     /// Event position at which a channel was left or deleted, so late history answers from before
     /// that position can't bring back its timeline or threads.
@@ -358,7 +399,9 @@ impl Store {
     /// Returns an [`ApiError`] with [`ErrorCode::Unreachable`] when `boot.members` does not
     /// contain `boot.me`.
     pub fn new(boot: BootOutput) -> Result<Self, ApiError> {
+        // `collect()` builds a `HashMap` directly from an iterator of `(key, value)` pairs.
         let members: HashMap<MemberId, Member> = boot.members.into_iter().map(|m| (m.id, m)).collect();
+        // `cloned()` copies `&Member` into an owned `Member` so `self.me` lives independently of `members`.
         let me = members.get(&boot.me).cloned().ok_or_else(|| {
             ApiError::new(ErrorCode::Unreachable, "The server's workspace snapshot left out your member record. Reload and try again.")
         })?;
@@ -440,6 +483,7 @@ impl Store {
                 if member == self.me.id {
                     return;
                 }
+                // `entry(...).or_default()` hashes the key once and inserts an empty `Vec` if absent.
                 let list = self.typing.entry((channel, thread)).or_default();
                 list.retain(|&(m, at)| m != member && now.duration_since(at) < TYPING_TTL);
                 list.push((member, now));
@@ -782,6 +826,7 @@ impl Store {
         }
     }
 
+    /// Inserts a posted message into matching timelines and updates typing, unreads, and notifications.
     fn apply_message_posted(&mut self, seq: EventSeq, message: Message, mentions: &Mentions, nonce: Option<Uuid>, applied: &mut Applied) {
         // Typing stops as soon as the person's message arrives.
         if let Some(list) = self.typing.get_mut(&(message.channel, message.thread)) {
@@ -854,12 +899,15 @@ impl Store {
         }
     }
 
+    /// Drops a channel and all its cached timelines, typing entries, pending posts, and threads,
+    /// recording `at` so late history answers from before the removal can't revive it.
     fn remove_channel(&mut self, channel: ChannelId, at: EventSeq, applied: &mut Applied) {
         self.removed_channels.insert(channel, at);
         self.channels.remove(&channel);
         self.timelines.remove(&channel);
         self.typing.retain(|&(ch, _), _| ch != channel);
         self.pending.retain(|_, post| post.channel != channel);
+        // Collect thread roots first because we cannot remove from `self.threads` while iterating it.
         let removed_threads: Vec<MessageId> =
             self.threads.iter().filter(|(_, tl)| tl.channel_id() == Some(channel)).map(|(&root, _)| root).collect();
         for root in removed_threads {
@@ -870,6 +918,7 @@ impl Store {
         applied.channel = Some(channel);
     }
 
+    /// Appends a message event to the replay buffer, advancing `recent_floor` when old entries evict.
     fn record_recent(&mut self, seq: EventSeq, event: RecentEvent) {
         self.recent_events.push_back((seq, event));
         while self.recent_events.len() > RECENT_EVENT_LIMIT {
@@ -879,6 +928,7 @@ impl Store {
         }
     }
 
+    /// Applies an edited, deleted, or summary-updated message to its channel and thread timelines.
     fn apply_message_updated(&mut self, seq: EventSeq, message: Message, applied: &mut Applied) {
         let keep_tombstone = !message.deleted || message.replies.as_ref().is_some_and(|r| r.count > 0);
         let channel = message.channel;
@@ -917,6 +967,7 @@ impl Store {
         }
     }
 
+    /// Applies a single reaction toggle to the channel timeline and any loaded thread timeline.
     fn apply_reaction_updated(&mut self, seq: EventSeq, change: &ReactionChange, applied: &mut Applied) {
         if let Some(tl) = self.timelines.get_mut(&change.channel) {
             if tl.update_reaction(change.message, &change.emoji, change.member, change.on, seq) {
@@ -926,6 +977,7 @@ impl Store {
                 tl.tail_seq = tl.tail_seq.max(seq);
             }
         }
+        // `copied()` turns `Option<&MessageId>` into `Option<MessageId>` since IDs are `Copy`.
         let thread_root = self
             .message_threads
             .get(&change.message)
@@ -944,6 +996,7 @@ impl Store {
         }
     }
 
+    /// Appends any matching in-flight [`PendingPost`] items to the tail of `timeline` in send order.
     fn attach_pending(&self, timeline: &mut Timeline, channel: ChannelId, thread: Option<MessageId>) {
         let mut matching: Vec<(u64, Uuid, &PendingPost)> = self
             .pending
@@ -970,6 +1023,7 @@ impl Store {
         }
     }
 
+    /// Removes reply-to-thread index entries for every reply in `timeline`.
     fn unindex_thread(&mut self, timeline: &Timeline) {
         for msg in timeline.confirmed_messages() {
             if msg.thread.is_some() {
@@ -1023,6 +1077,7 @@ fn merge_or_replace(
                 known_at.insert(m.id, page_seq);
                 by_id.insert(m.id, m);
             }
+            // `into_values()` moves the deduplicated messages out of `by_id` without cloning; `collect()` builds the `Vec`.
             let mut merged: Vec<Message> = by_id.into_values().collect();
             merged.sort_by_key(|m| m.seq);
 
@@ -1160,6 +1215,7 @@ fn replay_recent(
     }
 }
 
+/// Adds or removes `member`'s `emoji` reaction in `reactions`, returning `true` if the list changed.
 fn apply_reaction(reactions: &mut Vec<Reaction>, emoji: &str, member: MemberId, on: bool) -> bool {
     if on {
         if let Some(existing) = reactions.iter_mut().find(|r| r.emoji == emoji) {
@@ -1189,6 +1245,7 @@ fn apply_reaction(reactions: &mut Vec<Reaction>, emoji: &str, member: MemberId, 
 
 #[cfg(test)]
 impl Timeline {
+    /// Returns `true` when this timeline contains a confirmed message with `id`.
     fn has_id(&self, id: MessageId) -> bool {
         self.items.iter().any(|item| matches!(item, Item::Message(m) if m.id == id))
     }
@@ -1196,6 +1253,8 @@ impl Timeline {
 
 #[cfg(test)]
 mod tests {
+    //! Unit tests for [`Store`] event application, timeline paging, and optimistic sends.
+
     use rivet_core::channel::{Channel, ChannelKind, Membership};
     use rivet_core::message::ThreadSummary;
     use rivet_core::workspace::Role;
@@ -1203,10 +1262,12 @@ mod tests {
 
     use super::*;
 
+    /// Builds a deterministic test timestamp `secs` seconds after a fixed epoch.
     fn ts(secs: i64) -> Timestamp {
         Timestamp::from_second(1_700_000_000 + secs).unwrap()
     }
 
+    /// Builds a standard active test [`Member`] with `name`.
     fn member(name: &str) -> Member {
         Member {
             id: MemberId::new(),
@@ -1219,6 +1280,7 @@ mod tests {
         }
     }
 
+    /// Builds a test [`ChannelEntry`] with the given read cursor, mention count, and mute flag.
     fn channel_entry(kind: ChannelKind, name: &str, last_seq: i64, last_read: i64, mentions: i64, muted: bool) -> ChannelEntry {
         ChannelEntry {
             channel: Channel {
@@ -1239,6 +1301,7 @@ mod tests {
         }
     }
 
+    /// Builds a plain top-level text [`Message`] at `seq`.
     fn msg(channel: ChannelId, author: MemberId, seq: i64, text: &str) -> Message {
         Message {
             id: MessageId::new(),
@@ -1257,6 +1320,7 @@ mod tests {
         }
     }
 
+    /// Builds a two-member workspace store with `#general` and a DM channel at sequence 5.
     fn fixture() -> (Store, Member, Member, ChannelId, ChannelId) {
         let me = member("Ada");
         let bob = member("Bob");
@@ -1279,6 +1343,7 @@ mod tests {
         (Store::new(boot).unwrap(), me, bob, general_id, dm_id)
     }
 
+    /// Extracts displayable text labels from `tl`, prefixing pending and failed sends.
     fn texts(tl: &Timeline) -> Vec<String> {
         tl.items()
             .iter()
@@ -1295,6 +1360,7 @@ mod tests {
             .collect()
     }
 
+    /// Checks that events at or before the current sequence are skipped without duplicating state.
     #[test]
     fn duplicate_and_old_seqs_are_ignored() {
         let (mut store, _, bob, general, _) = fixture();
@@ -1319,6 +1385,7 @@ mod tests {
         assert_eq!(texts(store.timeline(general).unwrap()), ["first"]);
     }
 
+    /// Checks both arrival orders of HTTP confirmation and gateway event for optimistic sends.
     #[test]
     fn pending_before_event_and_event_before_http_answer_produce_one_copy() {
         let (mut store, me, _, general, _) = fixture();
@@ -1363,6 +1430,7 @@ mod tests {
         assert_eq!(texts(store.timeline(general).unwrap()), ["hello", "world!"]);
     }
 
+    /// Checks marking a pending post failed, retrying it, and discarding it.
     #[test]
     fn pending_failure_retry_and_discard() {
         let (mut store, _, _, general, _) = fixture();
@@ -1386,6 +1454,7 @@ mod tests {
         assert!(store.timeline(general).unwrap().is_empty());
     }
 
+    /// Checks adjacent page merges, disjoint replacements, and `more_after` live-append gating.
     #[test]
     fn add_page_merges_contiguous_and_replaces_on_gap() {
         let (mut store, _, bob, general, _) = fixture();
@@ -1449,6 +1518,7 @@ mod tests {
         assert!(!tl.more_after());
     }
 
+    /// Checks thread replies, broadcasts, reactions, deletion tombstones, and tombstone cleanup.
     #[test]
     fn threads_broadcast_deletes_tombstones_and_reactions_in_both_places() {
         let (mut store, me, bob, general, _) = fixture();
@@ -1530,6 +1600,7 @@ mod tests {
         assert!(!store.timeline(general).unwrap().has_id(root.id));
     }
 
+    /// Checks unread flags, mention counts, muting, and `MembershipUpdated` overrides.
     #[test]
     fn unread_mentions_notifications_and_membership_truth() {
         let (mut store, me, bob, general, dm) = fixture();
@@ -1594,6 +1665,7 @@ mod tests {
         assert_eq!(store.unread(general), Unread { has_unread: false, mentions: 0 });
     }
 
+    /// Checks six-second typing expiry, self-exclusion, and clearing on message post.
     #[test]
     fn typing_expires_excludes_me_and_clears_on_message() {
         let (mut store, me, bob, general, _) = fixture();
@@ -1616,6 +1688,7 @@ mod tests {
         assert!(store.typing(general, None, ts(21)).is_empty());
     }
 
+    /// Checks active member state from `set_active` and live presence signals.
     #[test]
     fn presence_updates_from_online_and_signals() {
         let (mut store, _, bob, _, _) = fixture();
@@ -1631,6 +1704,7 @@ mod tests {
         assert!(store.is_active(bob.id));
     }
 
+    /// Checks catching up on missed events plus joining and leaving channels.
     #[test]
     fn reconnect_catch_up_and_channel_join_leave() {
         let (mut store, _, bob, general, _) = fixture();
@@ -1656,6 +1730,7 @@ mod tests {
         assert!(store.channel(new_ch_id).is_none());
     }
 
+    /// Checks that `ChannelDeleted` removes the channel like `ChannelLeft`.
     #[test]
     fn a_deleted_channel_is_forgotten_like_one_that_was_left() {
         let (mut store, _, _, general, _) = fixture();
@@ -1664,6 +1739,7 @@ mod tests {
         assert!(store.channel(general).is_none());
     }
 
+    /// Checks large workspace map lookups and pending posts started before history loads.
     #[test]
     fn large_workspace_lookups_and_pending_across_page_load() {
         let me = member("Ada");
@@ -1715,6 +1791,7 @@ mod tests {
         assert_eq!(texts(store.timeline(target_channel).unwrap()), ["before", "pending:early"]);
     }
 
+    /// Checks idempotent replay of buffered events onto an in-flight history page.
     #[test]
     fn in_flight_history_replays_newer_events_without_doubling_or_touching_unreads() {
         let (mut store, me, bob, general, _) = fixture();
@@ -1784,6 +1861,7 @@ mod tests {
         assert_eq!(texts(store.timeline(general).unwrap()), ["older", "edited", "live edited"]);
     }
 
+    /// Checks that evicted or unknown events set `more_after` rather than leaving a gap.
     #[test]
     fn buffer_overflow_or_skipped_events_refuses_stale_page() {
         let (mut store, _, bob, general, _) = fixture();
@@ -1811,6 +1889,7 @@ mod tests {
         assert!(store2.timeline(general2).is_none());
     }
 
+    /// Checks that system messages never advance unread state or trigger notifications.
     #[test]
     fn non_text_messages_do_not_make_channel_unread_or_notify() {
         let (mut store, me, bob, general, dm) = fixture();
@@ -1835,6 +1914,7 @@ mod tests {
         assert_eq!(store.unread(dm), Unread { has_unread: false, mentions: 0 });
     }
 
+    /// Checks replay of replies, root summaries, and reactions onto a thread history page.
     #[test]
     fn in_flight_thread_history_replays_replies_root_summary_and_reactions() {
         let (mut store, _, bob, general, _) = fixture();
@@ -1873,6 +1953,7 @@ mod tests {
         assert_eq!(th_r2.reactions, vec![Reaction { emoji: "eyes".into(), members: vec![bob.id] }]);
     }
 
+    /// Checks that `Store::new` returns an error when `boot.me` is absent from `boot.members`.
     #[test]
     fn store_new_errors_when_me_is_missing() {
         let bob = member("Bob");

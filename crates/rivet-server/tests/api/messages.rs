@@ -11,14 +11,17 @@ use uuid::Uuid;
 
 use crate::harness::{Person, serve};
 
+/// Builds a `Post` request replying to `thread` in `channel`.
 fn reply(channel: ChannelId, thread: MessageId, text: &str, broadcast: bool) -> Post {
     Post { channel, text: text.into(), thread: Some(thread), broadcast, nonce: Uuid::new_v4() }
 }
 
+/// Fetches the latest page of messages from `channel` (or `thread`).
 async fn read(person: &Person, channel: ChannelId, thread: Option<MessageId>) -> Vec<Message> {
     person.call(History { channel, thread, from: Anchor::Latest, limit: 100 }).await.unwrap().messages
 }
 
+/// Extracts each message's text in order for compact assertions.
 fn texts(messages: &[Message]) -> Vec<&str> {
     messages.iter().map(|m| m.text.as_str()).collect()
 }
