@@ -1,0 +1,14 @@
+{
+  "type": "reminder_updated",
+  "reminder": {
+    "id": "019ae000-0000-7000-8000-000000000061",
+    "text": "Water the moon peas",
+    "channel": "019ae000-0000-7000-8000-000000000021",
+    "message": "019ae000-0000-7000-8000-000000000035",
+    "due_at": "2026-12-19T09:00:00Z",
+    "fired_at": null,
+    "completed_at": null,
+    "created_at": "2026-12-18T10:25:00.127Z",
+    "updated_at": "2026-12-18T10:25:00.127Z"
+  }
+}

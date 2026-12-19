@@ -53,6 +53,14 @@ stored_events!(
     SectionChannelMoved,
     BuiltInSectionUpdated,
     GroupUpdated,
+    SavedItemDue,
+    ReminderUpdated,
+    ReminderDue,
+    ReminderRemoved,
+    ScheduledMessageUpdated,
+    ScheduledMessageRemoved,
+    DraftUpdated,
+    DraftCleared,
 );
 
 /// Each stored event still decodes and keeps every value the server wrote.

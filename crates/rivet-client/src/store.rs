@@ -8,16 +8,21 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use jiff::{SignedDuration, Timestamp};
 use rivet_core::bookmarks::{self, Bookmark};
 use rivet_core::channel::{ChannelEntry, ChannelKind, Membership};
+use rivet_core::drafts::{self, Draft};
 use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::group::Group;
 use rivet_core::links::{LinkPreview, MessageExpansion, message_links};
 use rivet_core::member::Member;
 use rivet_core::message::{Anchor, History, HistoryOutput, Message, MessageKind, Post, Reaction};
 use rivet_core::pins::{self, Pin};
+use rivet_core::reminders::{self, Reminder};
 use rivet_core::saved::{self, SavedEntry, SavedState};
+use rivet_core::scheduled::{self, ScheduledMessage};
 use rivet_core::thread::{GetOutput as ThreadGetOutput, List as ThreadList, ListOutput as ThreadListOutput, ThreadEntry, ThreadState};
 use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceSettings};
-use rivet_core::{ApiError, BookmarkId, ChannelId, ErrorCode, Event, EventSeq, GroupId, MemberId, MessageId};
+use rivet_core::{
+    ApiError, BookmarkId, ChannelId, ErrorCode, Event, EventSeq, GroupId, MemberId, MessageId, ReminderId, ScheduledMessageId,
+};
 use uuid::Uuid;
 
 use crate::sections::SectionStore;
@@ -46,6 +51,15 @@ pub struct Notify {
     pub message: Message,
 }
 
+/// A reminder or saved item whose due time was reached, for the app to show as a notification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReminderNotice {
+    /// A personal reminder reached its due time.
+    Reminder(Reminder),
+    /// A saved message reached its due time.
+    SavedItem(SavedEntry),
+}
+
 /// What changed when [`Store::apply`] handled an event, so the app knows what to redraw or notify.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Applied {
@@ -69,8 +83,16 @@ pub struct Applied {
     pub reload_thread: Option<(ChannelId, MessageId)>,
     /// One of the current member's sidebar sections or built-in group settings changed.
     pub sections: bool,
+    /// One of the current member's reminders changed.
+    pub reminders: bool,
+    /// One of the current member's scheduled messages changed.
+    pub scheduled: bool,
+    /// One of the current member's drafts changed.
+    pub drafts: bool,
     /// A message that calls for the current member in an unmuted channel.
     pub notify: Option<Notify>,
+    /// A personal reminder or saved item whose due time just fired.
+    pub reminder_due: Option<ReminderNotice>,
 }
 
 /// One of the current member's saved items held in [`Store`].
@@ -731,6 +753,30 @@ pub struct Store {
     message_event_seq: HashMap<MessageId, EventSeq>,
     /// Highest `ReactionUpdated` (for `self.me`) or reaction-changing `MessageUpdated` event position.
     reaction_event_seq: HashMap<(MessageId, String), EventSeq>,
+    /// The current member's personal reminders, keyed by ID.
+    reminders: HashMap<ReminderId, Reminder>,
+    /// Highest event position reflected by each reminder's state.
+    reminders_known_at: HashMap<ReminderId, EventSeq>,
+    /// Event position when a reminder was deleted, blocking older lists from reviving it.
+    reminders_removed_at: HashMap<ReminderId, EventSeq>,
+    /// Highest event position reflected by a loaded `reminders.list` snapshot.
+    reminders_seq: Option<EventSeq>,
+    /// The current member's pending and failed scheduled messages, keyed by ID.
+    scheduled: HashMap<ScheduledMessageId, ScheduledMessage>,
+    /// Highest event position reflected by each scheduled message's state.
+    scheduled_known_at: HashMap<ScheduledMessageId, EventSeq>,
+    /// Event position when a scheduled message was cancelled or sent.
+    scheduled_removed_at: HashMap<ScheduledMessageId, EventSeq>,
+    /// Highest event position reflected by a full `scheduled.list` snapshot.
+    scheduled_seq: Option<EventSeq>,
+    /// Highest event position reflected by each per-channel `scheduled.list` snapshot.
+    scheduled_channel_seq: HashMap<ChannelId, EventSeq>,
+    /// The current member's active drafts, keyed by `(channel, thread)`.
+    drafts: HashMap<(ChannelId, Option<MessageId>), Draft>,
+    /// Highest known server version for each draft place, including clear tombstones.
+    draft_versions: HashMap<(ChannelId, Option<MessageId>), EventSeq>,
+    /// Highest event position reflected by a loaded `drafts.list` snapshot.
+    drafts_seq: Option<EventSeq>,
     /// This device's own outstanding sends, keyed by client nonce.
     pending: HashMap<Uuid, PendingPost>,
     /// Next monotonic sequence value assigned to a new [`PendingPost`].
@@ -814,6 +860,18 @@ impl Store {
             settled_pending: HashMap::new(),
             message_event_seq: HashMap::new(),
             reaction_event_seq: HashMap::new(),
+            reminders: HashMap::new(),
+            reminders_known_at: HashMap::new(),
+            reminders_removed_at: HashMap::new(),
+            reminders_seq: None,
+            scheduled: HashMap::new(),
+            scheduled_known_at: HashMap::new(),
+            scheduled_removed_at: HashMap::new(),
+            scheduled_seq: None,
+            scheduled_channel_seq: HashMap::new(),
+            drafts: HashMap::new(),
+            draft_versions: HashMap::new(),
+            drafts_seq: None,
             pending: HashMap::new(),
             next_pending_order: 0,
             removed_channels: HashMap::new(),
@@ -1375,6 +1433,160 @@ impl Store {
         self.followed.add_thread(self.seq, self.me.id, self.me.role == Role::Guest, &self.channels, channel, thread, output)
     }
 
+    /// Looks up one of the current member's cached reminders by ID.
+    #[must_use]
+    pub fn reminder(&self, id: ReminderId) -> Option<&Reminder> {
+        self.reminders.get(&id)
+    }
+
+    /// Cached reminders for the current member, soonest due first.
+    #[must_use]
+    pub fn reminders(&self) -> Vec<&Reminder> {
+        let mut items: Vec<&Reminder> = self.reminders.values().collect();
+        items.sort_by_key(|a| (a.due_at, a.id));
+        items
+    }
+
+    /// Stores a `reminders.list` snapshot without letting a late answer undo newer gateway events.
+    ///
+    /// Returns `false` without changing state when a newer snapshot is already loaded or buffered
+    /// events after `output.seq` have been evicted.
+    pub fn set_reminders(&mut self, output: reminders::ListOutput) -> bool {
+        if output.seq < self.seq && output.seq < self.recent_floor {
+            return false;
+        }
+        if self.reminders_seq.is_some_and(|loaded| output.seq < loaded) {
+            return false;
+        }
+        let incoming_ids: HashSet<ReminderId> = output.reminders.iter().map(|r| r.id).collect();
+        self.reminders
+            .retain(|id, _| incoming_ids.contains(id) || self.reminders_known_at.get(id).is_some_and(|&known| known > output.seq));
+        for reminder in output.reminders {
+            let id = reminder.id;
+            if self.reminders_removed_at.get(&id).is_some_and(|&at| output.seq <= at) {
+                continue;
+            }
+            if self.reminders_known_at.get(&id).is_some_and(|&known| known > output.seq) {
+                continue;
+            }
+            self.reminders_known_at.insert(id, output.seq);
+            self.reminders_removed_at.remove(&id);
+            self.reminders.insert(id, reminder);
+        }
+        self.reminders_seq = Some(self.seq.max(output.seq));
+        true
+    }
+
+    /// Looks up one of the current member's cached scheduled messages by ID.
+    #[must_use]
+    pub fn scheduled_message(&self, id: ScheduledMessageId) -> Option<&ScheduledMessage> {
+        self.scheduled.get(&id)
+    }
+
+    /// Cached pending and failed scheduled messages for the current member, soonest first.
+    #[must_use]
+    pub fn scheduled_messages(&self) -> Vec<&ScheduledMessage> {
+        let mut items: Vec<&ScheduledMessage> = self.scheduled.values().collect();
+        items.sort_by_key(|a| (a.send_at, a.id));
+        items
+    }
+
+    /// Highest loaded `scheduled.list` position covering `channel` (or the workspace-wide list when
+    /// `channel` is `None`).
+    fn scheduled_floor(&self, channel: Option<ChannelId>) -> Option<EventSeq> {
+        match channel {
+            Some(ch) => self.scheduled_seq.max(self.scheduled_channel_seq.get(&ch).copied()),
+            None => self.scheduled_seq,
+        }
+    }
+
+    /// Stores a `scheduled.list` snapshot (for all channels when `channel` is `None`, or for one
+    /// channel) without letting a late answer undo newer gateway events or newer snapshots.
+    pub fn set_scheduled(&mut self, channel: Option<ChannelId>, output: scheduled::ListOutput) -> bool {
+        if output.seq < self.seq && output.seq < self.recent_floor {
+            return false;
+        }
+        if self.scheduled_floor(channel).is_some_and(|loaded| output.seq < loaded) {
+            return false;
+        }
+        let incoming_ids: HashSet<ScheduledMessageId> = output.messages.iter().map(|m| m.id).collect();
+        self.scheduled.retain(|id, msg| {
+            let in_scope = channel.is_none_or(|ch| msg.channel == ch);
+            let channel_newer = self.scheduled_channel_seq.get(&msg.channel).is_some_and(|&loaded| loaded > output.seq);
+            !in_scope
+                || channel_newer
+                || incoming_ids.contains(id)
+                || self.scheduled_known_at.get(id).is_some_and(|&known| known > output.seq)
+        });
+        for message in output.messages {
+            let id = message.id;
+            if self.scheduled_channel_seq.get(&message.channel).is_some_and(|&loaded| loaded > output.seq) {
+                continue;
+            }
+            if self.scheduled_removed_at.get(&id).is_some_and(|&at| output.seq <= at) {
+                continue;
+            }
+            if self.scheduled_known_at.get(&id).is_some_and(|&known| known > output.seq) {
+                continue;
+            }
+            self.scheduled_known_at.insert(id, output.seq);
+            self.scheduled_removed_at.remove(&id);
+            self.scheduled.insert(id, message);
+        }
+        let known = self.seq.max(output.seq);
+        match channel {
+            None => self.scheduled_seq = Some(self.scheduled_seq.map_or(known, |prev| prev.max(known))),
+            Some(ch) => {
+                self.scheduled_channel_seq.entry(ch).and_modify(|prev| *prev = (*prev).max(known)).or_insert(known);
+            }
+        }
+        true
+    }
+
+    /// Looks up the current member's cached draft for `(channel, thread)`.
+    #[must_use]
+    pub fn draft(&self, channel: ChannelId, thread: Option<MessageId>) -> Option<&Draft> {
+        self.drafts.get(&(channel, thread))
+    }
+
+    /// Highest server version observed for `(channel, thread)`, including clear tombstones and
+    /// loaded `drafts.list` snapshots, for passing as [`drafts::Set::base_version`].
+    #[must_use]
+    pub fn draft_version(&self, channel: ChannelId, thread: Option<MessageId>) -> Option<EventSeq> {
+        self.draft_versions.get(&(channel, thread)).copied().max(self.drafts_seq)
+    }
+
+    /// All cached active drafts for the current member, most recently updated first.
+    #[must_use]
+    pub fn drafts(&self) -> Vec<&Draft> {
+        let mut items: Vec<&Draft> = self.drafts.values().collect();
+        items.sort_by(|a, b| (b.updated_at, a.channel, a.thread).cmp(&(a.updated_at, b.channel, b.thread)));
+        items
+    }
+
+    /// Stores a `drafts.list` snapshot without letting a late answer overwrite newer edits or
+    /// resurrect cleared drafts.
+    pub fn set_drafts(&mut self, output: drafts::ListOutput) -> bool {
+        if output.seq < self.seq && output.seq < self.recent_floor {
+            return false;
+        }
+        if self.drafts_seq.is_some_and(|loaded| output.seq < loaded) {
+            return false;
+        }
+        let incoming_keys: HashSet<(ChannelId, Option<MessageId>)> = output.drafts.iter().map(|d| (d.channel, d.thread)).collect();
+        self.drafts.retain(|key, _| incoming_keys.contains(key) || self.draft_versions.get(key).is_some_and(|&known| known > output.seq));
+        for draft in output.drafts {
+            let key = (draft.channel, draft.thread);
+            if self.draft_versions.get(&key).is_some_and(|&known| known > output.seq || known >= draft.version) {
+                continue;
+            }
+            self.draft_versions.insert(key, draft.version);
+            self.drafts.insert(key, draft);
+        }
+        self.drafts_seq = Some(self.seq.max(output.seq));
+        true
+    }
+
     /// Applies one durable gateway event at `seq`.
     ///
     /// Events with `seq <= self.seq()` are ignored without changing state.
@@ -1635,6 +1847,84 @@ impl Store {
                 self.groups_by_handle.insert(group.handle.clone(), id);
                 self.groups.insert(id, group);
                 applied.group = Some(id);
+            }
+            Event::SavedItemDue { item } => {
+                self.apply_saved_updated(seq, item.clone(), &mut applied);
+                applied.reminder_due = Some(ReminderNotice::SavedItem(item));
+            }
+            Event::ReminderUpdated { reminder } => {
+                let stale = self.reminders_seq.is_some_and(|loaded| seq <= loaded)
+                    || self.reminders_known_at.get(&reminder.id).is_some_and(|&known| seq <= known);
+                if !stale {
+                    self.reminders_removed_at.remove(&reminder.id);
+                    self.reminders_known_at.insert(reminder.id, seq);
+                    self.reminders.insert(reminder.id, reminder);
+                    applied.reminders = true;
+                }
+            }
+            Event::ReminderDue { reminder } => {
+                let stale = self.reminders_seq.is_some_and(|loaded| seq <= loaded)
+                    || self.reminders_known_at.get(&reminder.id).is_some_and(|&known| seq <= known);
+                if !stale {
+                    self.reminders_removed_at.remove(&reminder.id);
+                    self.reminders_known_at.insert(reminder.id, seq);
+                    self.reminders.insert(reminder.id, reminder.clone());
+                    applied.reminders = true;
+                    applied.reminder_due = Some(ReminderNotice::Reminder(reminder));
+                }
+            }
+            Event::ReminderRemoved { reminder } => {
+                let stale = self.reminders_seq.is_some_and(|loaded| seq <= loaded)
+                    || self.reminders_known_at.get(&reminder).is_some_and(|&known| seq <= known);
+                if !stale {
+                    self.reminders.remove(&reminder);
+                    self.reminders_known_at.insert(reminder, seq);
+                    self.reminders_removed_at.insert(reminder, seq);
+                    applied.reminders = true;
+                }
+            }
+            Event::ScheduledMessageUpdated { message } => {
+                let stale = self.scheduled_floor(Some(message.channel)).is_some_and(|loaded| seq <= loaded)
+                    || self.scheduled_known_at.get(&message.id).is_some_and(|&known| seq <= known);
+                if !stale {
+                    self.scheduled_removed_at.remove(&message.id);
+                    self.scheduled_known_at.insert(message.id, seq);
+                    self.scheduled.insert(message.id, message);
+                    applied.scheduled = true;
+                }
+            }
+            Event::ScheduledMessageRemoved { scheduled } => {
+                let ch = self.scheduled.get(&scheduled).map(|m| m.channel);
+                let stale = self.scheduled_floor(ch).is_some_and(|loaded| seq <= loaded)
+                    || self.scheduled_known_at.get(&scheduled).is_some_and(|&known| seq <= known);
+                if !stale {
+                    self.scheduled.remove(&scheduled);
+                    self.scheduled_known_at.insert(scheduled, seq);
+                    self.scheduled_removed_at.insert(scheduled, seq);
+                    applied.scheduled = true;
+                }
+            }
+            Event::DraftUpdated { draft } => {
+                let key = (draft.channel, draft.thread);
+                let version = draft.version.max(seq);
+                let stale = self.drafts_seq.is_some_and(|loaded| version <= loaded)
+                    || self.draft_versions.get(&key).is_some_and(|&known| version <= known);
+                if !stale {
+                    self.draft_versions.insert(key, version);
+                    self.drafts.insert(key, draft);
+                    applied.drafts = true;
+                }
+            }
+            Event::DraftCleared { channel, thread, version } => {
+                let key = (channel, thread);
+                let version = version.max(seq);
+                let stale = self.drafts_seq.is_some_and(|loaded| version <= loaded)
+                    || self.draft_versions.get(&key).is_some_and(|&known| version < known);
+                if !stale {
+                    self.draft_versions.insert(key, version);
+                    self.drafts.remove(&key);
+                    applied.drafts = true;
+                }
             }
             Event::Unknown => {
                 // We couldn't decode this event, so buffered history before it may be incomplete.
@@ -6087,5 +6377,225 @@ mod tests {
         store.fail_pending(s1);
         store.fail_pending(s2);
         assert!(store.channel(general).unwrap().membership.starred);
+    }
+
+    /// Reminders and saved-item due events update state, emit notifications and resist late lists.
+    #[test]
+    fn reminders_and_saved_due_follow_events_and_reject_late_loads() {
+        let (mut store, _, bob, general, _) = fixture();
+        let m1 = msg(general, bob.id, 4, "follow up");
+        store.add_page(
+            History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
+            HistoryOutput { messages: vec![m1.clone()], more_before: false, more_after: false, seq: EventSeq(5), expansions: Vec::new() },
+        );
+
+        let mk_rem = |due: i64, text: &str| Reminder {
+            id: ReminderId::new(),
+            text: text.into(),
+            channel: Some(general),
+            message: Some(m1.id),
+            due_at: ts(due),
+            fired_at: None,
+            completed_at: None,
+            created_at: ts(5),
+            updated_at: ts(5),
+        };
+        let r_removed = mk_rem(100, "delete me");
+        let r_due = mk_rem(200, "fire me");
+        let r_new = mk_rem(150, "created later");
+
+        let late_list = reminders::ListOutput { reminders: vec![r_removed.clone(), r_due.clone()], seq: EventSeq(6) };
+
+        // Newer events arrive while `reminders.list` from seq 6 is in flight.
+        let mut r_fired = r_due.clone();
+        r_fired.fired_at = Some(ts(200));
+        let due_applied = store.apply(EventSeq(7), Event::ReminderDue { reminder: r_fired.clone() });
+        assert!(due_applied.reminders);
+        assert_eq!(due_applied.reminder_due, Some(ReminderNotice::Reminder(r_fired.clone())));
+
+        assert!(store.apply(EventSeq(8), Event::ReminderRemoved { reminder: r_removed.id }).reminders);
+        assert!(store.apply(EventSeq(9), Event::ReminderUpdated { reminder: r_new.clone() }).reminders);
+
+        // Late list from seq 6 must not resurrect `r_removed`, revert `r_due.fired_at`, or drop `r_new`.
+        assert!(store.set_reminders(late_list));
+        assert!(store.reminder(r_removed.id).is_none());
+        assert_eq!(store.reminder(r_due.id).unwrap().fired_at, Some(ts(200)));
+        assert_eq!(store.reminders().iter().map(|r| r.id).collect::<Vec<_>>(), [r_new.id, r_due.id]);
+
+        // An even older list is rejected once a newer snapshot is loaded.
+        assert!(!store.set_reminders(reminders::ListOutput { reminders: vec![r_removed], seq: EventSeq(7) }));
+
+        // SavedItemDue notifies the app and keeps the locally cached message body intact.
+        let saved_entry = SavedEntry {
+            message: m1.id,
+            channel: general,
+            state: SavedState::InProgress,
+            due_at: Some(ts(300)),
+            saved_at: ts(5),
+            updated_at: ts(5),
+        };
+        let saved_due = store.apply(EventSeq(10), Event::SavedItemDue { item: saved_entry.clone() });
+        assert!(saved_due.saved);
+        assert_eq!(saved_due.reminder_due, Some(ReminderNotice::SavedItem(saved_entry)));
+        assert_eq!(store.saved_item(m1.id).unwrap().message.as_ref().map(|m| m.text.as_str()), Some("follow up"));
+
+        // Unknown events advance `recent_floor`, rejecting older reminder snapshots.
+        store.apply(EventSeq(11), Event::Unknown);
+        assert!(!store.set_reminders(reminders::ListOutput { reminders: Vec::new(), seq: EventSeq(10) }));
+    }
+
+    /// Scheduled messages and synced drafts follow events and never let late lists undo newer changes
+    /// or resurrect cleared drafts.
+    #[test]
+    fn scheduled_and_drafts_resist_late_loads_and_keep_clear_tombstones() {
+        use rivet_core::scheduled::ScheduledStatus;
+
+        let (mut store, _, _, general, dm) = fixture();
+        let mk_sched = |channel: ChannelId, send_at: i64, text: &str| ScheduledMessage {
+            id: ScheduledMessageId::new(),
+            channel,
+            thread: None,
+            broadcast: false,
+            text: text.into(),
+            files: Vec::new(),
+            send_at: ts(send_at),
+            status: ScheduledStatus::Pending,
+            failure_reason: None,
+            message: None,
+            created_at: ts(5),
+            updated_at: ts(5),
+        };
+        let s_sent = mk_sched(general, 100, "already sent");
+        let s_failed = mk_sched(general, 200, "will fail");
+        let s_new = mk_sched(dm, 150, "added later");
+
+        let late_sched = scheduled::ListOutput { messages: vec![s_sent.clone(), s_failed.clone()], seq: EventSeq(6) };
+
+        let mut s_failed_v2 = s_failed.clone();
+        s_failed_v2.status = ScheduledStatus::Failed;
+        s_failed_v2.failure_reason = Some("That channel is archived.".into());
+        assert!(store.apply(EventSeq(7), Event::ScheduledMessageUpdated { message: s_failed_v2 }).scheduled);
+        assert!(store.apply(EventSeq(8), Event::ScheduledMessageRemoved { scheduled: s_sent.id }).scheduled);
+        assert!(store.apply(EventSeq(9), Event::ScheduledMessageUpdated { message: s_new.clone() }).scheduled);
+
+        assert!(store.set_scheduled(None, late_sched));
+        assert!(store.scheduled_message(s_sent.id).is_none());
+        assert_eq!(store.scheduled_message(s_failed.id).unwrap().status, ScheduledStatus::Failed);
+        assert_eq!(store.scheduled_messages().iter().map(|m| m.id).collect::<Vec<_>>(), [s_new.id, s_failed.id]);
+        assert!(!store.set_scheduled(None, scheduled::ListOutput { messages: vec![s_sent], seq: EventSeq(7) }));
+
+        // Drafts: late `drafts.list` from seq 10 must not resurrect a draft cleared at seq 11 or
+        // overwrite an edit from seq 12.
+        let thread_root = MessageId::new();
+        let d_cleared = Draft { channel: general, thread: None, text: "old draft".into(), version: EventSeq(10), updated_at: ts(10) };
+        let d_edited = Draft { channel: general, thread: Some(thread_root), text: "v1".into(), version: EventSeq(10), updated_at: ts(10) };
+        let late_drafts = drafts::ListOutput { drafts: vec![d_cleared, d_edited.clone()], seq: EventSeq(10) };
+
+        assert!(store.apply(EventSeq(11), Event::DraftCleared { channel: general, thread: None, version: EventSeq(11) }).drafts);
+        let mut d_edited_v2 = d_edited;
+        d_edited_v2.text = "v2".into();
+        d_edited_v2.version = EventSeq(12);
+        d_edited_v2.updated_at = ts(12);
+        assert!(store.apply(EventSeq(12), Event::DraftUpdated { draft: d_edited_v2 }).drafts);
+
+        assert!(store.set_drafts(late_drafts));
+        assert!(store.draft(general, None).is_none(), "cleared draft must not come back");
+        // `set_drafts` advances `drafts_seq` to `self.seq.max(output.seq)` (12), and `drafts.set`
+        // accepts any `base_version >= row.version`, so 12 lets a fresh draft save on top of the
+        // seq 11 clear while still blocking any later clear.
+        assert_eq!(store.draft_version(general, None), Some(EventSeq(12)));
+        assert_eq!(store.draft(general, Some(thread_root)).unwrap().text, "v2");
+        assert_eq!(store.drafts().len(), 1);
+
+        // Older `drafts.list` is rejected once a newer snapshot is loaded.
+        assert!(!store.set_drafts(drafts::ListOutput { drafts: Vec::new(), seq: EventSeq(11) }));
+    }
+
+    /// Older gateway events arriving after a newer loaded list must never overwrite entries,
+    /// lower `*_known_at`, or resurrect entries missing from the loaded list; saving a fresh draft
+    /// after a clear still works.
+    #[test]
+    fn older_events_cannot_overwrite_loaded_lists_and_new_draft_after_clear_works() {
+        use rivet_core::scheduled::ScheduledStatus;
+
+        let (mut store, _, _, general, dm) = fixture();
+        let mk_rem = |text: &str| Reminder {
+            id: ReminderId::new(),
+            text: text.into(),
+            channel: None,
+            message: None,
+            due_at: ts(100),
+            fired_at: None,
+            completed_at: None,
+            created_at: ts(5),
+            updated_at: ts(5),
+        };
+        let mk_sched = |channel: ChannelId, text: &str| ScheduledMessage {
+            id: ScheduledMessageId::new(),
+            channel,
+            thread: None,
+            broadcast: false,
+            text: text.into(),
+            files: Vec::new(),
+            send_at: ts(100),
+            status: ScheduledStatus::Pending,
+            failure_reason: None,
+            message: None,
+            created_at: ts(5),
+            updated_at: ts(5),
+        };
+
+        // Load lists at seq 20 while the gateway stream is still at boot seq (5).
+        let r_kept = mk_rem("new reminder text");
+        let r_gone = mk_rem("deleted before 20");
+        assert!(store.set_reminders(reminders::ListOutput { reminders: vec![r_kept.clone()], seq: EventSeq(20) }));
+
+        let s_kept = mk_sched(general, "edited before 20");
+        let s_gone = mk_sched(general, "cancelled before 20");
+        assert!(store.set_scheduled(None, scheduled::ListOutput { messages: vec![s_kept.clone()], seq: EventSeq(20) }));
+
+        let d_kept = Draft { channel: general, thread: None, text: "current draft".into(), version: EventSeq(18), updated_at: ts(18) };
+        assert!(store.set_drafts(drafts::ListOutput { drafts: vec![d_kept.clone()], seq: EventSeq(20) }));
+        // `draft_version` reflects the loaded list seq even for places with no active draft (cleared before 20).
+        assert_eq!(store.draft_version(dm, None), Some(EventSeq(20)));
+
+        // Stale events from seq 10..19 must be ignored for both present and absent entries.
+        let mut r_old = r_kept.clone();
+        r_old.text = "stale reminder".into();
+        assert!(!store.apply(EventSeq(10), Event::ReminderUpdated { reminder: r_old }).reminders);
+        assert!(!store.apply(EventSeq(11), Event::ReminderUpdated { reminder: r_gone.clone() }).reminders);
+        assert!(!store.apply(EventSeq(12), Event::ReminderDue { reminder: r_gone.clone() }).reminders);
+        assert!(!store.apply(EventSeq(13), Event::ReminderRemoved { reminder: r_kept.id }).reminders);
+        assert_eq!(store.reminder(r_kept.id).unwrap().text, "new reminder text");
+        assert!(store.reminder(r_gone.id).is_none());
+
+        let mut s_old = s_kept.clone();
+        s_old.text = "stale scheduled".into();
+        assert!(!store.apply(EventSeq(14), Event::ScheduledMessageUpdated { message: s_old }).scheduled);
+        assert!(!store.apply(EventSeq(15), Event::ScheduledMessageUpdated { message: s_gone.clone() }).scheduled);
+        assert!(!store.apply(EventSeq(16), Event::ScheduledMessageRemoved { scheduled: s_kept.id }).scheduled);
+        assert_eq!(store.scheduled_message(s_kept.id).unwrap().text, "edited before 20");
+        assert!(store.scheduled_message(s_gone.id).is_none());
+
+        let d_old_kept = Draft { channel: general, thread: None, text: "stale edit".into(), version: EventSeq(17), updated_at: ts(17) };
+        let d_old_gone = Draft { channel: dm, thread: None, text: "cleared before 20".into(), version: EventSeq(17), updated_at: ts(17) };
+        assert!(!store.apply(EventSeq(17), Event::DraftUpdated { draft: d_old_kept }).drafts);
+        assert!(!store.apply(EventSeq(18), Event::DraftUpdated { draft: d_old_gone }).drafts);
+        assert!(!store.apply(EventSeq(19), Event::DraftCleared { channel: general, thread: None, version: EventSeq(19) }).drafts);
+        assert_eq!(store.draft(general, None).unwrap().text, "current draft");
+        assert!(store.draft(dm, None).is_none());
+
+        // A late list at seq 19 cannot overwrite `s_kept` either (confirming `scheduled_known_at` wasn't lowered).
+        assert!(!store.set_scheduled(None, scheduled::ListOutput { messages: vec![s_gone], seq: EventSeq(19) }));
+
+        // Clearing at seq 21 and saving a brand-new draft at seq 22 both work normally.
+        assert!(store.apply(EventSeq(21), Event::DraftCleared { channel: general, thread: None, version: EventSeq(21) }).drafts);
+        assert!(store.draft(general, None).is_none());
+        assert_eq!(store.draft_version(general, None), Some(EventSeq(21)));
+
+        let d_fresh = Draft { channel: general, thread: None, text: "fresh after clear".into(), version: EventSeq(22), updated_at: ts(22) };
+        assert!(store.apply(EventSeq(22), Event::DraftUpdated { draft: d_fresh }).drafts);
+        assert_eq!(store.draft(general, None).unwrap().text, "fresh after clear");
+        assert_eq!(store.draft_version(general, None), Some(EventSeq(22)));
     }
 }

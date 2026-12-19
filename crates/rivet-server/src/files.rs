@@ -34,7 +34,7 @@ use crate::change::{Audience, Change};
 use crate::channels::access;
 use crate::rpc::Rpc;
 use crate::storage::Storage;
-use crate::{App, Error, Result, messages};
+use crate::{App, Error, Result, messages, reminders, scheduled};
 
 /// Files returned on one page of `files.list`.
 const PAGE: usize = 50;
@@ -652,6 +652,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
         return Err(ApiError::conflict("Remove this image as the workspace icon before deleting it.").into());
     }
     refuse_if_archived(change.db(), &actor, &file).await?;
+    let affected_scheduled = scheduled::ids_using_file(change.db(), actor.workspace, file.id).await?;
     // Read keys from the deleted row so a concurrent thumbnail update can't be missed.
     let (storage_key, thumbnail_key): (String, Option<String>) =
         sqlx::query_as("delete from files where id = $1 returning storage_key, thumbnail_key").bind(file.id).fetch_one(change.db()).await?;
@@ -664,6 +665,10 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     if let Some(message_id) = file.message_id {
         let message = messages::fetch(change.db(), message_id).await?;
         change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message }).await?;
+    }
+    if !affected_scheduled.is_empty() {
+        let now = reminders::pg_timestamp(app.now())?;
+        scheduled::on_file_deleted(&mut change, &affected_scheduled, now).await?;
     }
     change.commit().await?;
 
@@ -743,6 +748,7 @@ pub async fn sweep_once(db: &PgPool, storage: &Storage, unshared_older_than: Dur
                  select id
                    from files
                   where message_id is null
+                    and not exists (select from scheduled_message_files smf where smf.file_id = files.id)
                     and created_at <= now() - make_interval(secs => $1)
                     and not exists (select from workspaces w where w.icon_file_id = files.id)
                   order by created_at

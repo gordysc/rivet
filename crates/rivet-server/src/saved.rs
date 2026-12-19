@@ -1,5 +1,6 @@
 //! Personal saved messages, visible only to the member who saved them.
 
+use jiff::Timestamp;
 use rivet_core::message::{Message, MessageKind};
 use rivet_core::saved::{DueChange, List, ListOutput, MAX_PAGE, Remove, Save, SavedItem, SavedState, Update};
 use rivet_core::workspace::Role;
@@ -68,8 +69,14 @@ fn parse_cursor(after: Option<&str>) -> Result<Option<(EventSeq, MessageId)>> {
     Ok(Some((EventSeq(seq), id)))
 }
 
+/// Truncates sub-microsecond precision to match Postgres `timestamptz`.
+fn pg_timestamp(ts: Timestamp) -> Result<Timestamp> {
+    Timestamp::from_microsecond(ts.as_microsecond()).map_err(|_| ApiError::invalid("That timestamp is out of range.").into())
+}
+
 /// Saves a message for the caller in [`SavedState::InProgress`].
 async fn save(app: App, actor: Actor, req: Save) -> Result<SavedItem> {
+    let req_due = req.due_at.map(pg_timestamp).transpose()?;
     let (mut change, actor) = Change::begin(&app, actor).await?;
     let message = messages::find(change.db(), &actor, req.message).await?;
     if message.kind != MessageKind::Text {
@@ -88,12 +95,12 @@ async fn save(app: App, actor: Actor, req: Save) -> Result<SavedItem> {
     .await?;
     if let Some(row) = existing
         && row.state == SavedState::InProgress
-        && row.due_at.map(|t| t.to_jiff()) == req.due_at
+        && row.due_at.map(|t| t.to_jiff()) == req_due
     {
         return Ok(row.into_item(message));
     }
 
-    let due_at = req.due_at.map(jiff_sqlx::Timestamp::from);
+    let due_at = req_due.map(jiff_sqlx::Timestamp::from);
     let seq = change.reserve();
     let row: SavedRow = sqlx::query_as(
         "insert into saved_items (workspace_id, member_id, message_id, state, due_at, updated_seq)
@@ -101,6 +108,10 @@ async fn save(app: App, actor: Actor, req: Save) -> Result<SavedItem> {
          on conflict (member_id, message_id) do update
             set state = 'in_progress',
                 due_at = excluded.due_at,
+                due_fired_at = case
+                    when saved_items.due_at is distinct from excluded.due_at then null
+                    else saved_items.due_fired_at
+                end,
                 updated_seq = excluded.updated_seq,
                 updated_at = now()
          returning message_id, state, due_at, saved_at, updated_at, updated_seq",
@@ -143,7 +154,7 @@ async fn update(app: App, actor: Actor, req: Update) -> Result<SavedItem> {
     let next_state = req.state.unwrap_or(existing.row.state);
     let next_due = match req.due {
         DueChange::Keep => current_due,
-        DueChange::Set(ts) => Some(ts),
+        DueChange::Set(ts) => Some(pg_timestamp(ts)?),
         DueChange::Clear => None,
     };
     if next_state == existing.row.state && next_due == current_due {
@@ -154,7 +165,11 @@ async fn update(app: App, actor: Actor, req: Update) -> Result<SavedItem> {
     let seq = change.reserve();
     let updated: SavedRow = sqlx::query_as(
         "update saved_items
-            set state = $3, due_at = $4, updated_seq = $5, updated_at = now()
+            set state = $3,
+                due_at = $4,
+                due_fired_at = case when due_at is distinct from $4 then null else due_fired_at end,
+                updated_seq = $5,
+                updated_at = now()
           where member_id = $1 and message_id = $2
          returning message_id, state, due_at, saved_at, updated_at, updated_seq",
     )

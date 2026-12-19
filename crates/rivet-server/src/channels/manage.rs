@@ -9,7 +9,7 @@ use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::channels::{Access, access, announce, check_purpose, fetch};
 use crate::error::is_duplicate;
-use crate::{App, Result, groups, members, messages};
+use crate::{App, Result, groups, members, messages, reminders, scheduled};
 
 /// Trims and validates a channel topic against [`MAX_TOPIC`].
 fn check_topic(input: &str) -> Result<&str> {
@@ -233,6 +233,12 @@ pub(super) async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty>
         .bind(channel.id)
         .fetch_all(change.db())
         .await?;
+
+    // Keep pending scheduled messages as failed (with their text and reason for each author) and
+    // clear dead message links on reminders, notifying only their owners in this same change.
+    let now = reminders::pg_timestamp(now)?;
+    scheduled::on_channel_deleted(&mut change, channel.id, now).await?;
+    reminders::on_channel_deleted(&mut change, channel.id, now).await?;
 
     // Rows that hang off a channel go by cascade, so anything stored outside the database (such as
     // files) must be queued for deletion here before removing the row.
