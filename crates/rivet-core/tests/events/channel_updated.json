@@ -1,0 +1,17 @@
+{
+  "type": "channel_updated",
+  "channel": {
+    "id": "019ae000-0000-7000-8000-000000000021",
+    "kind": "public",
+    "name": "general",
+    "topic": "Moon peas",
+    "purpose": "Grow vegetables in orbit",
+    "created_by": null,
+    "created_at": "2026-12-18T10:03:00Z",
+    "archived": false,
+    "is_default": true,
+    "member_count": 3,
+    "dm_members": [],
+    "last_seq": 17
+  }
+}

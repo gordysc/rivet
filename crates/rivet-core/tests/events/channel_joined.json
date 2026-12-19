@@ -1,0 +1,28 @@
+{
+  "type": "channel_joined",
+  "entry": {
+    "channel": {
+      "id": "019ae000-0000-7000-8000-000000000023",
+      "kind": "dm",
+      "name": "",
+      "topic": "",
+      "purpose": "",
+      "created_by": "019ae000-0000-7000-8000-000000000011",
+      "created_at": "2026-12-18T10:03:00Z",
+      "archived": false,
+      "is_default": false,
+      "member_count": 2,
+      "dm_members": [
+        "019ae000-0000-7000-8000-000000000011",
+        "019ae000-0000-7000-8000-000000000012"
+      ],
+      "last_seq": 0
+    },
+    "membership": {
+      "last_read": 0,
+      "mentions": 0,
+      "muted": false,
+      "starred": false
+    }
+  }
+}
