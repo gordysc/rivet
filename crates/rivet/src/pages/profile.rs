@@ -324,6 +324,7 @@ impl ProfileUi {
 impl App {
     /// Opens `member`'s profile in the right-hand pane, replacing any open thread.
     pub fn open_profile(&mut self, member: MemberId) {
+        let over_utility = self.showing_utility_page();
         let Some(home) = &mut self.home else { return };
         if home.store.member(member).is_none() {
             return;
@@ -334,6 +335,7 @@ impl App {
         self.profile.hover = None;
         self.profile.close_self_menu();
         self.profile.open = Some(member);
+        self.inspector_over_utility = over_utility;
         self.pane.set_open(true);
         self.changed();
     }
@@ -341,7 +343,9 @@ impl App {
     /// Closes the right-hand profile pane and returns focus to the channel composer.
     pub fn close_profile(&mut self) {
         self.profile.open = None;
-        if let Some(home) = &mut self.home
+        self.inspector_over_utility = false;
+        if !self.showing_utility_page()
+            && let Some(home) = &mut self.home
             && let Some(place) = home.transcript.place()
         {
             home.focus(place);
@@ -349,11 +353,17 @@ impl App {
         self.changed();
     }
 
-    /// Closes the right-hand profile pane and returns keyboard focus to the active conversation.
+    /// Closes the right-hand profile pane and returns keyboard focus to the active page or conversation.
     pub fn close_profile_with_focus(&mut self, tx: &mut Tx) {
         let place = self.home.as_ref().and_then(|home| home.transcript.place());
         self.close_profile();
-        if let Some(place) = place {
+        if self.search.is_page() {
+            tx.focus_when_shown(crate::pages::search::INPUT_KEY, false);
+        } else if self.directory.open {
+            tx.focus_when_shown(crate::pages::directory::INPUT_KEY, false);
+        } else if self.browser.is_page() {
+            tx.focus_when_shown(crate::pages::browse::FIRST_FIELD, false);
+        } else if let Some(place) = place {
             tx.focus(transcript::focus_key(place), false);
         }
     }

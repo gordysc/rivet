@@ -1,9 +1,11 @@
 //! An invented team, for snapshots, tests and trying the app without a server.
 
+use std::collections::BTreeMap;
+
 use jiff::civil::date;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use rivet_client::session::SavedState;
+use rivet_client::session::{SavedAccount, SavedServer, SavedState};
 use rivet_client::store::Store;
 use rivet_core::account::{Account, Secret};
 use rivet_core::channel::{BrowseEntry, Channel, ChannelEntry, ChannelKind, Membership};
@@ -15,18 +17,21 @@ use rivet_core::member::{DndSchedule, Member, Status, Weekday};
 use rivet_core::message::{Anchor, Forwarded, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post, Reaction, ThreadSummary};
 use rivet_core::pins::{self, Pin};
 use rivet_core::saved::{self, SavedItem, SavedState as CoreSavedState};
+use rivet_core::search::{Excerpt, FileHit, Highlight, MessageHit, QuickChannel};
 use rivet_core::sections::{BuiltInGroup, BuiltInSection, Section, SectionSort, SidebarSections};
 use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceEntry, WorkspaceSettings};
 use rivet_core::{
     AccountId, ApiError, ChannelId, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, OrgId, SectionId, WorkspaceId,
 };
 use rune::TextEdit;
+use url::Url;
 use uuid::Uuid;
 
 use crate::app::{App, Connection, Place};
 use crate::attach::{Attachment, Renaming, UploadState, demo_preview_pixels};
 use crate::backend::Backend;
 use crate::compose::ComposerTarget;
+use crate::find::{QuickItemId, SearchTab, SearchViewMode};
 use crate::pages::message_actions::{JUMP_HIGHLIGHT_DURATION, MenuAnchor, ReactionPicker};
 use crate::pages::{details, profile};
 use crate::preferences::{Density, Section as PrefSection, ThemeId};
@@ -139,6 +144,10 @@ fn members() -> Vec<Member> {
                 YUKI => ("she/her", "+81 3 5555 0190", Some("Asia/Tokyo"), None, None, Role::Member),
                 INGRID => ("she/her", "", Some("Europe/Oslo"), None, None, Role::Member),
                 DEV => ("he/him", "", Some("Asia/Kolkata"), None, None, Role::Member),
+                SAM => ("", "", Some("Europe/London"), None, None, Role::Member),
+                AMARA => ("", "", Some("Africa/Lagos"), None, None, Role::Member),
+                LUCA => ("", "", Some("Europe/Rome"), None, None, Role::Member),
+                NOOR => ("", "", Some("America/Los_Angeles"), None, None, Role::Guest),
                 _ => ("", "", None, None, None, Role::Member),
             };
             Member {
@@ -487,7 +496,24 @@ pub fn app(backend: Backend) -> App {
     let Some(store) = store() else { return app };
     let workspace = store.workspace().id;
     let seq = store.seq();
-    app.account = Some(account());
+    let acc = account();
+    if let Ok(server_url) = Url::parse("https://chat.northwind.example") {
+        app.saved.last_server = Some(server_url.clone());
+        app.saved.servers = vec![SavedServer {
+            url: server_url,
+            last_account: Some(acc.id),
+            accounts: vec![SavedAccount {
+                id: acc.id,
+                email: acc.email.clone(),
+                name: acc.name.clone(),
+                last_workspace: Some(workspace),
+                last_channels: BTreeMap::from([(workspace, channel_id(LAUNCH))]),
+                drafts: BTreeMap::new(),
+                recent_searches: BTreeMap::new(),
+            }],
+        }];
+    }
+    app.account = Some(acc);
     app.workspaces = workspaces();
     app.backend.set_workspace(Some(workspace));
     app.show(store);
@@ -656,13 +682,17 @@ pub fn menu_scene(app: &mut App) {
 
 /// The list of channels to join.
 pub fn find_scene(app: &mut App) {
-    let joined = channels().into_iter().filter(|entry| entry.channel.kind == ChannelKind::Public);
+    let joined = channels().into_iter().filter(|entry| !entry.channel.kind.is_direct());
     let mut found: Vec<BrowseEntry> = joined.map(|entry| BrowseEntry { channel: entry.channel, joined: true }).collect();
     let others = [(10, "book-club", "One book a month, no homework."), (11, "cycling", "Routes, repairs and Thursday rides.")];
     found.extend(others.map(|(n, name, purpose)| BrowseEntry {
         channel: channel(n, ChannelKind::Public, name, ("", purpose), Standing::Read).channel,
         joined: false,
     }));
+    let mut archived = channel(12, ChannelKind::Public, "launch-mk1", ("", "First generation launch archive."), Standing::Read).channel;
+    archived.archived = true;
+    archived.member_count = 6;
+    found.push(BrowseEntry { channel: archived, joined: false });
     found.sort_by(|a, b| a.channel.name.cmp(&b.channel.name));
     app.browser.show_find();
     app.browser.show_found(found);
@@ -1456,4 +1486,198 @@ pub fn details_large_text_scene(app: &mut App) {
 pub fn profile_large_text_scene(app: &mut App) {
     profile_scene(app);
     app.preferences.text_size = 150;
+}
+
+/// Builds sample message and file hits for demo search scenes.
+fn sample_search_data() -> (Vec<MessageHit>, Vec<FileHit>, Vec<QuickChannel>, Vec<Member>) {
+    let launch_ch = channels().into_iter().find(|e| e.channel.id == channel_id(LAUNCH)).map(|e| e.channel).expect("launch channel");
+    let firmware_ch = channels().into_iter().find(|e| e.channel.id == channel_id(FIRMWARE)).map(|e| e.channel).expect("firmware channel");
+    let msgs = launch_messages();
+    let thermal_msg = msgs.iter().find(|m| m.id == MessageId(id(3, THREAD))).cloned().expect("thermal message");
+    let firmware_msg = msgs.iter().find(|m| m.id == MessageId(id(3, 6))).cloned().expect("firmware message");
+    let proofs_msg = msgs.iter().find(|m| m.id == MessageId(id(3, 8))).cloned().expect("proofs message");
+
+    let message_hits = vec![
+        MessageHit {
+            message: thermal_msg,
+            channel: launch_ch.clone(),
+            excerpt: Excerpt {
+                text: "Thermal results are in. With the new pad the regulator stays at 61 °C under full load, down from 78.".into(),
+                highlights: vec![Highlight { start: 0, end: 7 }],
+            },
+        },
+        MessageHit {
+            message: firmware_msg,
+            channel: launch_ch.clone(),
+            excerpt: Excerpt {
+                text:
+                    "Firmware side is ready too. 2.4.0-rc2 is on the bench units, notes are in #firmware. Battery gauge drifts when cold."
+                        .into(),
+                highlights: vec![Highlight { start: 0, end: 8 }, Highlight { start: 75, end: 83 }],
+            },
+        },
+        MessageHit {
+            message: proofs_msg,
+            channel: launch_ch.clone(),
+            excerpt: Excerpt {
+                text: "Packaging proofs arrived and the orange is right this time. Photos here: proof photos".into(),
+                highlights: vec![Highlight { start: 10, end: 16 }],
+            },
+        },
+    ];
+
+    let mut file1 = demo_file(11, "mk2-thermal-report.pdf", 482_304, "application/pdf", FileKind::Pdf, TOMAS);
+    file1.created_at = ago(62);
+    let mut file2 = demo_file(12, "firmware-2.4.0-rc2-notes.md", 18_420, "text/markdown", FileKind::Text, DEV);
+    file2.created_at = ago(50);
+    let file_hits = vec![
+        FileHit {
+            file: file1,
+            channel: launch_ch.clone(),
+            message: MessageId(id(3, THREAD)),
+            thread: None,
+            seq: Some(EventSeq(900 + THREAD as i64)),
+            excerpt: Excerpt { text: "mk2-thermal-report.pdf".into(), highlights: vec![Highlight { start: 4, end: 11 }] },
+        },
+        FileHit {
+            file: file2,
+            channel: firmware_ch.clone(),
+            message: MessageId(id(3, 6)),
+            thread: None,
+            seq: Some(EventSeq(906)),
+            excerpt: Excerpt { text: "firmware-2.4.0-rc2-notes.md".into(), highlights: vec![Highlight { start: 0, end: 8 }] },
+        },
+    ];
+
+    let quick_channels = vec![
+        QuickChannel { channel: launch_ch, joined: true },
+        QuickChannel { channel: firmware_ch, joined: true },
+        QuickChannel {
+            channel: channel(10, ChannelKind::Public, "book-club", ("", "One book a month, no homework."), Standing::Read).channel,
+            joined: false,
+        },
+    ];
+    let quick_members: Vec<Member> = members().into_iter().filter(|m| m.id == member_id(TOMAS) || m.id == member_id(DEV)).collect();
+    (message_hits, file_hits, quick_channels, quick_members)
+}
+
+/// Quick switcher opened with unread and recent conversations from the store.
+pub fn quick_switcher_scene(app: &mut App) {
+    app.quick_switcher.open = true;
+    app.quick_switcher.query = TextEdit::default();
+    app.quick_switcher.selected = Some(QuickItemId::Channel(channel_id(4)));
+}
+
+/// Quick switcher while typing, showing store matches joined by server channels, files, and the
+/// trailing "Search messages" row.
+pub fn quick_switcher_typing_scene(app: &mut App) {
+    let (_, files, chans, _) = sample_search_data();
+    app.quick_switcher.open = true;
+    app.quick_switcher.query = TextEdit::new("mk2");
+    app.quick_switcher.selected = Some(QuickItemId::Channel(channel_id(LAUNCH)));
+    app.quick_switcher.server_channels = vec![chans[2].clone()];
+    app.quick_switcher.server_files = vec![files[0].clone()];
+}
+
+/// Message search open with empty query, showing saved recent searches and filter tips.
+pub fn search_recent_scene(app: &mut App) {
+    app.record_recent_search("in:#launch-mk2 thermal");
+    app.record_recent_search("from:@Tomás has:file");
+    app.record_recent_search("battery gauge is:thread");
+    app.search.mode = Some(SearchViewMode::Page);
+    app.search.query = TextEdit::default();
+}
+
+/// Message search full results page with active filter chips, tabs with counts, and highlighted hits.
+pub fn search_results_scene(app: &mut App) {
+    let (messages, files, chans, people) = sample_search_data();
+    app.search.mode = Some(SearchViewMode::Page);
+    app.search.tab = SearchTab::Messages;
+    app.search.query = TextEdit::new("in:#launch-mk2 from:@Tomás has:link thermal");
+    app.search.submitted_query = app.search.query.text.clone();
+    app.search.messages.hits = messages;
+    app.search.messages.next = Some("cursor-2".into());
+    app.search.files.hits = files;
+    app.search.server_channels = chans;
+    app.search.server_members = people;
+    app.search.selected = Some(0);
+}
+
+/// Message search docked beside `#launch-mk2` after opening a hit in place with highlight.
+pub fn search_docked_scene(app: &mut App) {
+    search_results_scene(app);
+    app.search.mode = Some(SearchViewMode::Docked);
+    app.search.messages.next = None;
+    let target = MessageId(id(3, 8));
+    app.search.active_message = Some(target);
+    app.search.selected = Some(2);
+    let until = app.now.saturating_add(JUMP_HIGHLIGHT_DURATION).unwrap_or(Timestamp::MAX);
+    if let Some(home) = &mut app.home {
+        home.transcript.highlight_message(target, until);
+    }
+}
+
+/// Message search on the Files tab with highlighted filenames.
+pub fn search_files_scene(app: &mut App) {
+    search_results_scene(app);
+    app.search.tab = SearchTab::Files;
+}
+
+/// Message search showing a helpful empty state with a "Clear filters" action.
+pub fn search_empty_scene(app: &mut App) {
+    app.search.mode = Some(SearchViewMode::Page);
+    app.search.tab = SearchTab::Messages;
+    app.search.query = TextEdit::new("in:#launch-mk2 has:file quantum-flux");
+    app.search.submitted_query = app.search.query.text.clone();
+}
+
+/// Message search showing an in-place error with a "Try again" button.
+pub fn search_error_scene(app: &mut App) {
+    app.search.mode = Some(SearchViewMode::Page);
+    app.search.tab = SearchTab::Messages;
+    app.search.query = TextEdit::new("thermal");
+    app.search.submitted_query = "thermal".into();
+    app.search.messages.error = Some("The server can't be reached. Check your connection and try again.".into());
+}
+
+/// Message search results at 150% text size for verifying narrow and large-text layout.
+pub fn search_large_text_scene(app: &mut App) {
+    search_results_scene(app);
+    app.preferences.text_size = 150;
+}
+
+/// Read-only preview of an unjoined public channel before joining.
+pub fn channel_preview_scene(app: &mut App) {
+    let preview = channel(
+        10,
+        ChannelKind::Public,
+        "book-club",
+        ("Monthly read: The Design of Everyday Things", "One book a month, no homework."),
+        Standing::Read,
+    )
+    .channel;
+    let preview_msgs = vec![
+        message(90, 10, YUKI, 180, "Chapters 1–3 discussion is on Thursday at 4 PM."),
+        message(91, 10, INGRID, 120, "Loved the section on affordances and signifiers — bringing coffee."),
+    ];
+    if let Some(home) = &mut app.home {
+        let req = History { channel: preview.id, thread: None, from: Anchor::Latest, limit: MAX_PAGE };
+        home.store.add_page(
+            req,
+            HistoryOutput { messages: preview_msgs, more_before: false, more_after: false, seq: EventSeq(1_000), expansions: Vec::new() },
+        );
+    }
+    app.preview_channel(preview);
+}
+
+/// People directory showing roles, titles, active statuses, and local times.
+pub fn people_directory_scene(app: &mut App) {
+    app.directory.open = true;
+}
+
+/// People directory in compact density using the Forest theme.
+pub fn people_directory_compact_scene(app: &mut App) {
+    app.directory.open = true;
+    app.preferences.density = Density::Compact;
+    app.preferences.theme = ThemeId::Forest;
 }

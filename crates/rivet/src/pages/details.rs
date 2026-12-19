@@ -640,7 +640,7 @@ impl App {
                     if let Some(pending_id) = pending_id {
                         let needs_reconcile = app.home.as_ref().is_some_and(|home| !home.store.is_pending_superseded(pending_id));
                         if needs_reconcile && let Some(name) = channel_name {
-                            app.backend.call(Browse { query: name, after: None }, move |app, browse_answer| {
+                            app.backend.call(Browse { query: name, ..Browse::default() }, move |app, browse_answer| {
                                 if app.home.as_ref().map(|h| h.store.workspace().id) != workspace {
                                     return;
                                 }

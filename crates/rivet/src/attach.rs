@@ -752,15 +752,18 @@ impl App {
         false
     }
 
-    /// Reports whether a modal dialog sits above the workspace and must block composer drops.
+    /// Reports whether a modal dialog or full-page utility view covers the composer and must block
+    /// composer drops.
     fn has_blocking_dialog(&self) -> bool {
         self.confirm.is_some()
             || self.invite.is_some()
             || self.preferences_open.is_some()
+            || self.quick_switcher.open
+            || self.showing_utility_page()
             || self.browser.is_open()
             || self.details.is_open()
             || self.profile.has_dialog()
-            || self.home.as_ref().is_some_and(|home| home.sidebar.dialog.is_some())
+            || self.home.as_ref().is_some_and(|home| home.sidebar.dialog.is_some() || home.is_previewing())
     }
 
     /// Checks whether `place` belongs to an open, non-archived channel and no message is being

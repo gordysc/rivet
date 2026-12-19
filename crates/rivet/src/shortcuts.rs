@@ -41,8 +41,14 @@ impl Group {
 /// Identifies each shortcut in [`SHORTCUTS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ShortcutId {
-    /// Opens the "Find a channel" switcher.
-    FindChannel,
+    /// Opens the quick switcher (`Ctrl+K` / `Cmd+K`).
+    QuickSwitcher,
+    /// Searches messages in the current conversation (`Ctrl+F` / `Cmd+F`).
+    SearchConversation,
+    /// Opens the channel browser (`Ctrl+Shift+L` / `Cmd+Shift+L`).
+    ChannelBrowser,
+    /// Opens the people directory (`Ctrl+Shift+E` / `Cmd+Shift+E`).
+    PeopleDirectory,
     /// Moves to the previous channel in sidebar order.
     PreviousChannel,
     /// Moves to the next channel in sidebar order.
@@ -227,6 +233,7 @@ impl ChordSpec {
             KeySpec::Char('b') => "B",
             KeySpec::Char('c') => "C",
             KeySpec::Char('e') => "E",
+            KeySpec::Char('f') => "F",
             KeySpec::Char('i') => "I",
             KeySpec::Char('k') => "K",
             KeySpec::Char('l') => "L",
@@ -317,10 +324,31 @@ pub struct Shortcut {
 /// Single canonical table of every keyboard shortcut in Rivet.
 pub const SHORTCUTS: &[Shortcut] = &[
     Shortcut {
-        id: ShortcutId::FindChannel,
+        id: ShortcutId::QuickSwitcher,
         group: Group::Navigation,
-        label: "Find a channel",
+        label: "Quick switcher",
         chord: ChordSpec { command: true, shift: false, alt: false, key: KeySpec::Char('k') },
+        handler: Handler::Workspace,
+    },
+    Shortcut {
+        id: ShortcutId::SearchConversation,
+        group: Group::Navigation,
+        label: "Search in conversation",
+        chord: ChordSpec { command: true, shift: false, alt: false, key: KeySpec::Char('f') },
+        handler: Handler::Workspace,
+    },
+    Shortcut {
+        id: ShortcutId::ChannelBrowser,
+        group: Group::Navigation,
+        label: "Browse channels",
+        chord: ChordSpec { command: true, shift: true, alt: false, key: KeySpec::Char('l') },
+        handler: Handler::Workspace,
+    },
+    Shortcut {
+        id: ShortcutId::PeopleDirectory,
+        group: Group::Navigation,
+        label: "People directory",
+        chord: ChordSpec { command: true, shift: true, alt: false, key: KeySpec::Char('e') },
         handler: Handler::Workspace,
     },
     Shortcut {

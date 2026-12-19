@@ -13,7 +13,7 @@ use crate::channel::Channel;
 use crate::file::File;
 use crate::member::Member;
 use crate::message::Message;
-use crate::{MessageId, markup, method};
+use crate::{EventSeq, MessageId, markup, method};
 
 /// The longest search query, in characters.
 pub const MAX_QUERY: usize = 500;
@@ -591,6 +591,13 @@ pub struct FileHit {
     pub channel: Channel,
     /// The message it was attached to.
     pub message: MessageId,
+    /// Thread root message ID when the file was shared in a thread reply, or `None` for a channel message.
+    #[serde(default)]
+    pub thread: Option<MessageId>,
+    /// Workspace event sequence of [`message`](Self::message), so clients can jump directly around
+    /// older messages instead of loading only the latest page.
+    #[serde(default)]
+    pub seq: Option<EventSeq>,
     /// Plain filename with byte ranges to highlight.
     pub excerpt: Excerpt,
 }
@@ -715,5 +722,35 @@ mod tests {
         }
         let _ = Query::parse(&format!("\"{}", "\\".repeat(200_000)));
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
+    }
+
+    /// Older servers that omit `thread` and `seq` on [`FileHit`] still deserialize cleanly.
+    #[test]
+    fn file_hit_deserializes_without_thread_or_seq() {
+        let hit = FileHit {
+            file: File {
+                id: crate::FileId::new(),
+                name: "spec.pdf".into(),
+                size: 128,
+                media_type: "application/pdf".into(),
+                kind: crate::file::FileKind::Pdf,
+                width: None,
+                height: None,
+                has_thumbnail: false,
+                uploaded_by: crate::samples::member().id,
+                created_at: jiff::Timestamp::UNIX_EPOCH,
+            },
+            channel: crate::samples::channel(),
+            message: crate::MessageId::new(),
+            thread: None,
+            seq: None,
+            excerpt: Excerpt { text: "spec.pdf".into(), highlights: Vec::new() },
+        };
+        let mut value = serde_json::to_value(&hit).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("thread");
+        obj.remove("seq");
+        let decoded: FileHit = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, hit);
     }
 }

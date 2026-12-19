@@ -107,6 +107,18 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("edit-profile", demo::edit_profile_scene),
     ("details-large-text", demo::details_large_text_scene),
     ("profile-large-text", demo::profile_large_text_scene),
+    ("quick-switcher", demo::quick_switcher_scene),
+    ("quick-switcher-typing", demo::quick_switcher_typing_scene),
+    ("search-recent", demo::search_recent_scene),
+    ("search-results", demo::search_results_scene),
+    ("search-docked", demo::search_docked_scene),
+    ("search-files", demo::search_files_scene),
+    ("search-empty", demo::search_empty_scene),
+    ("search-error", demo::search_error_scene),
+    ("search-large-text", demo::search_large_text_scene),
+    ("channel-preview", demo::channel_preview_scene),
+    ("people-directory", demo::people_directory_scene),
+    ("people-directory-compact", demo::people_directory_compact_scene),
 ];
 
 /// The app with the demo in it, which is what snapshots and tests draw.
