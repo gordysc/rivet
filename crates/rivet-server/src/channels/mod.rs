@@ -1,8 +1,8 @@
 //! Channels, direct messages, and who's in them.
 
-#![allow(clippy::missing_docs_in_private_items, reason = "not documented in full yet: #44")]
-
+/// Channel updates, archiving, privacy changes and deletion.
 mod manage;
+/// Joining, leaving, invites, member lists and read cursors.
 mod membership;
 
 use rivet_core::channel::{
@@ -47,18 +47,30 @@ pub fn routes(rpc: Rpc) -> Rpc {
 
 /// A row of `channel_view`.
 #[derive(Debug, sqlx::FromRow)]
-struct ChannelRow {
+pub(crate) struct ChannelRow {
+    /// Channel ID.
     id: ChannelId,
+    /// Public, private, direct message or group.
     kind: ChannelKind,
+    /// Lowercase channel name, or empty for direct messages.
     name: String,
+    /// Current topic text.
     topic: String,
+    /// Channel description.
     purpose: String,
+    /// Member who created the channel, if any.
     created_by: Option<MemberId>,
+    /// When the channel was created.
     created_at: jiff_sqlx::Timestamp,
+    /// Whether the channel is archived.
     archived: bool,
+    /// Whether new full members join automatically.
     auto_join: bool,
+    /// Cached number of members in the channel.
     member_count: i64,
+    /// Participants in a direct or group message, empty for named channels.
     dm_members: Vec<MemberId>,
+    /// Sequence position of the newest visible message.
     last_seq: EventSeq,
 }
 
@@ -84,11 +96,16 @@ impl From<ChannelRow> for Channel {
 /// A channel someone is in, with their side of it.
 #[derive(Debug, sqlx::FromRow)]
 struct EntryRow {
+    /// Embedded channel columns from `channel_view`.
     #[sqlx(flatten)]
     channel: ChannelRow,
+    /// Last message sequence position read by the member.
     last_read: EventSeq,
+    /// Number of unread mentions for the member.
     mentions: i64,
+    /// Whether notifications are muted for this member.
     muted: bool,
+    /// Whether the member starred this channel.
     starred: bool,
 }
 
@@ -114,10 +131,13 @@ pub struct Access {
 ///
 /// When there's none. It doesn't say whether a private channel exists.
 pub async fn access(db: &mut PgConnection, actor: &Actor, channel: ChannelId) -> Result<Access> {
+    /// Channel row paired with whether the caller is currently a member.
     #[derive(sqlx::FromRow)]
     struct Row {
+        /// Embedded channel columns.
         #[sqlx(flatten)]
         channel: ChannelRow,
+        /// `true` when `actor.member` is in `channel_members`.
         joined: bool,
     }
     let row: Option<Row> = sqlx::query_as(
@@ -168,6 +188,7 @@ pub async fn entries(db: &mut PgConnection, member: MemberId) -> Result<Vec<Chan
     Ok(rows.into_iter().map(Into::into).collect())
 }
 
+/// Reads one member's [`ChannelEntry`] for `channel`.
 async fn entry(db: &mut PgConnection, channel: ChannelId, member: MemberId) -> Result<ChannelEntry> {
     let row: EntryRow = sqlx::query_as(
         "select c.*, cm.last_read, cm.muted, cm.starred, unread_mentions(c.id, cm.member_id, cm.last_read) as mentions
@@ -181,6 +202,7 @@ async fn entry(db: &mut PgConnection, channel: ChannelId, member: MemberId) -> R
     Ok(row.into())
 }
 
+/// Loads one [`Channel`] by ID from `channel_view`.
 async fn fetch(db: &mut PgConnection, channel: ChannelId) -> Result<Channel> {
     let row: ChannelRow = sqlx::query_as("select * from channel_view where id = $1").bind(channel).fetch_one(db).await?;
     Ok(row.into())
@@ -257,6 +279,7 @@ fn escape_like(input: &str) -> String {
     input.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
 }
 
+/// Trims and validates a channel purpose against [`MAX_PURPOSE`].
 fn check_purpose(input: &str) -> Result<&str> {
     let purpose = input.trim();
     if purpose.chars().count() > MAX_PURPOSE {
@@ -265,6 +288,7 @@ fn check_purpose(input: &str) -> Result<&str> {
     Ok(purpose)
 }
 
+/// Handles `channels.create`, creating a public or private channel with the caller in it.
 async fn create(app: App, actor: Actor, req: Create) -> Result<ChannelEntry> {
     actor.require(Role::Member, "make channels")?;
     let name = normalize_name(&req.name)?;
@@ -294,12 +318,16 @@ async fn create(app: App, actor: Actor, req: Create) -> Result<ChannelEntry> {
     Ok(entry)
 }
 
+/// Handles `channels.browse`, paging non-archived channels visible to regular members.
 async fn browse(app: App, actor: Actor, req: Browse) -> Result<BrowseOutput> {
     actor.require(Role::Member, "browse channels")?;
+    /// Channel row paired with whether the caller is a member.
     #[derive(sqlx::FromRow)]
     struct Row {
+        /// Embedded channel columns.
         #[sqlx(flatten)]
         channel: ChannelRow,
+        /// `true` when `actor.member` is in `channel_members`.
         joined: bool,
     }
     let query = escape_like(req.query.trim().trim_start_matches('#'));
@@ -326,6 +354,7 @@ async fn browse(app: App, actor: Actor, req: Browse) -> Result<BrowseOutput> {
     Ok(BrowseOutput { channels, next })
 }
 
+/// Handles `channels.openDirect`, returning or creating the unique DM/group channel for the set.
 async fn open_direct(app: App, actor: Actor, req: OpenDirect) -> Result<ChannelEntry> {
     let mut members = req.members;
     members.push(actor.member);

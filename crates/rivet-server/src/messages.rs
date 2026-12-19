@@ -275,9 +275,10 @@ async fn insert(change: &mut Change, actor: &Actor, channel: ChannelId, new: &Ne
         .execute(change.db())
         .await?;
     }
+    let has_link = new.kind == MessageKind::Text && markup::has_link(new.text);
     sqlx::query(
-        "insert into messages (id, workspace_id, channel_id, seq, author_id, kind, text, thread_id, broadcast, mentions_everyone, nonce)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+        "insert into messages (id, workspace_id, channel_id, seq, author_id, kind, text, thread_id, broadcast, mentions_everyone, has_link, nonce)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
     )
     .bind(id)
     .bind(actor.workspace)
@@ -289,6 +290,7 @@ async fn insert(change: &mut Change, actor: &Actor, channel: ChannelId, new: &Ne
     .bind(new.thread)
     .bind(new.broadcast)
     .bind(mentions.everyone)
+    .bind(has_link)
     .bind(new.nonce)
     .execute(change.db())
     .await?;
@@ -468,10 +470,12 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
     let old_mentions: Vec<MemberId> =
         sqlx::query_scalar("select member_id from mentions where message_id = $1").bind(before.id).fetch_all(change.db()).await?;
 
-    sqlx::query("update messages set text = $2, edited_at = now(), mentions_everyone = $3 where id = $1")
+    let has_link = markup::has_link(text);
+    sqlx::query("update messages set text = $2, edited_at = now(), mentions_everyone = $3, has_link = $4 where id = $1")
         .bind(before.id)
         .bind(text)
         .bind(mentions.everyone)
+        .bind(has_link)
         .execute(change.db())
         .await?;
     sqlx::query("delete from mentions where message_id = $1").bind(before.id).execute(change.db()).await?;
@@ -554,7 +558,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
         }
     }
     // The row stays, emptied, because a thread may hang from it.
-    sqlx::query("update messages set text = '', mentions_everyone = false, deleted_at = now() where id = $1")
+    sqlx::query("update messages set text = '', mentions_everyone = false, has_link = false, deleted_at = now() where id = $1")
         .bind(before.id)
         .execute(change.db())
         .await?;

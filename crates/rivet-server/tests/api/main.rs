@@ -16,6 +16,7 @@ mod messages;
 mod pins;
 mod presence;
 mod saved;
+mod search;
 mod sessions;
 mod threads;
 mod two_factor;

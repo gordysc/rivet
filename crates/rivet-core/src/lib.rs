@@ -21,6 +21,7 @@ pub mod method;
 pub mod pins;
 pub mod presence;
 pub mod saved;
+pub mod search;
 pub mod thread;
 pub mod workspace;
 
