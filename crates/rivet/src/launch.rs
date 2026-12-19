@@ -71,6 +71,13 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("sidebar-section-menu", demo::sidebar_section_menu_scene),
     ("sidebar-new-section", demo::sidebar_new_section_scene),
     ("sidebar-large-text", demo::sidebar_large_text_scene),
+    ("message-menu", demo::message_menu_scene),
+    ("message-menu-large-text", demo::message_menu_large_text_scene),
+    ("message-menu-forest", demo::message_menu_forest_scene),
+    ("reaction-picker", demo::reaction_picker_scene),
+    ("pinned-saved", demo::pinned_saved_scene),
+    ("jump-highlight", demo::jump_highlight_scene),
+    ("thread-broadcast", demo::thread_broadcast_scene),
 ];
 
 /// The app with the demo in it, which is what snapshots and tests draw.

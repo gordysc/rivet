@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use jiff::{SignedDuration, Timestamp};
 use rivet_core::bookmarks::{self, Bookmark};
-use rivet_core::channel::{ChannelEntry, ChannelKind};
+use rivet_core::channel::{ChannelEntry, ChannelKind, Membership};
 use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::group::Group;
 use rivet_core::links::{LinkPreview, MessageExpansion, message_links};
@@ -84,6 +84,157 @@ pub struct SavedRecord {
     pub entry: SavedEntry,
     /// The message itself, when loaded locally.
     pub message: Option<Message>,
+}
+
+/// Identifies one in-flight optimistic change queued on [`Store`].
+///
+/// Returned by the `begin_*` methods and passed back to the matching `finish_*` method on success
+/// or [`Store::fail_pending`] on failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PendingId(u64);
+
+/// Metadata of an in-flight or failed message send tracked by [`Store`], used when retrying it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSend {
+    /// Channel the message was sent to.
+    pub channel: ChannelId,
+    /// Thread root message if this send is a reply.
+    pub thread: Option<MessageId>,
+    /// Whether a thread reply is also posted to the main channel timeline.
+    pub broadcast: bool,
+    /// Raw markup text originally submitted.
+    pub text: String,
+}
+
+/// Identifies one logical target for pending-change ordering and answer staleness checks.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum PendingTarget {
+    /// The current member's `emoji` reaction on `message`.
+    Reaction(MessageId, String),
+    /// Pin state of `message` in `channel`.
+    Pin(ChannelId, MessageId),
+    /// Saved-for-later state of `message`.
+    Saved(MessageId),
+    /// Read cursor (`last_read` / `mentions`) of `channel`.
+    Unread(ChannelId),
+    /// Starred preference of `channel`.
+    ChannelStarred(ChannelId),
+    /// Muted preference of `channel`.
+    ChannelMuted(ChannelId),
+    /// Deletion state of `message`.
+    Delete(MessageId),
+}
+
+/// Typed optimistic operation on a single target, layered on top of confirmed server state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PendingOp {
+    /// Toggle the current member's `emoji` reaction on `(channel, message)`.
+    Reaction {
+        /// Channel containing the message.
+        channel: ChannelId,
+        /// Target message ID.
+        message: MessageId,
+        /// Emoji short name toggled.
+        emoji: String,
+        /// `true` to add the reaction, `false` to remove it.
+        on: bool,
+    },
+    /// Pin or unpin `message` in `channel`.
+    Pin {
+        /// Channel containing the message.
+        channel: ChannelId,
+        /// Target message ID.
+        message: MessageId,
+        /// `Some(pin)` to pin; `None` to unpin.
+        pin: Option<Pin>,
+    },
+    /// Save `message` for later or remove it from saved items.
+    Saved {
+        /// Target message ID.
+        message: MessageId,
+        /// `Some(record)` to save; `None` to remove.
+        record: Option<SavedRecord>,
+    },
+    /// Move `channel`'s read cursor backward via `channels.markUnread`.
+    Unread {
+        /// Channel whose read cursor moved.
+        channel: ChannelId,
+        /// Optimistic `last_read` sequence number.
+        last_read: EventSeq,
+    },
+    /// Advance `channel`'s read cursor via `channels.markRead` and clear mentions.
+    MarkRead {
+        /// Channel marked read.
+        channel: ChannelId,
+        /// Optimistic `last_read` sequence number.
+        last_read: EventSeq,
+    },
+    /// Star or unstar `channel` via `channels.setPreferences`.
+    ChannelStarred {
+        /// Target channel.
+        channel: ChannelId,
+        /// Optimistic starred flag.
+        starred: bool,
+    },
+    /// Mute or unmute `channel` via `channels.setPreferences`.
+    ChannelMuted {
+        /// Target channel.
+        channel: ChannelId,
+        /// Optimistic muted flag.
+        muted: bool,
+    },
+    /// Delete `message` in `channel`.
+    Delete {
+        /// Channel containing the message.
+        channel: ChannelId,
+        /// Target message ID.
+        message: MessageId,
+    },
+}
+
+impl PendingOp {
+    /// Returns the logical target that this operation modifies.
+    fn target(&self) -> PendingTarget {
+        match self {
+            Self::Reaction { message, emoji, .. } => PendingTarget::Reaction(*message, emoji.clone()),
+            Self::Pin { channel, message, .. } => PendingTarget::Pin(*channel, *message),
+            Self::Saved { message, .. } => PendingTarget::Saved(*message),
+            Self::Unread { channel, .. } | Self::MarkRead { channel, .. } => PendingTarget::Unread(*channel),
+            Self::ChannelStarred { channel, .. } => PendingTarget::ChannelStarred(*channel),
+            Self::ChannelMuted { channel, .. } => PendingTarget::ChannelMuted(*channel),
+            Self::Delete { message, .. } => PendingTarget::Delete(*message),
+        }
+    }
+}
+
+/// One optimistic change made by this device, held apart from confirmed server state until its
+/// request finishes or fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingChange {
+    /// Monotonic identifier preserving creation order across all pending changes.
+    id: PendingId,
+    /// Workspace [`EventSeq`] when this request started; an answer cannot overwrite confirmed
+    /// state updated by a gateway event strictly newer than `since`.
+    since: EventSeq,
+    /// The typed operation and its target.
+    op: PendingOp,
+}
+
+/// Confirmed snapshot of a message held while one or more local [`PendingOp::Reaction`] or
+/// [`PendingOp::Delete`] changes are in flight for it.
+///
+/// Live gateway events and history pages keep this record up to date while pending changes stay
+/// layered on top in the visible timelines, pins, and saved items.
+#[derive(Clone, Debug)]
+struct ConfirmedMessage {
+    /// Latest confirmed message from the server.
+    message: Message,
+    /// Channel containing this message.
+    channel: ChannelId,
+    /// Whether the confirmed message belongs in `timelines[channel]`.
+    in_channel: bool,
+    /// Thread root timeline containing this confirmed message, if loaded and present.
+    in_thread: Option<MessageId>,
 }
 
 /// One entry in a [`Timeline`]: either a message from the server or one still being sent.
@@ -344,6 +495,52 @@ impl Timeline {
         false
     }
 
+    /// Replaces an existing confirmed message in place without advancing `known_at`, for local
+    /// updates and pending-overlay reconciliation.
+    fn replace_local_message(&mut self, message: Message) -> bool {
+        let Some(pos) = self.items.iter().position(|item| matches!(item, Item::Message(m) if m.id == message.id)) else {
+            return false;
+        };
+        if matches!(&self.items[pos], Item::Message(existing) if existing == &message) {
+            return false;
+        }
+        self.items[pos] = Item::Message(message);
+        self.bump();
+        true
+    }
+
+    /// Removes a confirmed message without touching `deleted_at` or `known_at`, so an optimistic
+    /// delete can be rolled back cleanly if the server refuses.
+    fn remove_local_message(&mut self, id: MessageId) -> bool {
+        let before = self.items.len();
+        self.items.retain(|item| !matches!(item, Item::Message(m) if m.id == id));
+        let changed = self.items.len() != before;
+        if changed {
+            self.bump();
+        }
+        changed
+    }
+
+    /// Re-inserts or replaces a confirmed message in `seq` order without modifying `known_at`,
+    /// used when rolling back an optimistic delete.
+    fn restore_local_message(&mut self, message: Message) -> bool {
+        if let Some(pos) = self.items.iter().position(|item| matches!(item, Item::Message(m) if m.id == message.id)) {
+            self.items[pos] = Item::Message(message);
+            self.bump();
+            return true;
+        }
+        let insert_at = self.items.iter().position(|item| match item {
+            Item::Message(existing) => existing.seq > message.seq,
+            Item::Pending { .. } => true,
+        });
+        match insert_at {
+            Some(pos) => self.items.insert(pos, Item::Message(message)),
+            None => self.items.push(Item::Message(message)),
+        }
+        self.bump();
+        true
+    }
+
     /// Increments `version` with wrapping arithmetic so callers see the timeline changed.
     fn bump(&mut self) {
         self.version = self.version.wrapping_add(1);
@@ -480,6 +677,10 @@ pub struct Store {
     groups: HashMap<GroupId, Group>,
     /// Lowercase group handle mapped to its [`GroupId`] for O(1) lookup by handle.
     groups_by_handle: HashMap<String, GroupId>,
+    /// Highest event sequence at which [`Event::MembershipUpdated`] updated each channel.
+    membership_seq: HashMap<ChannelId, EventSeq>,
+    /// Highest event sequence that moved a channel's read cursor (including own posted messages).
+    read_event_seq: HashMap<ChannelId, EventSeq>,
     /// Members currently reported as active by presence updates.
     active: HashSet<MemberId>,
     /// Active typing entries keyed by `(channel, thread)`, storing `(member, last_seen)`.
@@ -490,16 +691,24 @@ pub struct Store {
     threads: HashMap<MessageId, Timeline>,
     /// Maps a reply's ID to its thread root when that thread is loaded, for O(1) reaction routing.
     message_threads: HashMap<MessageId, MessageId>,
-    /// Loaded pinned messages per channel, newest pin first.
+    /// Loaded pinned messages per channel, newest pin first (confirmed state + pending changes).
     pins: HashMap<ChannelId, Vec<Pin>>,
+    /// Confirmed pinned messages per channel, updated only by `pins.list`, events, and settled answers.
+    confirmed_pins: HashMap<ChannelId, Vec<Pin>>,
     /// Highest event position reflected by each loaded channel's pin list.
     pins_seq: HashMap<ChannelId, EventSeq>,
+    /// Highest `pins.list` snapshot position stored for each channel.
+    pins_loaded_seq: HashMap<ChannelId, EventSeq>,
+    /// Highest per-message pin event position (`PinAdded`, `PinRemoved`, or delete) per `(channel, message)`.
+    pin_event_seq: HashMap<(ChannelId, MessageId), EventSeq>,
     /// Loaded bookmarks per channel, ordered by position.
     bookmarks: HashMap<ChannelId, Vec<Bookmark>>,
     /// Highest event position reflected by each loaded channel's bookmark list.
     bookmarks_seq: HashMap<ChannelId, EventSeq>,
-    /// The current member's saved items, keyed by message ID.
+    /// The current member's visible saved items (confirmed state + pending changes), keyed by message ID.
     saved: HashMap<MessageId, SavedRecord>,
+    /// Confirmed saved items, updated only by `saved.list`, events, and settled answers.
+    confirmed_saved: HashMap<MessageId, SavedRecord>,
     /// Highest event position reflected by each saved item's entry (or removal).
     saved_known_at: HashMap<MessageId, EventSeq>,
     /// Event position when a saved item was removed, blocking older pages from reviving it.
@@ -508,6 +717,20 @@ pub struct Store {
     saved_msg_known_at: HashMap<MessageId, EventSeq>,
     /// Event position when the member lost read access to a channel, blocking older saved pages.
     saved_access_revoked_at: HashMap<ChannelId, EventSeq>,
+    /// In-flight local optimistic changes in creation order, layered on top of confirmed state.
+    pending_changes: Vec<PendingChange>,
+    /// Next monotonic ID assigned to a [`PendingChange`].
+    next_pending_change: u64,
+    /// Confirmed message snapshots held while pending reaction or delete changes exist for them.
+    confirmed_messages: HashMap<MessageId, ConfirmedMessage>,
+    /// Confirmed channel memberships held while pending mark-unread changes exist for them.
+    confirmed_memberships: HashMap<ChannelId, Membership>,
+    /// Highest [`PendingId`] whose successful HTTP answer updated confirmed state for each target.
+    settled_pending: HashMap<PendingTarget, PendingId>,
+    /// Highest `MessageUpdated` event position observed per message ID.
+    message_event_seq: HashMap<MessageId, EventSeq>,
+    /// Highest `ReactionUpdated` (for `self.me`) or reaction-changing `MessageUpdated` event position.
+    reaction_event_seq: HashMap<(MessageId, String), EventSeq>,
     /// This device's own outstanding sends, keyed by client nonce.
     pending: HashMap<Uuid, PendingPost>,
     /// Next monotonic sequence value assigned to a new [`PendingPost`].
@@ -564,20 +787,33 @@ impl Store {
             sections,
             groups,
             groups_by_handle,
+            membership_seq: HashMap::new(),
+            read_event_seq: HashMap::new(),
             active: HashSet::new(),
             typing: HashMap::new(),
             timelines: HashMap::new(),
             threads: HashMap::new(),
             message_threads: HashMap::new(),
             pins: HashMap::new(),
+            confirmed_pins: HashMap::new(),
             pins_seq: HashMap::new(),
+            pins_loaded_seq: HashMap::new(),
+            pin_event_seq: HashMap::new(),
             bookmarks: HashMap::new(),
             bookmarks_seq: HashMap::new(),
             saved: HashMap::new(),
+            confirmed_saved: HashMap::new(),
             saved_known_at: HashMap::new(),
             saved_removed_at: HashMap::new(),
             saved_msg_known_at: HashMap::new(),
             saved_access_revoked_at: HashMap::new(),
+            pending_changes: Vec::new(),
+            next_pending_change: 0,
+            confirmed_messages: HashMap::new(),
+            confirmed_memberships: HashMap::new(),
+            settled_pending: HashMap::new(),
+            message_event_seq: HashMap::new(),
+            reaction_event_seq: HashMap::new(),
             pending: HashMap::new(),
             next_pending_order: 0,
             removed_channels: HashMap::new(),
@@ -729,16 +965,22 @@ impl Store {
     }
 
     /// Optimistically updates a channel's local membership state (such as star, mute, or read
-    /// position), returning the previous [`Membership`](rivet_core::channel::Membership) so the
-    /// caller can undo the change if the server refuses.
+    /// position), returning the previous [`Membership`].
+    ///
+    /// Routes through confirmed membership storage when pending membership changes exist for
+    /// `channel` so local edits never bypass pending-change reconciliation.
     pub fn update_membership_local(
         &mut self,
         channel: ChannelId,
         f: impl FnOnce(&mut rivet_core::channel::Membership),
     ) -> Option<rivet_core::channel::Membership> {
-        let entry = self.channels.get_mut(&channel)?;
-        let previous = entry.membership.clone();
-        f(&mut entry.membership);
+        let previous = self.channels.get(&channel)?.membership.clone();
+        if let Some(confirmed) = self.confirmed_memberships.get_mut(&channel) {
+            f(confirmed);
+            self.reconcile_membership(channel);
+        } else if let Some(entry) = self.channels.get_mut(&channel) {
+            f(&mut entry.membership);
+        }
         Some(previous)
     }
 
@@ -846,8 +1088,48 @@ impl Store {
         self.pins.get(&channel).map(Vec::as_slice)
     }
 
+    /// Whether `pins.list` has been stored for `channel`.
+    #[must_use]
+    pub fn pins_loaded(&self, channel: ChannelId) -> bool {
+        self.pins_seq.contains_key(&channel)
+    }
+
+    /// Looks up the pin record for `message` in `channel`, if it is currently pinned.
+    #[must_use]
+    pub fn pin_for(&self, channel: ChannelId, message: MessageId) -> Option<&Pin> {
+        self.pins.get(&channel)?.iter().find(|pin| pin.message.id == message)
+    }
+
+    /// Looks up a confirmed message currently loaded in `channel` (or in `thread`).
+    #[must_use]
+    pub fn find_message(&self, channel: ChannelId, thread: Option<MessageId>, message: MessageId) -> Option<&Message> {
+        let tl = match thread {
+            None => self.timelines.get(&channel)?,
+            Some(root) => self.threads.get(&root)?,
+        };
+        tl.confirmed_messages().find(|msg| msg.id == message)
+    }
+
+    /// Returns the original channel, thread, broadcast flag, and text of a pending or failed send
+    /// identified by `nonce`, so retries preserve its destination even from another view.
+    #[must_use]
+    pub fn pending_send(&self, nonce: Uuid) -> Option<PendingSend> {
+        self.pending.get(&nonce).map(|post| PendingSend {
+            channel: post.channel,
+            thread: post.thread,
+            broadcast: post.broadcast,
+            text: post.text.clone(),
+        })
+    }
+
+    /// Whether the pending send identified by `nonce` was sent with `broadcast: true`.
+    #[must_use]
+    pub fn pending_broadcast(&self, nonce: Uuid) -> bool {
+        self.pending.get(&nonce).is_some_and(|post| post.broadcast)
+    }
+
     /// Stores the loaded pinned messages for `channel` from `pins.list`, replaying any newer
-    /// buffered events on top.
+    /// buffered events on top and keeping local pending pin/delete changes layered above.
     ///
     /// Returns `false` without changing state when `channel` was left or deleted at or after
     /// `output.seq`, when a newer pin snapshot is already loaded, or when buffered events after
@@ -883,8 +1165,10 @@ impl Store {
             }
         }
         let known = if self.channels.contains_key(&channel) { self.seq.max(output.seq) } else { output.seq };
-        self.pins.insert(channel, pins);
+        self.confirmed_pins.insert(channel, pins);
         self.pins_seq.insert(channel, known);
+        self.pins_loaded_seq.insert(channel, known);
+        self.reconcile_channel_pins(channel);
         true
     }
 
@@ -944,6 +1228,12 @@ impl Store {
         self.saved.get(&message)
     }
 
+    /// Whether `message` is currently saved for later ([`SavedState::InProgress`]).
+    #[must_use]
+    pub fn is_saved(&self, message: MessageId) -> bool {
+        self.saved.get(&message).is_some_and(|record| record.entry.state == SavedState::InProgress)
+    }
+
     /// Cached saved items in `state`, ordered most recently updated first.
     #[must_use]
     pub fn saved_items(&self, state: SavedState) -> Vec<&SavedRecord> {
@@ -980,7 +1270,7 @@ impl Store {
 
             let incoming_entry = item.entry();
             let entry = if self.saved_known_at.get(&id).is_some_and(|&known| known > output.seq) {
-                let Some(existing) = self.saved.get(&id) else {
+                let Some(existing) = self.confirmed_saved.get(&id) else {
                     continue;
                 };
                 existing.entry.clone()
@@ -993,9 +1283,9 @@ impl Store {
             let left_since = self.removed_channels.get(&channel).is_some_and(|&at| output.seq <= at);
             let message = if left_since {
                 // Updates for this channel stopped at `at`, so never restore pre-leave text.
-                self.saved.get(&id).and_then(|existing| existing.message.clone())
+                self.confirmed_saved.get(&id).and_then(|existing| existing.message.clone())
             } else if self.saved_msg_known_at.get(&id).is_some_and(|&known| known > output.seq)
-                && let Some(existing_msg) = self.saved.get(&id).and_then(|existing| existing.message.clone())
+                && let Some(existing_msg) = self.confirmed_saved.get(&id).and_then(|existing| existing.message.clone())
             {
                 Some(existing_msg)
             } else {
@@ -1031,7 +1321,8 @@ impl Store {
                 Some(msg)
             };
 
-            self.saved.insert(id, SavedRecord { entry, message });
+            self.confirmed_saved.insert(id, SavedRecord { entry, message });
+            self.reconcile_saved(id);
         }
         true
     }
@@ -1106,16 +1397,31 @@ impl Store {
                     // A member downgraded to guest can no longer read public channels they aren't in.
                     if self.me.role == Role::Guest {
                         let dropped: Vec<(MessageId, ChannelId)> = self
-                            .saved
+                            .confirmed_saved
                             .iter()
                             .filter(|(_, record)| !self.channels.contains_key(&record.entry.channel))
                             .map(|(&msg_id, record)| (msg_id, record.entry.channel))
                             .collect();
-                        if !dropped.is_empty() {
-                            for (msg_id, channel) in dropped {
-                                self.saved.remove(&msg_id);
+                        let pending_dropped: Vec<(MessageId, ChannelId)> = self
+                            .pending_changes
+                            .iter()
+                            .filter_map(|c| match &c.op {
+                                PendingOp::Saved { message, record: Some(r) } if !self.channels.contains_key(&r.entry.channel) => {
+                                    Some((*message, r.entry.channel))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        self.pending_changes.retain(
+                            |c| !matches!(&c.op, PendingOp::Saved { record: Some(r), .. } if !self.channels.contains_key(&r.entry.channel)),
+                        );
+                        if !dropped.is_empty() || !pending_dropped.is_empty() {
+                            for (msg_id, channel) in dropped.into_iter().chain(pending_dropped) {
+                                self.confirmed_saved.remove(&msg_id);
                                 self.saved_msg_known_at.remove(&msg_id);
+                                self.saved_known_at.insert(msg_id, seq);
                                 self.saved_access_revoked_at.insert(channel, seq);
+                                self.reconcile_saved(msg_id);
                             }
                             applied.saved = true;
                         }
@@ -1170,14 +1476,21 @@ impl Store {
                 self.channels.insert(id, entry);
                 // Drop any cached message text on saved items from before joining, because edits or
                 // deletes could have happened while channel events were not being delivered.
-                for (&msg_id, record) in &mut self.saved {
+                let mut stale_saved = Vec::new();
+                for (&msg_id, record) in &mut self.confirmed_saved {
                     if record.entry.channel == id
                         && self.saved_msg_known_at.get(&msg_id).is_none_or(|&known| known < seq)
                         && record.message.take().is_some()
                     {
                         self.saved_msg_known_at.remove(&msg_id);
-                        applied.saved = true;
+                        stale_saved.push(msg_id);
                     }
+                }
+                if !stale_saved.is_empty() {
+                    for msg_id in stale_saved {
+                        self.reconcile_saved(msg_id);
+                    }
+                    applied.saved = true;
                 }
                 applied.channel = Some(id);
             }
@@ -1197,8 +1510,15 @@ impl Store {
                 }
             }
             Event::MembershipUpdated { channel, membership } => {
-                if let Some(entry) = self.channels.get_mut(&channel) {
-                    entry.membership = membership;
+                if self.channels.contains_key(&channel) {
+                    self.membership_seq.insert(channel, seq);
+                    self.read_event_seq.insert(channel, seq);
+                    if let Some(confirmed) = self.confirmed_memberships.get_mut(&channel) {
+                        *confirmed = membership;
+                        self.reconcile_membership(channel);
+                    } else if let Some(entry) = self.channels.get_mut(&channel) {
+                        entry.membership = membership;
+                    }
                     applied.channel = Some(channel);
                 }
             }
@@ -1365,10 +1685,40 @@ impl Store {
 
         // Remove the previous timeline now so `reconcile_carried_pending` can mutate `self` without
         // aliasing and `old` stays intact for the version comparison below.
-        let old = match request.thread {
+        let mut old = match request.thread {
             None => self.timelines.remove(&request.channel),
             Some(root) => self.threads.remove(&root),
         };
+
+        // Strip any local pending reaction/delete overlays back to pure confirmed messages before
+        // merging so `merge_or_replace` never bakes pending state into confirmed state.
+        let pending_in_place: Vec<MessageId> = self
+            .confirmed_messages
+            .iter()
+            .filter(|(_, cm)| match request.thread {
+                None => cm.channel == request.channel,
+                Some(root) => {
+                    cm.channel == request.channel
+                        && (cm.in_thread == Some(root) || cm.message.thread == Some(root) || cm.message.id == root)
+                }
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        if let Some(existing) = &mut old {
+            for &id in &pending_in_place {
+                if let Some(cm) = self.confirmed_messages.get(&id) {
+                    let present = match request.thread {
+                        None => cm.in_channel,
+                        Some(root) => cm.in_thread == Some(root),
+                    };
+                    if present {
+                        existing.restore_local_message(cm.message.clone());
+                    } else {
+                        existing.remove_local_message(id);
+                    }
+                }
+            }
+        }
 
         let mut final_tl = match &old {
             None => {
@@ -1422,6 +1772,21 @@ impl Store {
             final_tl.version = 1;
         }
 
+        // Refresh confirmed snapshots for any messages with pending ops in this timeline before
+        // re-layering pending changes on top.
+        for &id in &pending_in_place {
+            let found = final_tl.confirmed_messages().find(|m| m.id == id).cloned();
+            if let Some(cm) = self.confirmed_messages.get_mut(&id) {
+                match request.thread {
+                    None => cm.in_channel = found.is_some(),
+                    Some(root) => cm.in_thread = found.is_some().then_some(root),
+                }
+                if let Some(msg) = found {
+                    cm.message = msg;
+                }
+            }
+        }
+
         match request.thread {
             None => {
                 self.timelines.insert(request.channel, final_tl);
@@ -1439,6 +1804,10 @@ impl Store {
                     }
                 }
             }
+        }
+
+        for id in pending_in_place {
+            self.reconcile_message(id);
         }
         true
     }
@@ -1637,6 +2006,736 @@ impl Store {
         }
     }
 
+    /// Queues an optimistic reaction toggle for `self.me` on `(channel, message)` and projects it
+    /// immediately onto loaded timelines, pins, and saved items.
+    ///
+    /// Pass the returned [`PendingId`] to [`Self::finish_reaction`] on success or
+    /// [`Self::fail_pending`] on failure.
+    pub fn begin_reaction(&mut self, channel: ChannelId, message: MessageId, emoji: &str, on: bool) -> PendingId {
+        self.ensure_confirmed_message(channel, message);
+        let id = self.push_pending_change(PendingOp::Reaction { channel, message, emoji: emoji.to_owned(), on });
+        self.reconcile_message(message);
+        id
+    }
+
+    /// Settles a successful `messages.react` call identified by `id`.
+    ///
+    /// Removes only `id` from pending changes, updates confirmed state if no newer event or newer
+    /// settled request already updated the same `(message, emoji)` target, and projects remaining
+    /// pending changes on top.
+    pub fn finish_reaction(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::Reaction { channel, message, ref emoji, on } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            let me = self.me.id;
+            let reaction_change = ReactionChange { channel, message, emoji: emoji.clone(), member: me, on };
+            let target_deleted = self.confirmed_messages.get(&message).is_some_and(|cm| cm.message.deleted);
+            if !target_deleted {
+                if let Some(cm) = self.confirmed_messages.get_mut(&message) {
+                    apply_reaction(&mut cm.message.reactions, emoji, me, on);
+                }
+                if let Some(list) = self.confirmed_pins.get_mut(&channel) {
+                    apply_pin_reaction(list, &reaction_change);
+                }
+                if let Some(record) = self.confirmed_saved.get_mut(&message)
+                    && let Some(msg) = &mut record.message
+                {
+                    apply_reaction(&mut msg.reactions, emoji, me, on);
+                }
+                self.settled_pending.insert(change.op.target(), change.id);
+            }
+        }
+        self.reconcile_message(message);
+    }
+
+    /// Queues an optimistic delete for `message` in `channel`, matching the server's tombstone
+    /// rule for messages with replies.
+    ///
+    /// Returns `None` if `message` is not currently loaded. Pass the returned [`PendingId`] to
+    /// [`Self::finish_delete`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_delete(&mut self, channel: ChannelId, message: MessageId) -> Option<PendingId> {
+        if !self.ensure_confirmed_message(channel, message) {
+            return None;
+        }
+        let id = self.push_pending_change(PendingOp::Delete { channel, message });
+        self.reconcile_message(message);
+        Some(id)
+    }
+
+    /// Settles a successful `messages.delete` call identified by `id`.
+    ///
+    /// Removes only `id` from pending changes, updates confirmed state if no newer message event
+    /// arrived since the request started, and reconciles visible state.
+    pub fn finish_delete(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::Delete { channel, message } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            if let Some(cm) = self.confirmed_messages.get_mut(&message) {
+                cm.message.text.clear();
+                cm.message.reactions.clear();
+                cm.message.files.clear();
+                cm.message.deleted = true;
+                let keep_in_channel = cm.message.replies.as_ref().is_some_and(|r| r.count > 0);
+                if !keep_in_channel {
+                    cm.in_channel = false;
+                }
+                if let Some(root) = cm.in_thread
+                    && message != root
+                {
+                    cm.in_thread = None;
+                }
+                let tombstone = cm.message.clone();
+                if let Some(record) = self.confirmed_saved.get_mut(&message) {
+                    record.message = Some(tombstone);
+                }
+            }
+            if let Some(list) = self.confirmed_pins.get_mut(&channel) {
+                apply_pin_removed_to(list, message);
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_message(message);
+    }
+
+    /// Applies an updated message returned directly by `messages.edit` before its gateway event
+    /// arrives, so edited text appears immediately.
+    ///
+    /// Pass the workspace [`EventSeq`] observed when the edit request started as `since`. Returns
+    /// `false` without changing state if a newer gateway event already updated or deleted the
+    /// message, if the loaded copy is already deleted or has a newer `edited_at`, or if the
+    /// replay buffer evicted past `since` and the timeline observed the message after `since`.
+    pub fn apply_local_message_update(&mut self, message: Message, since: EventSeq) -> bool {
+        let channel = message.channel;
+        let id = message.id;
+        let thread_target = message.thread.or_else(|| self.threads.contains_key(&id).then_some(id));
+
+        let superseded_by_event = self.message_event_seq.get(&id).is_some_and(|&ev_seq| ev_seq > since)
+            || self
+                .recent_events
+                .iter()
+                .any(|&(ev_seq, ref event)| ev_seq > since && matches!(event, RecentEvent::Updated { message: ev_msg } if ev_msg.id == id));
+        if superseded_by_event {
+            return false;
+        }
+        // Check timeline-level `known_at` / `deleted_at` as well so even if >512 events evicted
+        // the replay buffer while the HTTP edit was in flight, a stale answer cannot win.
+        let timeline_superseded = |tl: &Timeline| {
+            tl.known_at.get(&id).is_some_and(|&known| known > since) || tl.deleted_at.get(&id).is_some_and(|&del| del > since)
+        };
+        if self.timelines.get(&channel).is_some_and(timeline_superseded)
+            || thread_target.and_then(|root| self.threads.get(&root)).is_some_and(timeline_superseded)
+        {
+            return false;
+        }
+        if let Some(existing) = self.find_confirmed_message(channel, id)
+            && (existing.deleted || existing.edited_at > message.edited_at)
+        {
+            return false;
+        }
+
+        if let Some(list) = self.confirmed_pins.get_mut(&channel) {
+            apply_pin_message_updated(list, &message);
+        }
+        if let Some(record) = self.confirmed_saved.get_mut(&id) {
+            record.message = Some(message.clone());
+        }
+        if let Some(cm) = self.confirmed_messages.get_mut(&id) {
+            cm.message = message;
+            self.reconcile_message(id);
+        } else {
+            if let Some(tl) = self.timelines.get_mut(&channel) {
+                tl.replace_local_message(message.clone());
+            }
+            if let Some(root) = thread_target
+                && let Some(tl) = self.threads.get_mut(&root)
+            {
+                tl.replace_local_message(message);
+            }
+            self.reconcile_channel_pins(channel);
+            self.reconcile_saved(id);
+        }
+        true
+    }
+
+    /// Queues an optimistic pin of `message` in its channel at `now`.
+    ///
+    /// Pass the returned [`PendingId`] to [`Self::finish_pin`] on success or
+    /// [`Self::fail_pending`] on failure.
+    pub fn begin_pin(&mut self, message: Message, now: Timestamp) -> PendingId {
+        let channel = message.channel;
+        let msg_id = message.id;
+        let pin = Pin { channel, message, pinned_by: self.me.id, pinned_at: now };
+        let id = self.push_pending_change(PendingOp::Pin { channel, message: msg_id, pin: Some(pin) });
+        self.reconcile_channel_pins(channel);
+        id
+    }
+
+    /// Settles a successful `pins.add` call identified by `id` with the server's [`Pin`].
+    ///
+    /// Updates confirmed pins only if no newer pin event, full `pins.list` snapshot, or newer
+    /// settled pin request already updated `(channel, message)`.
+    pub fn finish_pin(&mut self, id: PendingId, pin: Pin) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::Pin { channel, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) && self.channels.contains_key(&channel) {
+            let list = self.confirmed_pins.entry(channel).or_default();
+            apply_pin_added_to(list, pin);
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_channel_pins(channel);
+    }
+
+    /// Queues an optimistic unpin of `message` from `channel`.
+    ///
+    /// Pass the returned [`PendingId`] to [`Self::finish_unpin`] on success or
+    /// [`Self::fail_pending`] on failure.
+    pub fn begin_unpin(&mut self, channel: ChannelId, message: MessageId) -> PendingId {
+        let id = self.push_pending_change(PendingOp::Pin { channel, message, pin: None });
+        self.reconcile_channel_pins(channel);
+        id
+    }
+
+    /// Settles a successful `pins.remove` call identified by `id`.
+    pub fn finish_unpin(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::Pin { channel, message, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            if let Some(list) = self.confirmed_pins.get_mut(&channel) {
+                apply_pin_removed_to(list, message);
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_channel_pins(channel);
+    }
+
+    /// Queues an optimistic save-for-later of `message` at `now`.
+    ///
+    /// Pass the returned [`PendingId`] to [`Self::finish_save`] on success or
+    /// [`Self::fail_pending`] on failure.
+    pub fn begin_save(&mut self, message: Message, now: Timestamp) -> PendingId {
+        let msg_id = message.id;
+        let saved_at = self.saved.get(&msg_id).map_or(now, |record| record.entry.saved_at);
+        let entry = SavedEntry {
+            message: msg_id,
+            channel: message.channel,
+            state: SavedState::InProgress,
+            due_at: None,
+            saved_at,
+            updated_at: now,
+        };
+        let record = SavedRecord { entry, message: Some(message) };
+        let id = self.push_pending_change(PendingOp::Saved { message: msg_id, record: Some(record) });
+        self.reconcile_saved(msg_id);
+        id
+    }
+
+    /// Settles a successful `saved.save` call identified by `id` with the server's [`saved::SavedItem`].
+    ///
+    /// Updates confirmed saved items only if no newer saved event, channel-access revocation, or
+    /// newer settled request already updated `message`.
+    pub fn finish_save(&mut self, id: PendingId, item: saved::SavedItem) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::Saved { message, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        let revoked = self.saved_access_revoked_at.get(&item.message.channel).is_some_and(|&at| at > change.since);
+        if self.can_commit_answer(&change) && !revoked {
+            let entry = item.entry();
+            self.confirmed_saved.insert(entry.message, SavedRecord { entry, message: Some(item.message) });
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_saved(message);
+    }
+
+    /// Queues an optimistic removal of `message` from the current member's saved items.
+    ///
+    /// Pass the returned [`PendingId`] to [`Self::finish_unsave`] on success or
+    /// [`Self::fail_pending`] on failure.
+    pub fn begin_unsave(&mut self, message: MessageId) -> PendingId {
+        let id = self.push_pending_change(PendingOp::Saved { message, record: None });
+        self.reconcile_saved(message);
+        id
+    }
+
+    /// Settles a successful `saved.remove` call identified by `id`.
+    pub fn finish_unsave(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::Saved { message, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            self.confirmed_saved.remove(&message);
+            self.saved_msg_known_at.remove(&message);
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_saved(message);
+    }
+
+    /// Queues an optimistic move of `channel`'s read cursor to `target_last_read`.
+    ///
+    /// Returns `None` if the member is not in `channel`. Pass the returned [`PendingId`] to
+    /// [`Self::finish_mark_unread`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_mark_unread(&mut self, channel: ChannelId, target_last_read: EventSeq) -> Option<PendingId> {
+        if !self.ensure_confirmed_membership(channel) {
+            return None;
+        }
+        let id = self.push_pending_change(PendingOp::Unread { channel, last_read: target_last_read });
+        self.reconcile_membership(channel);
+        Some(id)
+    }
+
+    /// Settles a successful `channels.markUnread` call identified by `id`.
+    ///
+    /// Returns `true` when `membership` was committed to confirmed state, or `false` when a newer
+    /// gateway event or newer settled read/unread call already superseded it.
+    pub fn finish_mark_unread(&mut self, id: PendingId, membership: Membership) -> bool {
+        let Some(change) = self.take_pending_change(id) else {
+            return false;
+        };
+        let PendingOp::Unread { channel, .. } = change.op else {
+            self.reconcile_op(&change.op);
+            return false;
+        };
+        let accepted = self.can_commit_answer(&change) && self.channels.contains_key(&channel);
+        if accepted {
+            if let Some(confirmed) = self.confirmed_memberships.get_mut(&channel) {
+                *confirmed = membership;
+            } else if let Some(entry) = self.channels.get_mut(&channel) {
+                entry.membership = membership;
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_membership(channel);
+        accepted
+    }
+
+    /// Queues an optimistic `channels.markRead` advancing `channel`'s read cursor to `last_read`
+    /// and clearing mentions.
+    ///
+    /// Returns `None` if the member is not in `channel`. Pass the returned [`PendingId`] to
+    /// [`Self::finish_mark_read`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_mark_read(&mut self, channel: ChannelId, last_read: EventSeq) -> Option<PendingId> {
+        if !self.ensure_confirmed_membership(channel) {
+            return None;
+        }
+        let id = self.push_pending_change(PendingOp::MarkRead { channel, last_read });
+        self.reconcile_membership(channel);
+        Some(id)
+    }
+
+    /// Settles a successful `channels.markRead` call identified by `id`.
+    pub fn finish_mark_read(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::MarkRead { channel, last_read } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            if let Some(confirmed) = self.confirmed_memberships.get_mut(&channel) {
+                confirmed.last_read = confirmed.last_read.max(last_read);
+                confirmed.mentions = 0;
+            } else if let Some(entry) = self.channels.get_mut(&channel) {
+                entry.membership.last_read = entry.membership.last_read.max(last_read);
+                entry.membership.mentions = 0;
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_membership(channel);
+    }
+
+    /// Queues an optimistic change to `channel`'s `starred` flag.
+    ///
+    /// Returns `None` if the member is not in `channel`. Pass the returned [`PendingId`] to
+    /// [`Self::finish_channel_starred`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_channel_starred(&mut self, channel: ChannelId, starred: bool) -> Option<PendingId> {
+        if !self.ensure_confirmed_membership(channel) {
+            return None;
+        }
+        let id = self.push_pending_change(PendingOp::ChannelStarred { channel, starred });
+        self.reconcile_membership(channel);
+        Some(id)
+    }
+
+    /// Settles a successful `channels.setPreferences` starred update identified by `id`.
+    pub fn finish_channel_starred(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::ChannelStarred { channel, starred } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            if let Some(confirmed) = self.confirmed_memberships.get_mut(&channel) {
+                confirmed.starred = starred;
+            } else if let Some(entry) = self.channels.get_mut(&channel) {
+                entry.membership.starred = starred;
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_membership(channel);
+    }
+
+    /// Queues an optimistic change to `channel`'s `muted` flag.
+    ///
+    /// Returns `None` if the member is not in `channel`. Pass the returned [`PendingId`] to
+    /// [`Self::finish_channel_muted`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_channel_muted(&mut self, channel: ChannelId, muted: bool) -> Option<PendingId> {
+        if !self.ensure_confirmed_membership(channel) {
+            return None;
+        }
+        let id = self.push_pending_change(PendingOp::ChannelMuted { channel, muted });
+        self.reconcile_membership(channel);
+        Some(id)
+    }
+
+    /// Settles a successful `channels.setPreferences` muted update identified by `id`.
+    pub fn finish_channel_muted(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::ChannelMuted { channel, muted } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            if let Some(confirmed) = self.confirmed_memberships.get_mut(&channel) {
+                confirmed.muted = muted;
+            } else if let Some(entry) = self.channels.get_mut(&channel) {
+                entry.membership.muted = muted;
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_membership(channel);
+    }
+
+    /// Removes a single failed pending change `id` and recomputes its target's visible state from
+    /// the confirmed state plus any remaining pending changes.
+    pub fn fail_pending(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        self.reconcile_op(&change.op);
+    }
+
+    /// Appends `op` to [`Self::pending_changes`] with a fresh monotonic [`PendingId`] and the
+    /// current workspace cursor `self.seq`.
+    fn push_pending_change(&mut self, op: PendingOp) -> PendingId {
+        self.next_pending_change = self.next_pending_change.wrapping_add(1);
+        let id = PendingId(self.next_pending_change);
+        self.pending_changes.push(PendingChange { id, since: self.seq, op });
+        id
+    }
+
+    /// Removes and returns the pending change with `id`, if still present.
+    fn take_pending_change(&mut self, id: PendingId) -> Option<PendingChange> {
+        let pos = self.pending_changes.iter().position(|change| change.id == id)?;
+        Some(self.pending_changes.remove(pos))
+    }
+
+    /// Returns the highest confirmed event sequence that updated `target`.
+    fn target_event_seq(&self, target: &PendingTarget) -> EventSeq {
+        match target {
+            PendingTarget::Reaction(message, emoji) => {
+                self.reaction_event_seq.get(&(*message, emoji.clone())).copied().unwrap_or(EventSeq::ZERO)
+            }
+            PendingTarget::Pin(channel, message) => self
+                .pin_event_seq
+                .get(&(*channel, *message))
+                .copied()
+                .max(self.pins_loaded_seq.get(channel).copied())
+                .unwrap_or(EventSeq::ZERO),
+            PendingTarget::Saved(message) => self.saved_known_at.get(message).copied().unwrap_or(EventSeq::ZERO),
+            PendingTarget::Unread(channel) => {
+                self.read_event_seq.get(channel).copied().max(self.membership_seq.get(channel).copied()).unwrap_or(EventSeq::ZERO)
+            }
+            PendingTarget::ChannelStarred(channel) | PendingTarget::ChannelMuted(channel) => {
+                self.membership_seq.get(channel).copied().unwrap_or(EventSeq::ZERO)
+            }
+            PendingTarget::Delete(message) => self.message_event_seq.get(message).copied().unwrap_or(EventSeq::ZERO),
+        }
+    }
+
+    /// Returns `true` if the server answer for `change` is still allowed to update confirmed state:
+    /// no newer event for the same target arrived after `change.since`, and no newer local change
+    /// on the same target already settled.
+    fn can_commit_answer(&self, change: &PendingChange) -> bool {
+        let target = change.op.target();
+        let newer_event = self.target_event_seq(&target) > change.since;
+        let newer_settled = self.settled_pending.get(&target).is_some_and(|&settled| settled > change.id);
+        !newer_event && !newer_settled
+    }
+
+    /// Returns `true` when `change` has not been superseded by a newer settled answer for its target.
+    fn is_pending_active(&self, change: &PendingChange) -> bool {
+        let target = change.op.target();
+        self.settled_pending.get(&target).is_none_or(|&settled| change.id > settled)
+    }
+
+    /// Dispatches visible-state reconciliation for whatever target `op` touched.
+    fn reconcile_op(&mut self, op: &PendingOp) {
+        match op {
+            PendingOp::Reaction { message, .. } | PendingOp::Delete { message, .. } => self.reconcile_message(*message),
+            PendingOp::Pin { channel, .. } => self.reconcile_channel_pins(*channel),
+            PendingOp::Saved { message, .. } => self.reconcile_saved(*message),
+            PendingOp::Unread { channel, .. }
+            | PendingOp::MarkRead { channel, .. }
+            | PendingOp::ChannelStarred { channel, .. }
+            | PendingOp::ChannelMuted { channel, .. } => self.reconcile_membership(*channel),
+        }
+    }
+
+    /// Captures the confirmed snapshot of `message` in `self.confirmed_messages` before the first
+    /// pending reaction or delete op layers on top of it. Returns `false` if `message` is unknown.
+    fn ensure_confirmed_message(&mut self, channel: ChannelId, message: MessageId) -> bool {
+        if self.confirmed_messages.contains_key(&message) {
+            return true;
+        }
+        let Some(msg) = self.find_confirmed_message(channel, message) else {
+            return false;
+        };
+        let in_channel = self.timelines.get(&channel).is_some_and(|tl| tl.confirmed_messages().any(|m| m.id == message));
+        let thread_root = msg.thread.or_else(|| self.threads.contains_key(&message).then_some(message));
+        let in_thread =
+            thread_root.filter(|root| self.threads.get(root).is_some_and(|tl| tl.confirmed_messages().any(|m| m.id == message)));
+        self.confirmed_messages.insert(message, ConfirmedMessage { message: msg, channel, in_channel, in_thread });
+        true
+    }
+
+    /// Captures the confirmed membership of `channel` before the first pending mark-unread op
+    /// layers on top of it. Returns `false` if the member is not in `channel`.
+    fn ensure_confirmed_membership(&mut self, channel: ChannelId) -> bool {
+        if self.confirmed_memberships.contains_key(&channel) {
+            return true;
+        }
+        let Some(entry) = self.channels.get(&channel) else {
+            return false;
+        };
+        self.confirmed_memberships.insert(channel, entry.membership.clone());
+        true
+    }
+
+    /// Computes the visible [`Message`] for `message` by applying active pending reaction and
+    /// delete changes in creation order on top of `base`.
+    fn project_message(&self, base: &Message) -> Message {
+        let me = self.me.id;
+        let id = base.id;
+        let mut projected = base.clone();
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) {
+                continue;
+            }
+            match &change.op {
+                PendingOp::Reaction { message, emoji, on, .. } if *message == id && !projected.deleted => {
+                    apply_reaction(&mut projected.reactions, emoji, me, *on);
+                }
+                PendingOp::Delete { message, .. } if *message == id => {
+                    projected.text.clear();
+                    projected.reactions.clear();
+                    projected.files.clear();
+                    projected.deleted = true;
+                }
+                _ => {}
+            }
+        }
+        projected
+    }
+
+    /// Recomputes visible timelines, pins, and saved items for `message` from its confirmed
+    /// snapshot plus any active pending reaction/delete changes, freeing the snapshot once none
+    /// remain.
+    fn reconcile_message(&mut self, message: MessageId) {
+        let Some(cm) = self.confirmed_messages.get(&message).cloned() else {
+            return;
+        };
+        let projected = self.project_message(&cm.message);
+        let channel = cm.channel;
+
+        if let Some(tl) = self.timelines.get_mut(&channel) {
+            let keep_in_channel = cm.in_channel && (!projected.deleted || projected.replies.as_ref().is_some_and(|r| r.count > 0));
+            if keep_in_channel {
+                tl.restore_local_message(projected.clone());
+            } else {
+                tl.remove_local_message(message);
+            }
+        }
+        let thread_root = cm.in_thread.or(cm.message.thread).or_else(|| self.threads.contains_key(&message).then_some(message));
+        if let Some(root) = thread_root
+            && let Some(tl) = self.threads.get_mut(&root)
+        {
+            let keep_in_thread = cm.in_thread == Some(root) && (!projected.deleted || message == root);
+            if keep_in_thread {
+                tl.restore_local_message(projected.clone());
+                if projected.thread == Some(root) {
+                    self.message_threads.insert(message, root);
+                }
+            } else {
+                tl.remove_local_message(message);
+            }
+        }
+
+        let still_pending = self
+            .pending_changes
+            .iter()
+            .any(|c| matches!(c.op, PendingOp::Reaction { message: m, .. } | PendingOp::Delete { message: m, .. } if m == message));
+        if !still_pending {
+            self.confirmed_messages.remove(&message);
+        }
+
+        self.reconcile_channel_pins(channel);
+        self.reconcile_saved(message);
+    }
+
+    /// Recomputes visible `self.pins[channel]` from `self.confirmed_pins[channel]` plus active
+    /// pending pin, delete, and reaction changes in creation order.
+    fn reconcile_channel_pins(&mut self, channel: ChannelId) {
+        let mut list = self.confirmed_pins.get(&channel).cloned();
+        let me = self.me.id;
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) {
+                continue;
+            }
+            match &change.op {
+                PendingOp::Pin { channel: ch, message, pin } if *ch == channel => match pin {
+                    Some(pin) => {
+                        let target = list.get_or_insert_with(Vec::new);
+                        apply_pin_added_to(target, pin.clone());
+                    }
+                    None => {
+                        if let Some(target) = &mut list {
+                            apply_pin_removed_to(target, *message);
+                        }
+                    }
+                },
+                PendingOp::Delete { channel: ch, message } if *ch == channel => {
+                    if let Some(target) = &mut list {
+                        apply_pin_removed_to(target, *message);
+                    }
+                }
+                PendingOp::Reaction { channel: ch, message, emoji, on } if *ch == channel => {
+                    if let Some(target) = &mut list {
+                        let reaction = ReactionChange { channel, message: *message, emoji: emoji.clone(), member: me, on: *on };
+                        apply_pin_reaction(target, &reaction);
+                    }
+                }
+                _ => {}
+            }
+        }
+        match list {
+            Some(pins) => {
+                self.pins.insert(channel, pins);
+            }
+            None => {
+                self.pins.remove(&channel);
+            }
+        }
+    }
+
+    /// Recomputes visible `self.saved[message]` from `self.confirmed_saved[message]` plus active
+    /// pending saved, delete, and reaction changes in creation order.
+    fn reconcile_saved(&mut self, message: MessageId) {
+        let mut current = self.confirmed_saved.get(&message).cloned();
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) {
+                continue;
+            }
+            if let PendingOp::Saved { message: m, record } = &change.op
+                && *m == message
+            {
+                current = record.clone();
+            }
+        }
+        if let Some(record) = &mut current
+            && let Some(msg) = &record.message
+        {
+            let base = self.confirmed_messages.get(&message).map_or(msg, |cm| &cm.message);
+            record.message = Some(self.project_message(base));
+        }
+        match current {
+            Some(record) => {
+                self.saved.insert(message, record);
+            }
+            None => {
+                self.saved.remove(&message);
+            }
+        }
+    }
+
+    /// Recomputes visible `self.channels[channel].membership` from
+    /// `self.confirmed_memberships[channel]` plus active pending unread, mark-read, starred, and
+    /// muted changes, freeing the snapshot once none remain.
+    fn reconcile_membership(&mut self, channel: ChannelId) {
+        let Some(confirmed) = self.confirmed_memberships.get(&channel).cloned() else {
+            return;
+        };
+        let mut visible = confirmed;
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) {
+                continue;
+            }
+            match change.op {
+                PendingOp::Unread { channel: ch, last_read } if ch == channel => {
+                    visible.last_read = last_read;
+                }
+                PendingOp::MarkRead { channel: ch, last_read } if ch == channel => {
+                    visible.last_read = last_read;
+                    visible.mentions = 0;
+                }
+                PendingOp::ChannelStarred { channel: ch, starred } if ch == channel => {
+                    visible.starred = starred;
+                }
+                PendingOp::ChannelMuted { channel: ch, muted } if ch == channel => {
+                    visible.muted = muted;
+                }
+                _ => {}
+            }
+        }
+        if let Some(entry) = self.channels.get_mut(&channel) {
+            entry.membership = visible;
+        }
+        let still_pending = self.pending_changes.iter().any(|c| {
+            matches!(
+                c.op,
+                PendingOp::Unread { channel: ch, .. }
+                    | PendingOp::MarkRead { channel: ch, .. }
+                    | PendingOp::ChannelStarred { channel: ch, .. }
+                    | PendingOp::ChannelMuted { channel: ch, .. }
+                    if ch == channel
+            )
+        });
+        if !still_pending {
+            self.confirmed_memberships.remove(&channel);
+        }
+    }
+
     /// Inserts a posted message into matching timelines and updates typing, unreads, and notifications.
     fn apply_message_posted(&mut self, seq: EventSeq, message: Message, mentions: &Mentions, nonce: Option<Uuid>, applied: &mut Applied) {
         // Typing stops as soon as the person's message arrives.
@@ -1682,30 +2781,50 @@ impl Store {
         if message.kind == MessageKind::Text
             && let Some(entry) = self.channels.get_mut(&message.channel)
         {
-            let was_unread = entry.channel.last_seq > entry.membership.last_read || entry.membership.mentions > 0;
+            let channel = message.channel;
+            let channel_kind = entry.channel.kind;
+            // Read this before the new message raises it, or our own broadcast reply would count as
+            // something we hadn't read yet.
+            let previous_last_seq = entry.channel.last_seq;
             if in_channel && message.seq > entry.channel.last_seq {
                 entry.channel.last_seq = message.seq;
             }
+            let has_pending_unread = self.confirmed_memberships.contains_key(&channel);
+            let membership = self.confirmed_memberships.get_mut(&channel).unwrap_or(&mut entry.membership);
+            let was_unread = previous_last_seq > membership.last_read || membership.mentions > 0;
+            let mut cursor_advanced = false;
             if message.author == self.me.id {
                 // Writing in a channel marks it read on the server, and our own messages never make
                 // a read channel unread.
                 if message.thread.is_none() {
-                    entry.membership.last_read = entry.membership.last_read.max(message.seq);
-                    entry.membership.mentions = 0;
+                    if message.seq > membership.last_read || membership.mentions > 0 {
+                        cursor_advanced = true;
+                    }
+                    membership.last_read = membership.last_read.max(message.seq);
+                    membership.mentions = 0;
                 } else if in_channel && !was_unread {
-                    entry.membership.last_read = entry.membership.last_read.max(message.seq);
+                    if message.seq > membership.last_read {
+                        cursor_advanced = true;
+                    }
+                    membership.last_read = membership.last_read.max(message.seq);
                 }
             } else {
                 // Direct messages count every top-level or broadcast text message from others, not
                 // non-broadcast thread replies; regular channels count explicit mentions. Matches
                 // the server's `unread_mentions` function.
-                let counts_as_mention = if entry.channel.kind.is_direct() { in_channel } else { mentions.includes(self.me.id) };
-                if counts_as_mention && message.seq > entry.membership.last_read {
-                    entry.membership.mentions += 1;
+                let counts_as_mention = if channel_kind.is_direct() { in_channel } else { mentions.includes(self.me.id) };
+                if counts_as_mention && message.seq > membership.last_read {
+                    membership.mentions += 1;
                 }
-                if (counts_as_mention || mentions.includes(self.me.id)) && !entry.membership.muted {
-                    applied.notify = Some(Notify { channel: message.channel, message });
+                if (counts_as_mention || mentions.includes(self.me.id)) && !membership.muted {
+                    applied.notify = Some(Notify { channel, message });
                 }
+            }
+            if cursor_advanced {
+                self.read_event_seq.insert(channel, seq);
+            }
+            if has_pending_unread {
+                self.reconcile_membership(channel);
             }
         }
     }
@@ -1723,13 +2842,31 @@ impl Store {
         if self.sections.remove_channel_at(at, channel) {
             applied.sections = true;
         }
+        self.membership_seq.remove(&channel);
+        self.read_event_seq.remove(&channel);
+        self.confirmed_memberships.remove(&channel);
         self.timelines.remove(&channel);
         self.pins.remove(&channel);
+        self.confirmed_pins.remove(&channel);
         self.pins_seq.remove(&channel);
+        self.pins_loaded_seq.remove(&channel);
+        self.pin_event_seq.retain(|&(ch, _), _| ch != channel);
         self.bookmarks.remove(&channel);
         self.bookmarks_seq.remove(&channel);
         self.typing.retain(|&(ch, _), _| ch != channel);
         self.pending.retain(|_, post| post.channel != channel);
+        self.confirmed_messages.retain(|_, cm| cm.channel != channel);
+        self.pending_changes.retain(|change| match &change.op {
+            PendingOp::Reaction { channel: ch, .. }
+            | PendingOp::Pin { channel: ch, .. }
+            | PendingOp::Unread { channel: ch, .. }
+            | PendingOp::MarkRead { channel: ch, .. }
+            | PendingOp::ChannelStarred { channel: ch, .. }
+            | PendingOp::ChannelMuted { channel: ch, .. }
+            | PendingOp::Delete { channel: ch, .. } => *ch != channel,
+            PendingOp::Saved { record: Some(record), .. } if drop_saved => record.entry.channel != channel,
+            PendingOp::Saved { .. } => true,
+        });
         // Collect thread roots first because we cannot remove from `self.threads` while iterating it.
         let removed_threads: Vec<MessageId> =
             self.threads.iter().filter(|(_, tl)| tl.channel_id() == Some(channel)).map(|(&root, _)| root).collect();
@@ -1745,20 +2882,31 @@ impl Store {
                 !list.is_empty()
             });
             let dropped: Vec<MessageId> =
+                self.confirmed_saved.iter().filter(|(_, record)| record.entry.channel == channel).map(|(&id, _)| id).collect();
+            let visible_dropped: Vec<MessageId> =
                 self.saved.iter().filter(|(_, record)| record.entry.channel == channel).map(|(&id, _)| id).collect();
-            if !dropped.is_empty() {
-                for id in dropped {
-                    self.saved.remove(&id);
+            if !dropped.is_empty() || !visible_dropped.is_empty() {
+                for id in dropped.into_iter().chain(visible_dropped) {
+                    self.confirmed_saved.remove(&id);
                     self.saved_msg_known_at.remove(&id);
+                    self.saved_known_at.insert(id, at);
+                    self.reconcile_saved(id);
                 }
                 applied.saved = true;
             }
         } else {
-            for (&id, record) in &mut self.saved {
+            let mut cleared = Vec::new();
+            for (&id, record) in &mut self.confirmed_saved {
                 if record.entry.channel == channel && record.message.take().is_some() {
                     self.saved_msg_known_at.remove(&id);
-                    applied.saved = true;
+                    cleared.push(id);
                 }
+            }
+            if !cleared.is_empty() {
+                for id in cleared {
+                    self.reconcile_saved(id);
+                }
+                applied.saved = true;
             }
         }
         applied.channel = Some(channel);
@@ -1767,19 +2915,24 @@ impl Store {
     /// Inserts a newly pinned message at the front of `pin.channel`'s loaded pin list.
     fn apply_pin_added(&mut self, seq: EventSeq, pin: Pin, applied: &mut Applied) {
         let channel = pin.channel;
-        if let Some(list) = self.pins.get_mut(&channel) {
+        let msg_id = pin.message.id;
+        self.pin_event_seq.insert((channel, msg_id), seq);
+        if let Some(list) = self.confirmed_pins.get_mut(&channel) {
             apply_pin_added_to(list, pin);
             self.pins_seq.insert(channel, seq);
         }
+        self.reconcile_channel_pins(channel);
         applied.channel = Some(channel);
     }
 
     /// Removes `message` from `channel`'s loaded pin list.
     fn apply_pin_removed(&mut self, seq: EventSeq, channel: ChannelId, message: MessageId, applied: &mut Applied) {
-        if let Some(list) = self.pins.get_mut(&channel) {
+        self.pin_event_seq.insert((channel, message), seq);
+        if let Some(list) = self.confirmed_pins.get_mut(&channel) {
             apply_pin_removed_to(list, message);
             self.pins_seq.insert(channel, seq);
         }
+        self.reconcile_channel_pins(channel);
         applied.channel = Some(channel);
     }
 
@@ -1821,44 +2974,59 @@ impl Store {
         applied.channel = Some(channel);
     }
 
-    /// Updates or inserts a saved item entry, reusing any locally cached message body.
+    /// Updates or inserts a saved item entry, reusing any locally cached confirmed message body.
     fn apply_saved_updated(&mut self, seq: EventSeq, entry: SavedEntry, applied: &mut Applied) {
-        self.saved_removed_at.remove(&entry.message);
-        self.saved_known_at.insert(entry.message, seq);
-        let existing_msg = self.saved.get(&entry.message).and_then(|existing| existing.message.clone());
+        let id = entry.message;
+        self.saved_removed_at.remove(&id);
+        self.saved_known_at.insert(id, seq);
+        let existing_msg = self.confirmed_saved.get(&id).and_then(|existing| existing.message.clone());
         let message = match existing_msg {
             Some(msg) => Some(msg),
             None if self.channels.contains_key(&entry.channel) => {
-                let loaded = self.find_loaded_message(entry.channel, entry.message);
+                let loaded = self.find_confirmed_message(entry.channel, id);
                 if loaded.is_some() {
-                    self.saved_msg_known_at.insert(entry.message, seq);
+                    self.saved_msg_known_at.insert(id, seq);
                 }
                 loaded
             }
             None => None,
         };
-        self.saved.insert(entry.message, SavedRecord { entry, message });
+        self.confirmed_saved.insert(id, SavedRecord { entry, message });
+        self.reconcile_saved(id);
         applied.saved = true;
     }
 
     /// Removes `message` from the member's cached saved items.
     fn apply_saved_removed(&mut self, seq: EventSeq, message: MessageId, applied: &mut Applied) {
-        self.saved.remove(&message);
+        self.confirmed_saved.remove(&message);
         self.saved_msg_known_at.remove(&message);
         self.saved_known_at.insert(message, seq);
         self.saved_removed_at.insert(message, seq);
+        self.reconcile_saved(message);
         applied.saved = true;
     }
 
-    /// Finds a confirmed message already loaded in a channel or thread timeline.
-    fn find_loaded_message(&self, channel: ChannelId, message: MessageId) -> Option<Message> {
+    /// Finds the latest confirmed copy of `message` in `channel`, checking `confirmed_messages`
+    /// first so pending reaction or delete overlays never leak into confirmed state.
+    fn find_confirmed_message(&self, channel: ChannelId, message: MessageId) -> Option<Message> {
+        if let Some(cm) = self.confirmed_messages.get(&message) {
+            return Some(cm.message.clone());
+        }
         if let Some(tl) = self.timelines.get(&channel)
             && let Some(found) = tl.confirmed_messages().find(|m| m.id == message)
         {
             return Some(found.clone());
         }
         let thread_root = self.message_threads.get(&message).copied().or_else(|| self.threads.contains_key(&message).then_some(message));
-        thread_root.and_then(|root| self.threads.get(&root)).and_then(|tl| tl.confirmed_messages().find(|m| m.id == message)).cloned()
+        if let Some(found) =
+            thread_root.and_then(|root| self.threads.get(&root)).and_then(|tl| tl.confirmed_messages().find(|m| m.id == message))
+        {
+            return Some(found.clone());
+        }
+        if let Some(pin) = self.confirmed_pins.get(&channel).and_then(|list| list.iter().find(|p| p.message.id == message)) {
+            return Some(pin.message.clone());
+        }
+        self.confirmed_saved.get(&message).and_then(|record| record.message.clone())
     }
 
     /// Appends a message event to the replay buffer, advancing `recent_floor` when old entries evict.
@@ -1871,7 +3039,8 @@ impl Store {
         }
     }
 
-    /// Applies an edited, deleted, or summary-updated message to its channel and thread timelines.
+    /// Applies an edited, deleted, or summary-updated message to its channel and thread timelines,
+    /// updating confirmed state even while local reaction or delete changes are pending.
     fn apply_message_updated(&mut self, seq: EventSeq, message: Message, applied: &mut Applied) {
         if message.deleted {
             self.expansions.remove(&message.id);
@@ -1888,11 +3057,107 @@ impl Store {
         }
         let keep_in_channel = !message.deleted || message.replies.as_ref().is_some_and(|r| r.count > 0);
         let channel = message.channel;
-        let thread_target = message.thread.or_else(|| self.threads.contains_key(&message.id).then_some(message.id));
+        let id = message.id;
+        let thread_target = message.thread.or_else(|| self.threads.contains_key(&id).then_some(id));
+
+        self.message_event_seq.insert(id, seq);
+        if message.deleted {
+            self.pin_event_seq.insert((channel, id), seq);
+            // Deleting a message supersedes any pending reactions on it.
+            let pending_emojis: Vec<String> = self
+                .pending_changes
+                .iter()
+                .filter_map(|c| match &c.op {
+                    PendingOp::Reaction { message: m, emoji, .. } if *m == id => Some(emoji.clone()),
+                    _ => None,
+                })
+                .collect();
+            for emoji in pending_emojis {
+                self.reaction_event_seq.insert((id, emoji), seq);
+            }
+        }
+
+        if let Some(list) = self.confirmed_pins.get_mut(&channel) {
+            apply_pin_message_updated(list, &message);
+            self.pins_seq.insert(channel, seq);
+        }
+        if let Some(record) = self.confirmed_saved.get_mut(&id) {
+            record.message = Some(message.clone());
+            self.saved_msg_known_at.insert(id, seq);
+            applied.saved = true;
+        }
+
+        if let Some(cm) = self.confirmed_messages.get_mut(&id) {
+            let me = self.me.id;
+            // Record reaction event positions for any emoji whose confirmed state for `self.me`
+            // changed in this update.
+            let mut changed_emojis = Vec::new();
+            for reaction in &cm.message.reactions {
+                let was_on = reaction.members.contains(&me);
+                let now_on = message.reactions.iter().any(|r| r.emoji == reaction.emoji && r.members.contains(&me));
+                if was_on != now_on {
+                    changed_emojis.push(reaction.emoji.clone());
+                }
+            }
+            for reaction in &message.reactions {
+                if reaction.members.contains(&me)
+                    && !cm.message.reactions.iter().any(|r| r.emoji == reaction.emoji && r.members.contains(&me))
+                {
+                    changed_emojis.push(reaction.emoji.clone());
+                }
+            }
+            cm.message = message.clone();
+            if !keep_in_channel {
+                cm.in_channel = false;
+            }
+            if let Some(root) = cm.in_thread
+                && message.deleted
+                && id != root
+            {
+                cm.in_thread = None;
+            }
+            for emoji in changed_emojis {
+                self.reaction_event_seq.insert((id, emoji), seq);
+            }
+            if let Some(tl) = self.timelines.get_mut(&channel) {
+                if keep_in_channel {
+                    tl.known_at.insert(id, seq);
+                } else {
+                    tl.known_at.remove(&id);
+                    tl.deleted_at.entry(id).and_modify(|e| *e = (*e).max(seq)).or_insert(seq);
+                }
+                if !tl.more_after {
+                    tl.tail_seq = tl.tail_seq.max(seq);
+                }
+            }
+            if let Some(root) = thread_target
+                && let Some(tl) = self.threads.get_mut(&root)
+            {
+                let keep_in_thread = !message.deleted || id == root;
+                if keep_in_thread {
+                    tl.known_at.insert(id, seq);
+                } else {
+                    tl.known_at.remove(&id);
+                    tl.deleted_at.entry(id).and_modify(|e| *e = (*e).max(seq)).or_insert(seq);
+                    self.message_threads.remove(&id);
+                }
+                if !tl.more_after {
+                    tl.tail_seq = tl.tail_seq.max(seq);
+                }
+            }
+            self.reconcile_message(id);
+            if self.channels.contains_key(&channel) {
+                applied.channel = Some(channel);
+            }
+            if thread_target.is_some() {
+                applied.thread = thread_target;
+            }
+            return;
+        }
 
         let mut channel_changed = false;
         if let Some(tl) = self.timelines.get_mut(&channel) {
-            channel_changed = if keep_in_channel { tl.replace_message(message.clone(), seq) } else { tl.remove_message(message.id, seq) };
+            channel_changed = if keep_in_channel { tl.replace_message(message.clone(), seq) } else { tl.remove_message(id, seq) };
             if !tl.more_after {
                 tl.tail_seq = tl.tail_seq.max(seq);
             }
@@ -1903,13 +3168,13 @@ impl Store {
         {
             // Thread history on the server always returns the root message even when deleted with
             // no replies; deleted replies still leave the thread.
-            let keep_in_thread = !message.deleted || message.id == root;
+            let keep_in_thread = !message.deleted || id == root;
             thread_changed = if keep_in_thread {
-                tl.replace_message(message.clone(), seq)
+                tl.replace_message(message, seq)
             } else {
-                let removed = tl.remove_message(message.id, seq);
+                let removed = tl.remove_message(id, seq);
                 if removed {
-                    self.message_threads.remove(&message.id);
+                    self.message_threads.remove(&id);
                 }
                 removed
             };
@@ -1918,16 +3183,8 @@ impl Store {
             }
         }
 
-        if let Some(list) = self.pins.get_mut(&channel) {
-            apply_pin_message_updated(list, &message);
-            self.pins_seq.insert(channel, seq);
-        }
-        if let Some(record) = self.saved.get_mut(&message.id) {
-            let id = message.id;
-            record.message = Some(message);
-            self.saved_msg_known_at.insert(id, seq);
-            applied.saved = true;
-        }
+        self.reconcile_channel_pins(channel);
+        self.reconcile_saved(id);
 
         if channel_changed || self.channels.contains_key(&channel) {
             applied.channel = Some(channel);
@@ -1937,8 +3194,57 @@ impl Store {
         }
     }
 
-    /// Applies a single reaction toggle to the channel timeline and any loaded thread timeline.
+    /// Applies a single reaction toggle to the channel timeline and any loaded thread timeline,
+    /// updating confirmed state even while local reaction or delete changes are pending.
     fn apply_reaction_updated(&mut self, seq: EventSeq, change: &ReactionChange, applied: &mut Applied) {
+        if change.member == self.me.id {
+            self.reaction_event_seq.insert((change.message, change.emoji.clone()), seq);
+        }
+        if let Some(list) = self.confirmed_pins.get_mut(&change.channel) {
+            if apply_pin_reaction(list, change) {
+                applied.channel = Some(change.channel);
+            }
+            self.pins_seq.insert(change.channel, seq);
+        }
+        if let Some(record) = self.confirmed_saved.get_mut(&change.message)
+            && let Some(msg) = &mut record.message
+            && apply_reaction(&mut msg.reactions, &change.emoji, change.member, change.on)
+        {
+            self.saved_msg_known_at.insert(change.message, seq);
+            applied.saved = true;
+        }
+
+        let thread_root = self
+            .message_threads
+            .get(&change.message)
+            .copied()
+            .or_else(|| self.threads.contains_key(&change.message).then_some(change.message));
+
+        if let Some(cm) = self.confirmed_messages.get_mut(&change.message) {
+            if apply_reaction(&mut cm.message.reactions, &change.emoji, change.member, change.on) {
+                applied.channel = Some(change.channel);
+                if let Some(root) = cm.in_thread.or(thread_root) {
+                    applied.thread = Some(root);
+                }
+            }
+            if let Some(tl) = self.timelines.get_mut(&change.channel) {
+                tl.known_at.insert(change.message, seq);
+                if !tl.more_after {
+                    tl.tail_seq = tl.tail_seq.max(seq);
+                }
+            }
+            if let Some(root) = cm.in_thread.or(thread_root)
+                && let Some(tl) = self.threads.get_mut(&root)
+            {
+                tl.known_at.insert(change.message, seq);
+                if !tl.more_after {
+                    tl.tail_seq = tl.tail_seq.max(seq);
+                }
+            }
+            self.reconcile_message(change.message);
+            return;
+        }
+
         if let Some(tl) = self.timelines.get_mut(&change.channel) {
             if tl.update_reaction(change.message, &change.emoji, change.member, change.on, seq) {
                 applied.channel = Some(change.channel);
@@ -1947,25 +3253,6 @@ impl Store {
                 tl.tail_seq = tl.tail_seq.max(seq);
             }
         }
-        if let Some(list) = self.pins.get_mut(&change.channel) {
-            if apply_pin_reaction(list, change) {
-                applied.channel = Some(change.channel);
-            }
-            self.pins_seq.insert(change.channel, seq);
-        }
-        if let Some(record) = self.saved.get_mut(&change.message)
-            && let Some(msg) = &mut record.message
-            && apply_reaction(&mut msg.reactions, &change.emoji, change.member, change.on)
-        {
-            self.saved_msg_known_at.insert(change.message, seq);
-            applied.saved = true;
-        }
-        // `copied()` turns `Option<&MessageId>` into `Option<MessageId>` since IDs are `Copy`.
-        let thread_root = self
-            .message_threads
-            .get(&change.message)
-            .copied()
-            .or_else(|| self.threads.contains_key(&change.message).then_some(change.message));
         if let Some(root) = thread_root
             && let Some(tl) = self.threads.get_mut(&root)
         {
@@ -1977,6 +3264,8 @@ impl Store {
                 tl.tail_seq = tl.tail_seq.max(seq);
             }
         }
+        self.reconcile_channel_pins(change.channel);
+        self.reconcile_saved(change.message);
     }
 
     /// Replaces link previews on `message` across timelines, pins, saved items, and loaded threads.
@@ -1988,16 +3277,8 @@ impl Store {
         previews: &[LinkPreview],
         applied: &mut Applied,
     ) {
-        if let Some(tl) = self.timelines.get_mut(&channel) {
-            if tl.update_previews(message, previews, seq) {
-                applied.channel = Some(channel);
-            }
-            if !tl.more_after {
-                tl.tail_seq = tl.tail_seq.max(seq);
-            }
-        }
         // A list that was loaded after this event already shows it, or something newer.
-        if let Some(list) = self.pins.get_mut(&channel)
+        if let Some(list) = self.confirmed_pins.get_mut(&channel)
             && self.pins_seq.get(&channel).is_none_or(|&known| known < seq)
         {
             if apply_pin_previews(list, message, previews) {
@@ -2005,7 +3286,7 @@ impl Store {
             }
             self.pins_seq.insert(channel, seq);
         }
-        if let Some(record) = self.saved.get_mut(&message)
+        if let Some(record) = self.confirmed_saved.get_mut(&message)
             && let Some(msg) = &mut record.message
             && self.saved_msg_known_at.get(&message).is_none_or(|&known| known < seq)
             && msg.previews != previews
@@ -2014,7 +3295,32 @@ impl Store {
             self.saved_msg_known_at.insert(message, seq);
             applied.saved = true;
         }
+
         let thread_root = self.message_threads.get(&message).copied().or_else(|| self.threads.contains_key(&message).then_some(message));
+        // Read this before the timelines move on: `update_previews` records `seq` as known.
+        let known = self
+            .timelines
+            .get(&channel)
+            .into_iter()
+            .chain(thread_root.and_then(|root| self.threads.get(&root)))
+            .filter_map(|tl| tl.known_at.get(&message).copied())
+            .max();
+        // While a reaction or a delete waits for its answer, the confirmed copy is kept apart. It
+        // must learn the previews too, or the old ones come back when the change finishes or fails.
+        if known.is_none_or(|known| known < seq)
+            && let Some(cm) = self.confirmed_messages.get_mut(&message)
+        {
+            cm.message.previews = previews.to_vec();
+        }
+
+        if let Some(tl) = self.timelines.get_mut(&channel) {
+            if tl.update_previews(message, previews, seq) {
+                applied.channel = Some(channel);
+            }
+            if !tl.more_after {
+                tl.tail_seq = tl.tail_seq.max(seq);
+            }
+        }
         if let Some(root) = thread_root
             && let Some(tl) = self.threads.get_mut(&root)
         {
@@ -2026,6 +3332,8 @@ impl Store {
                 tl.tail_seq = tl.tail_seq.max(seq);
             }
         }
+        self.reconcile_channel_pins(channel);
+        self.reconcile_saved(message);
     }
 
     /// Removes carried pending entries that already landed as confirmed messages in `timeline`.
@@ -4364,6 +5672,38 @@ mod tests {
         assert!(store.expansions(m6.id).is_empty());
     }
 
+    /// A preview that arrives while a reaction waits for its answer stays when the reaction fails.
+    #[test]
+    fn previews_survive_a_change_that_fails() {
+        let (mut store, me, _, general, _) = fixture();
+        let m6 = msg(general, me.id, 6, "see https://example.com");
+        let page =
+            HistoryOutput { messages: vec![m6.clone()], more_before: false, more_after: false, seq: EventSeq(6), expansions: Vec::new() };
+        assert!(store.add_page(History { channel: general, thread: None, from: Anchor::Latest, limit: 50 }, page));
+
+        let pending = store.begin_reaction(general, m6.id, "🎉", true);
+        let preview = LinkPreview {
+            url: "https://example.com".into(),
+            site_name: None,
+            title: Some("Example Domain".into()),
+            description: None,
+            image: None,
+            image_width: None,
+            image_height: None,
+        };
+        store.apply(
+            EventSeq(7),
+            Event::LinkPreviewsUpdated { channel: general, message: m6.id, previews: vec![preview.clone()], dismissed: Vec::new() },
+        );
+        store.fail_pending(pending);
+
+        let Item::Message(shown) = &store.timeline(general).unwrap().items()[0] else {
+            panic!("expected confirmed message");
+        };
+        assert!(shown.reactions.is_empty());
+        assert_eq!(shown.previews, vec![preview]);
+    }
+
     /// Losing access to the channel that a link points to removes what the link showed.
     #[test]
     fn leaving_a_channel_drops_expansions_into_it() {
@@ -4387,5 +5727,412 @@ mod tests {
         // Leaving the target DM drops the cached expansion referencing that channel.
         store.apply(EventSeq(9), Event::ChannelLeft { channel: dm });
         assert!(store.expansions(m6.id).is_empty());
+    }
+
+    /// Checks pending reaction toggles update immediately, fail cleanly, and yield to newer
+    /// gateway events.
+    #[test]
+    fn optimistic_reaction_updates_rolls_back_and_respects_gateway_events() {
+        let (mut store, me_member, _, general, _) = fixture();
+        let me = me_member.id;
+        let message = msg(general, me, 5, "hello");
+        let id = message.id;
+        store.add_page(
+            History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
+            HistoryOutput { expansions: Vec::new(), messages: vec![message], more_before: false, more_after: false, seq: EventSeq(5) },
+        );
+
+        let pending = store.begin_reaction(general, id, "tada", true);
+        let current = store.find_message(general, None, id).unwrap();
+        assert_eq!(current.reactions.len(), 1);
+        assert_eq!(current.reactions[0].emoji, "tada");
+        assert_eq!(current.reactions[0].members, vec![me]);
+
+        store.fail_pending(pending);
+        assert!(store.find_message(general, None, id).unwrap().reactions.is_empty());
+
+        // When a newer gateway event already confirmed the reaction, failing the local pending
+        // change reveals the confirmed state instead of removing it.
+        let pending2 = store.begin_reaction(general, id, "heart", true);
+        store.apply(EventSeq(6), Event::ReactionUpdated { channel: general, message: id, emoji: "heart".into(), member: me, on: true });
+        store.fail_pending(pending2);
+        assert_eq!(store.find_message(general, None, id).unwrap().reactions.len(), 1);
+    }
+
+    /// Checks pending deletes remove standalone messages, keep tombstones for threads, and
+    /// restore both the message and its pin when the request fails.
+    #[test]
+    fn optimistic_delete_and_rollback_restore_message_and_pin() {
+        let (mut store, me_member, _, general, _) = fixture();
+        let me = me_member.id;
+        let standalone = msg(general, me, 3, "temp");
+        let mut with_thread = msg(general, me, 4, "root");
+        with_thread.replies = Some(ThreadSummary { count: 1, last_seq: EventSeq(5), last_at: ts(5), members: vec![me] });
+        let (standalone_id, root_id) = (standalone.id, with_thread.id);
+        store.add_page(
+            History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
+            HistoryOutput {
+                expansions: Vec::new(),
+                messages: vec![standalone.clone(), with_thread.clone()],
+                more_before: false,
+                more_after: false,
+                seq: EventSeq(5),
+            },
+        );
+        store.set_pins(
+            general,
+            pins::ListOutput {
+                pins: vec![Pin { channel: general, message: standalone.clone(), pinned_by: me, pinned_at: ts(3) }],
+                seq: EventSeq(5),
+            },
+        );
+
+        let pending_standalone = store.begin_delete(general, standalone_id).unwrap();
+        assert!(store.find_message(general, None, standalone_id).is_none());
+        assert!(store.pin_for(general, standalone_id).is_none());
+
+        let pending_root = store.begin_delete(general, root_id).unwrap();
+        let tomb = store.find_message(general, None, root_id).unwrap();
+        assert!(tomb.deleted);
+        assert!(tomb.text.is_empty());
+
+        store.fail_pending(pending_standalone);
+        store.fail_pending(pending_root);
+        assert_eq!(store.find_message(general, None, standalone_id).unwrap().text, "temp");
+        assert!(store.pin_for(general, standalone_id).is_some());
+        let restored_root = store.find_message(general, None, root_id).unwrap();
+        assert!(!restored_root.deleted);
+        assert_eq!(restored_root.text, "root");
+    }
+
+    /// Checks pending pin/unpin, save/unsave, and mark-unread revert to confirmed state on refusal.
+    #[test]
+    fn optimistic_pin_save_and_mark_unread_roll_back_on_refusal() {
+        let (mut store, me_member, _, general, _) = fixture();
+        let me = me_member.id;
+        let message = msg(general, me, 5, "important");
+        let id = message.id;
+
+        // Pin and failure.
+        let pending_pin = store.begin_pin(message.clone(), ts(6));
+        assert_eq!(store.pin_for(general, id).map(|pin| pin.pinned_by), Some(me));
+        assert!(!store.pins_loaded(general));
+        store.fail_pending(pending_pin);
+        assert!(store.pin_for(general, id).is_none());
+
+        // Confirmed pin, then unpin and failure.
+        let pin_id = store.begin_pin(message.clone(), ts(6));
+        store.finish_pin(pin_id, Pin { channel: general, message: message.clone(), pinned_by: me, pinned_at: ts(6) });
+        let pending_unpin = store.begin_unpin(general, id);
+        assert!(store.pin_for(general, id).is_none());
+        store.fail_pending(pending_unpin);
+        assert!(store.pin_for(general, id).is_some());
+
+        // Save and failure.
+        let pending_save = store.begin_save(message.clone(), ts(7));
+        assert!(store.is_saved(id));
+        store.fail_pending(pending_save);
+        assert!(!store.is_saved(id));
+
+        // Confirmed save, then unsave and failure.
+        let save_id = store.begin_save(message.clone(), ts(7));
+        store.finish_save(
+            save_id,
+            saved::SavedItem { message, state: SavedState::InProgress, due_at: None, saved_at: ts(7), updated_at: ts(7) },
+        );
+        let pending_unsave = store.begin_unsave(id);
+        assert!(!store.is_saved(id));
+        store.fail_pending(pending_unsave);
+        assert!(store.is_saved(id));
+
+        // Mark unread and failure.
+        let before = store.channel(general).unwrap().membership.last_read;
+        let pending_unread = store.begin_mark_unread(general, EventSeq(0)).unwrap();
+        assert_eq!(store.channel(general).unwrap().membership.last_read, EventSeq(0));
+        store.fail_pending(pending_unread);
+        assert_eq!(store.channel(general).unwrap().membership.last_read, before);
+    }
+
+    /// Checks that a late successful reply to save, pin, or mark unread never puts back state
+    /// superseded by a newer event or a newer settled local request.
+    #[test]
+    fn late_reply_to_save_pin_or_mark_unread_does_not_revive_removed_state() {
+        let (mut store, me_member, _, general, _) = fixture();
+        let me = me_member.id;
+        let message = msg(general, me, 5, "check ordering");
+        let id = message.id;
+        store.add_page(
+            History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
+            HistoryOutput {
+                expansions: Vec::new(),
+                messages: vec![message.clone()],
+                more_before: false,
+                more_after: false,
+                seq: EventSeq(5),
+            },
+        );
+        store.set_pins(general, pins::ListOutput { pins: Vec::new(), seq: EventSeq(5) });
+
+        // 1. Save removed by a newer gateway event before `saved.save` replies.
+        let save_id = store.begin_save(message.clone(), ts(6));
+        store.apply(EventSeq(6), Event::SavedItemRemoved { message: id });
+        store.finish_save(
+            save_id,
+            saved::SavedItem { message: message.clone(), state: SavedState::InProgress, due_at: None, saved_at: ts(6), updated_at: ts(6) },
+        );
+        assert!(!store.is_saved(id), "late saved.save answer must not revive a removed saved item");
+
+        // 1b. Out-of-order HTTP replies without gateway events: save P1, then unsave P2 succeeds first.
+        let save_p1 = store.begin_save(message.clone(), ts(7));
+        let unsave_p2 = store.begin_unsave(id);
+        store.finish_unsave(unsave_p2);
+        store.finish_save(
+            save_p1,
+            saved::SavedItem { message: message.clone(), state: SavedState::InProgress, due_at: None, saved_at: ts(7), updated_at: ts(7) },
+        );
+        assert!(!store.is_saved(id), "older save reply must not overwrite newer settled unsave");
+
+        // 2. Pin removed by a newer gateway event before `pins.add` replies.
+        let pin_id = store.begin_pin(message.clone(), ts(8));
+        store.apply(EventSeq(7), Event::PinRemoved { channel: general, message: id });
+        store.finish_pin(pin_id, Pin { channel: general, message: message.clone(), pinned_by: me, pinned_at: ts(8) });
+        assert!(store.pin_for(general, id).is_none(), "late pins.add answer must not revive an unpinned message");
+
+        // 2b. Out-of-order HTTP replies without gateway events: pin P1, then unpin P2 succeeds first.
+        let pin_p1 = store.begin_pin(message.clone(), ts(9));
+        let unpin_p2 = store.begin_unpin(general, id);
+        store.finish_unpin(unpin_p2);
+        store.finish_pin(pin_p1, Pin { channel: general, message: message.clone(), pinned_by: me, pinned_at: ts(9) });
+        assert!(store.pin_for(general, id).is_none(), "older pin reply must not overwrite newer settled unpin");
+
+        // 3. Mark unread superseded by a newer `MembershipUpdated` event before `markUnread` replies.
+        let unread_id = store.begin_mark_unread(general, EventSeq(1)).unwrap();
+        let mut newer_membership = store.channel(general).unwrap().membership.clone();
+        newer_membership.last_read = EventSeq(5);
+        store.apply(EventSeq(8), Event::MembershipUpdated { channel: general, membership: newer_membership.clone() });
+        let mut stale_membership = newer_membership;
+        stale_membership.last_read = EventSeq(1);
+        assert!(!store.finish_mark_unread(unread_id, stale_membership));
+        assert_eq!(store.channel(general).unwrap().membership.last_read, EventSeq(5));
+    }
+
+    /// Checks that two offline toggles on the same reaction, pin, or save failing in order leave
+    /// zero phantom state behind.
+    #[test]
+    fn two_offline_toggles_failing_in_order_leave_no_phantom_state() {
+        let (mut store, me_member, _, general, _) = fixture();
+        let me = me_member.id;
+        let message = msg(general, me, 5, "offline clicks");
+        let id = message.id;
+        store.add_page(
+            History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
+            HistoryOutput {
+                expansions: Vec::new(),
+                messages: vec![message.clone()],
+                more_before: false,
+                more_after: false,
+                seq: EventSeq(5),
+            },
+        );
+        store.set_pins(general, pins::ListOutput { pins: Vec::new(), seq: EventSeq(5) });
+
+        // Reaction: click on -> click off -> both fail in order.
+        let r1 = store.begin_reaction(general, id, "rocket", true);
+        let r2 = store.begin_reaction(general, id, "rocket", false);
+        assert!(store.find_message(general, None, id).unwrap().reactions.is_empty());
+        store.fail_pending(r1);
+        assert!(store.find_message(general, None, id).unwrap().reactions.is_empty());
+        store.fail_pending(r2);
+        assert!(
+            store.find_message(general, None, id).unwrap().reactions.is_empty(),
+            "reaction must not linger when both offline toggles fail in order"
+        );
+
+        // Pin: click pin -> click unpin -> both fail in order.
+        let p1 = store.begin_pin(message.clone(), ts(6));
+        let p2 = store.begin_unpin(general, id);
+        assert!(store.pin_for(general, id).is_none());
+        store.fail_pending(p1);
+        assert!(store.pin_for(general, id).is_none());
+        store.fail_pending(p2);
+        assert!(store.pin_for(general, id).is_none(), "pin must not linger when both offline toggles fail in order");
+
+        // Save: click save -> click unsave -> both fail in order.
+        let s1 = store.begin_save(message, ts(7));
+        let s2 = store.begin_unsave(id);
+        assert!(!store.is_saved(id));
+        store.fail_pending(s1);
+        assert!(!store.is_saved(id));
+        store.fail_pending(s2);
+        assert!(!store.is_saved(id), "saved item must not linger when both offline toggles fail in order");
+
+        // When the first click succeeds and the second fails, the first click's confirmed state remains.
+        let r3 = store.begin_reaction(general, id, "fire", true);
+        let r4 = store.begin_reaction(general, id, "fire", false);
+        store.finish_reaction(r3);
+        store.fail_pending(r4);
+        assert!(
+            store.find_message(general, None, id).unwrap().reactions.iter().any(|r| r.emoji == "fire" && r.members.contains(&me)),
+            "confirmed reaction from first click must survive failure of second click"
+        );
+    }
+
+    /// Checks that a failed delete keeps edits, reactions, and unpins that arrived over the
+    /// gateway while the delete was in flight.
+    #[test]
+    fn failed_delete_preserves_intervening_edits_reactions_and_unpins() {
+        let (mut store, me_member, bob, general, _) = fixture();
+        let me = me_member.id;
+        let original = msg(general, me, 5, "before edit");
+        let id = original.id;
+        store.add_page(
+            History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
+            HistoryOutput {
+                expansions: Vec::new(),
+                messages: vec![original.clone()],
+                more_before: false,
+                more_after: false,
+                seq: EventSeq(5),
+            },
+        );
+        store.set_pins(
+            general,
+            pins::ListOutput {
+                pins: vec![Pin { channel: general, message: original.clone(), pinned_by: me, pinned_at: ts(5) }],
+                seq: EventSeq(5),
+            },
+        );
+
+        let del = store.begin_delete(general, id).unwrap();
+        assert!(store.find_message(general, None, id).is_none());
+        assert!(store.pin_for(general, id).is_none());
+
+        // While the delete is in flight: message is edited, Bob reacts, and someone unpins it.
+        let mut edited = original;
+        edited.text = "after edit".into();
+        edited.edited_at = Some(ts(6));
+        store.apply(EventSeq(6), Event::MessageUpdated { message: edited });
+        store.apply(EventSeq(7), Event::ReactionUpdated { channel: general, message: id, emoji: "fire".into(), member: bob.id, on: true });
+        store.apply(EventSeq(8), Event::PinRemoved { channel: general, message: id });
+
+        // Still hidden while delete is pending.
+        assert!(store.find_message(general, None, id).is_none());
+
+        // Delete fails: message reappears with the newer text and reaction, and stays unpinned.
+        store.fail_pending(del);
+        let restored = store.find_message(general, None, id).expect("message restored");
+        assert_eq!(restored.text, "after edit", "intervening edit must not be lost");
+        assert!(
+            restored.reactions.iter().any(|r| r.emoji == "fire" && r.members.contains(&bob.id)),
+            "intervening reaction must not be lost"
+        );
+        assert!(store.pin_for(general, id).is_none(), "intervening unpin must not be undone");
+    }
+
+    /// Checks `pending_send` preserves channel, thread, broadcast, and text for retrying from any view.
+    #[test]
+    fn pending_send_preserves_thread_and_broadcast_metadata() {
+        let (mut store, _, _, general, _) = fixture();
+        let root = MessageId::new();
+        let nonce = Uuid::new_v4();
+        store.post_started(
+            &Post { channel: general, text: "broadcast reply".into(), thread: Some(root), broadcast: true, nonce, files: Vec::new() },
+            ts(10),
+        );
+        let info = store.pending_send(nonce).expect("pending send tracked");
+        assert_eq!(info.channel, general);
+        assert_eq!(info.thread, Some(root));
+        assert!(info.broadcast);
+        assert_eq!(info.text, "broadcast reply");
+    }
+
+    /// Checks `apply_local_message_update` applies an edit immediately when fresh, but skips a
+    /// stale HTTP answer after a newer gateway edit or delete already arrived.
+    #[test]
+    fn local_message_update_skips_stale_edit_after_newer_gateway_event() {
+        let (mut store, me_member, _, general, _) = fixture();
+        let me = me_member.id;
+        let original = msg(general, me, 5, "v1");
+        let id = original.id;
+        store.add_page(
+            History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
+            HistoryOutput {
+                expansions: Vec::new(),
+                messages: vec![original.clone()],
+                more_before: false,
+                more_after: false,
+                seq: EventSeq(5),
+            },
+        );
+
+        // Fresh HTTP reply before any newer gateway event applies immediately.
+        let since_first = store.seq();
+        let mut first_edit = original.clone();
+        first_edit.text = "v2".into();
+        first_edit.edited_at = Some(ts(6));
+        assert!(store.apply_local_message_update(first_edit.clone(), since_first));
+        assert_eq!(store.find_message(general, None, id).unwrap().text, "v2");
+
+        // Now start edit A at seq 5, then receive a newer gateway edit B at seq 6 before A replies.
+        let since_a = store.seq();
+        let mut edit_b = original.clone();
+        edit_b.text = "newer from gateway".into();
+        edit_b.edited_at = Some(ts(8));
+        store.apply(EventSeq(6), Event::MessageUpdated { message: edit_b });
+        assert_eq!(store.find_message(general, None, id).unwrap().text, "newer from gateway");
+
+        let mut stale_a = original.clone();
+        stale_a.text = "stale from edit A".into();
+        stale_a.edited_at = Some(ts(7));
+        assert!(!store.apply_local_message_update(stale_a, since_a), "stale HTTP edit must not overwrite newer gateway edit");
+        assert_eq!(store.find_message(general, None, id).unwrap().text, "newer from gateway");
+
+        // Deleting via gateway also prevents a late edit answer from resurrecting the message.
+        let since_c = store.seq();
+        let mut deleted = original.clone();
+        deleted.text.clear();
+        deleted.deleted = true;
+        store.apply(EventSeq(7), Event::MessageUpdated { message: deleted });
+        assert!(store.find_message(general, None, id).is_none());
+
+        let mut late_c = original;
+        late_c.text = "late edit after delete".into();
+        late_c.edited_at = Some(ts(9));
+        assert!(!store.apply_local_message_update(late_c, since_c));
+        assert!(store.find_message(general, None, id).is_none());
+    }
+
+    /// Checks that sidebar star, mute, and mark-read changes cooperate with pending mark-unread
+    /// changes without clobbering each other or leaving phantom state on offline double-toggles.
+    #[test]
+    fn sidebar_membership_pending_changes_compose_with_mark_unread() {
+        let (mut store, _, _, general, _) = fixture();
+        let before_read = store.channel(general).unwrap().membership.last_read;
+
+        // Start a mark-unread, then star and mute the same channel while mark-unread is pending.
+        let unread_id = store.begin_mark_unread(general, EventSeq(0)).unwrap();
+        let star_id = store.begin_channel_starred(general, true).unwrap();
+        let mute_id = store.begin_channel_muted(general, true).unwrap();
+
+        // Failing mark-unread must NOT wipe out the pending star or mute.
+        store.fail_pending(unread_id);
+        let m = &store.channel(general).unwrap().membership;
+        assert_eq!(m.last_read, before_read);
+        assert!(m.starred, "failing mark-unread must not clobber pending star");
+        assert!(m.muted, "failing mark-unread must not clobber pending mute");
+
+        // Confirm star; fail mute.
+        store.finish_channel_starred(star_id);
+        store.fail_pending(mute_id);
+        let m = &store.channel(general).unwrap().membership;
+        assert!(m.starred);
+        assert!(!m.muted);
+
+        // Two offline unstar/star toggles failing in order keep confirmed `starred == true`.
+        let s1 = store.begin_channel_starred(general, false).unwrap();
+        let s2 = store.begin_channel_starred(general, true).unwrap();
+        store.fail_pending(s1);
+        store.fail_pending(s2);
+        assert!(store.channel(general).unwrap().membership.starred);
     }
 }

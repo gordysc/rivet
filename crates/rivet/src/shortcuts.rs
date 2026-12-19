@@ -4,6 +4,7 @@
 use rune::{Chord, ChordKey, ChordMod, Key, KeyEvent};
 
 use crate::compose::Format;
+use crate::pages::message_actions::ActionId;
 
 /// Section heading grouping related shortcuts in the Preferences reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -12,6 +13,8 @@ pub enum Group {
     Navigation,
     /// Writing and navigating conversations.
     Conversation,
+    /// Acting on a selected message when the message list has focus.
+    Messages,
     /// Formatting messages in the composer.
     Formatting,
     /// Preferences, sidebar, and text scale.
@@ -20,7 +23,7 @@ pub enum Group {
 
 impl Group {
     /// Every group in display order.
-    pub const ALL: [Self; 4] = [Self::Navigation, Self::Conversation, Self::Formatting, Self::View];
+    pub const ALL: [Self; 5] = [Self::Navigation, Self::Conversation, Self::Messages, Self::Formatting, Self::View];
 
     /// Plain heading shown above this group in Preferences.
     #[must_use]
@@ -28,6 +31,7 @@ impl Group {
         match self {
             Self::Navigation => "Navigation",
             Self::Conversation => "Conversation",
+            Self::Messages => "Messages",
             Self::Formatting => "Formatting",
             Self::View => "View",
         }
@@ -69,6 +73,11 @@ pub enum ShortcutId {
     NewLine,
     /// Opens inline editing for the reader's last message when the composer is empty.
     EditLastMessage,
+    /// Runs one action from [`crate::pages::message_actions::MESSAGE_ACTIONS`] on the selected
+    /// message when the message list has focus.
+    MessageAction(ActionId),
+    /// Opens the context menu on the selected message when the message list has focus.
+    MessageMenu,
     /// Applies or toggles a composer formatting action.
     Format(Format),
     /// Opens the Preferences dialog.
@@ -94,6 +103,8 @@ pub enum Handler {
     Composer,
     /// Handled by a focused conversation row or custom section header in the sidebar.
     Sidebar,
+    /// Handled by the focused message list (`pages/transcript.rs` and `pages/message_actions.rs`).
+    MessageList,
     /// Handled natively by Rune's focus engine or the focused text field.
     BuiltIn,
 }
@@ -119,6 +130,10 @@ pub enum KeySpec {
     Tab,
     /// Enter / Return key.
     Enter,
+    /// Delete or Backspace key.
+    Delete,
+    /// Context menu (Application) key or Shift+F10.
+    ContextMenu,
 }
 
 /// Platform-aware modifier and key combination for one shortcut.
@@ -163,18 +178,28 @@ impl ChordSpec {
         if m.cmd || m.ctrl || m.logo {
             return false;
         }
-        if m.alt != self.alt || m.shift != self.shift {
+        if m.alt != self.alt {
             return false;
         }
         match self.key {
-            KeySpec::Up => event.key == Key::Up,
-            KeySpec::Down => event.key == Key::Down,
-            KeySpec::UpDown => matches!(event.key, Key::Up | Key::Down),
-            KeySpec::Function(n) => event.key == Key::Function(n),
-            KeySpec::Escape => event.key == Key::Escape,
-            KeySpec::Tab => event.key == Key::Tab,
-            KeySpec::Enter => event.key == Key::Enter,
-            KeySpec::Char(_) | KeySpec::Plus => false,
+            KeySpec::Char(expected) => match &event.key {
+                Key::Text(typed) => {
+                    // Match a single unmodified ASCII letter regardless of Caps Lock or Shift.
+                    let mut chars = typed.chars();
+                    chars.next().is_some_and(|ch| ch.eq_ignore_ascii_case(&expected)) && chars.next().is_none()
+                }
+                _ => false,
+            },
+            KeySpec::Delete => m.shift == self.shift && matches!(event.key, Key::Delete | Key::Backspace),
+            KeySpec::ContextMenu => (!m.shift && event.key == Key::ContextMenu) || (m.shift && event.key == Key::Function(10)),
+            KeySpec::Up => m.shift == self.shift && event.key == Key::Up,
+            KeySpec::Down => m.shift == self.shift && event.key == Key::Down,
+            KeySpec::UpDown => m.shift == self.shift && matches!(event.key, Key::Up | Key::Down),
+            KeySpec::Function(n) => m.shift == self.shift && event.key == Key::Function(n),
+            KeySpec::Escape => m.shift == self.shift && event.key == Key::Escape,
+            KeySpec::Tab => m.shift == self.shift && event.key == Key::Tab,
+            KeySpec::Enter => m.shift == self.shift && event.key == Key::Enter,
+            KeySpec::Plus => false,
         }
     }
 
@@ -192,10 +217,16 @@ impl ChordSpec {
             caps.push(if macos { "⇧" } else { "Shift" });
         }
         caps.push(match self.key {
+            KeySpec::Char('a') => "A",
             KeySpec::Char('b') => "B",
             KeySpec::Char('c') => "C",
+            KeySpec::Char('e') => "E",
             KeySpec::Char('i') => "I",
             KeySpec::Char('k') => "K",
+            KeySpec::Char('l') => "L",
+            KeySpec::Char('p') => "P",
+            KeySpec::Char('r') => "R",
+            KeySpec::Char('t') => "T",
             KeySpec::Char('u') => "U",
             KeySpec::Char('x') => "X",
             KeySpec::Char('7') => "7",
@@ -220,6 +251,8 @@ impl ChordSpec {
                     "Enter"
                 }
             }
+            KeySpec::Delete => "Del",
+            KeySpec::ContextMenu => "Menu",
         });
         caps
     }
@@ -236,7 +269,7 @@ impl ChordSpec {
             KeySpec::Escape => ChordKey::Escape,
             KeySpec::Tab => ChordKey::Tab,
             KeySpec::Enter => ChordKey::Enter,
-            KeySpec::UpDown => return None,
+            KeySpec::UpDown | KeySpec::Delete | KeySpec::ContextMenu => return None,
         };
         let mut chord = Chord::new(key);
         if self.command {
@@ -389,6 +422,76 @@ pub const SHORTCUTS: &[Shortcut] = &[
         handler: Handler::Composer,
     },
     Shortcut {
+        id: ShortcutId::MessageAction(ActionId::React),
+        group: Group::Messages,
+        label: "Add reaction",
+        chord: ChordSpec { command: false, shift: false, alt: false, key: KeySpec::Char('r') },
+        handler: Handler::MessageList,
+    },
+    Shortcut {
+        id: ShortcutId::MessageAction(ActionId::ReplyInThread),
+        group: Group::Messages,
+        label: "Reply in thread",
+        chord: ChordSpec { command: false, shift: false, alt: false, key: KeySpec::Char('t') },
+        handler: Handler::MessageList,
+    },
+    Shortcut {
+        id: ShortcutId::MessageAction(ActionId::ToggleSave),
+        group: Group::Messages,
+        label: "Save for later",
+        chord: ChordSpec { command: false, shift: false, alt: false, key: KeySpec::Char('a') },
+        handler: Handler::MessageList,
+    },
+    Shortcut {
+        id: ShortcutId::MessageAction(ActionId::TogglePin),
+        group: Group::Messages,
+        label: "Pin or unpin message",
+        chord: ChordSpec { command: false, shift: false, alt: false, key: KeySpec::Char('p') },
+        handler: Handler::MessageList,
+    },
+    Shortcut {
+        id: ShortcutId::MessageAction(ActionId::CopyLink),
+        group: Group::Messages,
+        label: "Copy link",
+        chord: ChordSpec { command: false, shift: false, alt: false, key: KeySpec::Char('l') },
+        handler: Handler::MessageList,
+    },
+    Shortcut {
+        id: ShortcutId::MessageAction(ActionId::CopyText),
+        group: Group::Messages,
+        label: "Copy text",
+        chord: ChordSpec { command: false, shift: false, alt: false, key: KeySpec::Char('c') },
+        handler: Handler::MessageList,
+    },
+    Shortcut {
+        id: ShortcutId::MessageAction(ActionId::MarkUnread),
+        group: Group::Messages,
+        label: "Mark unread",
+        chord: ChordSpec { command: false, shift: false, alt: false, key: KeySpec::Char('u') },
+        handler: Handler::MessageList,
+    },
+    Shortcut {
+        id: ShortcutId::MessageAction(ActionId::Edit),
+        group: Group::Messages,
+        label: "Edit message",
+        chord: ChordSpec { command: false, shift: false, alt: false, key: KeySpec::Char('e') },
+        handler: Handler::MessageList,
+    },
+    Shortcut {
+        id: ShortcutId::MessageAction(ActionId::Delete),
+        group: Group::Messages,
+        label: "Delete message",
+        chord: ChordSpec { command: false, shift: false, alt: false, key: KeySpec::Delete },
+        handler: Handler::MessageList,
+    },
+    Shortcut {
+        id: ShortcutId::MessageMenu,
+        group: Group::Messages,
+        label: "Open message actions menu",
+        chord: ChordSpec { command: false, shift: false, alt: false, key: KeySpec::ContextMenu },
+        handler: Handler::MessageList,
+    },
+    Shortcut {
         id: ShortcutId::Format(Format::Bold),
         group: Group::Formatting,
         label: "Bold",
@@ -527,6 +630,27 @@ pub const fn format_chord(format: Format) -> Chord {
     Chord::new(ChordKey::Char('b')).with(ChordMod::Primary)
 }
 
+/// Returns the first message-list action in [`SHORTCUTS`] matching `event`.
+#[must_use]
+pub fn match_message_action(event: &KeyEvent) -> Option<ActionId> {
+    SHORTCUTS.iter().find_map(|entry| {
+        if entry.handler == Handler::MessageList
+            && let ShortcutId::MessageAction(id) = entry.id
+            && entry.chord.matches(event)
+        {
+            Some(id)
+        } else {
+            None
+        }
+    })
+}
+
+/// Returns `true` when `event` matches [`ShortcutId::MessageMenu`] (`Menu` or `Shift+F10`).
+#[must_use]
+pub fn is_message_menu_key(event: &KeyEvent) -> bool {
+    get(ShortcutId::MessageMenu).is_some_and(|entry| entry.chord.matches(event))
+}
+
 /// Looks up one entry in [`SHORTCUTS`] by [`ShortcutId`].
 #[must_use]
 pub fn get(id: ShortcutId) -> Option<&'static Shortcut> {
@@ -558,7 +682,8 @@ fn sample_event(chord: ChordSpec) -> KeyEvent {
     mods.shift = chord.shift;
     mods.alt = chord.alt;
     let key = match chord.key {
-        KeySpec::Char(c) => Key::Command(c),
+        KeySpec::Char(c) if chord.command => Key::Command(c),
+        KeySpec::Char(c) => Key::Text(c.to_string()),
         KeySpec::Plus => Key::Command('+'),
         KeySpec::Up | KeySpec::UpDown => Key::Up,
         KeySpec::Down => Key::Down,
@@ -566,6 +691,8 @@ fn sample_event(chord: ChordSpec) -> KeyEvent {
         KeySpec::Escape => Key::Escape,
         KeySpec::Tab => Key::Tab,
         KeySpec::Enter => Key::Enter,
+        KeySpec::Delete => Key::Delete,
+        KeySpec::ContextMenu => Key::ContextMenu,
     };
     KeyEvent { key, mods }
 }
@@ -632,6 +759,24 @@ mod tests {
         let equals = KeyEvent { key: Key::Command('='), mods: base };
         assert_eq!(match_app_shortcut(&plus).map(|s| s.id), Some(ShortcutId::TextLarger));
         assert_eq!(match_app_shortcut(&equals).map(|s| s.id), Some(ShortcutId::TextLarger));
+    }
+
+    /// Checks every message action in `MESSAGE_ACTIONS` is registered in `SHORTCUTS` under
+    /// `Group::Messages`, matches its shortcut key, and is never intercepted by global dispatch.
+    #[test]
+    fn every_message_action_is_in_shortcuts_under_messages_group() {
+        for spec in crate::pages::message_actions::MESSAGE_ACTIONS {
+            let entry = get(ShortcutId::MessageAction(spec.id)).expect("message action listed in SHORTCUTS");
+            assert_eq!(entry.group, Group::Messages);
+            assert_eq!(entry.handler, Handler::MessageList);
+            let event = sample_event(entry.chord);
+            assert_eq!(match_message_action(&event), Some(spec.id));
+            assert_eq!(match_app_shortcut(&event), None, "global dispatcher must not steal {:?}", spec.id);
+        }
+        let menu = get(ShortcutId::MessageMenu).expect("message menu key listed in SHORTCUTS");
+        assert_eq!(menu.group, Group::Messages);
+        assert!(is_message_menu_key(&KeyEvent { key: Key::ContextMenu, mods: rune::Mods::default() }));
+        assert!(is_message_menu_key(&KeyEvent { key: Key::Function(10), mods: rune::Mods { shift: true, ..rune::Mods::default() } }));
     }
 
     /// Checks macOS and Linux/Windows shortcut hints use each platform's modifier names.

@@ -6,6 +6,7 @@ use rune::{El, Link, LinkPaint, PillStyle, Span, TextStyle, Tx, col, el, rich, r
 use rune_kit::Kit;
 
 use crate::app::App;
+use crate::link::{self, MessageLink};
 use crate::theme;
 use crate::ui::emoji;
 
@@ -128,22 +129,40 @@ fn block(k: &Kit, names: &dyn Names, block: &Block) -> El {
 
 /// Words with their styles, links and mentions, in one element so that they wrap together.
 fn inline(k: &Kit, names: &dyn Names, content: &[Inline]) -> El {
+    build_line(k, names, content).build(k)
+}
+
+/// Converts parsed inline spans into a flat [`Line`] with styles, pills, and clickable links.
+fn build_line(k: &Kit, names: &dyn Names, content: &[Inline]) -> Line {
     let mut line = Line::default();
     for part in content {
         match part {
             Inline::Text { text, style } => {
-                let range = line.push(text);
-                line.style(k, range, *style);
+                // Detect bare `rivet://` message links inside non-code text runs so pasted message
+                // links stay clickable without modifying `rivet-core`'s mrkdwn parser.
+                let found = if style.code { Vec::new() } else { link::find_in_text(text) };
+                if found.is_empty() {
+                    let range = line.push(text);
+                    line.style(k, range, *style);
+                } else {
+                    let mut cursor = 0;
+                    for (span, parsed) in found {
+                        if span.start > cursor {
+                            let plain = line.push(&text[cursor..span.start]);
+                            line.style(k, plain, *style);
+                        }
+                        let raw = &text[span.clone()];
+                        line.push_link(k, raw, parsed.to_url_string(), *style);
+                        cursor = span.end;
+                    }
+                    if cursor < text.len() {
+                        let tail = line.push(&text[cursor..]);
+                        line.style(k, tail, *style);
+                    }
+                }
             }
             Inline::Link { url, label, style } => {
-                let range = line.push(label.as_deref().unwrap_or(url));
-                line.style(k, range.clone(), *style);
-                let mut span = Span::new(range.start, range.end).color(k.c.text_accent);
-                if theme::tokens(k).underline_links {
-                    span = span.underline(k.c.text_accent);
-                }
-                line.spans.push(span);
-                line.links.push((range, Target::Url(url.clone())));
+                line.push_link(k, label.as_deref().unwrap_or(url), url.clone(), *style);
             }
             Inline::Member(id) => {
                 let name = names.member(*id).unwrap_or_else(|| "someone".to_owned());
@@ -180,7 +199,7 @@ fn inline(k: &Kit, names: &dyn Names, content: &[Inline]) -> El {
             }
         }
     }
-    line.build(k)
+    line
 }
 
 /// A rounded ground behind a few words, with the space beside it left as it was written.
@@ -209,6 +228,19 @@ impl Line {
         let start = self.text.len();
         self.text.push_str(part);
         start..self.text.len()
+    }
+
+    /// Appends a clickable URL link styled with accent colour and optional underline matching the
+    /// active `underline_links` preference.
+    fn push_link(&mut self, k: &Kit, label: &str, url: String, style: markup::Style) {
+        let range = self.push(label);
+        self.style(k, range.clone(), style);
+        let mut span = Span::new(range.start, range.end).color(k.c.text_accent);
+        if theme::tokens(k).underline_links {
+            span = span.underline(k.c.text_accent);
+        }
+        self.spans.push(span);
+        self.links.push((range, Target::Url(url)));
     }
 
     /// Applies bold, italic, strikethrough, and inline-code formatting to `range`.
@@ -267,7 +299,9 @@ impl Line {
 fn follow(app: &mut App, id: &str, tx: &mut Tx) {
     match Target::parse(id) {
         Some(Target::Url(url)) => {
-            if tx.open_url(&url).is_err() {
+            if let Some(parsed) = MessageLink::parse(&url) {
+                app.open_message_link(parsed, tx);
+            } else if tx.open_url(&url).is_err() {
                 app.toast_error("That link couldn't be opened.");
             }
         }
@@ -306,5 +340,52 @@ mod tests {
         assert_eq!(of(":tada: done"), None);
         assert_eq!(of(":no_such_emoji:"), None);
         assert_eq!(of(&":tada:".repeat(MAX_JUMBO + 1)), None);
+    }
+
+    /// Empty [`Names`] resolver used by inline link formatting unit tests.
+    struct NoNames;
+
+    impl Names for NoNames {
+        fn member(&self, _: MemberId) -> Option<String> {
+            None
+        }
+
+        fn channel(&self, _: ChannelId) -> Option<String> {
+            None
+        }
+
+        fn is_me(&self, _: MemberId) -> bool {
+            false
+        }
+    }
+
+    /// Checks that bare `rivet://` links follow the `underline_links` preference just like
+    /// `Inline::Link`.
+    #[test]
+    fn bare_rivet_links_respect_underline_links_preference() {
+        let url = "rivet://workspaces/0197a5f0-0000-7000-8000-000000000001/channels/0197a5f0-0000-7000-8000-000000000002/messages/0197a5f0-0000-7000-8000-000000000003?seq=42";
+        let content = vec![Inline::Text { text: format!("See {url} now"), style: markup::Style::default() }];
+
+        let k_underlined = theme::build(crate::preferences::ThemeId::Copper, true, 1.0, true);
+        let underlined_line = build_line(&k_underlined, &NoNames, &content);
+        let (range, _) = underlined_line.links.first().expect("bare rivet link parsed");
+        assert!(
+            underlined_line
+                .spans
+                .iter()
+                .any(|span| span.start as usize == range.start && span.end as usize == range.end && span.underline.is_some()),
+            "bare rivet:// link must be underlined when underline_links is enabled"
+        );
+
+        let k_plain = theme::build(crate::preferences::ThemeId::Copper, true, 1.0, false);
+        let plain_line = build_line(&k_plain, &NoNames, &content);
+        let (range, _) = plain_line.links.first().expect("bare rivet link parsed");
+        assert!(
+            plain_line
+                .spans
+                .iter()
+                .any(|span| span.start as usize == range.start && span.end as usize == range.end && span.underline.is_none()),
+            "bare rivet:// link must not be underlined when underline_links is disabled"
+        );
     }
 }

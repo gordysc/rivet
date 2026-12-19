@@ -4,19 +4,21 @@
 //! page derives from the workspace up to date. Handlers that change something call it last; answers
 //! and updates from the server do so in [`crate::backend`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rivet_client::gateway::Update;
 use rivet_client::session::{SavedAccount, SavedDraft, SavedState};
-use rivet_client::store::{Applied, Item, Store};
+use rivet_client::store::{Applied, Item, PendingId, Store};
 use rivet_core::account::{Account, SignOut};
 use rivet_core::channel::{Channel, ChannelKind, Join, Leave, MarkRead, OpenDirect};
 use rivet_core::event::ClientFrame;
 use rivet_core::member::Member;
-use rivet_core::message::{Anchor, Delete, Edit, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post, React};
+use rivet_core::message::{Anchor, Edit, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post};
+use rivet_core::pins as core_pins;
+use rivet_core::saved as core_saved;
 use rivet_core::workspace::{Boot, CreateInvite, Role, WorkspaceEntry};
 use rivet_core::{ApiError, ChannelId, EventSeq, MemberId, MessageId, WorkspaceId};
 use rune::{TextEdit, Tx};
@@ -27,6 +29,7 @@ use uuid::Uuid;
 use crate::backend::Backend;
 use crate::compose::{self, ComposerState, Editing};
 use crate::pages::browse::Browser;
+use crate::pages::message_actions::{JumpTarget, MessageMenu, ReactionPicker};
 use crate::pages::sidebar;
 use crate::pages::sign_in::SignIn;
 use crate::pages::transcript::Transcript;
@@ -113,6 +116,29 @@ pub struct Toast {
     pub until: Timestamp,
 }
 
+/// Tracks manual "Mark unread" state for one channel so older failed or superseded requests never
+/// clear a newer request's `New` divider or auto-read suppression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ManualUnread {
+    /// Transcript `(unread_after, manual_unread)` before any manual-unread requests ran.
+    baseline: (Option<EventSeq>, bool),
+    /// Latest confirmed manual-unread `(id, target_last_read)` committed to [`Store`].
+    confirmed: Option<(PendingId, EventSeq)>,
+    /// In-flight `channels.markUnread` calls in creation order.
+    pending: Vec<(PendingId, EventSeq)>,
+}
+
+impl ManualUnread {
+    /// Returns the `last_read` target currently shown by the transcript divider, if any.
+    fn effective(&self) -> Option<EventSeq> {
+        let confirmed_id = self.confirmed.map(|(id, _)| id);
+        if let Some((_, seq)) = self.pending.iter().rev().find(|&&(id, _)| confirmed_id.is_none_or(|cid| id > cid)) {
+            return Some(*seq);
+        }
+        self.confirmed.map(|(_, seq)| seq)
+    }
+}
+
 /// A workspace being shown.
 pub struct Home {
     /// What the server has told us.
@@ -135,10 +161,27 @@ pub struct Home {
     pub editing: Option<Editing>,
     /// Sidebar organisation state: custom section dialogs, context menus, drag state, and filters.
     pub sidebar: SidebarOrg,
+    /// Open context menu on a message, if any.
+    pub message_menu: Option<MessageMenu>,
+    /// Open emoji reaction picker popover on a message, if any.
+    pub reaction_picker: Option<ReactionPicker>,
+    /// Thread composers currently checked for "Also send to #channel".
+    pub broadcast_places: HashSet<Place>,
+    /// Exponential backoff per channel for initial `pins.list` fetches (in-flight or retrying).
+    pins_retry: HashMap<ChannelId, Retry>,
+    /// Whether the workspace's initial `saved.list` pagination completed cleanly.
+    pub(crate) saved_loaded: bool,
+    /// Exponential backoff for initial `saved.list` fetches (in-flight or retrying).
+    saved_retry: Option<Retry>,
+    /// Channels explicitly marked unread by the reader, suppressing automatic `channels.markRead`
+    /// until they leave the channel or send a message.
+    pub(crate) manual_unread: HashMap<ChannelId, ManualUnread>,
+    /// Pending jump from a `rivet://` link waiting for `messages.history` to load around the message.
+    pub(crate) pending_jump: Option<JumpTarget>,
     /// When the server was last told that the reader is writing, and where.
     typing_told: Option<(Place, Timestamp)>,
     /// Reads sent and not yet confirmed, so that each is sent once.
-    read_told: HashMap<ChannelId, EventSeq>,
+    pub(crate) read_told: HashMap<ChannelId, EventSeq>,
     /// Exponential backoff per channel after failed `channels.markRead` calls.
     read_retry: HashMap<ChannelId, Retry>,
     /// Exponential backoff for retrying `workspaces.boot` after [`Update::Reload`] fails.
@@ -164,6 +207,14 @@ impl Home {
             drafts_dirty: false,
             editing: None,
             sidebar: SidebarOrg::default(),
+            message_menu: None,
+            reaction_picker: None,
+            broadcast_places: HashSet::new(),
+            pins_retry: HashMap::new(),
+            saved_loaded: false,
+            saved_retry: None,
+            manual_unread: HashMap::new(),
+            pending_jump: None,
             typing_told: None,
             read_told: HashMap::new(),
             read_retry: HashMap::new(),
@@ -248,6 +299,56 @@ impl Home {
     #[must_use]
     pub fn transcript_ref_at(&self, place: Place) -> Option<&Transcript> {
         [Some(&self.transcript), self.thread.as_ref()].into_iter().flatten().find(|t| t.place() == Some(place))
+    }
+
+    /// Records a newly started `channels.markUnread` request for `channel` and updates the
+    /// transcript's `New` divider immediately.
+    pub(crate) fn begin_manual_unread(&mut self, channel: ChannelId, id: PendingId, target: EventSeq) {
+        let baseline = self.transcript.place().filter(|p| p.channel == channel).map_or((None, false), |_| self.transcript.unread_marker());
+        let state = self.manual_unread.entry(channel).or_insert_with(|| ManualUnread { baseline, confirmed: None, pending: Vec::new() });
+        state.pending.push((id, target));
+        self.apply_manual_unread(channel);
+    }
+
+    /// Settles a finished `channels.markUnread` call for `channel`.
+    ///
+    /// When `accepted` is `true`, commits `(id, target)` as the confirmed manual-unread position
+    /// unless a newer request already confirmed.
+    pub(crate) fn finish_manual_unread(&mut self, channel: ChannelId, id: PendingId, accepted: bool) {
+        let Some(state) = self.manual_unread.get_mut(&channel) else { return };
+        let Some(pos) = state.pending.iter().position(|&(pid, _)| pid == id) else { return };
+        let (_, target) = state.pending.remove(pos);
+        if accepted && state.confirmed.is_none_or(|(cid, _)| id > cid) {
+            state.confirmed = Some((id, target));
+        }
+        self.apply_manual_unread(channel);
+    }
+
+    /// Removes only the failed `channels.markUnread` request `id` for `channel`, preserving any
+    /// newer confirmed or pending manual-unread divider.
+    pub(crate) fn fail_manual_unread(&mut self, channel: ChannelId, id: PendingId) {
+        let Some(state) = self.manual_unread.get_mut(&channel) else { return };
+        state.pending.retain(|&(pid, _)| pid != id);
+        self.apply_manual_unread(channel);
+    }
+
+    /// Projects `manual_unread[channel]` onto `self.transcript` or removes it when empty.
+    fn apply_manual_unread(&mut self, channel: ChannelId) {
+        let effective = self.manual_unread.get(&channel).and_then(ManualUnread::effective);
+        match effective {
+            Some(target) => {
+                if self.transcript.place().is_some_and(|p| p.channel == channel) {
+                    self.transcript.set_manual_unread(target);
+                }
+            }
+            None => {
+                if let Some(removed) = self.manual_unread.remove(&channel)
+                    && self.transcript.place().is_some_and(|p| p.channel == channel)
+                {
+                    self.transcript.restore_unread_marker(removed.baseline);
+                }
+            }
+        }
     }
 }
 
@@ -438,6 +539,12 @@ impl App {
     pub fn tick(&mut self, now: Timestamp) {
         self.now = now;
         self.toasts.retain(|toast| toast.until > now);
+        if let Some(home) = &mut self.home {
+            home.transcript.clear_expired_highlight(now);
+            if let Some(thread) = &mut home.thread {
+                thread.clear_expired_highlight(now);
+            }
+        }
         if self.home.as_ref().is_some_and(|home| home.reload.is_some_and(|retry| retry.ready(now))) {
             self.reload_workspace();
         }
@@ -446,6 +553,17 @@ impl App {
         });
         if read_due {
             self.mark_read();
+        }
+        let pins_due = self.home.as_ref().and_then(|home| {
+            let channel = home.transcript.place()?.channel;
+            (!home.store.pins_loaded(channel) && home.pins_retry.get(&channel).is_some_and(|retry| retry.ready(now))).then_some(channel)
+        });
+        if let Some(channel) = pins_due {
+            self.load_pins(channel);
+        }
+        let saved_due = self.home.as_ref().is_some_and(|home| !home.saved_loaded && home.saved_retry.is_some_and(|retry| retry.ready(now)));
+        if saved_due {
+            self.load_saved(None);
         }
         if self.home.as_ref().is_some_and(|home| home.drafts_dirty) {
             self.save();
@@ -581,7 +699,14 @@ impl App {
             Update::Online { active } => {
                 home.connection = Connection::Online;
                 home.reload = None;
+                // Clear waiting backoff on initial pin/saved fetches so reconnect retries right away
+                // without duplicating any call that is still in flight.
+                home.pins_retry.retain(|_, retry| retry.next_at.is_none());
+                if home.saved_retry.is_some_and(|retry| retry.next_at.is_some()) {
+                    home.saved_retry = None;
+                }
                 home.store.set_active(active);
+                self.load_if_empty();
             }
             Update::Offline { .. } => home.connection = Connection::Offline,
             Update::Signal(signal) => home.store.signal(signal, now),
@@ -764,8 +889,16 @@ impl App {
             return;
         };
         home.editing = None;
+        home.message_menu = None;
+        home.reaction_picker = None;
         home.heading_to = None;
+        if home.pending_jump.is_some_and(|jump| jump.place.channel != channel) {
+            home.pending_jump = None;
+        }
         if home.transcript.place().is_none_or(|place| place.channel != channel) {
+            if let Some(prev) = home.transcript.place() {
+                home.manual_unread.remove(&prev.channel);
+            }
             home.transcript = Transcript::new(Place { channel, thread: None }, Some(entry.membership.last_read));
             home.thread = None;
         }
@@ -842,43 +975,148 @@ impl App {
 
     // Messages
 
-    /// Asks for the newest messages of any conversation on show that has none yet.
+    /// Asks for the newest messages of any conversation on show that has none yet, plus the open
+    /// channel's pins and the member's saved items once per session.
     fn load_if_empty(&mut self) {
         let Some(home) = &self.home else { return };
+        let jump_place = home.pending_jump.map(|jump| jump.place);
         let empty: Vec<Place> = [Some(&home.transcript), home.thread.as_ref()]
             .into_iter()
             .flatten()
             .filter(|t| t.wants_first_page(&home.store))
             .filter_map(Transcript::place)
+            .filter(|place| Some(*place) != jump_place)
             .collect();
+        let need_pins = home
+            .transcript
+            .place()
+            .map(|place| place.channel)
+            .filter(|channel| !home.store.pins_loaded(*channel) && !home.pins_retry.contains_key(channel));
+        let need_saved = !home.saved_loaded && home.saved_retry.is_none();
         for place in empty {
             self.load(place, Anchor::Latest);
         }
+        if let Some(channel) = need_pins {
+            self.load_pins(channel);
+        }
+        if need_saved {
+            self.load_saved(None);
+        }
+    }
+
+    /// Fetches pinned messages for `channel` and stores them in [`Store`], retrying with
+    /// exponential backoff on transport failure or when the store refuses a stale snapshot.
+    fn load_pins(&mut self, channel: ChannelId) {
+        let now = self.now;
+        let Some(home) = &mut self.home else { return };
+        if home.store.pins_loaded(channel) {
+            home.pins_retry.remove(&channel);
+            return;
+        }
+        if home.pins_retry.get(&channel).is_some_and(|retry| !retry.ready(now)) {
+            return;
+        }
+        home.pins_retry.entry(channel).or_insert_with(Retry::in_flight).next_at = None;
+        self.backend.call(core_pins::List { channel }, move |app, answer| {
+            let now = app.now;
+            let Some(home) = &mut app.home else { return };
+            let stored = match answer {
+                Ok(output) => home.store.set_pins(channel, output),
+                Err(_) => false,
+            };
+            if stored || home.store.pins_loaded(channel) || home.store.channel(channel).is_none() {
+                home.pins_retry.remove(&channel);
+            } else {
+                home.pins_retry.entry(channel).or_insert_with(Retry::in_flight).failed(now);
+            }
+        });
+    }
+
+    /// Fetches one page of the signed-in member's in-progress saved items and follows `next`,
+    /// retrying with exponential backoff on failure or when the store refuses a stale snapshot.
+    fn load_saved(&mut self, after: Option<String>) {
+        let now = self.now;
+        let Some(home) = &mut self.home else { return };
+        if after.is_none() {
+            if home.saved_loaded {
+                home.saved_retry = None;
+                return;
+            }
+            if home.saved_retry.is_some_and(|retry| !retry.ready(now)) {
+                return;
+            }
+            home.saved_retry.get_or_insert_with(Retry::in_flight).next_at = None;
+        }
+        self.backend.call(
+            core_saved::List { state: core_saved::SavedState::InProgress, after, limit: core_saved::MAX_PAGE },
+            |app, answer| {
+                let now = app.now;
+                match answer {
+                    Ok(output) => {
+                        let next = output.next.clone();
+                        let stored = app.home.as_mut().is_some_and(|home| home.store.add_saved_page(output));
+                        if !stored {
+                            if let Some(home) = &mut app.home {
+                                home.saved_retry.get_or_insert_with(Retry::in_flight).failed(now);
+                            }
+                            return;
+                        }
+                        if next.is_some() {
+                            app.load_saved(next);
+                        } else if let Some(home) = &mut app.home {
+                            home.saved_loaded = true;
+                            home.saved_retry = None;
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(home) = &mut app.home {
+                            home.saved_retry.get_or_insert_with(Retry::in_flight).failed(now);
+                        }
+                    }
+                }
+            },
+        );
     }
 
     /// Asks for a page of messages, unless one is already on its way for this place.
-    pub fn load(&mut self, place: Place, from: Anchor) {
-        let Some(transcript) = self.home.as_mut().and_then(|home| home.transcript_at(place)) else { return };
+    ///
+    /// Returns `true` when a new `messages.history` request was sent.
+    pub fn load(&mut self, place: Place, from: Anchor) -> bool {
+        let Some(transcript) = self.home.as_mut().and_then(|home| home.transcript_at(place)) else { return false };
         if !transcript.start_loading() {
-            return;
+            return false;
         }
         let request = History { channel: place.channel, thread: place.thread, from, limit: PAGE };
         self.backend.call(request.clone(), move |app, answer| app.loaded(place, &request, answer));
+        true
     }
 
     /// Applies a finished `messages.history` answer to the store and clears the loading state.
     ///
-    /// The store refuses a page that's too old to bring up to date. This then asks for it again.
+    /// The store refuses a page that's too old to bring up to date. This then asks for it again,
+    /// unless a queued `rivet://` message jump is waiting to load around a specific message.
     fn loaded(&mut self, place: Place, request: &History, answer: Result<HistoryOutput, ApiError>) {
         let Some(home) = &mut self.home else { return };
         let failed = answer.as_ref().err().map(|error| error.message.clone());
+        let had_error = failed.is_some();
         let refused = answer.is_ok_and(|page| !home.store.add_page(request.clone(), page));
         if let Some(transcript) = home.transcript_at(place) {
             transcript.finish_loading(failed);
         }
-        // `changed` asks for a first page by itself while there's none, so only the others are asked for here.
-        if refused && !matches!(request.from, Anchor::Latest) {
+        let queued_jump = home.pending_jump.is_some_and(|jump| jump.place == place && !jump.requested);
+        if queued_jump {
+            self.complete_jump_if_ready(place, false);
+            return;
+        }
+        // `changed` asks for a first page by itself while there's none, so only the others (or a
+        // refused `Anchor::Latest` requested for a jump) are asked for here.
+        let retry_jump_latest = home.pending_jump.is_some_and(|jump| jump.place == place && jump.requested);
+        if refused && (!matches!(request.from, Anchor::Latest) || retry_jump_latest) {
             self.load(place, request.from);
+            return;
+        }
+        if !refused {
+            self.complete_jump_if_ready(place, had_error);
         }
     }
 
@@ -888,6 +1126,15 @@ impl App {
         let timeline = place.thread.map_or_else(|| home.store.timeline(place.channel), |thread| home.store.thread(thread));
         if let Some(seq) = timeline.filter(|t| t.more_before()).and_then(|t| t.oldest_seq()) {
             self.load(place, Anchor::Before(seq));
+        }
+    }
+
+    /// Asks for the page after what's shown when viewing older history from a message link jump.
+    pub fn load_newer(&mut self, place: Place) {
+        let Some(home) = &self.home else { return };
+        let timeline = place.thread.map_or_else(|| home.store.timeline(place.channel), |thread| home.store.thread(thread));
+        if let Some(seq) = timeline.filter(|t| t.more_after()).and_then(|t| t.newest_seq()) {
+            self.load(place, Anchor::After(seq));
         }
     }
 
@@ -907,7 +1154,11 @@ impl App {
         home.composers.remove(&place);
         home.drafts_dirty = true;
         home.typing_told = None;
-        let post = Post { channel: place.channel, text, thread: place.thread, broadcast: false, nonce: Uuid::new_v4(), files: Vec::new() };
+        let broadcast = place.thread.is_some() && home.broadcast_places.remove(&place);
+        if place.thread.is_none() || broadcast {
+            home.manual_unread.remove(&place.channel);
+        }
+        let post = Post { channel: place.channel, text, thread: place.thread, broadcast, nonce: Uuid::new_v4(), files: Vec::new() };
         home.store.post_started(&post, now);
         if let Some(transcript) = home.transcript_at(place) {
             transcript.follow();
@@ -930,11 +1181,18 @@ impl App {
     }
 
     /// Sends a message again after it failed. It can't be posted twice, as its nonce is the same.
+    ///
+    /// Reads channel, thread, broadcast, and text from the pending send tracked under `nonce` so
+    /// retrying a broadcast reply from the main channel still posts it as a reply in its thread.
     pub fn retry(&mut self, place: Place, nonce: Uuid, text: String) {
-        if let Some(home) = &mut self.home {
-            home.store.post_retried(nonce);
-        }
-        self.post(Post { channel: place.channel, text, thread: place.thread, broadcast: false, nonce, files: Vec::new() });
+        let Some(home) = &mut self.home else { return };
+        let pending = home.store.pending_send(nonce);
+        home.store.post_retried(nonce);
+        let post = match pending {
+            Some(p) => Post { channel: p.channel, text: p.text, thread: p.thread, broadcast: p.broadcast, nonce, files: Vec::new() },
+            None => Post { channel: place.channel, text, thread: place.thread, broadcast: false, nonce, files: Vec::new() },
+        };
+        self.post(post);
         self.changed();
     }
 
@@ -1036,18 +1294,29 @@ impl App {
         editing.submitted = Some(submitted_raw.clone());
         editing.error = None;
         let submitted_trimmed = text.clone();
+        // Record the event sequence before sending so a stale edit reply cannot overwrite a newer
+        // gateway update that arrives first.
+        let since = home.store.seq();
         self.backend.call(Edit { message, text }, move |app, answer| {
-            app.edit_finished(session, submitted_raw, submitted_trimmed, answer);
+            app.edit_finished(session, since, submitted_raw, submitted_trimmed, answer);
         });
     }
 
     /// Handles the server's answer to an inline edit, closing the editor only when the reply
     /// belongs to the open edit session and the text has not changed since Save was pressed.
-    pub fn edit_finished(&mut self, session: u64, submitted_raw: String, submitted_trimmed: String, answer: Result<Message, ApiError>) {
+    pub fn edit_finished(
+        &mut self,
+        session: u64,
+        since: EventSeq,
+        submitted_raw: String,
+        submitted_trimmed: String,
+        answer: Result<Message, ApiError>,
+    ) {
         let Some(home) = &mut self.home else { return };
         let matches_session = home.editing.as_ref().is_some_and(|e| e.session == session);
         match answer {
-            Ok(_) => {
+            Ok(updated) => {
+                let _ = home.store.apply_local_message_update(updated, since);
                 if !matches_session {
                     return;
                 }
@@ -1077,27 +1346,6 @@ impl App {
         }
     }
 
-    /// Asks before deleting a message.
-    pub fn ask_to_delete(&mut self, message: MessageId) {
-        self.confirm =
-            Some(Confirm::new("Delete this message?", "It's deleted for everyone, and can't be brought back.", "Delete", move |app| {
-                if let Some(home) = &mut app.home
-                    && home.editing.as_ref().is_some_and(|e| e.message == message)
-                {
-                    home.editing = None;
-                }
-                app.backend.call(Delete { message }, |app, answer| app.report(answer));
-            }));
-    }
-
-    /// Adds the reader's reaction, or takes it back if it's there.
-    pub fn toggle_reaction(&mut self, message: &Message, emoji: &str) {
-        let Some(home) = &self.home else { return };
-        let me = home.store.me().id;
-        let on = !message.reactions.iter().any(|reaction| reaction.emoji == emoji && reaction.members.contains(&me));
-        self.backend.call(React { message: message.id, emoji: emoji.to_owned(), on }, |app, answer| app.report(answer));
-    }
-
     /// Tells others that the reader is writing, every few seconds while they are.
     pub fn typed(&mut self, place: Place) {
         let now = self.now;
@@ -1124,6 +1372,7 @@ impl App {
         let (channel, newest, read) = (entry.channel.id, entry.channel.last_seq, entry.membership.last_read);
         let shown = home.store.timeline(channel).is_some_and(|timeline| !timeline.more_after());
         if !shown
+            || home.manual_unread.contains_key(&channel)
             || newest <= read
             || home.read_told.get(&channel).is_some_and(|told| *told >= newest)
             || home.read_retry.get(&channel).is_some_and(|retry| !retry.ready(now))
@@ -1309,17 +1558,14 @@ impl App {
         }
     }
 
-    /// Closes the topmost open dialog, menu, inline editor, or thread. Returns `true` if one closed.
+    /// Closes the topmost open overlay in one consistent Escape order: confirmation dialog,
+    /// invite dialog, preferences, channel browser, workspace menu, reaction picker, message
+    /// context menu, sidebar section dialog, sidebar context menu, composer suggestions or link
+    /// form, inline editor, then thread pane.
+    ///
+    /// Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
         if self.confirm.take().is_some() {
-            return true;
-        }
-        if self.home.as_ref().is_some_and(|home| home.sidebar.dialog.is_some()) {
-            self.close_section_dialog();
-            return true;
-        }
-        if self.home.as_ref().is_some_and(|home| home.sidebar.menu.is_some()) {
-            self.close_sidebar_menu();
             return true;
         }
         if self.invite.take().is_some() {
@@ -1334,6 +1580,25 @@ impl App {
         }
         if self.workspace_menu {
             self.workspace_menu = false;
+            return true;
+        }
+        if self.home.as_ref().is_some_and(|home| home.reaction_picker.is_some()) {
+            self.close_reaction_picker();
+            return true;
+        }
+        if self.home.as_ref().is_some_and(|home| home.message_menu.is_some()) {
+            self.close_message_menu();
+            return true;
+        }
+        if self.home.as_ref().is_some_and(|home| home.sidebar.dialog.is_some()) {
+            self.close_section_dialog();
+            return true;
+        }
+        if self.home.as_ref().is_some_and(|home| home.sidebar.menu.is_some()) {
+            self.close_sidebar_menu();
+            return true;
+        }
+        if self.close_composer_overlays(tx) {
             return true;
         }
         if self.home.as_ref().is_some_and(|home| home.editing.is_some()) {

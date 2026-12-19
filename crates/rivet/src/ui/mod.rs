@@ -15,7 +15,7 @@ use rune_kit::Kit;
 use rune_kit::shell::{self, SidebarToggle, SplitView, Toolbar};
 
 use crate::app::{App, Home};
-use crate::pages::{browse, channel, preferences, sidebar, sign_in};
+use crate::pages::{browse, channel, message_actions, preferences, sidebar, sign_in};
 use crate::preferences::{Preferences, Section};
 use crate::shortcuts::{self, Handler, ShortcutId};
 use crate::theme;
@@ -98,6 +98,7 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
     if let Some(thread) = beside {
         split = split.inspector(&app.pane, |s: &mut App| &mut s.pane, thread);
     }
+    message_actions::overlay(home, ui);
     // `on_key_preview` runs before focused text fields consume Alt+Arrow or global chords, while
     // leaving Escape, plain arrows, Enter, Tab, and formatting chords to open composer popups,
     // link editors, and inline editors. Stops at modal boundaries so dialogs still own their keys.
@@ -194,6 +195,8 @@ fn dispatch(app: &mut App, id: ShortcutId, handler: Handler, tx: &mut Tx) -> boo
         | ShortcutId::SendMessage
         | ShortcutId::NewLine
         | ShortcutId::EditLastMessage
-        | ShortcutId::Format(_) => false,
+        | ShortcutId::Format(_)
+        | ShortcutId::MessageAction(_)
+        | ShortcutId::MessageMenu => false,
     }
 }

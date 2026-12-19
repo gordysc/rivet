@@ -3,6 +3,7 @@
 pub mod browse;
 pub mod channel;
 pub mod composer;
+pub mod message_actions;
 pub mod preferences;
 pub mod sidebar;
 pub mod sign_in;
