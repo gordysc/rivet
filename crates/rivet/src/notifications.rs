@@ -342,6 +342,9 @@ pub fn sidebar_pause_label(member: &Member, now: Timestamp, zone: &TimeZone) -> 
     if let Some(until) = member.paused_until.filter(|&until| now < until) {
         return Some(format!("Paused {}", time::until(until, now, zone)));
     }
+    if let Some(status) = member.active_status(now).filter(|status| status.pause_notifications) {
+        return Some(status.until.map_or_else(|| "Paused by your status".into(), |end| format!("Paused {}", time::until(end, now, zone))));
+    }
     if member.is_paused(now)
         && let Some(schedule) = &member.dnd_schedule
     {
@@ -777,8 +780,8 @@ impl App {
                 match pause_state {
                     Some((true, _)) => self.resume_notifications(),
                     Some((false, true)) => {
-                        // Paused by daily schedule: open Preferences so the user can adjust it
-                        // rather than silently erasing their schedule.
+                        // Paused by the daily schedule or by a status: open Preferences, which
+                        // says why, instead of silently erasing either one.
                         self.notifications.notifier.bring_to_front(None);
                         self.open_preferences(Section::Notifications);
                     }
@@ -1343,7 +1346,31 @@ fn apply_notifications_answer(
 mod tests {
     //! Unit tests for Do Not Disturb time parsing, tomorrow calculation, and pause summaries.
 
+    use rivet_core::member::Status;
+    use rivet_core::samples;
+
     use super::*;
+
+    /// A status that pauses notifications is named as the reason, with its own end and never with
+    /// the end of a schedule that isn't active.
+    #[test]
+    fn pause_from_a_status_is_named_with_its_own_end() {
+        let utc = TimeZone::UTC;
+        let now: Timestamp = "2026-06-15T14:00:00Z".parse().unwrap();
+        let status = Status { emoji: "palm_tree".into(), text: "Holiday".into(), until: None, pause_notifications: true };
+        let night =
+            DndSchedule { start: Time::new(22, 0, 0, 0).unwrap(), end: Time::new(8, 0, 0, 0).unwrap(), days: ALL_WEEKDAYS.to_vec() };
+        let mut member = Member { status: Some(status.clone()), dnd_schedule: Some(night), ..samples::member() };
+        assert_eq!(pause_summary(&member, now, &utc).as_deref(), Some("Notifications paused by status"));
+        assert_eq!(sidebar_pause_label(&member, now, &utc).as_deref(), Some("Paused by your status"));
+
+        member.status = Some(Status { until: Some("2026-06-15T17:00:00Z".parse().unwrap()), ..status.clone() });
+        assert_eq!(pause_summary(&member, now, &utc).as_deref(), Some("Notifications paused by status until 5:00 PM"));
+        assert_eq!(sidebar_pause_label(&member, now, &utc).as_deref(), Some("Paused until 5:00 PM"));
+
+        member.status = Some(Status { pause_notifications: false, ..status });
+        assert_eq!(sidebar_pause_label(&member, now, &utc), None);
+    }
 
     /// Checks parsing of 24-hour and 12-hour local clock strings.
     #[test]

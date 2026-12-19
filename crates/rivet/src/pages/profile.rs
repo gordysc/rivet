@@ -1663,9 +1663,16 @@ fn format_status_short(status: &Status) -> String {
 }
 
 /// Summarises why a member's notifications are paused at `now`.
+///
+/// A pause by hand comes first, then one from their status, then their schedule.
 pub(crate) fn paused_summary(member: &Member, now: Timestamp, zone: &TimeZone) -> String {
     if let Some(until) = member.paused_until.filter(|&until| now < until) {
         format!("Notifications paused {}", time::until(until, now, zone))
+    } else if let Some(status) = member.active_status(now).filter(|status| status.pause_notifications) {
+        status.until.map_or_else(
+            || "Notifications paused by status".into(),
+            |end| format!("Notifications paused by status {}", time::until(end, now, zone)),
+        )
     } else if let Some(schedule) = &member.dnd_schedule {
         format!("Notifications paused on schedule until {}", schedule.end.strftime("%-I:%M %p"))
     } else {
