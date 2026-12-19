@@ -1,0 +1,9 @@
+name: Feature request
+description: Something Rivet should do
+labels: [enhancement]
+body:
+  - type: textarea
+    attributes: { label: What are you trying to do, description: "The problem first. A solution is welcome too." }
+    validations: { required: true }
+  - type: textarea
+    attributes: { label: How do you do it today }

@@ -1,0 +1,45 @@
+<div align="center">
+
+# Rivet
+
+**Team chat your company runs itself: fast, native, and yours.**
+
+[![CI](https://github.com/gordysc/rivet/actions/workflows/ci.yml/badge.svg)](https://github.com/gordysc/rivet/actions/workflows/ci.yml)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+</div>
+
+Rivet is a Slack-style chat for companies that want to hold their own conversations. The server is one
+binary over Postgres, and scales by running more of them. The app is native on Linux, macOS and
+Windows, written in Rust and drawn on the GPU with [Rune](https://github.com/anomalyco/rune). There's
+no browser inside it and no telemetry.
+
+It's early. The [issues](https://github.com/gordysc/rivet/issues) show what's built and what's next.
+
+## Run the server
+
+```sh
+git clone https://github.com/gordysc/rivet
+cd rivet
+make server/run    # starts Postgres and Redis in Docker, then the server on port 7400
+```
+
+`make` on its own lists everything else. You need [Rust](https://rustup.rs) and Docker.
+
+## How it works
+
+```mermaid
+flowchart LR
+  app[Rivet app] -- API calls --> one[rivet-server]
+  one -- events --> app
+  one & two[rivet-server] <--> db[(Postgres)]
+  one & two <-. "something changed" .-> redis[(Redis)]
+```
+
+Everything that changes in a workspace is an event in its log, in order. The app keeps its own copy and
+follows the log, so it's instant to use, and after a lost connection it picks up where it left off.
+[docs/architecture](docs/architecture/overview.md) has the rest.
+
+## License
+
+[MIT](LICENSE). Rivet isn't affiliated with Slack Technologies.
