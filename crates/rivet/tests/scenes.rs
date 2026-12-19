@@ -12,7 +12,7 @@ use rivet_client::session::SavedState;
 use rivet_client::store::Item;
 use rivet_core::channel::{Browse, BrowseEntry, BrowseOutput, Channel, ChannelKind, MarkRead, Membership};
 use rivet_core::event::{Event, Mentions};
-use rivet_core::message::{Edit, History, HistoryOutput, MessageKind, Post};
+use rivet_core::message::{Edit, History, HistoryOutput, Message, MessageKind, Post};
 use rivet_core::workspace::{Boot, BootOutput, CreateInvite, Invite};
 use rivet_core::{ApiError, ChannelId, ErrorCode, EventSeq, InviteId, MessageId, Method, WorkspaceId};
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
@@ -872,6 +872,21 @@ fn in_flight_edit_save_keeps_newer_edits_and_ignores_stale_session() {
     });
     let fresh = runtime.state.home.as_ref().and_then(|h| h.editing.as_ref()).expect("stale reply must not close fresh edit");
     assert_eq!(fresh.edit.text, "Fresh edit");
+
+    // A failed save still says so after its editor was replaced.
+    runtime.update(|s, tx| {
+        s.toasts.clear();
+        s.finish_editing();
+        s.cancel_editing(tx);
+        s.start_editing(place, &original);
+    });
+    let failed_call = runtime.state.backend.take_call(Edit::NAME).expect("failing edit sent");
+    runtime.update(|s, _| {
+        failed_call.deliver::<Message>(s, Err(ApiError::new(ErrorCode::Internal, "Couldn't save the message.")));
+    });
+    assert!(runtime.state.toasts.iter().any(|toast| toast.error), "the error must show as a notice");
+    let open = runtime.state.home.as_ref().and_then(|h| h.editing.as_ref()).expect("the open editor stays");
+    assert_eq!(open.error, None);
 }
 
 /// Verifies editing composer text while the link bar is open closes the stale link form instead of

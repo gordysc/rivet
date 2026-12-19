@@ -1018,7 +1018,8 @@ impl App {
                     editing.saving = false;
                     editing.submitted = None;
                     editing.error = Some(error.message);
-                } else if home.editing.is_none() {
+                } else {
+                    // That editor is gone, so a notice is the only place left for the error.
                     self.toast_error(error.message);
                 }
             }
