@@ -204,14 +204,14 @@ async fn validation_refuses_bad_profiles_statuses_and_dnd(db: PgPool) {
 
     let past = Timestamp::now() - SignedDuration::from_secs(60);
     let bad_statuses = [
-        Status { emoji: String::new(), text: "   ".into(), until: None },
-        Status { emoji: "<script>".into(), text: "Hi".into(), until: None },
-        Status { emoji: "UPPER".into(), text: String::new(), until: None },
-        Status { emoji: "🎉".into(), text: String::new(), until: None },
-        Status { emoji: "a".repeat(101), text: String::new(), until: None },
-        Status { emoji: "coffee".into(), text: "x".repeat(MAX_STATUS_TEXT + 1), until: None },
-        Status { emoji: "coffee".into(), text: "Line 1\nLine 2".into(), until: None },
-        Status { emoji: "coffee".into(), text: "Past".into(), until: Some(past) },
+        Status { emoji: String::new(), text: "   ".into(), until: None, ..Default::default() },
+        Status { emoji: "<script>".into(), text: "Hi".into(), until: None, ..Default::default() },
+        Status { emoji: "UPPER".into(), text: String::new(), until: None, ..Default::default() },
+        Status { emoji: "🎉".into(), text: String::new(), until: None, ..Default::default() },
+        Status { emoji: "a".repeat(101), text: String::new(), until: None, ..Default::default() },
+        Status { emoji: "coffee".into(), text: "x".repeat(MAX_STATUS_TEXT + 1), until: None, ..Default::default() },
+        Status { emoji: "coffee".into(), text: "Line 1\nLine 2".into(), until: None, ..Default::default() },
+        Status { emoji: "coffee".into(), text: "Past".into(), until: Some(past), ..Default::default() },
     ];
     for status in bad_statuses {
         assert_eq!(ada.refused(SetStatus { status: Some(status) }).await, ErrorCode::Invalid);
@@ -236,7 +236,14 @@ async fn status_sets_clears_hides_immediately_on_expiry_and_ignores_no_ops(db: P
     let until = future(3600);
 
     let set = ada
-        .call(SetStatus { status: Some(Status { emoji: "wave::skin-tone-3".into(), text: "  In a meeting  ".into(), until: Some(until) }) })
+        .call(SetStatus {
+            status: Some(Status {
+                emoji: "wave::skin-tone-3".into(),
+                text: "  In a meeting  ".into(),
+                until: Some(until),
+                ..Default::default()
+            }),
+        })
         .await
         .unwrap();
     let status = set.status.as_ref().unwrap();
@@ -245,17 +252,23 @@ async fn status_sets_clears_hides_immediately_on_expiry_and_ignores_no_ops(db: P
 
     // Repeating the same status (even with sub-microsecond timestamp precision) logs nothing.
     let seq = ada.boot().await.seq;
-    ada.call(SetStatus { status: Some(Status { emoji: "wave::skin-tone-3".into(), text: "In a meeting".into(), until: Some(until) }) })
-        .await
-        .unwrap();
+    ada.call(SetStatus {
+        status: Some(Status { emoji: "wave::skin-tone-3".into(), text: "In a meeting".into(), until: Some(until), ..Default::default() }),
+    })
+    .await
+    .unwrap();
     assert_eq!(ada.boot().await.seq, seq);
 
     // Emoji-only and text-only statuses are both allowed.
-    let emoji_only =
-        ada.call(SetStatus { status: Some(Status { emoji: "palm_tree".into(), text: String::new(), until: None }) }).await.unwrap();
+    let emoji_only = ada
+        .call(SetStatus { status: Some(Status { emoji: "palm_tree".into(), text: String::new(), until: None, ..Default::default() }) })
+        .await
+        .unwrap();
     assert_eq!(emoji_only.status.as_ref().unwrap().emoji, "palm_tree");
-    let text_only =
-        ada.call(SetStatus { status: Some(Status { emoji: String::new(), text: "Heads down".into(), until: None }) }).await.unwrap();
+    let text_only = ada
+        .call(SetStatus { status: Some(Status { emoji: String::new(), text: "Heads down".into(), until: None, ..Default::default() }) })
+        .await
+        .unwrap();
     assert_eq!(text_only.status.as_ref().unwrap().text, "Heads down");
 
     // Clearing logs once, then is a no-op.
@@ -266,7 +279,11 @@ async fn status_sets_clears_hides_immediately_on_expiry_and_ignores_no_ops(db: P
     assert_eq!(ada.boot().await.seq, seq);
 
     // Readers treat an expired status as gone immediately, even before the background task runs.
-    ada.call(SetStatus { status: Some(Status { emoji: "coffee".into(), text: "Break".into(), until: Some(future(3600)) }) }).await.unwrap();
+    ada.call(SetStatus {
+        status: Some(Status { emoji: "coffee".into(), text: "Break".into(), until: Some(future(3600)), ..Default::default() }),
+    })
+    .await
+    .unwrap();
     sqlx::query("update members set status_until = now() - interval '1 second' where id = $1")
         .bind(ada.member())
         .execute(&db)
@@ -284,7 +301,11 @@ async fn status_expires_without_anyone_asking_and_catches_up_in_batches(db: PgPo
     let mut bobs = bob.listen().await;
 
     let soon = Timestamp::now() + SignedDuration::from_millis(500);
-    ada.call(SetStatus { status: Some(Status { emoji: "sandwich".into(), text: "Lunch".into(), until: Some(soon) }) }).await.unwrap();
+    ada.call(SetStatus {
+        status: Some(Status { emoji: "sandwich".into(), text: "Lunch".into(), until: Some(soon), ..Default::default() }),
+    })
+    .await
+    .unwrap();
     let (_, set_event) = bobs.event().await;
     assert!(matches!(set_event, Event::MemberUpdated { member } if member.id == ada.member() && member.status.is_some()));
 
@@ -497,7 +518,9 @@ async fn guests_see_only_channel_peers_at_boot_live_and_on_catch_up(db: PgPool) 
     let mut guss = gus.listen().await;
     let _dan = ada.invite("Dan", Role::Member).await;
     cleo.call(UpdateProfile { title: Some("Secret agent".into()), ..Default::default() }).await.unwrap();
-    cleo.call(SetStatus { status: Some(Status { emoji: "detective".into(), text: "Hidden".into(), until: None }) }).await.unwrap();
+    cleo.call(SetStatus { status: Some(Status { emoji: "detective".into(), text: "Hidden".into(), until: None, ..Default::default() }) })
+        .await
+        .unwrap();
     bob.call(SetDnd { pause_until: Update::Set(future(600)), schedule: Update::Keep }).await.unwrap();
     gwen.call(UpdateProfile { pronouns: Some("she/her".into()), ..Default::default() }).await.unwrap();
     guss.assert_quiet().await;
@@ -537,8 +560,14 @@ async fn guests_see_only_channel_peers_at_boot_live_and_on_catch_up(db: PgPool) 
     );
 
     let soon = Timestamp::now() + SignedDuration::from_millis(500);
-    cleo.call(SetStatus { status: Some(Status { emoji: "ghost".into(), text: "Stranger".into(), until: Some(soon) }) }).await.unwrap();
-    ada.call(SetStatus { status: Some(Status { emoji: "tea".into(), text: "Tea".into(), until: Some(soon) }) }).await.unwrap();
+    cleo.call(SetStatus {
+        status: Some(Status { emoji: "ghost".into(), text: "Stranger".into(), until: Some(soon), ..Default::default() }),
+    })
+    .await
+    .unwrap();
+    ada.call(SetStatus { status: Some(Status { emoji: "tea".into(), text: "Tea".into(), until: Some(soon), ..Default::default() }) })
+        .await
+        .unwrap();
     let (_, set_event) = guss.event().await;
     assert!(matches!(set_event, Event::MemberUpdated { member } if member.id == ada.member() && member.status.is_some()));
     let (_, cleared_event) = guss.event().await;

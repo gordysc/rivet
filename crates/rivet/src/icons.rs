@@ -99,6 +99,11 @@ icons! {
     FLAG = "i-flag", r#"<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1Z"/><path d="M4 22v-7"/>"#;
     UPLOAD = "i-upload", r#"<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/>"#;
     TAG = "i-tag", r#"<path d="M12.6 2.6A2 2 0 0 0 11.2 2H4a2 2 0 0 0-2 2v7.2a2 2 0 0 0 .6 1.4l8.7 8.7a2.4 2.4 0 0 0 3.4 0l6.6-6.6a2.4 2.4 0 0 0 0-3.4Z"/><circle cx="7.5" cy="7.5" r="1" fill="currentColor"/>"#;
+    FORWARD = "i-forward", r#"<path d="m15 5 5 5-5 5"/><path d="M4 19v-5a4 4 0 0 1 4-4h12"/>"#;
+    CALENDAR = "i-calendar", r#"<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4"/><path d="M8 3v4"/><path d="M3 10h18"/>"#;
+    BOT = "i-bot", r#"<path d="M12 8V4H8"/><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M2 14h2"/><path d="M20 14h2"/><path d="M15 13v2"/><path d="M9 13v2"/>"#;
+    KEY = "i-key", r#"<circle cx="8" cy="15" r="4.5"/><path d="m11.5 11.5 8.5-8.5"/><path d="m17 6 3 3"/><path d="m14.5 8.5 2 2"/>"#;
+    WEBHOOK = "i-webhook", r#"<path d="M18 16.98h-5.99c-1.1 0-1.95.94-2.48 1.9A4 4 0 0 1 2 17c.01-.7.2-1.4.57-2"/><path d="m6 17 3.13-5.78c.53-.97.1-2.18-.5-3.1a4 4 0 1 1 6.89-4.06"/><path d="m12 6 3.13 5.73C15.66 12.7 16.9 13 18 13a4 4 0 0 1 0 8"/>"#;
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures_util::{SinkExt as _, StreamExt as _};
 use rivet_core::account::{Secret, Session, SignUp};
 use rivet_core::channel::{MarkRead, OpenDirect};
-use rivet_core::event::{ClientFrame, ServerFrame};
+use rivet_core::event::{ClientFrame, ServerFrame, Signal};
 use rivet_core::file::File;
 use rivet_core::message::{Message, Post};
 use rivet_core::method::WORKSPACE_HEADER;
@@ -412,6 +412,20 @@ impl Gateway {
     /// Use this, and not a ping, to show that no event comes. The gateway answers a ping at once,
     /// so an event that is still on its way can arrive after the pong.
     pub async fn assert_quiet(&mut self) {
+        self.reach_fence(|_| false).await;
+    }
+
+    /// Like [`Self::assert_quiet`], but allows presence signals.
+    ///
+    /// Use this when other people connected after this one. The server tells everyone about them a
+    /// moment later, at a time that a test can't know.
+    pub async fn assert_no_events(&mut self) {
+        self.reach_fence(|frame| matches!(frame, ServerFrame::Signal { signal: Signal::Presence { .. } })).await;
+    }
+
+    /// Reads frames until the feed has passed the current log position, and fails on any frame
+    /// that `allowed` doesn't accept.
+    async fn reach_fence(&mut self, allowed: impl Fn(&ServerFrame) -> bool) {
         // Marking a self-DM read logs a member-only event strictly after everything already
         // committed, without sending anything to other connections in the workspace.
         let dm = self.person.call(OpenDirect { members: Vec::new() }).await.unwrap().channel.id;
@@ -422,6 +436,7 @@ impl Gateway {
                 ServerFrame::Event { seq, event: Event::MembershipUpdated { channel, .. } } if channel == dm && seq > before => return,
                 ServerFrame::Event { event: Event::ChannelJoined { entry }, .. } if entry.channel.id == dm => {}
                 ServerFrame::Event { event: Event::ChannelUpdated { channel }, .. } if channel.id == dm => {}
+                other if allowed(&other) => {}
                 other => panic!("expected no events, got {other:?}"),
             }
         }

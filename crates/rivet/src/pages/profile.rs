@@ -155,7 +155,7 @@ fn end_of_day(now: Timestamp, zone: &TimeZone, extra_days: i64) -> Option<Timest
 
 /// Computes 9:00 AM tomorrow in `zone` for "Pause notifications until tomorrow".
 #[must_use]
-fn tomorrow_morning(now: Timestamp, zone: &TimeZone) -> Timestamp {
+pub(crate) fn tomorrow_morning(now: Timestamp, zone: &TimeZone) -> Timestamp {
     let fallback = now.saturating_add(SignedDuration::from_hours(12)).unwrap_or(Timestamp::MAX);
     let Ok(tomorrow) = zone.to_datetime(now).date().tomorrow() else { return fallback };
     let dt = tomorrow.to_datetime(Time::constant(9, 0, 0, 0));
@@ -195,6 +195,9 @@ pub struct StatusDialog {
     pub text: TextEdit,
     /// Selected automatic clear option.
     pub clear_after: ClearAfter,
+    /// Whether the status pauses notifications. The dialog doesn't show this yet. It keeps the
+    /// choice of the status that is being edited, so that a new text never ends a pause unseen.
+    pub pause_notifications: bool,
     /// Whether the inline quick-emoji picker grid is currently expanded.
     pub emoji_picker: bool,
     /// Validation error shown inside the dialog.
@@ -400,6 +403,8 @@ impl App {
     /// rolling back with an error toast if the server refuses.
     pub fn set_dnd_pause(&mut self, pause_until: Update<Timestamp>) {
         self.profile.close_self_menu();
+        self.notifications.custom_pause_open = false;
+        self.notifications.custom_pause_error = None;
         let Some(home) = &mut self.home else { return };
         let next_pause = match &pause_until {
             Update::Keep => return,
@@ -430,6 +435,7 @@ impl App {
                 emoji: status.emoji.clone(),
                 text: TextEdit::new(status.text.clone()),
                 clear_after: status.until.map_or(ClearAfter::Never, ClearAfter::Keep),
+                pause_notifications: status.pause_notifications,
                 emoji_picker: false,
                 error: None,
             },
@@ -456,7 +462,7 @@ impl App {
             return;
         }
         let until = dialog.clear_after.resolve(self.now, &self.zone);
-        let next_status = Status { emoji: dialog.emoji.clone(), text: trimmed, until };
+        let next_status = Status { emoji: dialog.emoji.clone(), text: trimmed, until, pause_notifications: dialog.pause_notifications };
         self.profile.status_dialog = None;
         self.send_status(Some(next_status));
     }
@@ -596,7 +602,12 @@ fn validate_profile(display_name: &str, full_name: &str, title: &str, pronouns: 
 
 /// Settles an optimistic member mutation via [`rivet_client::store::Store::finish_member_update`]
 /// on success or [`rivet_client::store::Store::fail_pending`] with an error notice on refusal.
-fn apply_member_answer(app: &mut App, workspace: WorkspaceId, pending_id: PendingId, answer: Result<Member, rivet_core::ApiError>) {
+pub(crate) fn apply_member_answer(
+    app: &mut App,
+    workspace: WorkspaceId,
+    pending_id: PendingId,
+    answer: Result<Member, rivet_core::ApiError>,
+) {
     if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
         return;
     }
@@ -703,8 +714,15 @@ pub fn author_avatar(home: &Home, k: &Kit, author: MemberId, size: f32, anchor_k
 /// Clickable, hover-card-enabled author name for a message row.
 pub fn author_name(home: &Home, k: &Kit, author: MemberId, compact: bool, anchor_key: String) -> El {
     let name = home.member_name(author).to_owned();
-    let deactivated = home.store.member(author).is_some_and(|m| m.deactivated);
-    let label = if deactivated { format!("{name} (deactivated), view profile") } else { format!("{name}, view profile") };
+    let member = home.store.member(author);
+    let bot = member.is_some_and(|m| m.bot);
+    let deactivated = member.is_some_and(|m| m.deactivated);
+    let label = match (bot, deactivated) {
+        (true, true) => format!("{name}, App (disabled), view profile"),
+        (true, false) => format!("{name}, App, view profile"),
+        (false, true) => format!("{name} (deactivated), view profile"),
+        (false, false) => format!("{name}, view profile"),
+    };
     let hover_key = anchor_key.clone();
     let size = if compact { 14.0 } else { 15.0 };
     let mut trigger = row()
@@ -721,8 +739,11 @@ pub fn author_name(home: &Home, k: &Kit, author: MemberId, compact: bool, anchor
         .child(
             text(name).font(k.text(TextStyle::new(size, 650.0))).color(if deactivated { k.c.text_muted } else { k.c.text_base }).truncate(),
         );
+    if bot {
+        trigger = trigger.child(widgets::app_badge(k));
+    }
     if deactivated {
-        trigger = trigger.child(Badge::new("Deactivated").variant(BadgeVariant::Subtle).build(k));
+        trigger = trigger.child(Badge::new(if bot { "Disabled" } else { "Deactivated" }).variant(BadgeVariant::Subtle).build(k));
     }
     trigger
 }
@@ -776,7 +797,9 @@ pub fn hover_card(app: &App, ui: &mut Ui<'_>) {
         .center_y()
         .min_w(0.0)
         .child(text(member.display_name.clone()).font(k.text(TextStyle::new(15.0, 650.0))).color(k.c.text_base).truncate());
-    if !member.deactivated {
+    if member.bot {
+        name_line = name_line.child(widgets::app_badge(k));
+    } else if !member.deactivated {
         name_line = name_line.child(avatar::presence(k, active));
     }
     if let Some(badge) = role_badge(k, member) {
@@ -784,47 +807,56 @@ pub fn hover_card(app: &App, ui: &mut Ui<'_>) {
     }
 
     let mut identity = col().grow(1.0).min_w(0.0).gap(2.0).child(name_line);
-    let sub = full_name_and_pronouns(member);
-    if !sub.is_empty() {
-        identity = identity.child(text(sub).font(k.ty.text_small).color(k.c.text_muted).truncate());
-    }
-    if !member.title.is_empty() {
-        identity = identity.child(text(member.title.clone()).font(k.ty.text_small).color(k.c.text_muted).truncate());
+    if member.bot {
+        let desc = bot_description(home, member);
+        if !desc.is_empty() {
+            identity = identity.child(text(desc.to_owned()).font(k.ty.text_small).color(k.c.text_muted).wrap());
+        }
+    } else {
+        let sub = full_name_and_pronouns(member);
+        if !sub.is_empty() {
+            identity = identity.child(text(sub).font(k.ty.text_small).color(k.c.text_muted).truncate());
+        }
+        if !member.title.is_empty() {
+            identity = identity.child(text(member.title.clone()).font(k.ty.text_small).color(k.c.text_muted).truncate());
+        }
     }
     content = content.child(row().w_full().gap(12.0).items_start().child(face).child(identity));
 
-    // Active status line.
-    if let Some(status) = member.active_status(app.now) {
-        content = content.child(status_pill(app, home, k, status));
-    }
+    if !member.bot {
+        // Active status line.
+        if let Some(status) = member.active_status(app.now) {
+            content = content.child(status_pill(app, home, k, status));
+        }
 
-    // Local time and DND summary.
-    if let Some(tz) = member.time_zone.as_deref()
-        && let Some((clock, diff)) = time::local_with_diff(app.now, tz, &app.zone)
-    {
-        content = content.child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(icon(&icons::CLOCK, 13.0).color(k.c.icon_muted))
-                .child(text(format!("{clock} local time · {diff}")).font(k.ty.text_small).color(k.c.text_muted).truncate()),
-        );
-    }
-    if !member.deactivated && member.is_paused(app.now) {
-        content = content.child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(icon(&icons::BELL_OFF, 13.0).color(k.c.icon_muted))
-                .child(text(paused_summary(member, app.now, &app.zone)).font(k.ty.text_small).color(k.c.text_muted).truncate()),
-        );
+        // Local time and DND summary.
+        if let Some(tz) = member.time_zone.as_deref()
+            && let Some((clock, diff)) = time::local_with_diff(app.now, tz, &app.zone)
+        {
+            content = content.child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(icon(&icons::CLOCK, 13.0).color(k.c.icon_muted))
+                    .child(text(format!("{clock} local time · {diff}")).font(k.ty.text_small).color(k.c.text_muted).truncate()),
+            );
+        }
+        if !member.deactivated && member.is_paused(app.now) {
+            content = content.child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(icon(&icons::BELL_OFF, 13.0).color(k.c.icon_muted))
+                    .child(text(paused_summary(member, app.now, &app.zone)).font(k.ty.text_small).color(k.c.text_muted).truncate()),
+            );
+        }
     }
 
     // Action buttons.
     let target = member.id;
     let copy_value = member.display_name.clone();
     let mut actions = row().w_full().gap(6.0).pt(2.0);
-    if !is_me && !member.deactivated {
+    if !is_me && !member.deactivated && !member.bot {
         actions = actions.child(
             Button::new("Message")
                 .variant(ButtonVariant::Contrast)
@@ -904,17 +936,27 @@ pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
         .center_y()
         .flex_wrap()
         .child(text(member.display_name.clone()).key("profile-display-name").font(k.text(widgets::TITLE)).color(k.c.text_base).wrap());
+    if member.bot {
+        name_row = name_row.child(widgets::app_badge(k).key("profile-app-badge"));
+    }
     if let Some(badge) = role_badge(k, member) {
         name_row = name_row.child(badge);
     }
 
     let mut identity = col().grow(1.0).min_w(0.0).gap(if tight { 3.0 } else { 6.0 }).child(name_row);
-    let sub = full_name_and_pronouns(member);
-    if !sub.is_empty() {
-        identity = identity.child(text(sub).key("profile-full-name").font(k.ty.ui).color(k.c.text_muted).wrap());
-    }
-    if !member.title.is_empty() {
-        identity = identity.child(text(member.title.clone()).key("profile-title").font(k.ty.body).color(k.c.text_base).wrap());
+    if member.bot {
+        let desc = bot_description(home, member);
+        if !desc.is_empty() {
+            identity = identity.child(text(desc.to_owned()).key("profile-bot-description").font(k.ty.body).color(k.c.text_base).wrap());
+        }
+    } else {
+        let sub = full_name_and_pronouns(member);
+        if !sub.is_empty() {
+            identity = identity.child(text(sub).key("profile-full-name").font(k.ty.ui).color(k.c.text_muted).wrap());
+        }
+        if !member.title.is_empty() {
+            identity = identity.child(text(member.title.clone()).key("profile-title").font(k.ty.body).color(k.c.text_base).wrap());
+        }
     }
     let hero = if tight {
         row().w_full().gap(12.0).items_start().child(face).child(identity)
@@ -923,7 +965,17 @@ pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
     };
     body = body.child(hero);
 
-    if member.deactivated {
+    if member.bot {
+        if member.deactivated {
+            body = body.child(
+                Callout::warning()
+                    .title("Disabled app")
+                    .description("This app is turned off. Its past messages remain visible.")
+                    .build(k)
+                    .key("profile-deactivated"),
+            );
+        }
+    } else if member.deactivated {
         body = body.child(
             Callout::warning()
                 .title("Deactivated account")
@@ -953,8 +1005,10 @@ pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
         body = body.child(state_col);
     }
 
-    // Active status card.
-    if let Some(status) = member.active_status(app.now) {
+    // Active status card (humans only).
+    if !member.bot
+        && let Some(status) = member.active_status(app.now)
+    {
         body = body.child(status_pill(app, home, k, status).key("profile-status-card"));
     }
 
@@ -962,39 +1016,58 @@ pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
     let target = member.id;
     let copy_value = member.display_name.clone();
     let mut actions = row().w_full().gap(8.0).flex_wrap();
-    if is_me {
-        actions = actions
-            .child(
-                widgets::primary(k, "Edit profile", |s: &mut App, tx: &mut Tx| {
-                    s.open_edit_profile(tx);
-                    s.profile.dialog_return_focus = Some("profile-edit");
+    if member.bot {
+        if home.store.can_manage_apps() {
+            actions = actions.child(
+                widgets::secondary(k, "Manage apps", |s: &mut App, tx: &mut Tx| {
+                    s.open_apps_from(Some("profile-manage-apps".to_owned()), tx);
                 })
-                .key("profile-edit"),
-            )
-            .child(
-                widgets::secondary(
-                    k,
-                    if member.active_status(app.now).is_some() { "Edit status" } else { "Set status" },
-                    |s: &mut App, tx: &mut Tx| {
-                        s.open_status_dialog(tx);
-                        s.profile.dialog_return_focus = Some("profile-status");
-                    },
-                )
-                .key("profile-status"),
+                .key("profile-manage-apps"),
             );
-    } else if !member.deactivated {
-        actions = actions.child(widgets::primary(k, "Message", move |s: &mut App| s.open_direct(vec![target])).key("profile-message"));
+        }
+        actions = actions.child(
+            widgets::secondary(k, "Copy name", move |s: &mut App, tx: &mut Tx| {
+                tx.copy(&copy_value);
+                s.toast("App name copied.");
+            })
+            .key("profile-copy-name"),
+        );
+    } else {
+        if is_me {
+            actions = actions
+                .child(
+                    widgets::primary(k, "Edit profile", |s: &mut App, tx: &mut Tx| {
+                        s.open_edit_profile(tx);
+                        s.profile.dialog_return_focus = Some("profile-edit");
+                    })
+                    .key("profile-edit"),
+                )
+                .child(
+                    widgets::secondary(
+                        k,
+                        if member.active_status(app.now).is_some() { "Edit status" } else { "Set status" },
+                        |s: &mut App, tx: &mut Tx| {
+                            s.open_status_dialog(tx);
+                            s.profile.dialog_return_focus = Some("profile-status");
+                        },
+                    )
+                    .key("profile-status"),
+                );
+        } else if !member.deactivated {
+            actions = actions.child(widgets::primary(k, "Message", move |s: &mut App| s.open_direct(vec![target])).key("profile-message"));
+        }
+        actions = actions.child(
+            widgets::secondary(k, "Copy name", move |s: &mut App, tx: &mut Tx| {
+                tx.copy(&copy_value);
+                s.toast("Display name copied.");
+            })
+            .key("profile-copy-name"),
+        );
     }
-    actions = actions.child(
-        widgets::secondary(k, "Copy name", move |s: &mut App, tx: &mut Tx| {
-            tx.copy(&copy_value);
-            s.toast("Display name copied.");
-        })
-        .key("profile-copy-name"),
-    );
     body = body.child(actions);
 
-    // Structured details card (local time, phone, quiet hours, role, joined).
+    // Structured details card. Bots show "App" and when they were added instead of local time,
+    // status, quiet hours, and phone.
     let mut details = col()
         .w_full()
         .padding(if compact { 10.0 } else { 14.0 })
@@ -1003,20 +1076,30 @@ pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_weak);
 
-    if let Some(tz) = member.time_zone.as_deref()
-        && let Some((clock, diff)) = time::local_with_diff(app.now, tz, &app.zone)
-    {
-        details = details.child(detail_row(k, &icons::CLOCK, "Local time", format!("{clock} · {diff}"), Some(tz.to_owned())));
+    if member.bot {
+        details = details.child(detail_row(k, &icons::BOT, "Type", "App".to_owned(), None).key("profile-bot-type")).child(detail_row(
+            k,
+            &icons::CLOCK,
+            "Added",
+            time::date_long(member.joined_at, &app.zone),
+            None,
+        ));
+    } else {
+        if let Some(tz) = member.time_zone.as_deref()
+            && let Some((clock, diff)) = time::local_with_diff(app.now, tz, &app.zone)
+        {
+            details = details.child(detail_row(k, &icons::CLOCK, "Local time", format!("{clock} · {diff}"), Some(tz.to_owned())));
+        }
+        if !member.phone.is_empty() {
+            details = details.child(detail_row(k, &icons::PHONE, "Phone", member.phone.clone(), None));
+        }
+        if let Some(schedule) = &member.dnd_schedule {
+            details = details.child(detail_row(k, &icons::BELL_OFF, "Quiet hours", format_schedule(schedule), None));
+        }
+        let role_note = member.guest_expires_at.map(|at| format!("Expires {}", time::date_long(at, &app.zone)));
+        details = details.child(detail_row(k, &icons::USER, "Role", role_label(member.role).to_owned(), role_note));
+        details = details.child(detail_row(k, &icons::CLOCK, "Joined", time::date_long(member.joined_at, &app.zone), None));
     }
-    if !member.phone.is_empty() {
-        details = details.child(detail_row(k, &icons::PHONE, "Phone", member.phone.clone(), None));
-    }
-    if let Some(schedule) = &member.dnd_schedule {
-        details = details.child(detail_row(k, &icons::BELL_OFF, "Quiet hours", format_schedule(schedule), None));
-    }
-    let role_note = member.guest_expires_at.map(|at| format!("Expires {}", time::date_long(at, &app.zone)));
-    details = details.child(detail_row(k, &icons::USER, "Role", role_label(member.role).to_owned(), role_note));
-    details = details.child(detail_row(k, &icons::CLOCK, "Joined", time::date_long(member.joined_at, &app.zone), None));
     body = body.child(details);
 
     Some(
@@ -1373,6 +1456,8 @@ fn status_dialog_view(app: &App, ui: &mut Ui<'_>) {
                         d.emoji = p.emoji.to_owned();
                         d.text = TextEdit::new(p.text);
                         d.clear_after = p.clear;
+                        // A suggestion replaces the old status, so its pause goes too.
+                        d.pause_notifications = false;
                         d.emoji_picker = false;
                         d.error = None;
                     }
@@ -1603,6 +1688,12 @@ fn edit_profile_dialog_view(app: &App, ui: &mut Ui<'_>) {
         .build(k, &mut ui.layer);
 }
 
+/// Returns the description to show for a bot member, preferring loaded app metadata over
+/// [`Member::title`].
+fn bot_description<'a>(home: &'a Home, member: &'a Member) -> &'a str {
+    home.apps.bot_description(member.id).unwrap_or(member.title.as_str())
+}
+
 /// Combines a member's full name (when distinct from display name) and pronouns into one line.
 fn full_name_and_pronouns(member: &Member) -> String {
     let full = (!member.full_name.is_empty() && member.full_name != member.display_name).then_some(member.full_name.as_str());
@@ -1614,7 +1705,11 @@ fn full_name_and_pronouns(member: &Member) -> String {
 #[must_use]
 pub fn role_badge(k: &Kit, member: &Member) -> Option<El> {
     if member.deactivated {
-        return Some(Badge::new("Deactivated").variant(BadgeVariant::Danger).build(k));
+        let label = if member.bot { "Disabled" } else { "Deactivated" };
+        return Some(Badge::new(label).variant(BadgeVariant::Danger).build(k));
+    }
+    if member.bot {
+        return None;
     }
     match member.role {
         Role::Owner => Some(Badge::new("Owner").variant(BadgeVariant::Accent).build(k)),
@@ -1647,16 +1742,25 @@ fn format_status_short(status: &Status) -> String {
 }
 
 /// Summarises why a member's notifications are paused at `now`.
-fn paused_summary(member: &Member, now: Timestamp, zone: &TimeZone) -> String {
+///
+/// A pause by hand comes first, then one from their status, then their schedule.
+pub(crate) fn paused_summary(member: &Member, now: Timestamp, zone: &TimeZone) -> String {
     if let Some(until) = member.paused_until.filter(|&until| now < until) {
         format!("Notifications paused {}", time::until(until, now, zone))
+    } else if let Some(status) = member.active_status(now).filter(|status| status.pause_notifications) {
+        status.until.map_or_else(
+            || "Notifications paused by status".into(),
+            |end| format!("Notifications paused by status {}", time::until(end, now, zone)),
+        )
+    } else if let Some(schedule) = &member.dnd_schedule {
+        format!("Notifications paused on schedule until {}", schedule.end.strftime("%-I:%M %p"))
     } else {
         "Notifications paused on schedule".into()
     }
 }
 
 /// Formats a daily [`DndSchedule`] into a short human-readable string such as `10:00 PM – 8:00 AM · Mon–Fri`.
-fn format_schedule(schedule: &DndSchedule) -> String {
+pub(crate) fn format_schedule(schedule: &DndSchedule) -> String {
     let start = schedule.start.strftime("%-I:%M %p");
     let end = schedule.end.strftime("%-I:%M %p");
     let days = format_days(&schedule.days);

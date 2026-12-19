@@ -13,6 +13,7 @@ use rune_kit::{Kit, ScrollBar};
 use uuid::Uuid;
 
 use crate::app::{App, Home, Place};
+use crate::pages::forward;
 use crate::pages::message_actions::{self, ActionContext, MenuAnchor};
 use crate::pages::profile;
 use crate::preferences::Density;
@@ -504,6 +505,7 @@ fn handle_list_key(app: &mut App, place: Place, event: &KeyEvent, tx: &mut Tx) -
         home.editing.is_some()
             || home.message_menu.is_some()
             || home.emoji_picker.is_some()
+            || home.later.schedule_menu.is_some()
             || home.sidebar.dialog.is_some()
             || home.sidebar.menu.is_some()
     });
@@ -982,6 +984,9 @@ fn accessible_message_label(app: &App, home: &Home, message: &Message, pin: Opti
             (false, false) => parts.push(format!("{author} at {clock}: {plain} ({files}){edited}")),
             (true, true) => parts.push(format!("{author} at {clock}:{edited}")),
         }
+        if let Some(forwarded) = &message.forwarded {
+            parts.push(format!("Forwarded from {}", home.member_name(forwarded.author)));
+        }
     }
     if let Some(pin) = pin {
         parts.push(format!("Pinned by {}", home.member_name(pin.pinned_by)));
@@ -1079,6 +1084,9 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row_da
     } else {
         if !message.text.is_empty() {
             body = body.child(markup::view(k, home, &message.text));
+        }
+        if let Some(forwarded) = &message.forwarded {
+            body = body.child(forward::card(app, home, k, forwarded, compact));
         }
         if !message.files.is_empty() {
             body = body.child(attach::message_files(k, &message.files, compact));

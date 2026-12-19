@@ -6,9 +6,11 @@ use jiff::civil::date;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use rivet_client::session::{SavedAccount, SavedServer, SavedState};
-use rivet_client::store::Store;
+use rivet_client::store::{ReminderNotice, Store};
 use rivet_core::account::{Account, Secret};
+use rivet_core::apps::{BotApp, BotScope, BotTokenInfo, WebhookInfo};
 use rivet_core::channel::{BrowseEntry, Channel, ChannelEntry, ChannelKind, Membership};
+use rivet_core::drafts::{self, Draft};
 use rivet_core::emoji::{CustomEmoji, EmojiImage, EmojiSource};
 use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::file::{File, FileKind};
@@ -17,13 +19,15 @@ use rivet_core::links::{LinkPreview, MessageExpansion, MessageLink};
 use rivet_core::member::{DndSchedule, Member, Status, Weekday};
 use rivet_core::message::{Anchor, Forwarded, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post, Reaction, ThreadSummary};
 use rivet_core::pins::{self, Pin};
+use rivet_core::reminders::{self, Reminder};
 use rivet_core::saved::{self, SavedItem, SavedState as CoreSavedState};
+use rivet_core::scheduled::{self, ScheduledMessage, ScheduledStatus};
 use rivet_core::search::{Excerpt, FileHit, Highlight, MessageHit, QuickChannel};
 use rivet_core::sections::{BuiltInGroup, BuiltInSection, Section, SectionSort, SidebarSections};
 use rivet_core::workspace::{BootOutput, Role, WhoCan, Workspace, WorkspaceEntry, WorkspaceSettings};
 use rivet_core::{
-    AccountId, ApiError, ChannelId, EmojiId, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, OrgId, SectionId,
-    WorkspaceId,
+    AccountId, ApiError, BotAppId, BotTokenId, ChannelId, EmojiId, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, OrgId,
+    ReminderId, ScheduledMessageId, SectionId, WebhookId, WorkspaceId,
 };
 use rune::{TextEdit, Tx};
 use url::Url;
@@ -37,7 +41,9 @@ use crate::emoji_images::demo_badge_pixels;
 use crate::emoji_manager::{AddImageForm, ManagerMode, StagedEmojiImage};
 use crate::emoji_picker::Category;
 use crate::find::{QuickItemId, SearchTab, SearchViewMode};
+use crate::later::{self, ForwardDialog, ForwardSource, ForwardTarget, LaterTab, RemindDialog, RemindMode, ScheduleDialog};
 use crate::link_previews::{DemoImage, demo_card_image};
+use crate::pages::apps::{RevealedToken, RevealedWebhook};
 use crate::pages::message_actions::{JUMP_HIGHLIGHT_DURATION, MenuAnchor};
 use crate::pages::{details, profile};
 use crate::preferences::{Density, Section as PrefSection, ThemeId};
@@ -201,6 +207,7 @@ fn members() -> Vec<Member> {
                         emoji: "sparkles".into(),
                         text: "Reviewing Mk II launch checklist".into(),
                         until: now().checked_add(SignedDuration::from_hours(3)).ok(),
+                        pause_notifications: false,
                     }),
                     Some(DndSchedule {
                         start: jiff::civil::Time::constant(22, 0, 0, 0),
@@ -217,6 +224,7 @@ fn members() -> Vec<Member> {
                         emoji: "headphones".into(),
                         text: "In the thermal lab".into(),
                         until: now().checked_add(SignedDuration::from_hours(2)).ok(),
+                        pause_notifications: false,
                     }),
                     None,
                     Role::Admin,
@@ -597,6 +605,9 @@ fn store() -> Option<Store> {
             seq: EventSeq(1_000),
         });
     }
+    store.set_reminders(reminders::ListOutput { reminders: Vec::new(), seq: EventSeq(1_000) });
+    store.set_scheduled(None, scheduled::ListOutput { messages: Vec::new(), seq: EventSeq(1_000) });
+    store.set_drafts(drafts::ListOutput { drafts: Vec::new(), seq: EventSeq(1_000) });
     store.set_active([MAYA, TOMAS, DEV, YUKI, NOOR].map(member_id).to_vec());
     Some(store)
 }
@@ -1569,6 +1580,7 @@ pub fn set_status_scene(app: &mut App) {
         emoji: "calendar".into(),
         text: TextEdit::new("In a meeting"),
         clear_after: profile::ClearAfter::OneHour,
+        pause_notifications: false,
         emoji_picker: false,
         error: None,
     });
@@ -2094,7 +2106,8 @@ pub fn custom_emoji_messages_scene(app: &mut App) {
     if let Some(home) = &mut app.home {
         // Give Tomás an active custom emoji status so status rendering shows in the transcript.
         if let Some(mut tomas) = home.store.member(member_id(TOMAS)).cloned() {
-            tomas.status = Some(Status { emoji: "ship_it".into(), text: "Testing Mk II units".into(), until: None });
+            tomas.status =
+                Some(Status { emoji: "ship_it".into(), text: "Testing Mk II units".into(), until: None, pause_notifications: false });
             home.store.apply(EventSeq(1_001), Event::MemberUpdated { member: tomas });
         }
         let mut inline_msg =
@@ -2106,6 +2119,195 @@ pub fn custom_emoji_messages_scene(app: &mut App) {
         jumbo_msg.seq = EventSeq(1_003);
         home.store.apply(EventSeq(1_002), Event::MessagePosted { message: inline_msg, mentions: Mentions::default(), nonce: None });
         home.store.apply(EventSeq(1_003), Event::MessagePosted { message: jumbo_msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Returns a demo timestamp `minutes` after [`now`].
+fn in_future(minutes: i64) -> Timestamp {
+    now().saturating_add(SignedDuration::from_mins(minutes)).unwrap_or(Timestamp::MAX)
+}
+
+/// Populates sample saved items, reminders, scheduled messages, and synced drafts for Later scenes.
+fn seed_later_items(app: &mut App) {
+    let launch_msgs = launch_messages();
+    let general_msgs = general_messages();
+    let Some(home) = &mut app.home else { return };
+
+    if let (Some(m9), Some(m5)) = (
+        launch_msgs.iter().find(|m| m.id == MessageId(id(3, 9))).cloned(),
+        launch_msgs.iter().find(|m| m.id == MessageId(id(3, THREAD))).cloned(),
+    ) {
+        home.store.add_saved_page(saved::ListOutput {
+            items: vec![
+                SavedItem {
+                    message: m9,
+                    state: CoreSavedState::InProgress,
+                    due_at: Some(in_future(90)),
+                    saved_at: ago(10),
+                    updated_at: ago(5),
+                },
+                SavedItem { message: m5, state: CoreSavedState::InProgress, due_at: None, saved_at: ago(45), updated_at: ago(45) },
+            ],
+            next: None,
+            seq: EventSeq(1_001),
+        });
+    }
+    if let Some(m30) = general_msgs.first().cloned() {
+        home.store.add_saved_page(saved::ListOutput {
+            items: vec![SavedItem {
+                message: m30,
+                state: CoreSavedState::Completed,
+                due_at: None,
+                saved_at: ago(200),
+                updated_at: ago(60),
+            }],
+            next: None,
+            seq: EventSeq(1_001),
+        });
+    }
+
+    home.store.set_reminders(reminders::ListOutput {
+        reminders: vec![
+            Reminder {
+                id: ReminderId(id(7, 1)),
+                text: "Sign off on Mk II launch headline before press embargo".into(),
+                channel: Some(channel_id(LAUNCH)),
+                message: Some(MessageId(id(3, 9))),
+                due_at: ago(5),
+                fired_at: Some(ago(5)),
+                completed_at: None,
+                created_at: ago(90),
+                updated_at: ago(5),
+            },
+            Reminder {
+                id: ReminderId(id(7, 2)),
+                text: "Send updated shipping schedule to warehouse team".into(),
+                channel: None,
+                message: None,
+                due_at: in_future(120),
+                fired_at: None,
+                completed_at: None,
+                created_at: ago(30),
+                updated_at: ago(30),
+            },
+            Reminder {
+                id: ReminderId(id(7, 3)),
+                text: String::new(),
+                channel: Some(channel_id(LAUNCH)),
+                message: Some(MessageId(id(3, 8))),
+                due_at: in_future(60 * 22),
+                fired_at: None,
+                completed_at: None,
+                created_at: ago(15),
+                updated_at: ago(15),
+            },
+        ],
+        seq: EventSeq(1_001),
+    });
+
+    home.store.set_scheduled(
+        None,
+        scheduled::ListOutput {
+            messages: vec![
+                ScheduledMessage {
+                    id: ScheduledMessageId(id(8, 1)),
+                    channel: channel_id(LAUNCH),
+                    thread: None,
+                    broadcast: false,
+                    text: "Good morning team! Board lock is confirmed — moving to pre-production checklist.".into(),
+                    files: vec![FileId(id(6, 1))],
+                    send_at: in_future(60 * 22),
+                    status: ScheduledStatus::Pending,
+                    failure_reason: None,
+                    message: None,
+                    created_at: ago(20),
+                    updated_at: ago(20),
+                },
+                ScheduledMessage {
+                    id: ScheduledMessageId(id(8, 2)),
+                    channel: channel_id(LAUNCH),
+                    thread: Some(MessageId(id(3, THREAD))),
+                    broadcast: true,
+                    text: "Sharing the final burn-in sign-off with the whole channel.".into(),
+                    files: Vec::new(),
+                    send_at: in_future(60 * 26),
+                    status: ScheduledStatus::Pending,
+                    failure_reason: None,
+                    message: None,
+                    created_at: ago(15),
+                    updated_at: ago(15),
+                },
+                ScheduledMessage {
+                    id: ScheduledMessageId(id(8, 3)),
+                    channel: channel_id(GENERAL),
+                    thread: None,
+                    broadcast: false,
+                    text: "Reminder: second floor desk plans close at 5 PM.".into(),
+                    files: Vec::new(),
+                    send_at: ago(10),
+                    status: ScheduledStatus::Failed,
+                    failure_reason: Some("The channel was archived before this message could be sent.".into()),
+                    message: None,
+                    created_at: ago(120),
+                    updated_at: ago(10),
+                },
+            ],
+            seq: EventSeq(1_001),
+        },
+    );
+
+    home.store.set_drafts(drafts::ListOutput {
+        drafts: vec![
+            Draft {
+                channel: channel_id(GENERAL),
+                thread: None,
+                text: "Quick note about Friday's lab hours — keys are with Ingrid.".into(),
+                version: EventSeq(1_001),
+                updated_at: ago(8),
+            },
+            Draft {
+                channel: channel_id(LAUNCH),
+                thread: Some(MessageId(id(3, THREAD))),
+                text: "Thanks Tomás, let's also capture a 40 °C curve on rev 3.".into(),
+                version: EventSeq(1_001),
+                updated_at: ago(2),
+            },
+        ],
+        seq: EventSeq(1_001),
+    });
+    home.drafts
+        .insert(Place { channel: channel_id(20), thread: None }, TextEdit::new("Free at 11:30 if you want to look at the board together."));
+}
+
+/// Channel transcript displaying forwarded messages from both an accessible and an inaccessible channel.
+pub fn forwarded_message_scene(app: &mut App) {
+    let report = demo_file(10, "thermal-summary.pdf", 2_450_000, "application/pdf", FileKind::Pdf, TOMAS);
+    if let Some(home) = &mut app.home {
+        let mut msg1 = message(91, LAUNCH, INGRID, 2, "Sharing Tomás's thermal numbers for the launch checklist.");
+        msg1.seq = EventSeq(1_001);
+        msg1.forwarded = Some(Box::new(Forwarded {
+            message: MessageId(id(3, THREAD)),
+            channel: channel_id(LAUNCH),
+            author: member_id(TOMAS),
+            created_at: ago(64),
+            text: "Thermal results are in. With the new pad the regulator stays at *61 °C* under full load, down from 78.".into(),
+            files: vec![report],
+        }));
+
+        let mut msg2 = message(92, LAUNCH, AMARA, 1, "Supplier confirmed the air-freight slot:");
+        msg2.seq = EventSeq(1_002);
+        msg2.forwarded = Some(Box::new(Forwarded {
+            message: MessageId(id(3, 99)),
+            channel: channel_id(99),
+            author: member_id(LUCA),
+            created_at: ago(180),
+            text: "Customs paperwork cleared; pallet arrives at the warehouse Tuesday at 8 AM.".into(),
+            files: Vec::new(),
+        }));
+
+        home.store.apply(EventSeq(1_001), Event::MessagePosted { message: msg1, mentions: Mentions::default(), nonce: None });
+        home.store.apply(EventSeq(1_002), Event::MessagePosted { message: msg2, mentions: Mentions::default(), nonce: None });
     }
     app.changed();
 }
@@ -2173,4 +2375,423 @@ pub fn emoji_manager_readonly_scene(app: &mut App) {
         home.store.apply(seq2, Event::MemberUpdated { member: me });
     }
     emoji_manager_scene(app);
+}
+
+/// Preferences open to the Notifications section with sample keywords.
+pub fn preferences_notifications_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.store.begin_notifications_keywords(vec!["deploy".into(), "thermal".into(), "on-call".into()]);
+    }
+    app.open_preferences(PrefSection::Notifications);
+}
+
+/// Preferences > Notifications while paused with an active daily schedule.
+pub fn preferences_notifications_paused_scene(app: &mut App) {
+    let now = app.now;
+    let until = now.saturating_add(jiff::SignedDuration::from_hours(1)).unwrap_or(now);
+    let schedule = rivet_core::member::DndSchedule {
+        start: jiff::civil::time(22, 0, 0, 0),
+        end: jiff::civil::time(8, 0, 0, 0),
+        days: vec![
+            rivet_core::member::Weekday::Mon,
+            rivet_core::member::Weekday::Tue,
+            rivet_core::member::Weekday::Wed,
+            rivet_core::member::Weekday::Thu,
+            rivet_core::member::Weekday::Fri,
+        ],
+    };
+    if let Some(home) = &mut app.home {
+        let me = home.store.me().id;
+        home.store.begin_notifications_keywords(vec!["deploy".into(), "thermal".into()]);
+        home.store.begin_member_update(
+            me,
+            rivet_client::store::MemberPatch {
+                time_zone: Some(Some("America/Chicago".into())),
+                paused_until: Some(Some(until)),
+                dnd_schedule: Some(Some(schedule)),
+                ..rivet_client::store::MemberPatch::default()
+            },
+        );
+    }
+    app.open_preferences(PrefSection::Notifications);
+}
+
+/// Preferences > Notifications when no desktop notification service answered.
+pub fn preferences_notifications_unavailable_scene(app: &mut App) {
+    app.set_notifier(Box::new(crate::notifier::NullNotifier::with_availability(crate::notifier::Availability::Unavailable)));
+    app.open_preferences(PrefSection::Notifications);
+}
+
+/// Preferences > Notifications paused with schedule at 150% text size.
+pub fn preferences_notifications_large_text_scene(app: &mut App) {
+    preferences_notifications_paused_scene(app);
+    app.preferences.text_size = 150;
+}
+
+/// Workspace view with notifications paused, showing the sidebar's paused indicator.
+pub fn sidebar_paused_scene(app: &mut App) {
+    let until = app.now.saturating_add(jiff::SignedDuration::from_hours(1)).unwrap_or(app.now);
+    if let Some(home) = &mut app.home {
+        let me = home.store.me().id;
+        home.store.begin_member_update(
+            me,
+            rivet_client::store::MemberPatch { paused_until: Some(Some(until)), ..rivet_client::store::MemberPatch::default() },
+        );
+    }
+}
+
+/// Channel context menu on `#firmware` with the Notifications submenu expanded.
+pub fn sidebar_channel_notifications_scene(app: &mut App) {
+    let firmware = channel_id(FIRMWARE);
+    if let Some(home) = &mut app.home {
+        home.sidebar.menu = Some(SidebarMenu {
+            target: MenuTarget::Channel(firmware),
+            at: Some((210.0, 240.0)),
+            anchor: None,
+            submenu: Some(crate::sidebar::SidebarSubmenu::Notifications),
+        });
+    }
+}
+
+/// Forward message dialog open with a selected destination, optional note, and message preview.
+pub fn forward_dialog_scene(app: &mut App) {
+    let source_msg = launch_messages().into_iter().find(|m| m.id == MessageId(id(3, THREAD)));
+    if let (Some(home), Some(msg)) = (&mut app.home, source_msg) {
+        home.later.forward = Some(ForwardDialog {
+            id: 1,
+            source: ForwardSource::from_message(&msg),
+            query: TextEdit::default(),
+            target: Some(ForwardTarget::Channel(channel_id(GENERAL))),
+            note: TextEdit::new("FYI for tomorrow's all-hands — thermal tests passed."),
+            busy: false,
+            error: None,
+        });
+    }
+}
+
+/// Message context menu open with the "Remind me about this" submenu expanded.
+pub fn remind_submenu_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    app.open_message_menu(place, MessageId(id(3, 9)), MenuAnchor::Point(520.0, 320.0));
+    if let Some(home) = &mut app.home {
+        home.later.remind_submenu_open = true;
+    }
+}
+
+/// Standalone "New reminder" dialog open with note, quick-pick chips, and date-time picker.
+pub fn remind_dialog_scene(app: &mut App) {
+    let default_at = later::default_custom_time(app.now, &app.zone);
+    let zone = app.zone.clone();
+    if let Some(home) = &mut app.home {
+        home.later.remind = Some(RemindDialog {
+            id: 1,
+            mode: RemindMode::Create { message: None, channel: None, preview: None, replace: None },
+            note: TextEdit::new("Follow up with Ingrid on final freight tracking"),
+            when: later::date_time_state(default_at, &zone),
+            busy: false,
+            error: None,
+        });
+    }
+}
+
+/// Interactive due-reminder toast with Open, Complete, and Remind me later buttons.
+pub fn reminder_due_scene(app: &mut App) {
+    seed_later_items(app);
+    let notice = ReminderNotice::Reminder(Reminder {
+        id: ReminderId(id(7, 1)),
+        text: "Sign off on Mk II launch headline before press embargo".into(),
+        channel: Some(channel_id(LAUNCH)),
+        message: Some(MessageId(id(3, 9))),
+        due_at: ago(1),
+        fired_at: Some(app.now),
+        completed_at: None,
+        created_at: ago(90),
+        updated_at: app.now,
+    });
+    app.push_due_toast(notice);
+}
+
+/// Composer with draft text, single-line scheduled banner above it, and quick-schedule menu open.
+pub fn schedule_menu_scene(app: &mut App) {
+    seed_later_items(app);
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    if let Some(home) = &mut app.home {
+        *home.draft(place) = TextEdit::new("Heads up: we lock the Mk II enclosure drawings at 4 PM.");
+        home.later.schedule_menu = Some(place);
+    }
+}
+
+/// Custom-time "Schedule message" modal dialog open over a composer with a draft and staged file.
+pub fn schedule_dialog_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    let default_at = later::default_custom_time(app.now, &app.zone);
+    let zone = app.zone.clone();
+    let ready_file = demo_file(11, "mk2-launch-brief.pdf", 940_000, "application/pdf", FileKind::Pdf, MAYA);
+    if let Some(home) = &mut app.home {
+        *home.draft(place) = TextEdit::new("Sending the final launch brief to everyone ahead of Friday.");
+        home.attach
+            .push_demo(place, Attachment::demo(1, "mk2-launch-brief.pdf", 940_000, FileKind::Pdf, UploadState::Ready(ready_file), None));
+        home.later.schedule_dialog =
+            Some(ScheduleDialog { id: 1, place, when: later::date_time_state(default_at, &zone), busy: false, error: None });
+    }
+}
+
+/// Later page open on the Saved tab with due and undated saved messages.
+pub fn later_saved_scene(app: &mut App) {
+    seed_later_items(app);
+    app.open_later(Some(LaterTab::Saved));
+}
+
+/// Later page open on the Reminders tab with due, upcoming, and message-linked reminders.
+pub fn later_reminders_scene(app: &mut App) {
+    seed_later_items(app);
+    app.open_later(Some(LaterTab::Reminders));
+}
+
+/// Later page open on the Scheduled tab with pending and failed scheduled messages.
+pub fn later_scheduled_scene(app: &mut App) {
+    seed_later_items(app);
+    app.open_later(Some(LaterTab::Scheduled));
+}
+
+/// Later page open on the Drafts tab with channel and thread drafts.
+pub fn later_drafts_scene(app: &mut App) {
+    seed_later_items(app);
+    app.open_later(Some(LaterTab::Drafts));
+}
+
+/// Later page showing the empty state for Scheduled messages.
+pub fn later_empty_scene(app: &mut App) {
+    app.open_later(Some(LaterTab::Scheduled));
+}
+
+/// Later page at 150% text scale to verify alignment and readability.
+pub fn later_large_text_scene(app: &mut App) {
+    later_scheduled_scene(app);
+    app.preferences.text_size = 150;
+}
+
+/// Stable demo bot member ID for Build Bot.
+fn build_bot_member_id() -> MemberId {
+    MemberId(id(1, 50))
+}
+
+/// Stable demo bot member ID for Release Helper.
+fn release_bot_member_id() -> MemberId {
+    MemberId(id(1, 51))
+}
+
+/// Stable demo bot member ID for Pager Bot.
+fn pager_bot_member_id() -> MemberId {
+    MemberId(id(1, 52))
+}
+
+/// Sample demo apps (two enabled, one turned off) for the workspace apps scenes.
+fn demo_apps() -> Vec<BotApp> {
+    vec![
+        BotApp {
+            id: BotAppId(id(7, 1)),
+            name: "Build Bot".into(),
+            description: "Posts CI build status and release alerts to engineering channels.".into(),
+            bot_member: build_bot_member_id(),
+            created_by: member_id(MAYA),
+            scopes: vec![BotScope::ChannelsRead, BotScope::MessagesRead, BotScope::MessagesWrite, BotScope::ReactionsWrite],
+            enabled: true,
+            created_at: ago(60 * 24 * 24),
+            updated_at: ago(60 * 6),
+        },
+        BotApp {
+            id: BotAppId(id(7, 2)),
+            name: "Release Helper".into(),
+            description: "Summarises release notes and uploads firmware checksums.".into(),
+            bot_member: release_bot_member_id(),
+            created_by: member_id(TOMAS),
+            scopes: vec![BotScope::MessagesWrite, BotScope::FilesWrite],
+            enabled: true,
+            created_at: ago(60 * 24 * 12),
+            updated_at: ago(60 * 24 * 2),
+        },
+        BotApp {
+            id: BotAppId(id(7, 3)),
+            name: "Pager Bot".into(),
+            description: "Legacy incident relay kept off after moving to the new on-call bridge.".into(),
+            bot_member: pager_bot_member_id(),
+            created_by: member_id(MAYA),
+            scopes: Vec::new(),
+            enabled: false,
+            created_at: ago(60 * 24 * 60),
+            updated_at: ago(60 * 24 * 5),
+        },
+    ]
+}
+
+/// Workspace apps list showing enabled and turned-off apps with plain-word scopes.
+pub fn apps_list_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.apps.show_list_demo(demo_apps(), "");
+    }
+}
+
+/// Workspace apps dialog while the app list is loading.
+pub fn apps_loading_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.apps.show_loading_demo();
+    }
+}
+
+/// Workspace apps dialog when no apps have been created yet.
+pub fn apps_empty_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.apps.show_list_demo(Vec::new(), "");
+    }
+}
+
+/// Workspace apps dialog showing a load error with a Try again button.
+pub fn apps_error_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.apps.show_error_demo("Couldn't reach the server to load workspace apps.");
+    }
+}
+
+/// Workspace apps dialog as a regular member who is not allowed to manage apps.
+pub fn apps_no_permission_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let mut me = home.store.me().clone();
+        me.role = Role::Member;
+        home.store.apply(EventSeq(1_001), Event::MemberUpdated { member: me });
+        home.apps.show_no_permission_demo();
+    }
+}
+
+/// Create app form with scope checkboxes and an inline name validation error.
+pub fn apps_form_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.apps.show_form_demo(
+            None,
+            "",
+            "Posts deployment status and release checklists to #launch-mk2.",
+            vec![BotScope::ChannelsRead, BotScope::MessagesWrite, BotScope::FilesRead],
+            Some("Give the app a name, in up to 80 characters."),
+        );
+    }
+}
+
+/// App detail on the Tokens tab with existing tokens and a one-time placeholder token revealed.
+pub fn apps_tokens_scene(app: &mut App) {
+    let apps = demo_apps();
+    let app_id = apps[0].id;
+    let fresh = BotTokenInfo {
+        id: BotTokenId(id(8, 1)),
+        app: app_id,
+        name: "GitHub Actions release".into(),
+        created_by: member_id(MAYA),
+        created_at: ago(1),
+        last_used_at: None,
+        revoked_at: None,
+    };
+    let existing = BotTokenInfo {
+        id: BotTokenId(id(8, 2)),
+        app: app_id,
+        name: "Nightly firmware runner".into(),
+        created_by: member_id(TOMAS),
+        created_at: ago(60 * 24 * 18),
+        last_used_at: Some(ago(14)),
+        revoked_at: None,
+    };
+    let revealed = RevealedToken { info: fresh.clone(), token: Secret::new("example-bot-token-shown-once-copy-now") };
+    if let Some(home) = &mut app.home {
+        home.apps.show_tokens_demo(apps, app_id, vec![fresh, existing], Some(revealed));
+    }
+}
+
+/// App detail on the Webhooks tab with webhooks grouped by channel, a one-time placeholder URL,
+/// and the copyable `curl` example.
+pub fn apps_webhooks_scene(app: &mut App) {
+    let apps = demo_apps();
+    let app_id = apps[0].id;
+    let fresh = WebhookInfo {
+        id: WebhookId(id(9, 1)),
+        app: app_id,
+        channel: channel_id(LAUNCH),
+        name: "Release deploys".into(),
+        created_by: member_id(MAYA),
+        created_at: ago(2),
+        rotated_at: None,
+        last_used_at: None,
+        revoked_at: None,
+    };
+    let firmware_hook = WebhookInfo {
+        id: WebhookId(id(9, 2)),
+        app: app_id,
+        channel: channel_id(FIRMWARE),
+        name: "Bench CI alerts".into(),
+        created_by: member_id(TOMAS),
+        created_at: ago(60 * 24 * 14),
+        rotated_at: Some(ago(60 * 24 * 2)),
+        last_used_at: Some(ago(40)),
+        revoked_at: None,
+    };
+    let revealed = RevealedWebhook {
+        info: fresh.clone(),
+        url: Secret::new("https://chat.northwind.example/hooks/example/placeholder-secret-shown-once"),
+        rotated: false,
+    };
+    if let Some(home) = &mut app.home {
+        home.apps.show_webhooks_demo(apps, app_id, vec![fresh, firmware_hook], Some(revealed), false, Vec::new());
+    }
+}
+
+/// App detail on the Webhooks tab with the searchable channel-picker creation form open.
+pub fn apps_webhook_form_scene(app: &mut App) {
+    let apps = demo_apps();
+    let app_id = apps[0].id;
+    let browsed: Vec<Channel> = channels().into_iter().map(|e| e.channel).filter(|c| !c.kind.is_direct()).collect();
+    if let Some(home) = &mut app.home {
+        home.apps.show_webhooks_demo(apps, app_id, Vec::new(), None, true, browsed);
+    }
+}
+
+/// Channel showing a bot message with the shared App badge and the bot's profile pane open.
+pub fn bot_profile_scene(app: &mut App) {
+    let bot_id = build_bot_member_id();
+    let bot = Member {
+        id: bot_id,
+        display_name: "Build Bot".into(),
+        full_name: "Build Bot".into(),
+        title: "Posts CI build status and release alerts to engineering channels.".into(),
+        pronouns: String::new(),
+        phone: String::new(),
+        time_zone: None,
+        status: None,
+        paused_until: None,
+        dnd_schedule: None,
+        role: Role::Member,
+        bot: true,
+        deactivated: false,
+        guest_expires_at: None,
+        joined_at: ago(60 * 24 * 24),
+    };
+    let bot_msg = Message {
+        id: MessageId(id(3, 99)),
+        channel: channel_id(LAUNCH),
+        seq: EventSeq(1_002),
+        author: bot_id,
+        text: format!("Build #418 passed on `main`. Ready for <@{}> to tag v2.4.", member_id(TOMAS)),
+        kind: MessageKind::Text,
+        thread: None,
+        broadcast: false,
+        replies: None,
+        reactions: Vec::new(),
+        files: Vec::new(),
+        previews: Vec::new(),
+        forwarded: None,
+        created_at: ago(3),
+        edited_at: None,
+        deleted: false,
+    };
+    if let Some(home) = &mut app.home {
+        home.store.apply(EventSeq(1_001), Event::MemberUpdated { member: bot });
+        home.store.apply(EventSeq(1_002), Event::MessagePosted { message: bot_msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.open_profile(bot_id);
 }

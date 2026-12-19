@@ -55,6 +55,8 @@ object_store = { version = "0.14", features = ["aws"] }
 rand = "0.10"
 # Every Rune line must name the same revision, or Cargo builds Rune twice.
 rune = { git = "https://github.com/anomalyco/rune", rev = "0e644dd1010392233fd88222abcb7eefeab5882f", features = ["native-file-dialog"] }
+# Cross-platform desktop notifications (freedesktop D-Bus / portal on Linux, UNUserNotificationCenter on macOS, toasts on Windows).
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "0e644dd1010392233fd88222abcb7eefeab5882f" }
 rune-update = { git = "https://github.com/anomalyco/rune", rev = "0e644dd1010392233fd88222abcb7eefeab5882f", default-features = false, features = ["win-resources"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "0e644dd1010392233fd88222abcb7eefeab5882f", default-features = false, features = ["syntax", "markdown", "chart", "extra-widgets", "menu", "shell-layout", "table", "media-viewer", "sortable"] }
 redis = { version = "1", features = ["tokio-comp", "connection-manager"] }

@@ -19,8 +19,8 @@ use rune_kit::shell::{self, SidebarToggle, SplitView, Toolbar};
 
 use crate::app::{App, Home};
 use crate::pages::{
-    browse, channel, details, directory, emoji_manager, groups, message_actions, preferences, profile, quick_switcher, search, sidebar,
-    sign_in,
+    apps, browse, channel, details, directory, emoji_manager, forward, groups, later, message_actions, preferences, profile,
+    quick_switcher, remind, schedule, search, sidebar, sign_in,
 };
 use crate::preferences::{Preferences, Section};
 use crate::shortcuts::{self, Handler, ShortcutId};
@@ -72,6 +72,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     browse::view(app, &mut ui);
     groups::manager_view(app, &mut ui);
     emoji_manager::view(app, &mut ui);
+    apps::view(app, &mut ui);
     preferences::view(app, &mut ui, cx);
     profile::dialogs(app, &mut ui);
     dialogs::invite(app, &mut ui);
@@ -93,6 +94,9 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
         (browse::toolbar(app, home, ui), browse::page(app, home, ui))
     } else if app.directory.open {
         (directory::toolbar(app, home, ui), directory::view(app, home, ui))
+    } else if home.later.open {
+        let toolbar = later::actions(ui).into_iter().fold(Toolbar::new().leading(later::title(ui)), Toolbar::trailing);
+        (toolbar, later::view(app, home, ui))
     } else {
         // `fold` threads each trailing action through `Toolbar::trailing` without a mutable binding.
         let toolbar =
@@ -101,8 +105,8 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
     };
 
     // Beside a thread or profile, the main view may be left too narrow to read. The pane then takes
-    // its place, except when a utility page (search, channel browser, people directory) was opened
-    // more recently than the pane (`!app.inspector_visible()`).
+    // its place, except when a utility page (search, channel browser, people directory, or Later)
+    // was opened more recently than the pane (`!app.inspector_visible()`).
     let (page, beside, inspector_label) = if app.thread_hides_channel(window_width) {
         let pane = channel::thread(app, home, ui).or_else(|| profile::pane(app, home, ui)).unwrap_or(base_page);
         let label = if app.profile.open.is_some() { "Profile" } else { "Thread" };
@@ -137,7 +141,10 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
     if let Some(pane) = beside {
         split = split.inspector(&app.pane, |s: &mut App| &mut s.pane, pane);
     }
-    message_actions::overlay(home, ui);
+    message_actions::overlay(app, home, ui);
+    schedule::overlay(app, home, ui);
+    forward::overlay(app, home, ui);
+    remind::overlay(app, home, ui);
     emoji_picker::overlay(app, home, ui);
     // `on_key_preview` runs before focused text fields consume Alt+Arrow or global chords, while
     // leaving Escape, plain arrows, Enter, Tab, and formatting chords to open composer popups,

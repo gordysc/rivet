@@ -14,6 +14,7 @@ use rune_kit::{
 };
 
 use crate::app::{App, Connection, Home};
+use crate::pages::later;
 use crate::preferences::{Density, Section as PrefSection};
 use crate::shortcuts::{self, ShortcutId};
 use crate::sidebar::{
@@ -146,12 +147,12 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
     render_context_menu(home, ui);
     render_section_dialog(home, ui);
 
-    Sidebar::new()
-        .label("Channels")
-        .inset(0.0)
-        .header_padding(0.0, 8.0)
-        .header(workspace(app, home, ui))
-        .header(find(ui))
+    let mut bar = Sidebar::new().label("Channels").inset(0.0).header_padding(0.0, 8.0).header(workspace(app, home, ui));
+    if let Some(paused) = crate::notifications::sidebar_paused_banner(app, home, k) {
+        bar = bar.header(paused);
+    }
+    bar.header(find(ui))
+        .header(later::sidebar_row(app, home, ui))
         .header(controls(home, ui))
         .body(body)
         .footer(connection(home, ui))
@@ -627,7 +628,7 @@ fn channel(home: &Home, entry: &ChannelEntry, ui: &mut Ui<'_>) -> El {
     let k = ui.k;
     let id = entry.channel.id;
     let unread = home.store.unread(id);
-    let open = home.channel().is_some_and(|shown| shown.id == id);
+    let open = !home.later.open && home.channel().is_some_and(|shown| shown.id == id);
     let loud = unread.has_unread && !entry.membership.muted && !open;
     let row_height = k.text_size(if ui.prefs.density == Density::Compact { COMPACT_ROW_HEIGHT } else { ROW_HEIGHT });
 
@@ -701,9 +702,11 @@ fn channel(home: &Home, entry: &ChannelEntry, ui: &mut Ui<'_>) -> El {
         .avatar(sign(home, entry, ui))
         .trailing(trailing)
         .on_select(move |s: &mut App, tx: &mut Tx| {
-            // Arrow keys select too, so only a real change moves, and keyboard roving keeps focus
-            // in the sidebar rather than jumping to the composer.
-            if s.home.as_ref().and_then(Home::channel).is_none_or(|shown| shown.id != id) {
+            // Arrow keys select too, so only a real change moves (or leaving Later to open a
+            // channel), and keyboard roving keeps focus in the sidebar rather than jumping to the
+            // composer.
+            let already_open = s.home.as_ref().is_some_and(|home| !home.later.open && home.channel().is_some_and(|shown| shown.id == id));
+            if !already_open {
                 if tx.focus_visible() {
                     s.select_channel(id);
                 } else {
@@ -791,6 +794,8 @@ fn build_channel_menu(menu: Menu, home: &Home, entry: &ChannelEntry) -> Menu {
     let muted = entry.membership.muted;
     let current_section = if starred { None } else { home.store.sections().section_for(id) };
     let move_sub_open = home.sidebar.menu.as_ref().is_some_and(|m| m.submenu == Some(SidebarSubmenu::MoveTo));
+    let notify_sub_open = home.sidebar.menu.as_ref().is_some_and(|m| m.submenu == Some(SidebarSubmenu::Notifications));
+    let notify_entries = crate::notifications::channel_menu_entries(entry);
 
     let mut move_entries: Vec<MenuEntry> = Vec::new();
     move_entries.push(MenuEntry::item(MenuItem::new("Starred").key("move-to-starred").icon(&icons::STAR).checked(starred).on_select(
@@ -847,6 +852,15 @@ fn build_channel_menu(menu: Menu, home: &Home, entry: &ChannelEntry) -> Menu {
             s.close_sidebar_menu();
             s.set_channel_starred(id, !starred);
         }))
+        .item(
+            MenuItem::new("Notifications").key("ctx-notifications").icon(&icons::BELL).submenu(notify_entries, notify_sub_open).on_submenu(
+                |s: &mut App, open| {
+                    if let Some(m) = s.home.as_mut().and_then(|home| home.sidebar.menu.as_mut()) {
+                        m.submenu = if open { Some(SidebarSubmenu::Notifications) } else { None };
+                    }
+                },
+            ),
+        )
         .item(
             MenuItem::new(if muted { "Unmute" } else { "Mute" })
                 .key("ctx-mute")
@@ -1186,7 +1200,8 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
             },
         ));
     }
-    menu.separator()
+    menu = menu
+        .separator()
         .item(MenuItem::new("Add a workspace…").key("add-workspace").on_select(|s: &mut App| {
             s.workspace_menu = false;
             s.leave_workspace();
@@ -1200,8 +1215,13 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         }))
         .item(MenuItem::new("Custom emoji…").key("custom-emoji").on_select_tx(|s: &mut App, tx: &mut Tx| {
             s.open_emoji_manager(tx);
-        }))
-        .separator()
+        }));
+    if home.store.can_manage_apps() {
+        menu = menu.item(MenuItem::new("Apps…").key("workspace-apps").on_select_tx(|s: &mut App, tx: &mut Tx| {
+            s.open_apps(tx);
+        }));
+    }
+    menu.separator()
         .item(
             MenuItem::new("Preferences…")
                 .key("preferences")
