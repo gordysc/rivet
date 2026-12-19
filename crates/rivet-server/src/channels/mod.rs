@@ -10,6 +10,7 @@ use rivet_core::channel::{
     Browse, BrowseEntry, BrowseOutput, Channel, ChannelEntry, ChannelKind, Create, MAX_PURPOSE, Membership, OpenDirect, Permissions,
     normalize_name,
 };
+use rivet_core::notify::{ChannelLevel, ChannelOverride};
 use rivet_core::workspace::{Role, WhoCan};
 use rivet_core::{ApiError, ChannelId, Event, EventSeq, MemberId};
 use sqlx::PgConnection;
@@ -108,11 +109,21 @@ struct EntryRow {
     muted: bool,
     /// Whether the member starred this channel.
     starred: bool,
+    /// Per-channel notification level override for this member.
+    notify_level: ChannelLevel,
+    /// Whether `@channel`, `@here`, and `@everyone` notify this member here.
+    notify_everyone: bool,
 }
 
 impl From<EntryRow> for ChannelEntry {
     fn from(row: EntryRow) -> Self {
-        let membership = Membership { last_read: row.last_read, mentions: row.mentions, muted: row.muted, starred: row.starred };
+        let membership = Membership {
+            last_read: row.last_read,
+            mentions: row.mentions,
+            muted: row.muted,
+            starred: row.starred,
+            notifications: ChannelOverride { level: row.notify_level, mention_everyone: row.notify_everyone },
+        };
         Self { channel: row.channel.into(), membership }
     }
 }
@@ -179,7 +190,8 @@ pub async fn writable(db: &mut PgConnection, actor: &Actor, channel: ChannelId) 
 /// When the database does.
 pub async fn entries(db: &mut PgConnection, member: MemberId) -> Result<Vec<ChannelEntry>> {
     let rows: Vec<EntryRow> = sqlx::query_as(
-        "select c.*, cm.last_read, cm.muted, cm.starred, unread_mentions(c.id, cm.member_id, cm.last_read) as mentions
+        "select c.*, cm.last_read, cm.muted, cm.starred, cm.notify_level, cm.notify_everyone,
+                unread_mentions(c.id, cm.member_id, cm.last_read) as mentions
            from channel_members cm join channel_view c on c.id = cm.channel_id
           where cm.member_id = $1 order by c.name, c.id",
     )
@@ -190,9 +202,10 @@ pub async fn entries(db: &mut PgConnection, member: MemberId) -> Result<Vec<Chan
 }
 
 /// Reads one member's [`ChannelEntry`] for `channel`.
-async fn entry(db: &mut PgConnection, channel: ChannelId, member: MemberId) -> Result<ChannelEntry> {
+pub(crate) async fn entry(db: &mut PgConnection, channel: ChannelId, member: MemberId) -> Result<ChannelEntry> {
     let row: EntryRow = sqlx::query_as(
-        "select c.*, cm.last_read, cm.muted, cm.starred, unread_mentions(c.id, cm.member_id, cm.last_read) as mentions
+        "select c.*, cm.last_read, cm.muted, cm.starred, cm.notify_level, cm.notify_everyone,
+                unread_mentions(c.id, cm.member_id, cm.last_read) as mentions
            from channel_members cm join channel_view c on c.id = cm.channel_id
           where cm.channel_id = $1 and cm.member_id = $2",
     )
@@ -264,7 +277,8 @@ pub(crate) async fn add_many(change: &mut Change, channel: ChannelId, candidates
         .await?;
     members::introduce_on_join(change, channel, &added).await?;
     let updated = fetch(change.db(), channel).await?;
-    let membership = Membership { last_read: updated.last_seq, mentions: 0, muted: false, starred: false };
+    let membership =
+        Membership { last_read: updated.last_seq, mentions: 0, muted: false, starred: false, notifications: ChannelOverride::default() };
     for &member in &added {
         let entry = ChannelEntry { channel: updated.clone(), membership: membership.clone() };
         change.log(Audience::Member(member), &Event::ChannelJoined { entry }).await?;

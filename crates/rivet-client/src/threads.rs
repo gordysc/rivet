@@ -1015,6 +1015,7 @@ mod tests {
             followed_threads,
             max_file_bytes: None,
             emoji: Vec::new(),
+            notifications: rivet_core::notify::Preferences::default(),
             seq: EventSeq(5),
             ..samples::boot()
         };
@@ -1386,6 +1387,7 @@ mod tests {
             }],
             max_file_bytes: None,
             emoji: Vec::new(),
+            notifications: rivet_core::notify::Preferences::default(),
             seq: EventSeq(5),
             ..samples::boot()
         };
@@ -1427,6 +1429,7 @@ mod tests {
             }],
             max_file_bytes: None,
             emoji: Vec::new(),
+            notifications: rivet_core::notify::Preferences::default(),
             seq: EventSeq(5),
             ..samples::boot()
         };

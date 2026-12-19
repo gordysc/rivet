@@ -10,7 +10,7 @@ use crate::auth::{Actor, SignedIn};
 use crate::change::Change;
 use crate::members::{MemberRow, member_columns};
 use crate::rpc::Rpc;
-use crate::{App, Result, channels, emoji, groups, members, sections, threads};
+use crate::{App, Result, channels, emoji, groups, members, notify, sections, threads};
 
 /// The channels every workspace starts with, and what they're for.
 const FIRST_CHANNELS: [(&str, &str); 2] =
@@ -392,6 +392,7 @@ async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
     let unread_threads = i64::try_from(followed_threads.iter().filter(|t| t.unread > 0).count()).unwrap_or(i64::MAX);
     let sections = sections::load(&mut tx, actor.workspace, actor.member).await?;
     let emoji = emoji::list_in(&mut tx, actor.workspace).await?;
+    let notifications = notify::fetch(&mut tx, actor.workspace, actor.member).await?;
     tx.commit().await?;
     Ok(BootOutput {
         workspace,
@@ -404,6 +405,7 @@ async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
         followed_threads,
         sections,
         emoji,
+        notifications,
         max_file_bytes: Some(app.max_file_bytes),
         seq,
     })

@@ -160,6 +160,7 @@ fn channel(n: u128, kind: ChannelKind, name: &str, about: (&str, &str), standing
             mentions: if let Standing::Mentions(count) = standing { count } else { 0 },
             muted: matches!(standing, Standing::Muted),
             starred: n == LAUNCH,
+            notifications: rivet_core::notify::ChannelOverride::default(),
         },
     }
 }
@@ -394,6 +395,7 @@ fn store() -> Option<Store> {
         sections: demo_sections(),
         max_file_bytes: Some(rivet_core::file::DEFAULT_MAX_FILE_BYTES),
         emoji: Vec::new(),
+        notifications: rivet_core::notify::Preferences::default(),
         seq: EventSeq(1_000),
     };
     let mut store = Store::new(boot).ok()?;

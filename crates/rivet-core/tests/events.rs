@@ -5,6 +5,7 @@ use std::fs;
 
 use jiff::Timestamp;
 use rivet_core::Event;
+use rivet_core::notify::ChannelOverride;
 use serde_json::{Value, json};
 
 /// Keep the required samples and the exhaustive match in step as variants are added.
@@ -38,6 +39,7 @@ stored_events!(
     LinkPreviewsUpdated,
     ReactionUpdated,
     AwayUpdated,
+    NotificationsUpdated,
     PinAdded,
     PinRemoved,
     BookmarkAdded,
@@ -88,8 +90,20 @@ fn stored_events_survive_replay() {
             Event::ChannelUpdated { channel } if stored["channel"].get("is_default").is_none() => {
                 assert!(!channel.is_default, "{file}: missing is_default must mean false");
             }
-            Event::ChannelJoined { entry } if stored["entry"]["channel"].get("is_default").is_none() => {
-                assert!(!entry.channel.is_default, "{file}: missing is_default must mean false");
+            Event::ChannelJoined { entry } => {
+                if stored["entry"]["channel"].get("is_default").is_none() {
+                    assert!(!entry.channel.is_default, "{file}: missing is_default must mean false");
+                }
+                if stored["entry"]["membership"].get("notifications").is_none() {
+                    assert_eq!(
+                        entry.membership.notifications,
+                        ChannelOverride::default(),
+                        "{file}: missing notifications must use defaults"
+                    );
+                }
+            }
+            Event::MembershipUpdated { membership, .. } if stored["membership"].get("notifications").is_none() => {
+                assert_eq!(membership.notifications, ChannelOverride::default(), "{file}: missing notifications must use defaults");
             }
             Event::WorkspaceUpdated { workspace } if stored["workspace"].get("settings").and_then(|s| s.get("link_previews")).is_none() => {
                 assert!(workspace.settings.link_previews, "{file}: missing link_previews must mean true");

@@ -15,6 +15,7 @@ use crate::emoji::CustomEmoji;
 use crate::group::Group;
 use crate::links::LinkPreview;
 use crate::message::Message;
+use crate::notify;
 use crate::pins::Pin;
 use crate::reminders::Reminder;
 use crate::saved::SavedEntry;
@@ -75,6 +76,12 @@ pub enum Event {
     AwayUpdated {
         /// Whether they chose to appear away.
         away: bool,
+    },
+    /// The member receiving this changed their workspace-wide notification preferences, perhaps on
+    /// another device.
+    NotificationsUpdated {
+        /// Their workspace-wide notification preferences now.
+        preferences: notify::Preferences,
     },
     /// A new message. Its position is this event's.
     MessagePosted {

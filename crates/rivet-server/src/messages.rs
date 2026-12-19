@@ -11,6 +11,7 @@ use rivet_core::message::{
     Anchor, Delete, Edit, Forward, Forwarded, History, HistoryOutput, MAX_PAGE, MAX_TEXT, Message, MessageKind, Post, React, Reaction,
     ThreadSummary,
 };
+use rivet_core::notify::{ChannelLevel, ChannelOverride};
 use rivet_core::workspace::{EditWindow, Role};
 use rivet_core::{ApiError, ChannelId, Empty, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, markup};
 use sqlx::PgConnection;
@@ -709,6 +710,10 @@ struct MemberMembershipRow {
     muted: bool,
     /// Whether the member starred the channel.
     starred: bool,
+    /// Per-channel notification level override for this member.
+    notify_level: ChannelLevel,
+    /// Whether `@channel`, `@here`, and `@everyone` notify this member here.
+    notify_everyone: bool,
 }
 
 /// Logs `MembershipUpdated` to each affected member whose `last_read` is behind `msg_seq`.
@@ -729,7 +734,7 @@ async fn notify_mention_changes(
     }
     let rows: Vec<MemberMembershipRow> = if all_unread {
         sqlx::query_as(
-            "select cm.member_id, cm.last_read, cm.muted, cm.starred,
+            "select cm.member_id, cm.last_read, cm.muted, cm.starred, cm.notify_level, cm.notify_everyone,
                     unread_mentions(cm.channel_id, cm.member_id, cm.last_read) as mentions
                from channel_members cm
               where cm.channel_id = $1 and cm.last_read < $2 and cm.member_id <> $3
@@ -744,7 +749,7 @@ async fn notify_mention_changes(
         .await?
     } else {
         sqlx::query_as(
-            "select cm.member_id, cm.last_read, cm.muted, cm.starred,
+            "select cm.member_id, cm.last_read, cm.muted, cm.starred, cm.notify_level, cm.notify_everyone,
                     unread_mentions(cm.channel_id, cm.member_id, cm.last_read) as mentions
                from channel_members cm
               where cm.channel_id = $1 and cm.last_read < $2 and cm.member_id <> $3
@@ -759,7 +764,13 @@ async fn notify_mention_changes(
         .await?
     };
     for row in rows {
-        let membership = Membership { last_read: row.last_read, mentions: row.mentions, muted: row.muted, starred: row.starred };
+        let membership = Membership {
+            last_read: row.last_read,
+            mentions: row.mentions,
+            muted: row.muted,
+            starred: row.starred,
+            notifications: ChannelOverride { level: row.notify_level, mention_everyone: row.notify_everyone },
+        };
         change.log(Audience::Member(row.member_id), &Event::MembershipUpdated { channel, membership }).await?;
     }
     Ok(())

@@ -3,6 +3,7 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::notify::ChannelOverride;
 use crate::workspace::Role;
 use crate::{ApiError, ChannelId, Empty, EventSeq, MemberId, MessageId, method};
 
@@ -76,10 +77,15 @@ pub struct Membership {
     pub last_read: EventSeq,
     /// Unread messages that mention the member, or any unread message in a direct message.
     pub mentions: i64,
-    /// It doesn't notify them, and sits quietly in the sidebar.
+    /// Sits quietly in the sidebar and notifies only for direct mentions of the member (unless
+    /// [`notifications`](Self::notifications) disables notifications completely).
     pub muted: bool,
     /// It's kept at the top of their sidebar.
     pub starred: bool,
+    /// Per-channel notification overrides for this member.
+    // Events logged before this field existed omit it.
+    #[serde(default)]
+    pub notifications: ChannelOverride,
 }
 
 /// The longest name a channel can have, in characters.

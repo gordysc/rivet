@@ -30,6 +30,7 @@ pub mod links;
 pub mod mail;
 pub mod members;
 pub mod messages;
+pub mod notify;
 pub mod pins;
 pub mod presence;
 pub mod reminders;

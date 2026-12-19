@@ -8,6 +8,7 @@ use crate::channel::ChannelEntry;
 use crate::emoji::CustomEmoji;
 use crate::group::Group;
 pub use crate::member::Member;
+use crate::notify;
 use crate::sections::SidebarSections;
 use crate::thread::FollowedThread;
 use crate::{EventSeq, FileId, InviteId, MemberId, OrgId, WorkspaceId, method};
@@ -240,6 +241,9 @@ pub struct BootOutput {
     /// Custom emoji and aliases in this workspace, ordered by name.
     #[serde(default)]
     pub emoji: Vec<CustomEmoji>,
+    /// The caller's private workspace-wide notification preferences.
+    #[serde(default)]
+    pub notifications: notify::Preferences,
     /// Where the log stood when this was read. The gateway resumes from here, so nothing is missed.
     pub seq: EventSeq,
 }

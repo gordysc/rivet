@@ -15,6 +15,7 @@ use rivet_core::group::Group;
 use rivet_core::links::{LinkPreview, MessageExpansion, message_links};
 use rivet_core::member::Member;
 use rivet_core::message::{Anchor, Forwarded, History, HistoryOutput, Message, MessageKind, Post, Reaction};
+use rivet_core::notify;
 use rivet_core::pins::{self, Pin};
 use rivet_core::reminders::{self, Reminder};
 use rivet_core::saved::{self, SavedEntry, SavedState};
@@ -52,6 +53,39 @@ pub struct Notify {
     pub message: Message,
 }
 
+/// Outcome of [`Store::should_notify`] for a newly posted message.
+///
+/// Marked `#[must_use]` so callers explicitly handle both a final [`Decision`](notify::Decision)
+/// and the [`WaitForThread`](Self::WaitForThread) case where the store does not yet know whether
+/// the current member follows the reply's thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[must_use = "handle WaitForThread when the store does not yet know thread follow state"]
+pub enum NotifyCheck {
+    /// The notification decision is final right now.
+    Decided(notify::Decision),
+    /// The store has no follow state for `thread` yet, and only the followed-thread reply rule
+    /// could still cause this message to notify.
+    ///
+    /// # Finishing a waiting check
+    ///
+    /// Hold the message briefly while the gateway delivers the next events from the same server
+    /// transaction. On the first reply to a thread, the server logs [`Event::ThreadUpdated`] with
+    /// `state.following == true` right after [`Event::MessagePosted`] for the root author, people
+    /// mentioned in the root, and any pre-reply manual follower. Once a matching
+    /// `Event::ThreadUpdated` for `thread` is applied to [`Store`], call [`Store::should_notify`]
+    /// again to get a final [`Decided`](Self::Decided) result.
+    ///
+    /// # If no `ThreadUpdated` arrives
+    ///
+    /// People who never followed the thread, or who unfollowed it before reloading, receive no
+    /// `Event::ThreadUpdated` on a reply. Drop the waiting check (treating it as silence) once a
+    /// subsequent unrelated event or short timeout passes without a matching `ThreadUpdated`.
+    WaitForThread {
+        /// The thread root whose [`Event::ThreadUpdated`] settles this check.
+        thread: MessageId,
+    },
+}
+
 /// A reminder or saved item whose due time was reached, for the app to show as a notification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReminderNotice {
@@ -78,6 +112,8 @@ pub struct Applied {
     pub thread: Option<MessageId>,
     /// One of the current member's saved items changed.
     pub saved: bool,
+    /// The current member's workspace-wide notification preferences changed.
+    pub notifications: bool,
     /// Followed threads or the unread-threads count changed.
     pub threads: bool,
     /// Custom emoji or aliases in the workspace changed.
@@ -702,6 +738,8 @@ pub struct Store {
     me: Member,
     /// Whether the current member chose to appear away on all devices.
     away: bool,
+    /// The current member's private workspace-wide notification preferences.
+    notifications: notify::Preferences,
     /// Highest event sequence number applied to this store.
     seq: EventSeq,
     /// All workspace members currently visible to the caller, indexed by ID for O(1) lookup.
@@ -848,6 +886,7 @@ impl Store {
             max_file_bytes: boot.max_file_bytes,
             me,
             away: boot.away,
+            notifications: boot.notifications,
             seq: boot.seq,
             members,
             removed_names: HashMap::new(),
@@ -1075,6 +1114,62 @@ impl Store {
     #[must_use]
     pub fn away(&self) -> bool {
         self.away
+    }
+
+    /// The current member's private workspace-wide notification preferences.
+    #[must_use]
+    pub fn notifications(&self) -> &notify::Preferences {
+        &self.notifications
+    }
+
+    /// The current member's notification override for `channel`, if they are in it.
+    #[must_use]
+    pub fn channel_notifications(&self, channel: ChannelId) -> Option<notify::ChannelOverride> {
+        self.channels.get(&channel).map(|entry| entry.membership.notifications)
+    }
+
+    /// Decides whether `message` should notify the current member at `at` given what they are
+    /// currently `viewing`, by gathering the inputs for [`notify::decide`].
+    ///
+    /// Returns [`NotifyCheck::Decided`] whenever the store has enough state to settle the answer
+    /// right away (including every top-level message, every tracked thread, every mention/DM/keyword
+    /// match, and every higher-priority silence such as do not disturb, mute, or `thread_replies`
+    /// turned off).
+    ///
+    /// Returns [`NotifyCheck::WaitForThread`] only when `message` is a reply in a thread whose
+    /// follow state is not yet in [`Store`] and only the followed-thread reply rule could still
+    /// notify. See [`NotifyCheck::WaitForThread`] for how to settle it when [`Event::ThreadUpdated`]
+    /// arrives, or silence it when none arrives.
+    pub fn should_notify(&self, message: &Message, mentions: &Mentions, at: Timestamp, viewing: notify::Viewing) -> NotifyCheck {
+        let Some(entry) = self.channels.get(&message.channel) else {
+            return NotifyCheck::Decided(notify::Decision::Silent(notify::SilenceReason::NoMatch));
+        };
+        let known_following = message.thread.and_then(|root| self.followed.thread_state(root).map(|s| s.following));
+        let mut ctx = notify::Context {
+            reader: self.me.id,
+            preferences: &self.notifications,
+            channel_override: entry.membership.notifications,
+            channel_kind: entry.channel.kind,
+            muted: entry.membership.muted,
+            message,
+            mentions,
+            following_thread: known_following.unwrap_or(false),
+            dnd: self.me.is_paused(at),
+            viewing,
+        };
+        let without_follow = notify::decide(&ctx);
+        // Only ask the caller to wait when the store has no thread state yet AND flipping
+        // `following_thread` to `true` is the sole thing that would make this message notify.
+        if let Some(root) = message.thread
+            && known_following.is_none()
+            && !without_follow.should_notify()
+        {
+            ctx.following_thread = true;
+            if notify::decide(&ctx).should_notify() {
+                return NotifyCheck::WaitForThread { thread: root };
+            }
+        }
+        NotifyCheck::Decided(without_follow)
     }
 
     /// Looks up a member by ID.
@@ -1841,6 +1936,10 @@ impl Store {
             Event::AwayUpdated { away } => {
                 self.away = away;
                 applied.member = Some(self.me.id);
+            }
+            Event::NotificationsUpdated { preferences } => {
+                self.notifications = preferences;
+                applied.notifications = true;
             }
             Event::MessagePosted { message, mentions, nonce } => {
                 self.record_recent(seq, RecentEvent::Posted { message: message.clone() });
@@ -4198,7 +4297,7 @@ mod tests {
             last_seq: EventSeq(last_seq),
             ..samples::channel()
         });
-        entry.membership = Membership { last_read: EventSeq(last_read), mentions, muted, starred: false };
+        entry.membership = Membership { last_read: EventSeq(last_read), mentions, muted, ..entry.membership };
         entry
     }
 
@@ -4568,7 +4667,13 @@ mod tests {
             EventSeq(10),
             Event::MembershipUpdated {
                 channel: general,
-                membership: Membership { last_read: EventSeq(6), mentions: 1, muted: true, starred: false },
+                membership: Membership {
+                    last_read: EventSeq(6),
+                    mentions: 1,
+                    muted: true,
+                    starred: false,
+                    notifications: notify::ChannelOverride::default(),
+                },
             },
         );
         assert_eq!(store.unread(general), Unread { has_unread: true, mentions: 1 });
@@ -4591,7 +4696,13 @@ mod tests {
             EventSeq(12),
             Event::MembershipUpdated {
                 channel: general,
-                membership: Membership { last_read: EventSeq(11), mentions: 0, muted: true, starred: false },
+                membership: Membership {
+                    last_read: EventSeq(11),
+                    mentions: 0,
+                    muted: true,
+                    starred: false,
+                    notifications: notify::ChannelOverride::default(),
+                },
             },
         );
         assert_eq!(store.unread(general), Unread { has_unread: false, mentions: 0 });
@@ -5138,7 +5249,13 @@ mod tests {
             EventSeq(10),
             Event::MembershipUpdated {
                 channel: general,
-                membership: Membership { last_read: EventSeq(9), mentions: 0, muted: false, starred: false },
+                membership: Membership {
+                    last_read: EventSeq(9),
+                    mentions: 0,
+                    muted: false,
+                    starred: false,
+                    notifications: notify::ChannelOverride::default(),
+                },
             },
         );
         let mut thread_mention = msg(general, bob.id, 11, "ping in thread");
@@ -5444,7 +5561,13 @@ mod tests {
         assert!(store.saved_item(pub_msg.id).is_none());
 
         // Marking a DM unread via MembershipUpdated restores unread and mention counts.
-        let unread_dm = Membership { last_read: EventSeq(2), mentions: 2, muted: false, starred: false };
+        let unread_dm = Membership {
+            last_read: EventSeq(2),
+            mentions: 2,
+            muted: false,
+            starred: false,
+            notifications: notify::ChannelOverride::default(),
+        };
         store.apply(EventSeq(11), Event::MembershipUpdated { channel: dm, membership: unread_dm });
         assert_eq!(store.unread(dm), Unread { has_unread: true, mentions: 2 });
         assert_eq!(store.total_mentions(), 2);
@@ -5880,6 +6003,7 @@ mod tests {
             sections: Default::default(),
             max_file_bytes: None,
             emoji: Vec::new(),
+            notifications: notify::Preferences::default(),
             seq: EventSeq(5),
         };
         store = Store::new(boot).unwrap();
@@ -6890,5 +7014,182 @@ mod tests {
         }
         assert_eq!(store.resolve_emoji(&format!("hop_{MAX_ALIAS_DEPTH}")), Some(ResolvedEmoji::Builtin("tada")));
         assert_eq!(store.resolve_emoji(&format!("hop_{}", MAX_ALIAS_DEPTH + 1)), None);
+    }
+
+    /// Checks notification preference syncing and `Store::should_notify` input gathering.
+    #[test]
+    fn notification_preferences_and_should_notify_gather_store_state() {
+        let (mut store, mut me, bob, general, dm) = fixture();
+        assert_eq!(store.notifications(), &notify::Preferences::default());
+        assert_eq!(store.channel_notifications(general), Some(notify::ChannelOverride::default()));
+
+        // Applying `NotificationsUpdated` updates preferences and marks `applied.notifications`.
+        let prefs = notify::Preferences { keywords: vec!["deploy".into()], ..notify::Preferences::default() };
+        let applied = store.apply(EventSeq(6), Event::NotificationsUpdated { preferences: prefs.clone() });
+        assert!(applied.notifications);
+        assert_eq!(store.notifications(), &prefs);
+
+        // Keyword match notifies when not viewing, and stays silent while viewing the channel.
+        let kw_msg = msg(general, bob.id, 7, "Ready to deploy!");
+        assert_eq!(
+            store.should_notify(&kw_msg, &Mentions::default(), ts(7), notify::Viewing::none()),
+            NotifyCheck::Decided(notify::Decision::Notify(notify::NotifyReason::Keyword))
+        );
+        assert_eq!(
+            store.should_notify(&kw_msg, &Mentions::default(), ts(7), notify::Viewing::channel(general)),
+            NotifyCheck::Decided(notify::Decision::Silent(notify::SilenceReason::Viewing))
+        );
+
+        // DM notifies until do not disturb pauses the current member.
+        let dm_msg = msg(dm, bob.id, 8, "hey");
+        assert_eq!(
+            store.should_notify(&dm_msg, &Mentions::default(), ts(8), notify::Viewing::none()),
+            NotifyCheck::Decided(notify::Decision::Notify(notify::NotifyReason::DirectMessage))
+        );
+        me.paused_until = Some(ts(100));
+        store.apply(EventSeq(9), Event::MemberUpdated { member: me });
+        assert_eq!(
+            store.should_notify(&dm_msg, &Mentions::default(), ts(50), notify::Viewing::none()),
+            NotifyCheck::Decided(notify::Decision::Silent(notify::SilenceReason::DoNotDisturb))
+        );
+    }
+
+    /// Checks `WaitForThread` settlement and silence for unknown threads after a fresh boot:
+    /// an explicit pre-reply follower, an author who unfollowed before reload (even with the root
+    /// loaded), and an author whose root is not loaded.
+    #[test]
+    fn should_notify_waits_for_thread_state_instead_of_guessing_after_boot() {
+        // 1. Explicit pre-reply follower's first reply after a fresh boot.
+        let (mut store, _me, bob, general, _) = fixture();
+        let followed_root = MessageId::new();
+        let mut first_reply = msg(general, bob.id, 6, "first reply");
+        first_reply.thread = Some(followed_root);
+        store.apply(EventSeq(6), Event::MessagePosted { message: first_reply.clone(), mentions: Mentions::default(), nonce: None });
+        assert_eq!(
+            store.should_notify(&first_reply, &Mentions::default(), ts(6), notify::Viewing::none()),
+            NotifyCheck::WaitForThread { thread: followed_root }
+        );
+
+        // Server's `ThreadUpdated` from the same transaction settles the waiting check.
+        store.apply(
+            EventSeq(7),
+            Event::ThreadUpdated {
+                channel: general,
+                thread: followed_root,
+                state: ThreadState { following: true, last_read: EventSeq(5), unread: 1, has_mention: false },
+                unread_threads: 1,
+            },
+        );
+        assert_eq!(
+            store.should_notify(&first_reply, &Mentions::default(), ts(6), notify::Viewing::none()),
+            NotifyCheck::Decided(notify::Decision::Notify(notify::NotifyReason::ThreadReply))
+        );
+
+        // 2. Author who unfollowed before reload: even if their root message IS loaded in the
+        // channel timeline, `should_notify` never guesses `Notify` from `root.author == me.id`.
+        let (mut store, me, bob, general, _) = fixture();
+        let own_root = msg(general, me.id, 4, "my thread starter");
+        let own_root_id = own_root.id;
+        store.add_page(
+            History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
+            HistoryOutput { messages: vec![own_root], more_before: false, more_after: false, seq: EventSeq(5), expansions: Vec::new() },
+        );
+        let mut unfollowed_reply = msg(general, bob.id, 6, "reply after unfollow");
+        unfollowed_reply.thread = Some(own_root_id);
+        store.apply(EventSeq(6), Event::MessagePosted { message: unfollowed_reply.clone(), mentions: Mentions::default(), nonce: None });
+        // No `ThreadUpdated` arrives from the server for an unfollowed thread, so waiting yields
+        // silence once discarded (never a false notification).
+        assert_eq!(
+            store.should_notify(&unfollowed_reply, &Mentions::default(), ts(6), notify::Viewing::none()),
+            NotifyCheck::WaitForThread { thread: own_root_id }
+        );
+        // And if an explicit `following: false` state is recorded, it settles to `Silent(NoMatch)`.
+        store.apply(
+            EventSeq(7),
+            Event::ThreadUpdated {
+                channel: general,
+                thread: own_root_id,
+                state: ThreadState { following: false, last_read: EventSeq(4), unread: 0, has_mention: false },
+                unread_threads: 0,
+            },
+        );
+        assert_eq!(
+            store.should_notify(&unfollowed_reply, &Mentions::default(), ts(6), notify::Viewing::none()),
+            NotifyCheck::Decided(notify::Decision::Silent(notify::SilenceReason::NoMatch))
+        );
+
+        // 3. Author whose root is not loaded in any timeline still gets notified once the server's
+        // `ThreadUpdated` arrives for the first reply.
+        let (mut store, me, bob, general, _) = fixture();
+        assert!(store.timeline(general).is_none());
+        let unloaded_root = MessageId::new();
+        let mut author_reply = msg(general, bob.id, 6, "reply to unloaded root");
+        author_reply.thread = Some(unloaded_root);
+        store.apply(EventSeq(6), Event::MessagePosted { message: author_reply.clone(), mentions: Mentions::default(), nonce: None });
+        assert_eq!(
+            store.should_notify(&author_reply, &Mentions::default(), ts(6), notify::Viewing::none()),
+            NotifyCheck::WaitForThread { thread: unloaded_root }
+        );
+        store.apply(
+            EventSeq(7),
+            Event::ThreadUpdated {
+                channel: general,
+                thread: unloaded_root,
+                state: ThreadState { following: true, last_read: EventSeq(3), unread: 1, has_mention: false },
+                unread_threads: 1,
+            },
+        );
+        assert_eq!(
+            store.should_notify(&author_reply, &Mentions::default(), ts(6), notify::Viewing::none()),
+            NotifyCheck::Decided(notify::Decision::Notify(notify::NotifyReason::ThreadReply))
+        );
+
+        // Higher-priority rules still decide immediately without waiting for thread state.
+        let other_root = MessageId::new();
+        let mut mentioned_reply = msg(general, bob.id, 8, &format!("<@{}> ping", me.id));
+        mentioned_reply.thread = Some(other_root);
+        let direct = Mentions { members: vec![me.id], groups: Vec::new(), everyone: false };
+        assert_eq!(
+            store.should_notify(&mentioned_reply, &direct, ts(8), notify::Viewing::none()),
+            NotifyCheck::Decided(notify::Decision::Notify(notify::NotifyReason::Mention))
+        );
+        store.apply(
+            EventSeq(9),
+            Event::NotificationsUpdated { preferences: notify::Preferences { thread_replies: false, ..notify::Preferences::default() } },
+        );
+        let mut plain_reply = msg(general, bob.id, 10, "plain");
+        plain_reply.thread = Some(other_root);
+        assert_eq!(
+            store.should_notify(&plain_reply, &Mentions::default(), ts(10), notify::Viewing::none()),
+            NotifyCheck::Decided(notify::Decision::Silent(notify::SilenceReason::NoMatch))
+        );
+    }
+
+    /// Confirms `Membership::notifications` is preserved inside `confirmed_memberships` while
+    /// pending star or mute changes are in flight, finished, or rolled back.
+    #[test]
+    fn pending_star_and_mute_never_revert_channel_notification_override() {
+        let (mut store, _, _, general, _) = fixture();
+        let override_all = notify::ChannelOverride { level: notify::ChannelLevel::All, mention_everyone: false };
+
+        let star_id = store.begin_channel_starred(general, true).unwrap();
+        let mute_id = store.begin_channel_muted(general, true).unwrap();
+
+        // While star and mute are pending, a server event updates the channel's notification override.
+        let mut updated = store.channel(general).unwrap().membership.clone();
+        updated.starred = false;
+        updated.muted = false;
+        updated.notifications = override_all;
+        store.apply(EventSeq(6), Event::MembershipUpdated { channel: general, membership: updated });
+        assert_eq!(store.channel_notifications(general), Some(override_all));
+        assert!(store.channel(general).unwrap().membership.starred);
+        assert!(store.channel(general).unwrap().membership.muted);
+
+        // Finishing star and failing mute both preserve the confirmed notification override.
+        store.finish_channel_starred(star_id);
+        assert_eq!(store.channel_notifications(general), Some(override_all));
+        store.fail_pending(mute_id);
+        assert_eq!(store.channel_notifications(general), Some(override_all));
+        assert!(!store.channel(general).unwrap().membership.muted);
     }
 }

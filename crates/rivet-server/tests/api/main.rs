@@ -19,6 +19,7 @@ mod limits;
 mod links;
 mod members;
 mod messages;
+mod notify;
 mod pins;
 mod presence;
 mod reminders;

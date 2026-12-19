@@ -247,6 +247,7 @@ fn boot_output_from(app: &rivet::app::App, workspace_id: WorkspaceId, seq: Event
         sections: home.store.sections().snapshot(),
         max_file_bytes: home.store.max_file_bytes(),
         emoji: Vec::new(),
+        notifications: rivet_core::notify::Preferences::default(),
         seq,
         ..samples::boot()
     }
@@ -531,7 +532,16 @@ fn failed_mark_read_waits_with_growing_delay_before_retrying() {
     let t2 = t1.checked_add(SignedDuration::from_secs(4)).unwrap();
     app.tick(t2);
     let third = app.backend.take_call(MarkRead::NAME).expect("second retry after 4s");
-    third.deliver(&mut app, Ok(Membership { last_read: EventSeq(1_000), mentions: 0, muted: false, starred: true }));
+    third.deliver(
+        &mut app,
+        Ok(Membership {
+            last_read: EventSeq(1_000),
+            mentions: 0,
+            muted: false,
+            starred: true,
+            notifications: rivet_core::notify::ChannelOverride::default(),
+        }),
+    );
     assert_eq!(app.backend.pending_count(MarkRead::NAME), 0);
 }
 
