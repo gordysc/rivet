@@ -16,8 +16,11 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
-  # Optimised dependencies are for using the app. Here they only make a cold build slower.
-  FAST_BUILD: --config profile.dev.package."*".opt-level=0
+  # The API tests hash hundreds of passwords. Optimise just those crates to keep cold builds fast.
+  FAST_BUILD: >-
+    --config profile.dev.package."*".opt-level=0
+    --config profile.dev.package.argon2.opt-level=3
+    --config profile.dev.package.blake2.opt-level=3
 
 # Linux only: macOS and Windows runners cost too much for now.
 jobs:
@@ -88,6 +91,8 @@ jobs:
           POSTGRES_USER: rivet
           POSTGRES_PASSWORD: rivet
           POSTGRES_DB: rivet
+          # Disable durability as in compose.yaml. CI discards these databases after each run.
+          POSTGRES_INITDB_ARGS: "-c fsync=off -c synchronous_commit=off -c full_page_writes=off"
         ports: ["54329:5432"]
         options: --health-cmd "pg_isready -U rivet" --health-interval 1s --health-retries 30
       redis:
@@ -100,7 +105,7 @@ jobs:
       # Only main saves, and every branch reads what it saved. Copies for each PR would push it out.
       - uses: Swatinem/rust-cache@v2
         with:
-          # FAST_BUILD's dependencies differ from the default profile's. Change this with it.
+          # Keep the cache across small FAST_BUILD changes. Cargo rebuilds the affected crates.
           key: fast-build
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # One run shows every failure, not only those of the first crate that fails.

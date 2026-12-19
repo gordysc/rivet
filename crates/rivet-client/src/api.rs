@@ -193,6 +193,8 @@ impl Api {
             }
         }
 
+        tracing::debug!(method = M::NAME, "sending request");
+        let start = std::time::Instant::now();
         // `map_err` translates `reqwest::Error` into `ApiError` before `?` returns early.
         let response = req.send().await.map_err(transport_error)?;
         let status = response.status();
@@ -200,6 +202,7 @@ impl Api {
             ApiError::new(ErrorCode::Unreachable, "The connection to the server was lost before the answer arrived. Try again.")
         })?;
 
+        tracing::debug!(method = M::NAME, status = status.as_u16(), elapsed_us = start.elapsed().as_micros() as u64, "received response");
         if status.is_success() {
             serde_json::from_slice(&body).map_err(|_| {
                 ApiError::new(

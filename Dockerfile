@@ -24,9 +24,11 @@ COPY crates/rivet-server/Cargo.toml crates/rivet-server/Cargo.toml
 COPY crates/rivet-client/Cargo.toml crates/rivet-client/Cargo.toml
 COPY crates/rivet-load/Cargo.toml crates/rivet-load/Cargo.toml
 COPY crates/rivet/Cargo.toml crates/rivet/Cargo.toml
+COPY crates/rivet-diagnostics/Cargo.toml crates/rivet-diagnostics/Cargo.toml
 
 # Stub workspace members and compile only rivet-server's dependencies into the layer cache.
-RUN mkdir -p crates/rivet-core/src crates/rivet-server/src crates/rivet-client/src crates/rivet-load/src crates/rivet/src \
+RUN mkdir -p crates/rivet-core/src crates/rivet-server/src crates/rivet-cache/src crates/rivet-client/src \
+        crates/rivet-load/src crates/rivet/src crates/rivet-diagnostics/src \
     && printf 'pub fn _stub() {}\n' > crates/rivet-core/src/lib.rs \
     && printf 'pub fn _stub() {}\n' > crates/rivet-server/src/lib.rs \
     && printf 'fn main() {}\n' > crates/rivet-server/src/main.rs \
@@ -34,6 +36,7 @@ RUN mkdir -p crates/rivet-core/src crates/rivet-server/src crates/rivet-client/s
     && printf 'fn main() {}\n' > crates/rivet-load/src/main.rs \
     && printf 'pub fn _stub() {}\n' > crates/rivet/src/lib.rs \
     && printf 'fn main() {}\n' > crates/rivet/src/main.rs \
+    && printf 'fn main() {}\n' > crates/rivet-diagnostics/src/main.rs \
     && cargo build --release --locked -p rivet-server \
     && cargo clean --release -p rivet-core -p rivet-server \
     && rm -rf crates/rivet-core/src crates/rivet-server/src
