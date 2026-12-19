@@ -14,7 +14,7 @@ use crate::app::{App, Home, Place};
 use crate::compose;
 use crate::later::{self, LaterRetry, LaterTab, ReminderReplace};
 use crate::pages::forward;
-use crate::ui::{Ui, avatar, markup, time, widgets};
+use crate::ui::{Ui, avatar, emoji, markup, time, widgets};
 use crate::{icons, theme};
 
 /// Sidebar row height matching the channel list.
@@ -404,7 +404,13 @@ fn reminder_card(app: &App, home: &Home, k: &Kit, reminder: &Reminder) -> El {
 
     let mut body = col().w_full().min_w(0.0).gap(6.0);
     if !reminder.text.is_empty() {
-        let mut t = text(reminder.text.clone()).font(k.ty.body).color(if completed { k.c.text_muted } else { k.c.text_base }).wrap();
+        let mut t = emoji::attach_inline_images(
+            text(reminder.text.clone()).font(k.ty.body).color(if completed { k.c.text_muted } else { k.c.text_base }).wrap(),
+            k,
+            home,
+            &reminder.text,
+            16.0,
+        );
         if completed {
             t = t.opacity(0.75);
         }
@@ -415,6 +421,13 @@ fn reminder_card(app: &App, home: &Home, k: &Kit, reminder: &Reminder) -> El {
             let author = home.member_name(msg.author);
             let snippet = home.plain(&msg.text);
             let quote_text = if snippet.is_empty() { format!("{author} shared a file") } else { format!("{author}: {snippet}") };
+            let quote_el = emoji::attach_inline_images(
+                text(quote_text.clone()).font(k.ty.ui).color(k.c.text_muted).wrap(),
+                k,
+                home,
+                &quote_text,
+                15.0,
+            );
             body = body.child(
                 el().w_full()
                     .min_w(0.0)
@@ -423,15 +436,7 @@ fn reminder_card(app: &App, home: &Home, k: &Kit, reminder: &Reminder) -> El {
                     .border(1.0, k.c.border_weak)
                     .clip_rounded(k.radius.sm)
                     .child(el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(3.0).fill(k.c.border_strong))
-                    .child(
-                        col()
-                            .w_full()
-                            .min_w(0.0)
-                            .pl(13.0)
-                            .pr(10.0)
-                            .py(6.0)
-                            .child(text(quote_text).font(k.ty.ui).color(k.c.text_muted).wrap()),
-                    ),
+                    .child(col().w_full().min_w(0.0).pl(13.0).pr(10.0).py(6.0).child(quote_el)),
             );
         } else if reminder.text.is_empty() {
             body = body.child(text("Linked message").font(k.ty.ui).color(k.c.text_muted));
@@ -739,7 +744,7 @@ impl App {
             home.later.tab = tab;
         }
         home.message_menu = None;
-        home.reaction_picker = None;
+        home.emoji_picker = None;
         home.later.schedule_menu = None;
         let current_tab = home.later.tab;
         let saved_filter = home.later.saved_filter;

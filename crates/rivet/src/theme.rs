@@ -26,6 +26,8 @@ pub struct Tokens {
     pub people: [Color; 8],
     /// Whether links in messages always draw an underline.
     pub underline_links: bool,
+    /// Whether reduced motion is active for this frame (pauses animated emoji and transitions).
+    pub reduced_motion: bool,
 }
 
 /// Preview colours for one theme card in Preferences.
@@ -158,6 +160,7 @@ impl KitExt for Tokens {
             raised: if kit.dark { kit.c.layer_02 } else { Color::WHITE },
             people: avatar_palette(),
             underline_links: false,
+            reduced_motion: false,
         }
     }
 }
@@ -220,9 +223,17 @@ pub fn build(theme: ThemeId, dark: bool, text_scale: f32, underline_links: bool)
         raised: if dark { k.c.layer_02 } else { Color::WHITE },
         people: avatar_palette(),
         underline_links,
+        reduced_motion: false,
     };
     k.set_ext(tokens);
     k.with_text_scale(text_scale)
+}
+
+/// Sets [`Tokens::reduced_motion`] on an existing [`Kit`] for the current frame.
+pub fn set_reduced_motion(k: &mut Kit, reduced_motion: bool) {
+    let mut updated = tokens(k);
+    updated.reduced_motion = reduced_motion;
+    k.set_ext(updated);
 }
 
 /// The default Copper kit at 100% text scale, for callers that only need light or dark.

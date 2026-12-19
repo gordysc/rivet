@@ -624,7 +624,7 @@ impl App {
         let can_manage = {
             let Some(home) = &mut self.home else { return };
             home.message_menu = None;
-            home.reaction_picker = None;
+            home.emoji_picker = None;
             home.attach.drop_hover = None;
             home.groups.card = None;
             home.apps.clear_secrets();

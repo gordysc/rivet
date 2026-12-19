@@ -588,9 +588,13 @@ impl App {
     }
 
     /// Handles a paste event when no text field is focused, attaching copied files or images to
-    /// the active composer while ignoring plain text.
+    /// the active composer (or staging into the open custom emoji upload form) while ignoring
+    /// plain text.
     pub fn paste_into_active_composer(&mut self, clipboard: &ClipboardContent) {
-        if self.confirm.is_some() || self.invite.is_some() || self.preferences_open.is_some() || self.browser.is_open() {
+        if self.emoji_manager_paste(clipboard) {
+            return;
+        }
+        if self.blocks_composer_drop() {
             return;
         }
         let Some(place) = self.active_attach_place() else { return };
