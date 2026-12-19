@@ -11,11 +11,13 @@ use rivet_core::channel::{self, Join, Leave, MarkRead, OpenDirect};
 use rivet_core::message::{Anchor, Delete, Edit, History, HistoryOutput, MAX_PAGE, Message, Post, React};
 use rivet_core::workspace::Boot;
 use rivet_core::{ChannelId, ErrorCode, EventSeq, MessageId};
+use rivet_server::app::AppOptions;
+use rivet_server::limits::LimitRules;
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use super::{accounts, drive_until, serve, workspace};
+use super::{accounts, drive_until, serve_with, workspace};
 
 /// One channel timeline or one thread in it.
 type View = (ChannelId, Option<MessageId>);
@@ -338,7 +340,10 @@ fn position(item: Option<&Item>) -> String {
 /// Each seed gets a fresh workspace. No wall-clock timing or server-generated ID chooses a step.
 #[sqlx::test(migrations = "../rivet-server/migrations")]
 async fn randomized_sync(db: PgPool) {
-    let accounts = accounts(serve(db).await).await;
+    // Each seed invites Bob to a new workspace. A long seed list must not reach the hourly cap.
+    let mut limits = LimitRules::default();
+    limits.invite_account.max = u32::MAX;
+    let accounts = accounts(serve_with(db, AppOptions { limits, ..AppOptions::default() }).await).await;
     // Alongside long delays (7) and reversed pages (54), try replying to a deleted root
     // with replies (21), without any (93), and after its last reply is deleted (155).
     let seeds = std::env::var("RIVET_SYNC_SEEDS").unwrap_or_else(|_| "0,2,6,7,8,15,17,21,29,54,93,155".into());

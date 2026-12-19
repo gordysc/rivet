@@ -16,6 +16,7 @@ use rivet_core::message::{Anchor, Delete, Edit, History, Post, React};
 use rivet_core::workspace::{AcceptInvite, Boot, Create, CreateInvite, Role};
 use rivet_core::{ChannelId, ErrorCode, EventSeq};
 use rivet_server::App;
+use rivet_server::app::AppOptions;
 use rivet_server::bus::Bus;
 use sqlx::PgPool;
 use tokio::net::{TcpListener, TcpStream};
@@ -31,9 +32,14 @@ const PASSWORD: &str = "correct horse battery";
 
 /// Starts a real `rivet-server` on an ephemeral localhost port.
 async fn serve(db: PgPool) -> SocketAddr {
+    serve_with(db, AppOptions::default()).await
+}
+
+/// Starts a server with its own options, such as limits that a long test would otherwise reach.
+async fn serve_with(db: PgPool, options: AppOptions) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = App::new(db, Bus::local());
+    let app = App::with_options(db, Bus::local(), options);
     tokio::spawn(async move { axum::serve(listener, app.router()).await.unwrap() });
     addr
 }
