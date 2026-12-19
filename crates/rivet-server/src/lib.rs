@@ -42,6 +42,7 @@ pub mod rpc;
 pub mod saved;
 pub mod scheduled;
 pub mod scheduled_statuses;
+pub mod scim;
 pub mod search;
 pub mod sections;
 pub mod sso;

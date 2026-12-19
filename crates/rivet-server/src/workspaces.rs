@@ -6,12 +6,12 @@ use rivet_core::workspace::{Boot, BootOutput, Create, EditWindow, Role, WhoCan, 
 use rivet_core::{AccountId, ApiError, ChannelId, EventSeq, FileId, MemberId, OrgId, WorkspaceId};
 use sqlx::{PgConnection, PgPool};
 
-use crate::accounts::fetch_account;
+use crate::accounts::{fetch_account, lock_account};
 use crate::auth::{Actor, SignedIn};
 use crate::change::Change;
 use crate::members::{MemberRow, member_columns};
 use crate::rpc::Rpc;
-use crate::{App, Result, channels, emoji, groups, members, notify, sections, threads};
+use crate::{App, Result, channels, emoji, groups, members, notify, scim, sections, threads};
 
 /// The channels every workspace starts with, and what they're for.
 const FIRST_CHANNELS: [(&str, &str); 2] =
@@ -154,6 +154,9 @@ async fn create(app: App, caller: SignedIn, req: Create) -> Result<WorkspaceEntr
     let mut tx = app.db.begin().await?;
     let org = match req.org_id {
         Some(org) => {
+            // Tier 3 (`accounts ... for update`) before reading `scim_users` (Tier 4) and locking
+            // the new workspace (Tier 5), matching the global lock order.
+            lock_account(&mut tx, caller.account).await?;
             let manages: bool = sqlx::query_scalar(
                 "select exists(select from org_members where org_id = $1 and account_id = $2 and role in ('admin', 'owner'))",
             )
@@ -163,6 +166,9 @@ async fn create(app: App, caller: SignedIn, req: Create) -> Result<WorkspaceEntr
             .await?;
             if !manages {
                 return Err(ApiError::forbidden("Only an organisation's admins can add workspaces to it.").into());
+            }
+            if scim::is_deactivated_in_org(&mut tx, org, caller.account).await? {
+                return Err(ApiError::forbidden("Your access to this organisation has ended. Ask an admin to reactivate you.").into());
             }
             org
         }
