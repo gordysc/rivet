@@ -13,9 +13,12 @@ use rivet_core::member::Member;
 use rivet_core::message::{Anchor, History, HistoryOutput, Message, MessageKind, Post, Reaction};
 use rivet_core::pins::{self, Pin};
 use rivet_core::saved::{self, SavedEntry, SavedState};
+use rivet_core::thread::{GetOutput as ThreadGetOutput, List as ThreadList, ListOutput as ThreadListOutput, ThreadEntry, ThreadState};
 use rivet_core::workspace::{BootOutput, Role, Workspace};
 use rivet_core::{ApiError, BookmarkId, ChannelId, ErrorCode, Event, EventSeq, MemberId, MessageId};
 use uuid::Uuid;
+
+use crate::threads::ThreadStore;
 
 /// How long a typing indicator stays visible without being refreshed.
 const TYPING_TTL: SignedDuration = SignedDuration::from_secs(6);
@@ -55,6 +58,10 @@ pub struct Applied {
     pub thread: Option<MessageId>,
     /// One of the current member's saved items changed.
     pub saved: bool,
+    /// Followed threads or the unread-threads count changed.
+    pub threads: bool,
+    /// A followed thread whose preview text is stale or missing and should be reloaded with `threads.get`.
+    pub reload_thread: Option<(ChannelId, MessageId)>,
     /// A message that calls for the current member in an unmuted channel.
     pub notify: Option<Notify>,
 }
@@ -473,6 +480,8 @@ pub struct Store {
     /// Highest event position at or before which buffered history may be incomplete (starts at boot
     /// `seq` and advances on buffer eviction or `Event::Unknown`).
     recent_floor: EventSeq,
+    /// Followed threads and the unread-threads badge count.
+    followed: ThreadStore,
 }
 
 impl Store {
@@ -489,6 +498,7 @@ impl Store {
         let me = members.get(&boot.me).cloned().ok_or_else(|| {
             ApiError::new(ErrorCode::Unreachable, "The server's workspace snapshot left out your member record. Reload and try again.")
         })?;
+        let followed = ThreadStore::new(boot.unread_threads, &boot.followed_threads, &boot.channels, boot.seq);
         let channels: HashMap<ChannelId, ChannelEntry> = boot.channels.into_iter().map(|c| (c.channel.id, c)).collect();
         Ok(Self {
             workspace: boot.workspace,
@@ -517,6 +527,7 @@ impl Store {
             removed_channels: HashMap::new(),
             recent_events: VecDeque::new(),
             recent_floor: boot.seq,
+            followed,
         })
     }
 
@@ -842,6 +853,54 @@ impl Store {
         true
     }
 
+    /// Total followed threads with unread replies across readable channels.
+    #[must_use]
+    pub fn unread_threads(&self) -> i64 {
+        self.followed.unread_threads()
+    }
+
+    /// Known subscription and read state for `thread`, if tracked.
+    #[must_use]
+    pub fn thread_state(&self, thread: MessageId) -> Option<ThreadState> {
+        self.followed.thread_state(thread)
+    }
+
+    /// Loaded list entry for `thread` if currently followed and holding replies.
+    #[must_use]
+    pub fn followed_thread(&self, thread: MessageId) -> Option<&ThreadEntry> {
+        self.followed.followed_thread(thread)
+    }
+
+    /// All loaded followed threads that still have replies, newest reply first.
+    #[must_use]
+    pub fn followed_threads(&self) -> Vec<&ThreadEntry> {
+        self.followed.followed_threads()
+    }
+
+    /// Cursor for the next `threads.list` page, if more pages remain.
+    #[must_use]
+    pub fn threads_next(&self) -> Option<&str> {
+        self.followed.next_cursor()
+    }
+
+    /// Followed threads whose preview text is out of date or missing and should be reloaded with
+    /// `threads.get`.
+    #[must_use]
+    pub fn stale_threads(&self) -> Vec<(ChannelId, MessageId)> {
+        self.followed.stale_threads()
+    }
+
+    /// Merges one page returned by `threads.list`, replaying newer buffered events without
+    /// rolling back state or reviving unfollowed threads or lost channels.
+    pub fn add_threads_page(&mut self, request: ThreadList, output: ThreadListOutput) -> bool {
+        self.followed.add_page(self.seq, self.me.id, request, output)
+    }
+
+    /// Merges one access-checked `threads.get` answer into the store and clears its reload flag.
+    pub fn add_thread(&mut self, channel: ChannelId, thread: MessageId, output: ThreadGetOutput) -> bool {
+        self.followed.add_thread(self.seq, self.me.id, channel, thread, output)
+    }
+
     /// Applies one durable gateway event at `seq`.
     ///
     /// Events with `seq <= self.seq()` are ignored without changing state.
@@ -876,6 +935,9 @@ impl Store {
                             }
                             applied.saved = true;
                         }
+                        if self.followed.on_became_guest(seq, &self.channels) {
+                            applied.threads = true;
+                        }
                     }
                 }
                 self.removed_names.remove(&id);
@@ -897,6 +959,9 @@ impl Store {
                 }
             }
             Event::ChannelUpdated { channel } => {
+                if self.followed.on_channel_updated(seq, &channel) {
+                    applied.threads = true;
+                }
                 if let Some(entry) = self.channels.get_mut(&channel.id) {
                     let id = channel.id;
                     entry.channel = channel;
@@ -905,6 +970,9 @@ impl Store {
             }
             Event::ChannelJoined { entry } => {
                 let id = entry.channel.id;
+                if self.followed.on_channel_updated(seq, &entry.channel) {
+                    applied.threads = true;
+                }
                 self.channels.insert(id, entry);
                 // Drop any cached message text on saved items from before joining, because edits or
                 // deletes could have happened while channel events were not being delivered.
@@ -924,8 +992,16 @@ impl Store {
                 let lost_access =
                     self.me.role == Role::Guest || self.channels.get(&channel).is_none_or(|e| e.channel.kind != ChannelKind::Public);
                 self.remove_channel(channel, seq, lost_access, &mut applied);
+                if lost_access && self.followed.on_channel_lost(seq, channel) {
+                    applied.threads = true;
+                }
             }
-            Event::ChannelDeleted { channel } => self.remove_channel(channel, seq, true, &mut applied),
+            Event::ChannelDeleted { channel } => {
+                self.remove_channel(channel, seq, true, &mut applied);
+                if self.followed.on_channel_lost(seq, channel) {
+                    applied.threads = true;
+                }
+            }
             Event::MembershipUpdated { channel, membership } => {
                 if let Some(entry) = self.channels.get_mut(&channel) {
                     entry.membership = membership;
@@ -938,15 +1014,24 @@ impl Store {
             }
             Event::MessagePosted { message, mentions, nonce } => {
                 self.record_recent(seq, RecentEvent::Posted { message: message.clone() });
+                if self.followed.on_message_posted(seq, self.me.id, &message, &mentions) {
+                    applied.threads = true;
+                }
                 self.apply_message_posted(seq, message, &mentions, nonce, &mut applied);
             }
             Event::MessageUpdated { message } => {
                 self.record_recent(seq, RecentEvent::Updated { message: message.clone() });
+                if self.followed.on_message_updated(seq, self.me.id, &message) {
+                    applied.threads = true;
+                }
                 self.apply_message_updated(seq, message, &mut applied);
             }
             Event::ReactionUpdated { channel, message, emoji, member, on } => {
                 let change = ReactionChange { channel, message, emoji, member, on };
                 self.record_recent(seq, RecentEvent::Reaction(change.clone()));
+                if self.followed.on_reaction_updated(seq, change.channel, change.message, &change.emoji, change.member, change.on) {
+                    applied.threads = true;
+                }
                 self.apply_reaction_updated(seq, &change, &mut applied);
             }
             Event::PinAdded { pin } => {
@@ -975,9 +1060,21 @@ impl Store {
             }
             Event::SavedItemUpdated { item } => self.apply_saved_updated(seq, item, &mut applied),
             Event::SavedItemRemoved { message } => self.apply_saved_removed(seq, message, &mut applied),
+            Event::ThreadUpdated { channel, thread, state, unread_threads } => {
+                let in_channel = self.channels.contains_key(&channel);
+                let (changed, needs_reload) = self.followed.on_thread_updated(seq, channel, thread, state, unread_threads, in_channel);
+                if changed {
+                    applied.threads = true;
+                    applied.thread = Some(thread);
+                }
+                if needs_reload {
+                    applied.reload_thread = Some((channel, thread));
+                }
+            }
             Event::Unknown => {
                 // We couldn't decode this event, so buffered history before it may be incomplete.
                 self.recent_floor = self.recent_floor.max(seq);
+                self.followed.on_unknown(seq);
             }
         }
 
@@ -1951,7 +2048,7 @@ fn apply_bookmarks_reordered_to(list: &mut Vec<Bookmark>, order: &[BookmarkId]) 
 }
 
 /// Adds or removes `member`'s `emoji` reaction in `reactions`, returning `true` if the list changed.
-fn apply_reaction(reactions: &mut Vec<Reaction>, emoji: &str, member: MemberId, on: bool) -> bool {
+pub(crate) fn apply_reaction(reactions: &mut Vec<Reaction>, emoji: &str, member: MemberId, on: bool) -> bool {
     if on {
         if let Some(existing) = reactions.iter_mut().find(|r| r.emoji == emoji) {
             if existing.members.contains(&member) {
@@ -2081,6 +2178,8 @@ mod tests {
             away: false,
             members: vec![me.clone(), bob.clone()],
             channels: vec![general, dm],
+            unread_threads: 0,
+            followed_threads: Vec::new(),
             seq: EventSeq(5),
         };
         (Store::new(boot).unwrap(), me, bob, general_id, dm_id)
@@ -2521,6 +2620,8 @@ mod tests {
             away: false,
             members,
             channels,
+            unread_threads: 0,
+            followed_threads: Vec::new(),
             seq: EventSeq(10),
         };
         let mut store = Store::new(boot).unwrap();
@@ -2723,6 +2824,8 @@ mod tests {
             away: false,
             members: vec![bob],
             channels: Vec::new(),
+            unread_threads: 0,
+            followed_threads: Vec::new(),
             seq: EventSeq(1),
         };
         let err = Store::new(boot).unwrap_err();
@@ -3485,7 +3588,16 @@ mod tests {
 
         // Reload advances the workspace cursor to 10 and omits `dm` so its pending send is dropped.
         let kept_channels: Vec<ChannelEntry> = channels.into_iter().filter(|c| c.channel.id == general).collect();
-        let boot = BootOutput { workspace: ws, me: me.id, away: false, members, channels: kept_channels, seq: EventSeq(10) };
+        let boot = BootOutput {
+            workspace: ws,
+            me: me.id,
+            away: false,
+            members,
+            channels: kept_channels,
+            unread_threads: 0,
+            followed_threads: Vec::new(),
+            seq: EventSeq(10),
+        };
         let mut reloaded = Store::new(boot).unwrap();
         reloaded.carry_pending_from(&old);
 

@@ -1,7 +1,5 @@
 //! Joining, leaving, inviting, removing, listing members, and personal settings.
 
-#![allow(clippy::missing_docs_in_private_items, reason = "not documented in full yet: #44")]
-
 use std::collections::HashSet;
 
 use rivet_core::channel::{
@@ -15,8 +13,9 @@ use uuid::Uuid;
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::channels::{Access, PAGE, access, add, announce, entry, escape_like, fetch, remove};
-use crate::{App, Error, Result, members, messages};
+use crate::{App, Error, Result, members, messages, threads};
 
+/// Handles `channels.join`, adding the caller to a readable public channel.
 pub(super) async fn join(app: App, actor: Actor, req: Join) -> Result<ChannelEntry> {
     let mut change = Change::begin(&app, actor.workspace).await?;
     let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
@@ -32,6 +31,7 @@ pub(super) async fn join(app: App, actor: Actor, req: Join) -> Result<ChannelEnt
     Ok(entry)
 }
 
+/// Handles `channels.leave`, removing the caller from a non-default, non-archived channel.
 pub(super) async fn leave(app: App, actor: Actor, req: Leave) -> Result<Empty> {
     let mut change = Change::begin(&app, actor.workspace).await?;
     let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
@@ -54,6 +54,7 @@ pub(super) async fn leave(app: App, actor: Actor, req: Leave) -> Result<Empty> {
     Ok(Empty {})
 }
 
+/// Handles `channels.invite`, adding one or more active members to a channel in one notice.
 pub(super) async fn invite(app: App, actor: Actor, req: Invite) -> Result<Empty> {
     let mut seen = HashSet::with_capacity(req.members.len());
     let members: Vec<MemberId> = req.members.into_iter().filter(|m| seen.insert(*m)).collect();
@@ -118,12 +119,14 @@ pub(super) async fn invite(app: App, actor: Actor, req: Invite) -> Result<Empty>
         let entry = ChannelEntry { channel: updated.clone(), membership: membership.clone() };
         change.log(Audience::Member(member), &Event::ChannelJoined { entry }).await?;
     }
+    threads::on_channel_access_restored(&mut change, actor.workspace, channel.id, updated.kind, &to_add).await?;
     announce(&mut change, updated).await?;
     messages::record(&mut change, &actor, channel.id, MessageKind::Notice, &invite_notice(&to_add)).await?;
     change.commit().await?;
     Ok(Empty {})
 }
 
+/// Formats the notice text listing newly invited members, capping explicit names at five.
 fn invite_notice(added: &[MemberId]) -> String {
     let tag = |id: &MemberId| format!("<@{id}>");
     match added {
@@ -141,6 +144,7 @@ fn invite_notice(added: &[MemberId]) -> String {
     }
 }
 
+/// Handles `channels.remove`, removing another member from a channel.
 pub(super) async fn remove_member(app: App, actor: Actor, req: Remove) -> Result<Empty> {
     let mut change = Change::begin(&app, actor.workspace).await?;
     let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
@@ -165,6 +169,7 @@ pub(super) async fn remove_member(app: App, actor: Actor, req: Remove) -> Result
     Ok(Empty {})
 }
 
+/// Parses a `channels.members` cursor formatted as `<member_id>:<lowercase_display_name>`.
 fn parse_cursor(after: Option<&str>) -> Result<(String, MemberId)> {
     let Some(cursor) = after else {
         // Every real row's `(lower(display_name), id)` is strictly greater than `("", nil)`.
@@ -175,14 +180,18 @@ fn parse_cursor(after: Option<&str>) -> Result<(String, MemberId)> {
     Ok((name.to_owned(), id))
 }
 
+/// Handles `channels.members`, returning a name-sorted page of members in a channel.
 pub(super) async fn members(app: App, actor: Actor, req: Members) -> Result<MembersOutput> {
     let (after_name, after_id) = parse_cursor(req.after.as_deref())?;
     let mut tx = app.snapshot().await?;
     access(&mut tx, &actor, req.channel).await?;
 
+    /// One member row returned by the channel-members paging query.
     #[derive(sqlx::FromRow)]
     struct Row {
+        /// Member ID.
         id: MemberId,
+        /// Lowercased display name used for keyset pagination.
         sort_name: String,
     }
     let query = req.query.trim();
@@ -227,6 +236,7 @@ pub(super) async fn members(app: App, actor: Actor, req: Members) -> Result<Memb
     Ok(MembersOutput { members, next })
 }
 
+/// Handles `channels.markRead`, setting the caller's channel read cursor.
 pub(super) async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<Membership> {
     let mut change = Change::begin(&app, actor.workspace).await?;
     // Reading ahead of the log would hide messages nobody has written yet.
@@ -282,6 +292,7 @@ pub(super) async fn mark_unread(app: App, actor: Actor, req: MarkUnread) -> Resu
     Ok(membership)
 }
 
+/// Handles `channels.setPreferences`, updating mute and star flags for the caller.
 pub(super) async fn set_preferences(app: App, actor: Actor, req: SetPreferences) -> Result<Membership> {
     let mut change = Change::begin(&app, actor.workspace).await?;
     let current: Option<(bool, bool)> =

@@ -1,0 +1,12 @@
+{
+  "type": "thread_updated",
+  "channel": "019ae000-0000-7000-8000-000000000021",
+  "thread": "019ae000-0000-7000-8000-000000000041",
+  "state": {
+    "following": true,
+    "last_read": 18,
+    "unread": 2,
+    "has_mention": true
+  },
+  "unread_threads": 3
+}

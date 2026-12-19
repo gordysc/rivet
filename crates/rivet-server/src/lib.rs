@@ -30,6 +30,7 @@ pub mod presence;
 pub mod rpc;
 pub mod saved;
 pub mod storage;
+pub mod threads;
 pub mod totp;
 pub mod workspaces;
 

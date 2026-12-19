@@ -1,7 +1,5 @@
 //! Workspaces and the people in them.
 
-#![allow(clippy::missing_docs_in_private_items, reason = "not documented in full yet: #44")]
-
 use jiff::Timestamp;
 use rivet_core::workspace::{Boot, BootOutput, Create, Role, Workspace, WorkspaceEntry};
 use rivet_core::{AccountId, ApiError, ChannelId, EventSeq, MemberId, OrgId, WorkspaceId};
@@ -12,7 +10,7 @@ use crate::auth::{Actor, SignedIn};
 use crate::change::Change;
 use crate::members::{MemberRow, member_columns};
 use crate::rpc::Rpc;
-use crate::{App, Result, channels, members};
+use crate::{App, Result, channels, members, threads};
 
 /// The channels every workspace starts with, and what they're for.
 const FIRST_CHANNELS: [(&str, &str); 2] =
@@ -186,8 +184,10 @@ async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
     let workspace = fetch_workspace(&mut tx, actor.workspace).await?;
     let members = members::visible(&mut tx, &actor, app.now()).await?;
     let channels = channels::entries(&mut tx, actor.member).await?;
+    let followed_threads = threads::boot_followed(&mut tx, actor.workspace, actor.member, actor.role > Role::Guest).await?;
+    let unread_threads = i64::try_from(followed_threads.iter().filter(|t| t.unread > 0).count()).unwrap_or(i64::MAX);
     tx.commit().await?;
-    Ok(BootOutput { workspace, me: actor.member, away, members, channels, seq })
+    Ok(BootOutput { workspace, me: actor.member, away, members, channels, unread_threads, followed_threads, seq })
 }
 
 /// Loads one workspace row by ID.

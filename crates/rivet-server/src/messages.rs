@@ -1,10 +1,8 @@
 //! Messages, threads and reactions.
 
-#![allow(clippy::missing_docs_in_private_items, reason = "not documented in full yet: #44")]
-
 use std::collections::{HashMap, HashSet};
 
-use rivet_core::channel::Membership;
+use rivet_core::channel::{ChannelKind, Membership};
 use rivet_core::event::Mentions;
 use rivet_core::file::{File, MAX_PER_MESSAGE};
 use rivet_core::message::{
@@ -33,7 +31,7 @@ pub fn routes(rpc: Rpc) -> Rpc {
 
 /// A row of `message_view`.
 #[derive(Debug, sqlx::FromRow)]
-struct MessageRow {
+pub(crate) struct MessageRow {
     /// Message ID.
     id: MessageId,
     /// Channel holding the message.
@@ -305,7 +303,7 @@ async fn insert(change: &mut Change, actor: &Actor, channel: ChannelId, new: &Ne
             .await?;
     }
     if !mentions.members.is_empty() {
-        mentions.members = insert_mentions(change.db(), actor, channel, seq, id, &mentions.members).await?;
+        mentions.members = insert_mentions(change.db(), actor, channel, seq, id, new.thread, &mentions.members).await?;
     }
     // Notices stay in history without marking the channel unread.
     if new.kind == MessageKind::Text && (new.thread.is_none() || new.broadcast) {
@@ -326,6 +324,9 @@ async fn insert(change: &mut Change, actor: &Actor, channel: ChannelId, new: &Ne
     change.log_at(seq, Audience::Channel(channel), &event).await?;
     if let Some(root) = new.thread {
         update_thread(change, root).await?;
+        if new.kind == MessageKind::Text {
+            crate::threads::on_reply(change, actor, channel, root, seq, &mentions.members).await?;
+        }
     }
     Ok(message)
 }
@@ -337,6 +338,7 @@ async fn insert_mentions(
     channel: ChannelId,
     seq: EventSeq,
     message: MessageId,
+    thread: Option<MessageId>,
     members: &[MemberId],
 ) -> Result<Vec<MemberId>> {
     // Guests may only see people they share a channel with, so mentioning a stranger can't probe them.
@@ -347,8 +349,8 @@ async fn insert_mentions(
     }
     // Mentioning yourself isn't news to you.
     let added: HashSet<MemberId> = sqlx::query_scalar(
-        "insert into mentions (member_id, channel_id, seq, message_id)
-         select id, $3, $4, $5 from members where workspace_id = $1 and id = any($2) and id <> $6
+        "insert into mentions (member_id, channel_id, seq, message_id, thread_id)
+         select id, $3, $4, $5, $6 from members where workspace_id = $1 and id = any($2) and id <> $7
          returning member_id",
     )
     .bind(actor.workspace)
@@ -356,6 +358,7 @@ async fn insert_mentions(
     .bind(channel)
     .bind(seq)
     .bind(message)
+    .bind(thread)
     .bind(actor.member)
     .fetch_all(db)
     .await?
@@ -475,10 +478,29 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
     let new_mentions = if mentions.members.is_empty() {
         Vec::new()
     } else {
-        insert_mentions(change.db(), &actor, before.channel, before.seq, before.id, &mentions.members).await?
+        insert_mentions(change.db(), &actor, before.channel, before.seq, before.id, before.thread, &mentions.members).await?
     };
     let message = fetch(change.db(), before.id).await?;
     change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message: message.clone() }).await?;
+    if let Some(root) = before.thread.or_else(|| before.replies.is_some().then_some(before.id)) {
+        crate::threads::on_message_edited(
+            &mut change,
+            &crate::threads::EditedMessage {
+                workspace: actor.workspace,
+                channel: before.channel,
+                is_public: channel.kind == ChannelKind::Public,
+                root,
+                msg_seq: before.seq,
+                author: before.author,
+                is_reply: before.thread.is_some(),
+                old_everyone,
+                new_everyone: mentions.everyone,
+                old_mentions: &old_mentions,
+                new_mentions: &new_mentions,
+            },
+        )
+        .await?;
+    }
     // Direct messages count unread messages regardless of `@mentions`, so edits never change their counts.
     if !channel.kind.is_direct() {
         match (old_everyone, mentions.everyone) {
@@ -543,6 +565,37 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message }).await?;
     if let Some(root) = before.thread {
         update_thread(&mut change, root).await?;
+        crate::threads::on_message_deleted(
+            &mut change,
+            &crate::threads::DeletedMessage {
+                workspace: actor.workspace,
+                channel: before.channel,
+                is_public: channel.kind == ChannelKind::Public,
+                root,
+                msg_seq: before.seq,
+                author: before.author,
+                is_reply: true,
+                old_everyone,
+                old_mentions: &old_mentions,
+            },
+        )
+        .await?;
+    } else if before.replies.is_some() {
+        crate::threads::on_message_deleted(
+            &mut change,
+            &crate::threads::DeletedMessage {
+                workspace: actor.workspace,
+                channel: before.channel,
+                is_public: channel.kind == ChannelKind::Public,
+                root: before.id,
+                msg_seq: before.seq,
+                author: before.author,
+                is_reply: false,
+                old_everyone,
+                old_mentions: &old_mentions,
+            },
+        )
+        .await?;
     }
     if channel.kind.is_direct() {
         if before.kind == MessageKind::Text && (before.thread.is_none() || before.broadcast) {

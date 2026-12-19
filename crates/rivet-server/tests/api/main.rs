@@ -17,5 +17,6 @@ mod pins;
 mod presence;
 mod saved;
 mod sessions;
+mod threads;
 mod two_factor;
 mod workspaces;
