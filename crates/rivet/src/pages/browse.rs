@@ -324,6 +324,10 @@ impl App {
             self.search.close();
         }
         self.directory.close();
+        if let Some(home) = &mut self.home {
+            home.later.open = false;
+            home.later.schedule_menu = None;
+        }
         let return_focus = self.browser.return_focus.take().or_else(|| self.default_return_focus());
         self.browser.find(tx);
         self.browser.return_focus = return_focus;

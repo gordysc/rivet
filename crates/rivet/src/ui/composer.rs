@@ -8,6 +8,7 @@ use crate::app::{App, Home, Place};
 use crate::compose::{
     self, ComposerState, ComposerTarget, Editing, Format, HighlightColors, LinkEditor, Refining, Suggestion, Trigger, TriggerKind,
 };
+use crate::pages::schedule;
 use crate::preferences::{Density, Preferences};
 use crate::providers::{self, Provider};
 use crate::refine::Masked;
@@ -189,6 +190,7 @@ pub fn channel_view(home: &Home, place: Place, placeholder: &str, ui: &mut Ui<'_
             has_files,
             waiting_to_send: home.attach.is_waiting(place),
             focused_extra: focused_rename,
+            schedule_menu_open: home.later.schedule_menu == Some(place),
         },
     )
 }
@@ -219,6 +221,7 @@ pub fn edit_view(k: &Kit, toolbar_visible: bool, editing: &Editing, window_heigh
             has_files: false,
             waiting_to_send: false,
             focused_extra: false,
+            schedule_menu_open: false,
         },
     )
 }
@@ -268,6 +271,8 @@ struct CardSpec<'a> {
     waiting_to_send: bool,
     /// Whether an auxiliary field inside the card (such as inline file rename) holds focus.
     focused_extra: bool,
+    /// Whether this composer's quick-schedule menu beside Send is currently open.
+    schedule_menu_open: bool,
 }
 
 /// Builds the full composer card: optional toolbar, optional link bar, auto-growing text area,
@@ -523,22 +528,7 @@ fn footer(k: &Kit, target: ComposerTarget, keys: Keys, spec: &CardSpec<'_>, has_
 
     let right = match target {
         ComposerTarget::Place(place) => {
-            let mut send = row()
-                .key(keys.send)
-                .size(k.text_size(30.0), k.text_size(if spec.compact { 26.0 } else { 28.0 }))
-                .radius(k.radius.md)
-                .center()
-                .fill(if ready { theme::tokens(k).copper } else { k.c.layer_02 })
-                .role("button")
-                .label("Send")
-                .help("Send (Enter)")
-                .focusable(true)
-                .keyboard_focus_only()
-                .disabled(!ready)
-                .child(icon(&icons::SEND, icon_side).color(if ready { k.c.white } else { k.c.icon_faint }).a11y_hidden());
-            if ready {
-                send = send.on_press(move |s: &mut App| s.send(place));
-            }
+            let send = schedule::send_split(k, place, keys.send, ready, spec.compact, spec.schedule_menu_open);
             let mut controls = row().gap(10.0).center_y().shrink().min_w(0.0);
             // A note about refining takes the hint's place, as there isn't room for both.
             if spec.show_hint && spec.state.refining.is_none() && spec.state.refined.is_none() {
@@ -834,6 +824,7 @@ impl App {
                 if let Some(home) = &mut self.home {
                     home.drafts_dirty = true;
                 }
+                self.note_draft_edited(place);
                 self.typed(place);
             }
             ComposerTarget::Edit => {

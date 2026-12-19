@@ -36,6 +36,10 @@ impl App {
         if self.browser.is_page() {
             self.browser.close();
         }
+        if let Some(home) = &mut self.home {
+            home.later.open = false;
+            home.later.schedule_menu = None;
+        }
         if self.directory.return_focus.is_none() {
             self.directory.return_focus = self.default_return_focus();
         }

@@ -269,6 +269,7 @@ impl App {
             let Some(home) = &mut self.home else { return };
             home.message_menu = None;
             home.reaction_picker = None;
+            home.later.schedule_menu = None;
             home.groups.request_id = home.groups.request_id.wrapping_add(1);
             let request = home.groups.request_id;
             let default_channels = home.store.group(group).map(|g| g.default_channels.clone()).unwrap_or_default();
@@ -309,6 +310,7 @@ impl App {
             let Some(home) = &mut self.home else { return };
             home.message_menu = None;
             home.reaction_picker = None;
+            home.later.schedule_menu = None;
             home.attach.drop_hover = None;
             home.groups.card = None;
             let mut query = TextEdit::default();

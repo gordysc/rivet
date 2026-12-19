@@ -17,7 +17,7 @@ use rune_kit::{Kit, Menu, MenuItem, Placement, TextInput, popover, scrim};
 
 use crate::app::{App, Home, Place};
 use crate::link::MessageLink;
-use crate::pages::transcript;
+use crate::pages::{remind, transcript};
 use crate::shortcuts::{self, ShortcutId};
 use crate::ui::dialogs::Confirm;
 use crate::ui::{Ui, emoji, widgets};
@@ -71,6 +71,10 @@ pub enum ActionId {
     ToggleSave,
     /// Pin this message to its channel, or unpin it.
     TogglePin,
+    /// Forward this message to another channel, direct message, or person.
+    Forward,
+    /// Set a personal reminder linked to this message.
+    RemindMe,
     /// Copy a `rivet://` link to this message.
     CopyLink,
     /// Copy the message's plain text to the clipboard.
@@ -235,6 +239,26 @@ pub const MESSAGE_ACTIONS: &[ActionSpec] = &[
         icon: &icons::PIN,
         available: can_toggle_pin,
         run: |app, _, message, _| app.toggle_pin(message),
+    },
+    ActionSpec {
+        id: ActionId::Forward,
+        key_id: "forward",
+        group: ActionGroup::Engage,
+        danger: false,
+        label: |_| "Forward message",
+        icon: &icons::FORWARD,
+        available: |ctx| ctx.is_actionable(),
+        run: |app, _, message, tx| app.open_forward_dialog(message, tx),
+    },
+    ActionSpec {
+        id: ActionId::RemindMe,
+        key_id: "remind",
+        group: ActionGroup::Engage,
+        danger: false,
+        label: |_| "Remind me about this",
+        icon: &icons::BELL,
+        available: |ctx| ctx.is_actionable(),
+        run: |app, _, message, tx| app.open_remind_message_dialog(message, tx),
     },
     ActionSpec {
         id: ActionId::CopyLink,
@@ -526,13 +550,13 @@ pub fn hover_bar(home: &Home, k: &Kit, place: Place, message: &Message) -> El {
 }
 
 /// Mounts the open message context menu or reaction picker into `ui.layer`.
-pub fn overlay(home: &Home, ui: &mut Ui<'_>) {
-    mount_context_menu(home, ui);
+pub fn overlay(app: &App, home: &Home, ui: &mut Ui<'_>) {
+    mount_context_menu(app, home, ui);
     mount_reaction_picker(home, ui);
 }
 
 /// Builds and mounts [`Home::message_menu`] in `ui.layer` when open.
-fn mount_context_menu(home: &Home, ui: &mut Ui<'_>) {
+fn mount_context_menu(app: &App, home: &Home, ui: &mut Ui<'_>) {
     let Some(open) = &home.message_menu else { return };
     let Some(message) = home.store.find_message(open.place.channel, open.place.thread, open.message) else { return };
     let ctx = ActionContext { home, place: open.place, message };
@@ -577,18 +601,30 @@ fn mount_context_menu(home: &Home, ui: &mut Ui<'_>) {
             remove_preview_added = true;
         }
         previous_group = Some(entry.group);
-        let target = message.clone();
-        let run = entry.run;
         let label = (entry.label)(&ctx);
-        let item = MenuItem::new(label)
-            .key(format!("menu-{}", entry.key_id))
-            .icon(entry.icon)
-            .shortcut(entry.shortcut_hint())
-            .danger(entry.danger)
-            .on_select_tx(move |s: &mut App, tx: &mut Tx| {
-                s.close_message_menu();
-                run(s, place, &target, tx);
-            });
+        let item = if entry.id == ActionId::RemindMe {
+            let sub = remind::submenu_entries(app, message);
+            let sub_open = home.later.remind_submenu_open;
+            MenuItem::new(label).key(format!("menu-{}", entry.key_id)).icon(entry.icon).submenu(sub, sub_open).on_submenu(
+                |s: &mut App, is_open| {
+                    if let Some(home) = &mut s.home {
+                        home.later.remind_submenu_open = is_open;
+                    }
+                },
+            )
+        } else {
+            let target = message.clone();
+            let run = entry.run;
+            MenuItem::new(label)
+                .key(format!("menu-{}", entry.key_id))
+                .icon(entry.icon)
+                .shortcut(entry.shortcut_hint())
+                .danger(entry.danger)
+                .on_select_tx(move |s: &mut App, tx: &mut Tx| {
+                    s.close_message_menu();
+                    run(s, place, &target, tx);
+                })
+        };
         menu = menu.item(item);
     }
     if show_remove_preview && !remove_preview_added {
@@ -713,6 +749,8 @@ impl App {
         self.close_group_card();
         let Some(home) = &mut self.home else { return };
         home.reaction_picker = None;
+        home.later.remind_submenu_open = false;
+        home.later.schedule_menu = None;
         home.message_menu = Some(MessageMenu { place, message, anchor });
     }
 
@@ -720,6 +758,7 @@ impl App {
     pub fn close_message_menu(&mut self) {
         if let Some(home) = &mut self.home {
             home.message_menu = None;
+            home.later.remind_submenu_open = false;
         }
     }
 

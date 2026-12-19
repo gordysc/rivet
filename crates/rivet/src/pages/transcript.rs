@@ -13,6 +13,7 @@ use rune_kit::{Kit, ScrollBar};
 use uuid::Uuid;
 
 use crate::app::{App, Home, Place};
+use crate::pages::forward;
 use crate::pages::message_actions::{self, ActionContext, MenuAnchor};
 use crate::pages::profile;
 use crate::preferences::Density;
@@ -493,23 +494,14 @@ fn list_a11y_label(home: &Home, place: Place) -> String {
 fn handle_list_key(app: &mut App, place: Place, event: &KeyEvent, tx: &mut Tx) -> bool {
     // Single-key shortcuts and list navigation must never fire while typing or while an overlay
     // owns the keyboard.
-    if tx.text_focused()
-        || app.confirm.is_some()
-        || app.invite.is_some()
-        || app.preferences_open.is_some()
-        || app.browser.is_open()
-        || app.details.is_open()
-        || app.profile.has_dialog()
-        || app.workspace_menu
-        || app.profile.self_menu
-    {
+    if tx.text_focused() || app.has_blocking_dialog() || app.workspace_menu || app.profile.self_menu {
         return false;
     }
     let overlay_open = app.home.as_ref().is_some_and(|home| {
         home.editing.is_some()
             || home.message_menu.is_some()
             || home.reaction_picker.is_some()
-            || home.sidebar.dialog.is_some()
+            || home.later.schedule_menu.is_some()
             || home.sidebar.menu.is_some()
     });
     if overlay_open {
@@ -980,6 +972,9 @@ fn accessible_message_label(app: &App, home: &Home, message: &Message, pin: Opti
             (false, false) => parts.push(format!("{author} at {clock}: {plain} ({files}){edited}")),
             (true, true) => parts.push(format!("{author} at {clock}:{edited}")),
         }
+        if let Some(forwarded) = &message.forwarded {
+            parts.push(format!("Forwarded from {}", home.member_name(forwarded.author)));
+        }
     }
     if let Some(pin) = pin {
         parts.push(format!("Pinned by {}", home.member_name(pin.pinned_by)));
@@ -1077,6 +1072,9 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row_da
     } else {
         if !message.text.is_empty() {
             body = body.child(markup::view(k, home, &message.text));
+        }
+        if let Some(forwarded) = &message.forwarded {
+            body = body.child(forward::card(app, home, k, forwarded, compact));
         }
         if !message.files.is_empty() {
             body = body.child(attach::message_files(k, &message.files, compact));

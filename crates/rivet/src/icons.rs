@@ -90,6 +90,8 @@ icons! {
     PHONE = "i-phone", r#"<path d="M6.5 4h3l1.5 4-2 1.5a11 11 0 0 0 5.5 5.5l1.5-2 4 1.5v3a2 2 0 0 1-2 2A15.5 15.5 0 0 1 4.5 6a2 2 0 0 1 2-2Z"/>"#;
     USER_PLUS = "i-user-plus", r#"<circle cx="9.5" cy="8" r="3.5"/><path d="M3 20a6.5 6.5 0 0 1 13 0"/><path d="M19 8v6"/><path d="M16 11h6"/>"#;
     USER_MINUS = "i-user-minus", r#"<circle cx="9.5" cy="8" r="3.5"/><path d="M3 20a6.5 6.5 0 0 1 13 0"/><path d="M16 11h6"/>"#;
+    FORWARD = "i-forward", r#"<path d="m15 5 5 5-5 5"/><path d="M4 19v-5a4 4 0 0 1 4-4h12"/>"#;
+    CALENDAR = "i-calendar", r#"<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4"/><path d="M8 3v4"/><path d="M3 10h18"/>"#;
 }
 
 #[cfg(test)]

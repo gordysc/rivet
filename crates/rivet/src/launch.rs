@@ -140,6 +140,19 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("link-preview-loading", demo::link_preview_loading_scene),
     ("link-preview-failed", demo::link_preview_failed_scene),
     ("link-expansion", demo::link_expansion_scene),
+    ("forwarded-message", demo::forwarded_message_scene),
+    ("forward-dialog", demo::forward_dialog_scene),
+    ("remind-submenu", demo::remind_submenu_scene),
+    ("remind-dialog", demo::remind_dialog_scene),
+    ("reminder-due", demo::reminder_due_scene),
+    ("schedule-menu", demo::schedule_menu_scene),
+    ("schedule-dialog", demo::schedule_dialog_scene),
+    ("later-saved", demo::later_saved_scene),
+    ("later-reminders", demo::later_reminders_scene),
+    ("later-scheduled", demo::later_scheduled_scene),
+    ("later-drafts", demo::later_drafts_scene),
+    ("later-empty", demo::later_empty_scene),
+    ("later-large-text", demo::later_large_text_scene),
 ];
 
 /// The app with the demo in it, which is what snapshots and tests draw.
