@@ -425,7 +425,7 @@ async fn verification_codes_asked_for_at_once_replace_each_other(db: PgPool) {
     // Hold the account until both requests wait on a lock, so that they overlap.
     let mut holder = db.begin().await.unwrap();
     sqlx::query("select id from accounts where id = $1 for update").bind(account).execute(&mut *holder).await.unwrap();
-    let release = async {
+    let both_waiting = async {
         let deadline = tokio::time::Instant::now() + PATIENCE;
         loop {
             let waiting: i64 =
@@ -439,16 +439,19 @@ async fn verification_codes_asked_for_at_once_replace_each_other(db: PgPool) {
             assert!(tokio::time::Instant::now() < deadline, "expected both requests to wait, but {waiting} did");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        holder.commit().await.unwrap();
     };
-    let both = async { tokio::join!(ada.call(RequestEmailVerification {}), ada.call(RequestEmailVerification {})) };
-    // Pinned so that `select!` can poll it by reference, and it can be awaited afterwards.
-    tokio::pin!(both);
+    let (first, second) = (ada.call(RequestEmailVerification {}), ada.call(RequestEmailVerification {}));
+    // Pinned so that `select!` can poll them by reference, and they can be awaited afterwards.
+    tokio::pin!(first, second);
+    // Each request is watched on its own, so one that doesn't wait fails the test at once with its answer.
     tokio::select! {
-        answers = &mut both => panic!("both requests must wait for the account, but they answered {answers:?}"),
-        () = release => {}
+        answer = &mut first => panic!("the first request must wait for the account, but it answered {answer:?}"),
+        answer = &mut second => panic!("the second request must wait for the account, but it answered {answer:?}"),
+        () = both_waiting => {}
     }
-    let (first, second) = both.await;
+    // The account is let go only after the race above, because the requests may answer from here on.
+    holder.commit().await.unwrap();
+    let (first, second) = tokio::join!(first, second);
     first.unwrap();
     second.unwrap();
 
