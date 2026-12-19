@@ -7,8 +7,8 @@ mod membership;
 
 use jiff::Timestamp;
 use rivet_core::channel::{
-    Browse, BrowseEntry, BrowseOutput, Channel, ChannelEntry, ChannelKind, Create, MAX_PURPOSE, Membership, OpenDirect, Permissions,
-    normalize_name,
+    Browse, BrowseEntry, BrowseFilter, BrowseOutput, Channel, ChannelEntry, ChannelKind, Create, MAX_PURPOSE, Membership, OpenDirect,
+    Permissions, normalize_name,
 };
 use rivet_core::notify::{ChannelLevel, ChannelOverride};
 use rivet_core::workspace::{Role, WhoCan};
@@ -389,7 +389,7 @@ async fn create(app: App, actor: Actor, req: Create) -> Result<ChannelEntry> {
     Ok(entry)
 }
 
-/// Handles `channels.browse`, paging non-archived channels visible to regular members.
+/// Handles `channels.browse`, paging visible channels filtered by [`Browse::filter`] for regular members.
 async fn browse(app: App, actor: Actor, req: Browse) -> Result<BrowseOutput> {
     let mut tx = app.snapshot().await?;
     let actor = actor.refresh(&mut tx, app.now()).await?;
@@ -404,13 +404,27 @@ async fn browse(app: App, actor: Actor, req: Browse) -> Result<BrowseOutput> {
         joined: bool,
     }
     let query = escape_like(req.query.trim().trim_start_matches('#'));
+    let filter = match req.filter {
+        BrowseFilter::All => "all",
+        BrowseFilter::Mine => "mine",
+        BrowseFilter::NotJoined => "not_joined",
+        BrowseFilter::Private => "private",
+        BrowseFilter::Archived => "archived",
+    };
     let mut rows: Vec<Row> = sqlx::query_as(
         "select * from (
             select c.*, exists(select from channel_members where channel_id = c.id and member_id = $2) as joined
               from channel_view c
-             where c.workspace_id = $1 and c.kind in ('public', 'private') and not c.archived and c.name > $3
+             where c.workspace_id = $1 and c.kind in ('public', 'private') and c.name > $3
                and (c.name ilike '%' || $4 || '%' or c.purpose ilike '%' || $4 || '%')) found
-          where kind = 'public' or joined
+          where (kind = 'public' or joined)
+            and case $7
+                  when 'mine' then not archived and joined
+                  when 'not_joined' then not archived and not joined
+                  when 'private' then not archived and kind = 'private' and joined
+                  when 'archived' then archived
+                  else ($6 or not archived)
+                end
           order by name limit $5",
     )
     .bind(actor.workspace)
@@ -418,6 +432,8 @@ async fn browse(app: App, actor: Actor, req: Browse) -> Result<BrowseOutput> {
     .bind(req.after.unwrap_or_default())
     .bind(query)
     .bind(PAGE as i64 + 1)
+    .bind(req.include_archived)
+    .bind(filter)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;

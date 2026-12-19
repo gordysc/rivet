@@ -11,6 +11,8 @@ use url::Url;
 
 /// The current format version of [`SavedState`].
 pub const VERSION: u32 = 1;
+/// The most recent search queries kept locally per workspace.
+pub const MAX_RECENT_SEARCHES: usize = 10;
 
 /// Plain data the app saves between runs, without tokens.
 ///
@@ -87,6 +89,46 @@ pub struct SavedAccount {
     /// starting.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "deserialize_drafts")]
     pub drafts: BTreeMap<WorkspaceId, Vec<SavedDraft>>,
+    /// Recent search queries kept locally per workspace, newest first. Never sent to the server.
+    ///
+    /// Unreadable or malformed entries are skipped so a bad entry never stops the app from
+    /// starting.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "deserialize_recent_searches")]
+    pub recent_searches: BTreeMap<WorkspaceId, Vec<String>>,
+}
+
+/// Reads saved recent searches leniently, skipping malformed workspace keys or entries.
+fn deserialize_recent_searches<'de, D>(deserializer: D) -> Result<BTreeMap<WorkspaceId, Vec<String>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Ok(value) = serde_json::Value::deserialize(deserializer) else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(map) = value.as_object() else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for (workspace_key, entries) in map {
+        let Ok(workspace) = workspace_key.parse::<WorkspaceId>() else { continue };
+        let Some(items) = entries.as_array() else { continue };
+        let mut kept: Vec<String> = Vec::new();
+        for item in items {
+            let Some(raw) = item.as_str() else { continue };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || kept.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed)) {
+                continue;
+            }
+            kept.push(trimmed.to_owned());
+            if kept.len() >= MAX_RECENT_SEARCHES {
+                break;
+            }
+        }
+        if !kept.is_empty() {
+            out.insert(workspace, kept);
+        }
+    }
+    Ok(out)
 }
 
 /// Reads saved drafts leniently, skipping any malformed workspace key or draft entry.
@@ -154,6 +196,7 @@ mod tests {
                             SavedDraft { channel, thread: Some(thread), text: "Thread draft".into() },
                         ],
                     )]),
+                    recent_searches: BTreeMap::from([(workspace, vec!["thermal results".into(), "from:me has:link".into()])]),
                 }],
                 last_account: Some(account),
             }],
@@ -218,5 +261,32 @@ mod tests {
         );
         let decoded: SavedState = serde_json::from_str(&wrong_type).unwrap();
         assert!(decoded.servers[0].accounts[0].drafts.is_empty());
+    }
+
+    /// Verifies malformed recent search entries are skipped, blank or duplicate queries dropped,
+    /// and valid entries capped at [`MAX_RECENT_SEARCHES`].
+    #[test]
+    fn broken_recent_searches_are_skipped_without_failing_load() {
+        let workspace = WorkspaceId::new();
+        let account = AccountId::new();
+        let json = format!(
+            r#"{{
+                "version": 1,
+                "servers": [{{
+                    "url": "https://chat.example.com/",
+                    "accounts": [{{
+                        "id": "{account}",
+                        "email": "ada@example.com",
+                        "name": "Ada",
+                        "recent_searches": {{
+                            "bad-workspace": ["ignored"],
+                            "{workspace}": [42, "   ", "deploy", "DEPLOY", "from:me has:file"]
+                        }}
+                    }}]
+                }}]
+            }}"#
+        );
+        let decoded: SavedState = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.servers[0].accounts[0].recent_searches[&workspace], vec!["deploy", "from:me has:file"]);
     }
 }

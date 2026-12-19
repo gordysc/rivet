@@ -391,7 +391,7 @@ async fn bot_tokens_enforce_scopes_deny_by_default_and_isolate_channels_and_work
         ErrorCode::Forbidden
     );
     assert_eq!(bot.refused(React { message: ada_msg.id, emoji: "thumbsup".into(), on: true }).await, ErrorCode::Forbidden);
-    assert_eq!(bot.refused(Browse { query: String::new(), after: None }).await, ErrorCode::Forbidden);
+    assert_eq!(bot.refused(Browse::default()).await, ErrorCode::Forbidden);
     assert_eq!(bot.refused(ListMembers::default()).await, ErrorCode::Forbidden);
     assert_eq!(bot.refused(ListFiles::default()).await, ErrorCode::Forbidden);
     assert_eq!(bot.upload_raw("denied.txt", b"hello".to_vec()).await.status(), StatusCode::FORBIDDEN);
@@ -457,7 +457,7 @@ async fn bot_tokens_enforce_scopes_deny_by_default_and_isolate_channels_and_work
     assert_eq!(public_hist.messages.len(), 2);
     assert!(public_hist.messages.iter().any(|m| m.id == public_msg.id));
     assert_eq!(bot.refused(History { channel: secret, thread: None, from: Anchor::Latest, limit: 10 }).await, ErrorCode::NotFound);
-    let browsed = bot.call(Browse { query: String::new(), after: None }).await.unwrap();
+    let browsed = bot.call(Browse::default()).await.unwrap();
     assert!(browsed.channels.iter().any(|c| c.channel.id == public_unjoined));
     assert!(!browsed.channels.iter().any(|c| c.channel.id == secret));
     assert!(!bot.call(ChannelMembers { channel: general, query: String::new(), after: None }).await.unwrap().members.is_empty());

@@ -227,7 +227,7 @@ async fn make_private_hides_channel_from_outsiders_and_keeps_members(db: PgPool)
     }
 
     // Outsiders can no longer find, read, join or inspect it.
-    assert!(cleo.call(Browse { query: "launches".into(), after: None }).await.unwrap().channels.is_empty());
+    assert!(cleo.call(Browse { query: "launches".into(), ..Browse::default() }).await.unwrap().channels.is_empty());
     assert_eq!(cleo.refused(Join { channel: open }).await, ErrorCode::NotFound);
     assert_eq!(cleo.refused(History { channel: open, thread: None, from: Anchor::Latest, limit: 10 }).await, ErrorCode::NotFound);
     assert_eq!(cleo.refused(Members { channel: open, query: String::new(), after: None }).await, ErrorCode::NotFound);

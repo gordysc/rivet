@@ -14,9 +14,10 @@ use uuid::Uuid;
 
 use crate::app::{App, Home, Place};
 use crate::pages::message_actions::{self, ActionContext, MenuAnchor};
+use crate::pages::profile;
 use crate::preferences::Density;
 use crate::shortcuts;
-use crate::ui::{Ui, attach, avatar, composer as ui_composer, emoji, markup, time, widgets};
+use crate::ui::{Ui, attach, avatar, composer as ui_composer, emoji, link_preview, markup, time, widgets};
 use crate::{icons, theme};
 
 /// Messages from one person this close together share one face and name.
@@ -287,7 +288,7 @@ impl Transcript {
     /// Returns the loaded [`Timeline`] for this transcript from `store`, if any.
     ///
     /// The lifetime `'a` ties the returned reference to `store` rather than `self`.
-    fn timeline<'a>(&self, store: &'a Store) -> Option<&'a Timeline> {
+    pub(crate) fn timeline<'a>(&self, store: &'a Store) -> Option<&'a Timeline> {
         let place = self.place?;
         place.thread.map_or_else(|| store.timeline(place.channel), |thread| store.thread(thread))
     }
@@ -428,8 +429,16 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
             move |s: &App, i| row_key(s, place, i).into(),
             move |s: &App, i| row_at(s, &kit, place, i, window_height),
         )
-        // Include appearance, load state, and preference flags so virtual rows redraw immediately.
-        .virtual_rows_version((transcript.version, transcript.rows.len(), transcript.load_version, k.dark, ui.prefs));
+        // Include appearance, load state, preview states, and preference flags so virtual rows redraw immediately.
+        .virtual_rows_version((
+            transcript.version,
+            transcript.rows.len(),
+            transcript.load_version,
+            home.store.expansions_version(),
+            home.link_previews.version(),
+            k.dark,
+            ui.prefs,
+        ));
     if let Some(active) = active_descendant {
         rows = rows.active_descendant(active);
     }
@@ -489,7 +498,10 @@ fn handle_list_key(app: &mut App, place: Place, event: &KeyEvent, tx: &mut Tx) -
         || app.invite.is_some()
         || app.preferences_open.is_some()
         || app.browser.is_open()
+        || app.details.is_open()
+        || app.profile.has_dialog()
         || app.workspace_menu
+        || app.profile.self_menu
     {
         return false;
     }
@@ -844,7 +856,11 @@ fn note(app: &App, home: &Home, k: &Kit, message: &Message) -> El {
 }
 
 /// Layout metadata for one message row's avatar, header, and vertical padding in [`frame`].
-struct MessageFrame {
+///
+/// Borrows `row_id` for lifetime `'a` so callers can key author triggers without allocating twice.
+struct MessageFrame<'a> {
+    /// Stable row identifier used to key the author avatar and name triggers.
+    row_id: &'a str,
     /// Author of the message.
     author: MemberId,
     /// When the message was posted.
@@ -856,7 +872,7 @@ struct MessageFrame {
 }
 
 /// The face, name and time above someone's words, or a compact timestamp column without avatars.
-fn frame(app: &App, home: &Home, k: &Kit, meta: MessageFrame, body: El) -> El {
+fn frame(app: &App, home: &Home, k: &Kit, meta: MessageFrame<'_>, body: El) -> El {
     let compact = app.preferences.density == Density::Compact;
     let clock = time::clock(meta.at, &app.zone);
     if compact {
@@ -864,9 +880,7 @@ fn frame(app: &App, home: &Home, k: &Kit, meta: MessageFrame, body: El) -> El {
         let side = row().w(gutter).pt(k.text_size(3.0)).child(text(clock).font(k.ty.small).color(k.c.text_faint).truncate());
         let mut content = col().grow(1.0).min_w(0.0).gap(1.0);
         if meta.lead {
-            content = content.child(
-                text(home.member_name(meta.author).to_owned()).font(k.text(TextStyle::new(14.0, 650.0))).color(k.c.text_base).truncate(),
-            );
+            content = content.child(profile::author_name(home, k, meta.author, true, format!("msg-author-{}", meta.row_id)));
         }
         let top_pad = if meta.has_marks {
             2.0
@@ -879,10 +893,7 @@ fn frame(app: &App, home: &Home, k: &Kit, meta: MessageFrame, body: El) -> El {
         return row().w_full().px(20.0).pt(top_pad).pb(bottom_pad).gap(10.0).items_start().child(side).child(content.child(body));
     }
     let side = if meta.lead {
-        match home.store.member(meta.author) {
-            Some(member) => avatar::member(k, member, GUTTER),
-            None => avatar::tile(k, meta.author.0, "?", GUTTER),
-        }
+        profile::author_avatar(home, k, meta.author, GUTTER, format!("msg-avatar-{}", meta.row_id))
     } else {
         el().w(GUTTER)
     };
@@ -894,12 +905,7 @@ fn frame(app: &App, home: &Home, k: &Kit, meta: MessageFrame, body: El) -> El {
                 .flex_wrap()
                 .center_y()
                 .min_w(0.0)
-                .child(
-                    text(home.member_name(meta.author).to_owned())
-                        .font(k.text(TextStyle::new(15.0, 650.0)))
-                        .color(k.c.text_base)
-                        .truncate(),
-                )
+                .child(profile::author_name(home, k, meta.author, false, format!("msg-author-{}", meta.row_id)))
                 .child(text(clock).font(k.ty.small).color(k.c.text_faint)),
         );
     }
@@ -1075,6 +1081,9 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row_da
         if !message.files.is_empty() {
             body = body.child(attach::message_files(k, &message.files, compact));
         }
+        if let Some(previews) = link_preview::view(app, home, k, message, compact) {
+            body = body.child(previews);
+        }
         if message.edited_at.is_some() {
             body = body.child(text("Edited").font(k.ty.small).color(k.c.text_faint));
         }
@@ -1102,7 +1111,14 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row_da
     if let Some(marks) = marks {
         content = content.child(marks);
     }
-    content = content.child(frame(app, home, k, MessageFrame { author: message.author, at: message.created_at, lead, has_marks }, body));
+    let row_id = id.to_string();
+    content = content.child(frame(
+        app,
+        home,
+        k,
+        MessageFrame { row_id: &row_id, author: message.author, at: message.created_at, lead, has_marks },
+        body,
+    ));
 
     // Keys on virtual rows must sit one level below the outermost element so the list's own row
     // key does not overwrite them.
@@ -1285,5 +1301,12 @@ fn pending(app: &App, home: &Home, k: &Kit, place: Place, message: &Pending<'_>)
             );
         }
     }
-    frame(app, home, k, MessageFrame { author: home.store.me().id, at: message.at, lead: message.lead, has_marks: false }, body)
+    let row_id = message.nonce.to_string();
+    frame(
+        app,
+        home,
+        k,
+        MessageFrame { row_id: &row_id, author: home.store.me().id, at: message.at, lead: message.lead, has_marks: false },
+        body,
+    )
 }

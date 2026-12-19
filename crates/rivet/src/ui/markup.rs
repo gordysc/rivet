@@ -34,6 +34,8 @@ enum Target {
     Member(MemberId),
     /// A channel.
     Channel(ChannelId),
+    /// A user group card.
+    Group(GroupId),
 }
 
 impl Target {
@@ -43,6 +45,7 @@ impl Target {
             Self::Url(url) => format!("url:{url}"),
             Self::Member(id) => format!("member:{id}"),
             Self::Channel(id) => format!("channel:{id}"),
+            Self::Group(id) => format!("group:{id}"),
         }
     }
 
@@ -53,6 +56,7 @@ impl Target {
             "url" => Some(Self::Url(rest.to_owned())),
             "member" => rest.parse().ok().map(|id| Self::Member(MemberId(id))),
             "channel" => rest.parse().ok().map(|id| Self::Channel(ChannelId(id))),
+            "group" => rest.parse().ok().map(|id| Self::Group(GroupId(id))),
             _ => None,
         }
     }
@@ -185,7 +189,8 @@ fn build_line(k: &Kit, names: &dyn Names, content: &[Inline]) -> Line {
             Inline::Group(id) => {
                 let handle = names.group(*id).unwrap_or_else(|| "group".to_owned());
                 let range = line.push(&format!("@{handle}"));
-                line.pills.push((range, chip(k.c.text_accent.alpha(0.12)).fg(k.c.text_accent)));
+                line.pills.push((range.clone(), chip(k.c.text_accent.alpha(0.12)).fg(k.c.text_accent)));
+                line.links.push((range, Target::Group(*id)));
             }
             Inline::Everyone(reach) => {
                 let range = line.push(&format!("@{}", reach.as_str()));
@@ -291,8 +296,17 @@ impl Line {
             }
             el = el.link(link);
         }
-        el.on_link(follow)
+        el.on_link(follow).on_link_hover(hover_link)
     }
+}
+
+/// Shows or dismisses the member hover card when the pointer moves over an `@` mention link.
+fn hover_link(app: &mut App, id: Option<&str>, rect: Option<[f32; 4]>, _: &mut Tx) {
+    let member = id.and_then(Target::parse).and_then(|target| match target {
+        Target::Member(member) => Some(member),
+        Target::Url(_) | Target::Channel(_) | Target::Group(_) => None,
+    });
+    crate::pages::profile::mention_hover(app, member, rect);
 }
 
 /// Goes where a pressed link leads.
@@ -305,8 +319,9 @@ fn follow(app: &mut App, id: &str, tx: &mut Tx) {
                 app.toast_error("That link couldn't be opened.");
             }
         }
-        Some(Target::Member(member)) => app.open_direct(vec![member]),
+        Some(Target::Member(member)) => app.open_profile(member),
         Some(Target::Channel(channel)) => app.open_channel(channel),
+        Some(Target::Group(group)) => app.open_group_card(group),
         None => {}
     }
 }
@@ -325,6 +340,7 @@ mod tests {
             Target::Url("https://example.com/a:b?c=d".into()),
             Target::Member(MemberId(id.parse().unwrap())),
             Target::Channel(ChannelId(id.parse().unwrap())),
+            Target::Group(GroupId(id.parse().unwrap())),
         ];
         for target in targets {
             assert_eq!(Target::parse(&target.id()), Some(target));
