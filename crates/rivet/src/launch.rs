@@ -31,6 +31,7 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("older-failed", demo::older_failed_scene),
     ("empty-channel", demo::empty_channel_scene),
     ("offline", demo::offline_scene),
+    ("offline-cached", demo::offline_cached_scene),
     ("writing", demo::writing_scene),
     ("message-buttons", demo::hover_scene),
     ("group-mention", demo::group_mention_scene),
@@ -259,6 +260,7 @@ pub fn run() {
     // A diagnostic session starts signed out and never replaces the developer's saved workspace.
     let folder = if diagnostics.is_some() { None } else { saved::folder() };
     let path = folder.as_ref().map(|dir| dir.join("state.json"));
+    let cache_dir = saved::cache_folder();
     let prefs_path = folder.map(|dir| dir.join("preferences.json"));
     // Read the small preferences file once before the window opens so the native window chrome and
     // first frame start in the user's chosen light/dark mode without flashing. All saves after
@@ -286,6 +288,9 @@ pub fn run() {
             }
             if let Some(path) = path {
                 app.configure_saved(path);
+            }
+            if let Some(cache_dir) = cache_dir {
+                app.configure_cache(cache_dir);
             }
             if let Some(prefs_path) = prefs_path {
                 app.configure_preferences(prefs_path);

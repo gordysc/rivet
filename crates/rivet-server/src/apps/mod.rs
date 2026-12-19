@@ -10,6 +10,7 @@ use rivet_core::apps::{
     check_label, check_name, normalize_scopes,
 };
 use rivet_core::channel::Permissions;
+use rivet_core::member::MAX_TITLE;
 use rivet_core::workspace::{Role, WhoCan};
 use rivet_core::{ApiError, BotAppId, BotTokenId, ChannelId, Empty, MemberId, WebhookId, WorkspaceId};
 use serde_json::{Map, Value, json};
@@ -200,6 +201,11 @@ fn scope_strings(scopes: &[BotScope]) -> Vec<String> {
     scopes.iter().map(|scope| scope.as_str().to_owned()).collect()
 }
 
+/// Truncates an app description to [`MAX_TITLE`] characters for storage in `members.title`.
+fn bot_title(description: &str) -> String {
+    description.chars().take(MAX_TITLE).collect()
+}
+
 /// Handles `apps.create`: creates a workspace app and its bot member in one transaction.
 async fn create(app: App, actor: Actor, req: Create) -> Result<BotApp> {
     let name = check_name(&req.name)?;
@@ -213,6 +219,7 @@ async fn create(app: App, actor: Actor, req: Create) -> Result<BotApp> {
     require_manage_apps(change.db(), &actor).await?;
 
     let bot_id = MemberId::new();
+    let bot_title_text = bot_title(&description);
     let bot_row: MemberRow = sqlx::query_as(concat!(
         "insert into members (id, workspace_id, account_id, role, is_bot, display_name, full_name, title, joined_at)
          values ($1, $2, null, 'member', true, $3, $3, $4, $5)
@@ -222,7 +229,7 @@ async fn create(app: App, actor: Actor, req: Create) -> Result<BotApp> {
     .bind(bot_id)
     .bind(actor.workspace)
     .bind(&name)
-    .bind(&description)
+    .bind(&bot_title_text)
     .bind(now_sql)
     .fetch_one(change.db())
     .await?;
@@ -321,13 +328,20 @@ async fn update(app: App, actor: Actor, req: Update) -> Result<BotApp> {
     .await?;
 
     if name_changed || desc_changed {
+        let bot_title_text = bot_title(&next_description);
         let bot_row: MemberRow = sqlx::query_as(concat!(
-            "update members set display_name = $2, full_name = $2, title = $3 where id = $1 returning ",
+            "update members
+                set display_name = $2,
+                    full_name = $2,
+                    title = case when $3 then $4 else title end
+              where id = $1
+             returning ",
             member_columns!()
         ))
         .bind(before.bot_member_id)
         .bind(&next_name)
-        .bind(&next_description)
+        .bind(desc_changed)
+        .bind(&bot_title_text)
         .fetch_one(change.db())
         .await?;
         members::announce(&mut change, bot_row.into_member(now)).await?;
@@ -731,9 +745,23 @@ async fn revoke_webhook(app: App, actor: Actor, req: RevokeWebhook) -> Result<Em
 #[cfg(test)]
 mod tests {
     use rivet_core::apps::BotScope;
+    use rivet_core::member::MAX_TITLE;
     use rivet_core::method::Scope;
 
+    use super::bot_title;
     use crate::App;
+
+    /// Confirms `bot_title` caps multi-byte descriptions to [`MAX_TITLE`] characters cleanly.
+    #[test]
+    fn bot_title_clamps_unicode_to_max_title() {
+        let short = "Posts deploy alerts";
+        assert_eq!(bot_title(short), short);
+
+        let long: String = "é".repeat(MAX_TITLE + 40);
+        let clamped = bot_title(&long);
+        assert_eq!(clamped.chars().count(), MAX_TITLE);
+        assert_eq!(clamped, "é".repeat(MAX_TITLE));
+    }
 
     /// Fails whenever a new RPC method becomes open to bots without being explicitly reviewed and
     /// added to the allowlist below.
