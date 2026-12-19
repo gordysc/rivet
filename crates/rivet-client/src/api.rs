@@ -215,7 +215,12 @@ impl Api {
         }
     }
 
-    /// The token, for [`crate::gateway`].
+    /// The underlying pooled HTTP client, for [`crate::upload`].
+    pub(crate) fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// The token, for [`crate::gateway`] and [`crate::upload`].
     pub(crate) fn token(&self) -> Option<&Secret> {
         self.token.as_deref()
     }
@@ -230,7 +235,7 @@ impl Api {
     }
 
     /// Appends path segments to the normalized server base URL.
-    fn endpoint(&self, segments: &[&str]) -> Url {
+    pub(crate) fn endpoint(&self, segments: &[&str]) -> Url {
         // Dereference `Arc<Url>` so we clone the `Url` itself into an owned, mutable copy.
         let mut url = (*self.server).clone();
         if let Ok(mut path) = url.path_segments_mut() {
@@ -291,7 +296,7 @@ fn is_loopback(url: &Url) -> bool {
 }
 
 /// Turns a network-level `reqwest::Error` into a user-facing [`ErrorCode::Unreachable`] error.
-fn transport_error(error: reqwest::Error) -> ApiError {
+pub(crate) fn transport_error(error: reqwest::Error) -> ApiError {
     if error.is_timeout() {
         ApiError::new(ErrorCode::Unreachable, "The server took too long to answer. Try again.")
     } else if error.is_connect() {

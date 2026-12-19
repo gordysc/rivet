@@ -229,6 +229,9 @@ pub struct BootOutput {
     // Snapshots recorded before sidebar sections existed omit this field.
     #[serde(default)]
     pub sections: SidebarSections,
+    /// Largest file upload the server accepts, in bytes, or `None` from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_file_bytes: Option<u64>,
     /// Where the log stood when this was read. The gateway resumes from here, so nothing is missed.
     pub seq: EventSeq,
 }

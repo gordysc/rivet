@@ -386,7 +386,19 @@ async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
     let unread_threads = i64::try_from(followed_threads.iter().filter(|t| t.unread > 0).count()).unwrap_or(i64::MAX);
     let sections = sections::load(&mut tx, actor.workspace, actor.member).await?;
     tx.commit().await?;
-    Ok(BootOutput { workspace, me: actor.member, away, members, channels, groups, unread_threads, followed_threads, sections, seq })
+    Ok(BootOutput {
+        workspace,
+        me: actor.member,
+        away,
+        members,
+        channels,
+        groups,
+        unread_threads,
+        followed_threads,
+        sections,
+        max_file_bytes: Some(app.max_file_bytes),
+        seq,
+    })
 }
 
 /// Loads one workspace row by ID.

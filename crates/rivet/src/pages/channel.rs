@@ -6,7 +6,7 @@ use rune_kit::shell::toolbar_height;
 use crate::app::{App, Home};
 use crate::icons;
 use crate::pages::{composer, transcript};
-use crate::ui::{Ui, avatar, composer as ui_composer, dialogs::Confirm, widgets};
+use crate::ui::{Ui, attach, avatar, composer as ui_composer, dialogs::Confirm, widgets};
 
 /// The channel's name and topic, for the toolbar.
 pub fn title(home: &Home, ui: &Ui<'_>) -> El {
@@ -76,7 +76,20 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
     page = page.child(transcript::view(home, &home.transcript, ui, "transcript").grow(1.0).min_h(0.0));
     if let Some(place) = home.transcript.place() {
         ui_composer::edit_overlay(home, place, ui);
-        page = page.child(composer::view(app, home, place, ui));
+        page = page
+            .child(composer::view(app, home, place, ui))
+            .on_drop_files(move |s: &mut App, paths, _| s.attach_paths(place, paths))
+            .on_drop_hover(move |s: &mut App, over, _| s.set_drop_hover(place, over));
+        if home.attach.drop_hover == Some(place) {
+            let dest = home.channel().map_or_else(
+                || "this conversation".to_owned(),
+                |channel| {
+                    let title = home.channel_title(channel);
+                    if channel.kind.is_direct() { title } else { format!("#{title}") }
+                },
+            );
+            page = page.child(attach::drop_overlay(ui.k, &format!("Into {dest}"), "channel-drop-overlay"));
+        }
     }
     page
 }
@@ -101,15 +114,20 @@ pub fn thread(app: &App, home: &Home, ui: &mut Ui<'_>) -> Option<El> {
     let list = transcript::view(home, thread, ui, "thread").grow(1.0).min_h(0.0);
     ui_composer::edit_overlay(home, place, ui);
     let compose = composer::view(app, home, place, ui);
-    Some(
-        col()
-            .w_full()
-            .h_full()
-            .min_h(0.0)
-            // Keeps its composer level with the channel's, whose panel ends above the window's edge.
-            .pb(8.0)
-            .child(head)
-            .child(list)
-            .child(compose),
-    )
+    let mut pane = col()
+        .key("thread-pane")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        // Keeps its composer level with the channel's, whose panel ends above the window's edge.
+        .pb(8.0)
+        .on_drop_files(move |s: &mut App, paths, _| s.attach_paths(place, paths))
+        .on_drop_hover(move |s: &mut App, over, _| s.set_drop_hover(place, over))
+        .child(head)
+        .child(list)
+        .child(compose);
+    if home.attach.drop_hover == Some(place) {
+        pane = pane.child(attach::drop_overlay(k, "Into this thread", "thread-drop-overlay"));
+    }
+    Some(pane)
 }

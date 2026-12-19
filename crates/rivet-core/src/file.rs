@@ -11,6 +11,9 @@ pub const MAX_NAME: usize = 255;
 /// The most files one message can carry.
 pub const MAX_PER_MESSAGE: usize = 10;
 
+/// Default maximum size of one uploaded file, in bytes (1 GiB).
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// What sort of file something is, worked out from its bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

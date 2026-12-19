@@ -1013,6 +1013,7 @@ mod tests {
             groups: Vec::new(),
             unread_threads,
             followed_threads,
+            max_file_bytes: None,
             seq: EventSeq(5),
             ..samples::boot()
         };
@@ -1382,6 +1383,7 @@ mod tests {
                 unread: 0,
                 has_mention: false,
             }],
+            max_file_bytes: None,
             seq: EventSeq(5),
             ..samples::boot()
         };
@@ -1421,6 +1423,7 @@ mod tests {
                 unread: 1,
                 has_mention: false,
             }],
+            max_file_bytes: None,
             seq: EventSeq(5),
             ..samples::boot()
         };

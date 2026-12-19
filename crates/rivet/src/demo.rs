@@ -8,6 +8,7 @@ use rivet_client::store::Store;
 use rivet_core::account::{Account, Secret};
 use rivet_core::channel::{BrowseEntry, Channel, ChannelEntry, ChannelKind, Membership};
 use rivet_core::event::{Mentions, Presence, Signal};
+use rivet_core::file::{File, FileKind};
 use rivet_core::group::Group;
 use rivet_core::member::Member;
 use rivet_core::message::{Anchor, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post, Reaction, ThreadSummary};
@@ -15,11 +16,14 @@ use rivet_core::pins::{self, Pin};
 use rivet_core::saved::{self, SavedItem, SavedState as CoreSavedState};
 use rivet_core::sections::{BuiltInGroup, BuiltInSection, Section, SectionSort, SidebarSections};
 use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceEntry, WorkspaceSettings};
-use rivet_core::{AccountId, ApiError, ChannelId, ErrorCode, Event, EventSeq, GroupId, MemberId, MessageId, OrgId, SectionId, WorkspaceId};
+use rivet_core::{
+    AccountId, ApiError, ChannelId, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, OrgId, SectionId, WorkspaceId,
+};
 use rune::TextEdit;
 use uuid::Uuid;
 
 use crate::app::{App, Connection, Place};
+use crate::attach::{Attachment, Renaming, UploadState, demo_preview_pixels};
 use crate::backend::Backend;
 use crate::compose::ComposerTarget;
 use crate::pages::message_actions::{JUMP_HIGHLIGHT_DURATION, MenuAnchor, ReactionPicker};
@@ -388,6 +392,7 @@ fn store() -> Option<Store> {
         unread_threads: 0,
         followed_threads: Vec::new(),
         sections: demo_sections(),
+        max_file_bytes: Some(rivet_core::file::DEFAULT_MAX_FILE_BYTES),
         seq: EventSeq(1_000),
     };
     let mut store = Store::new(boot).ok()?;
@@ -1043,4 +1048,163 @@ pub fn thread_broadcast_scene(app: &mut App) {
     if let Some(home) = &mut app.home {
         *home.draft(place) = TextEdit::new("Thermal sign-off is complete — locking the board revision today.");
     }
+}
+
+/// Builds a deterministic demo [`File`] record.
+fn demo_file(n: u128, name: &str, size: i64, media_type: &str, kind: FileKind, uploader: u128) -> File {
+    File {
+        id: FileId(id(5, n)),
+        name: name.into(),
+        size,
+        media_type: media_type.into(),
+        kind,
+        width: (kind == FileKind::Image).then_some(1600),
+        height: (kind == FileKind::Image).then_some(1200),
+        has_thumbnail: kind == FileKind::Image,
+        uploaded_by: member_id(uploader),
+        created_at: ago(5),
+    }
+}
+
+/// Composer with staged image preview, in-progress upload, failed upload, and messages carrying files.
+pub fn composer_attachments_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    let ready_file = demo_file(1, "board-rev3.png", 1_480_200, "image/png", FileKind::Image, MAYA);
+    let posted_pdf = demo_file(2, "mk2-thermal-report.pdf", 2_621_440, "application/pdf", FileKind::Pdf, TOMAS);
+    let posted_img = demo_file(3, "enclosure-proof.jpg", 940_032, "image/jpeg", FileKind::Image, YUKI);
+    if let Some(home) = &mut app.home {
+        // Append two confirmed messages carrying files (one with text, one file-only) to the timeline.
+        let mut with_files = message(80, LAUNCH, TOMAS, 2, "Here is the signed thermal report.");
+        with_files.seq = EventSeq(1_001);
+        with_files.files = vec![posted_pdf];
+        let mut files_only = message(81, LAUNCH, YUKI, 1, "");
+        files_only.seq = EventSeq(1_002);
+        files_only.files = vec![posted_img];
+        home.store
+            .apply(EventSeq(1_001), rivet_core::Event::MessagePosted { message: with_files, mentions: Default::default(), nonce: None });
+        home.store
+            .apply(EventSeq(1_002), rivet_core::Event::MessagePosted { message: files_only, mentions: Default::default(), nonce: None });
+
+        let preview = demo_preview_pixels([204, 118, 66], [236, 179, 134]);
+        home.attach.push_demo(
+            place,
+            Attachment::demo(1, "board-rev3.png", 1_480_200, FileKind::Image, UploadState::Ready(ready_file), Some(preview)),
+        );
+        home.attach.push_demo(
+            place,
+            Attachment::demo(
+                2,
+                "thermal-log.pdf",
+                3_145_728,
+                FileKind::Pdf,
+                UploadState::Uploading { sent: 1_950_351, total: 3_145_728 },
+                None,
+            ),
+        );
+        home.attach.push_demo(
+            place,
+            Attachment::demo(
+                3,
+                "bench-capture.zip",
+                8_388_608,
+                FileKind::Other,
+                UploadState::Failed("The connection to the server was lost.".into()),
+                None,
+            ),
+        );
+        *home.draft(place) = TextEdit::new("Attaching the latest board photo and thermal run.");
+    }
+    app.changed();
+}
+
+/// Composer with one staged attachment open in inline rename mode.
+pub fn composer_attach_rename_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    let ready_file = demo_file(4, "IMG_4821.png", 1_120_000, "image/png", FileKind::Image, MAYA);
+    if let Some(home) = &mut app.home {
+        let preview = demo_preview_pixels([72, 134, 108], [132, 186, 160]);
+        home.attach.push_demo(
+            place,
+            Attachment::demo(1, "IMG_4821.png", 1_120_000, FileKind::Image, UploadState::Ready(ready_file), Some(preview)),
+        );
+        let mut edit = TextEdit::new("packaging-proof-v2.png");
+        edit.focused = true;
+        for draft in home.drafts.values_mut() {
+            draft.focused = false;
+        }
+        home.attach.renaming = Some(Renaming { place, id: 1, edit, error: None });
+    }
+}
+
+/// Composer waiting for an active upload to finish before sending automatically.
+pub fn composer_attach_waiting_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    if let Some(home) = &mut app.home {
+        home.attach.push_demo(
+            place,
+            Attachment::demo(
+                1,
+                "firmware-2.4.0-rc2.bin",
+                6_291_456,
+                FileKind::Other,
+                UploadState::Uploading { sent: 2_831_155, total: 6_291_456 },
+                None,
+            ),
+        );
+        if let Some(draft) = home.attach.drafts.get_mut(&place) {
+            draft.waiting_to_send = true;
+        }
+        *home.draft(place) = TextEdit::new("Uploading the candidate build now.");
+    }
+}
+
+/// External file drag hovering over the main conversation showing the drop target overlay.
+pub fn composer_drop_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    app.set_drop_hover(place, true);
+}
+
+/// Thread pane open beside its channel with attachments in both a thread reply and the thread composer.
+pub fn thread_attachments_scene(app: &mut App) {
+    thread_scene(app);
+    let place = Place { channel: channel_id(LAUNCH), thread: Some(MessageId(id(3, THREAD))) };
+    let reply_file = demo_file(5, "burn-in-curve.csv", 48_120, "text/csv", FileKind::Text, TOMAS);
+    let staged_file = demo_file(6, "bench-photo.png", 812_400, "image/png", FileKind::Image, MAYA);
+    if let Some(home) = &mut app.home {
+        let mut reply = message(82, LAUNCH, TOMAS, 2, "Attached the four-hour burn-in log.");
+        reply.thread = place.thread;
+        reply.seq = EventSeq(1_001);
+        reply.files = vec![reply_file];
+        home.store.apply(EventSeq(1_001), rivet_core::Event::MessagePosted { message: reply, mentions: Default::default(), nonce: None });
+        let preview = demo_preview_pixels([84, 118, 176], [140, 172, 224]);
+        home.attach.push_demo(
+            place,
+            Attachment::demo(1, "bench-photo.png", 812_400, FileKind::Image, UploadState::Ready(staged_file), Some(preview)),
+        );
+        home.attach.push_demo(
+            place,
+            Attachment::demo(
+                2,
+                "signoff-checklist.pdf",
+                420_000,
+                FileKind::Pdf,
+                UploadState::Uploading { sent: 210_000, total: 420_000 },
+                None,
+            ),
+        );
+    }
+    app.changed();
+}
+
+/// Staged attachments at 150% text size to verify responsive wrapping in small windows.
+pub fn composer_attachments_large_text_scene(app: &mut App) {
+    composer_attachments_scene(app);
+    app.preferences.text_size = 150;
+}
+
+/// Staged attachments in compact density using the Forest theme.
+pub fn composer_attachments_compact_scene(app: &mut App) {
+    composer_attachments_scene(app);
+    app.preferences.density = Density::Compact;
+    app.preferences.theme = ThemeId::Forest;
 }

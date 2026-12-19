@@ -78,6 +78,8 @@ pub enum ShortcutId {
     MessageAction(ActionId),
     /// Opens the context menu on the selected message when the message list has focus.
     MessageMenu,
+    /// Opens the system file dialog to attach files to the active composer.
+    AttachFiles,
     /// Applies or toggles a composer formatting action.
     Format(Format),
     /// Opens the Preferences dialog.
@@ -420,6 +422,13 @@ pub const SHORTCUTS: &[Shortcut] = &[
         label: "Edit your last message (empty field)",
         chord: ChordSpec { command: false, shift: false, alt: false, key: KeySpec::Up },
         handler: Handler::Composer,
+    },
+    Shortcut {
+        id: ShortcutId::AttachFiles,
+        group: Group::Conversation,
+        label: "Attach files",
+        chord: ChordSpec { command: true, shift: false, alt: false, key: KeySpec::Char('u') },
+        handler: Handler::Workspace,
     },
     Shortcut {
         id: ShortcutId::MessageAction(ActionId::React),
