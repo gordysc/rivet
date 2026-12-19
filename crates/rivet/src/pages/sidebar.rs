@@ -1207,17 +1207,14 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         .build(k, &mut ui.layer)
 }
 
-/// Draws the "Find a channel" row with the platform keyboard shortcut hint.
+/// Draws the quick-switcher trigger row with the platform keyboard shortcut hint.
 fn find(ui: &Ui<'_>) -> El {
     let k = ui.k;
-    SidebarRow::new("Find a channel")
+    SidebarRow::new("Jump to…")
         .icon(&icons::SEARCH)
-        .detail(shortcuts::hint(ShortcutId::FindChannel))
+        .detail(shortcuts::hint(ShortcutId::QuickSwitcher))
         .height(k.text_size(ROW_HEIGHT))
-        .on_select(|s: &mut App, tx| {
-            s.browser.find(tx);
-            s.search_channels();
-        })
+        .on_select(|s: &mut App, tx| s.open_quick_switcher(Some("find".to_owned()), tx))
         .build(k)
         .key("find")
 }

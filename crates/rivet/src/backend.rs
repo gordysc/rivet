@@ -143,10 +143,29 @@ impl PendingUpload {
     }
 }
 
+/// One delayed callback queued by [`Backend::delay`] on [`Backend::Null`] so tests can fire
+/// timer callbacks alongside [`App::tick`] without wall-clock sleeps.
+pub struct DelayedTask {
+    /// Session generation captured when the timer was scheduled.
+    session: u64,
+    /// Callback to run on the UI thread when the timer fires.
+    run: Box<dyn FnOnce(&mut App) + Send>,
+}
+
+impl DelayedTask {
+    /// Runs the delayed callback against `app` when the session that scheduled it is still current.
+    pub fn run(self, app: &mut App) {
+        if app.backend.is_session(self.session) {
+            (self.run)(app);
+            app.changed();
+        }
+    }
+}
+
 /// Offline backend used by snapshots, demos, and tests.
 ///
-/// Records method names, pending API calls, gateway follow state, streaming uploads, and
-/// background jobs so tests can inspect requests and deliver answers in any order.
+/// Records method names, pending API calls, gateway follow state, streaming uploads, delayed
+/// timers, and background jobs so tests can inspect requests and deliver answers in any order.
 #[derive(Default)]
 pub struct Null {
     /// What was called, oldest first.
@@ -165,6 +184,8 @@ pub struct Null {
     upload_cancels: HashMap<u64, Arc<AtomicBool>>,
     /// Background closures queued by [`Backend::background`] for tests to run on demand.
     background: Vec<BackgroundJob>,
+    /// Delayed callbacks queued by [`Backend::delay`] for tests to fire deterministically.
+    delayed: Vec<DelayedTask>,
 }
 
 /// Where calls go.
@@ -597,6 +618,34 @@ impl Backend {
         });
     }
 
+    /// Runs `done` on the UI thread after `delay`, provided the current session has not changed.
+    ///
+    /// Used for short typing debounces so the live app responds in a fraction of a second while
+    /// [`Backend::Null`] holds the callback for deterministic test execution via
+    /// [`Backend::take_delayed`].
+    pub fn delay(&mut self, delay: std::time::Duration, done: impl FnOnce(&mut App) + Send + 'static) {
+        match self {
+            Self::Null(null) => {
+                null.delayed.push(DelayedTask { session: null.session, run: Box::new(done) });
+            }
+            Self::Live(live) => {
+                let session = live.session;
+                let window = Arc::clone(&live.window);
+                live.runtime.spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    if let Some(window) = window.get() {
+                        window.update(move |app, _| {
+                            if app.backend.is_session(session) {
+                                done(app);
+                                app.changed();
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    }
+
     /// Method names recorded on [`Backend::Null`], oldest first. Empty for [`Backend::Live`].
     #[must_use]
     pub fn called(&self) -> &[&'static str] {
@@ -622,14 +671,22 @@ impl Backend {
         }
     }
 
-    /// Drops all recorded pending calls, uploads, and method names on [`Backend::Null`].
+    /// Drops all recorded pending calls, uploads, delayed timers, and method names on
+    /// [`Backend::Null`].
     pub fn clear_pending(&mut self) {
         if let Self::Null(null) = self {
             null.called.clear();
             null.pending.clear();
             null.uploads.clear();
             null.upload_cancels.clear();
+            null.delayed.clear();
         }
+    }
+
+    /// Removes and returns the oldest queued delayed callback on [`Backend::Null`].
+    pub fn take_delayed(&mut self) -> Option<DelayedTask> {
+        let Self::Null(null) = self else { return None };
+        if null.delayed.is_empty() { None } else { Some(null.delayed.remove(0)) }
     }
 
     /// Active gateway subscription recorded on [`Backend::Null`] as `(workspace, from_seq)`.

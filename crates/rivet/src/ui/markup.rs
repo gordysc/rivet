@@ -291,8 +291,17 @@ impl Line {
             }
             el = el.link(link);
         }
-        el.on_link(follow)
+        el.on_link(follow).on_link_hover(hover_link)
     }
+}
+
+/// Shows or dismisses the member hover card when the pointer moves over an `@` mention link.
+fn hover_link(app: &mut App, id: Option<&str>, rect: Option<[f32; 4]>, _: &mut Tx) {
+    let member = id.and_then(Target::parse).and_then(|target| match target {
+        Target::Member(member) => Some(member),
+        Target::Url(_) | Target::Channel(_) => None,
+    });
+    crate::pages::profile::mention_hover(app, member, rect);
 }
 
 /// Goes where a pressed link leads.
@@ -305,7 +314,7 @@ fn follow(app: &mut App, id: &str, tx: &mut Tx) {
                 app.toast_error("That link couldn't be opened.");
             }
         }
-        Some(Target::Member(member)) => app.open_direct(vec![member]),
+        Some(Target::Member(member)) => app.open_profile(member),
         Some(Target::Channel(channel)) => app.open_channel(channel),
         None => {}
     }

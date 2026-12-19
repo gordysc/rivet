@@ -477,7 +477,7 @@ async fn files_inner(app: App, actor: Actor, req: Files) -> Result<FilesOutput> 
         };
         file.name = row.name;
         let excerpt = build_excerpt(&file.name, &prepared.query.words, &prepared.query.phrases);
-        hits.push(FileHit { file, channel, message: row.message_id, excerpt });
+        hits.push(FileHit { file, channel, message: row.message_id, thread: row.thread_id, seq: Some(row.seq), excerpt });
     }
 
     Ok(FilesOutput { hits, next })
@@ -635,6 +635,10 @@ struct FileMatchRow {
     channel_id: ChannelId,
     /// Non-deleted message carrying the file (original or forwarded).
     message_id: MessageId,
+    /// Thread root message ID when the carrying message is a thread reply.
+    thread_id: Option<MessageId>,
+    /// Workspace event sequence of the carrying message.
+    seq: EventSeq,
     /// File name at that place (live name for direct shares, snapshotted name for forwards).
     name: String,
     /// Exact `ts_rank_cd` score (`0.0` when sorting by newest or with no text terms).
@@ -716,7 +720,7 @@ async fn find_file_ids(db: &mut PgConnection, actor: &Actor, filter: &FileFilter
         // Ranked text search: both branches hit their GIN indexes on `name_tsv`, then `deduped`
         // keeps the highest-ranked match per file before applying the `(rank, id)` cursor so a
         // file returned on an earlier page can never reappear on a later page.
-        qb.push("select f.id, f.channel_id, f.message_id, f.name, ts_rank_cd(f.name_tsv, search_build_file_query(")
+        qb.push("select f.id, f.channel_id, f.message_id, m.thread_id, m.seq, f.name, ts_rank_cd(f.name_tsv, search_build_file_query(")
             .push_bind(query.words.clone())
             .push(", ")
             .push_bind(query.phrases.clone())
@@ -734,7 +738,7 @@ async fn find_file_ids(db: &mut PgConnection, actor: &Actor, filter: &FileFilter
             );
         push_file_branch_filters(&mut qb, actor, filter, "f.name_tsv", "f.channel_id", true);
         qb.push(
-            ") union all (select ff.file_id as id, ff.channel_id, ff.message_id, ff.name, \
+            ") union all (select ff.file_id as id, ff.channel_id, ff.message_id, m.thread_id, m.seq, ff.name, \
                 ts_rank_cd(ff.name_tsv, search_build_file_query(",
         )
         .push_bind(query.words.clone())
@@ -756,10 +760,10 @@ async fn find_file_ids(db: &mut PgConnection, actor: &Actor, filter: &FileFilter
         push_file_branch_filters(&mut qb, actor, filter, "ff.name_tsv", "ff.channel_id", true);
         qb.push(
             ")), deduped as ( \
-                 select distinct on (id) id, channel_id, message_id, name, rank \
+                 select distinct on (id) id, channel_id, message_id, thread_id, seq, name, rank \
                    from matched \
                   order by id, rank desc, source_rank asc, message_id desc \
-             ) select id, channel_id, message_id, name, rank from deduped",
+             ) select id, channel_id, message_id, thread_id, seq, name, rank from deduped",
         );
         if let Some(FileCursor::Relevance { rank, id }) = filter.cursor {
             qb.push(" where (rank, id) < (").push_bind(rank).push(", ").push_bind(id).push(")");
@@ -773,7 +777,7 @@ async fn find_file_ids(db: &mut PgConnection, actor: &Actor, filter: &FileFilter
             None => None,
         };
         qb.push(
-            "select f.id, f.channel_id, f.message_id, f.name, 0::real as rank, 0::smallint as source_rank \
+            "select f.id, f.channel_id, f.message_id, m.thread_id, m.seq, f.name, 0::real as rank, 0::smallint as source_rank \
                from files f \
                join messages m on m.id = f.message_id \
                join channels c on c.id = f.channel_id \
@@ -792,7 +796,7 @@ async fn find_file_ids(db: &mut PgConnection, actor: &Actor, filter: &FileFilter
 
         qb.push(
             ") union all (select distinct on (ff.file_id) \
-                ff.file_id as id, ff.channel_id, ff.message_id, ff.name, 0::real as rank, 1::smallint as source_rank \
+                ff.file_id as id, ff.channel_id, ff.message_id, m.thread_id, m.seq, ff.name, 0::real as rank, 1::smallint as source_rank \
                from forwarded_files ff \
                join files f on f.id = ff.file_id \
                join messages m on m.id = ff.message_id \
@@ -811,7 +815,7 @@ async fn find_file_ids(db: &mut PgConnection, actor: &Actor, filter: &FileFilter
         qb.push(" order by ff.file_id desc, ff.message_id desc limit ").push_bind(fetch);
 
         qb.push(
-            ")) select distinct on (id) id, channel_id, message_id, name, rank \
+            ")) select distinct on (id) id, channel_id, message_id, thread_id, seq, name, rank \
                  from matched \
                 order by id desc, source_rank asc, message_id desc \
                 limit ",

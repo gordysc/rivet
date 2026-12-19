@@ -507,8 +507,14 @@ impl App {
 
     /// Updates which conversation pane shows the external file-drop highlight.
     ///
-    /// Ignores drags while an existing message is being edited inline.
+    /// Ignores drags while an existing message is being edited inline or a modal dialog is open.
     pub fn set_drop_hover(&mut self, place: Place, over: bool) {
+        if over && self.has_blocking_dialog() {
+            if let Some(home) = &mut self.home {
+                home.attach.drop_hover = None;
+            }
+            return;
+        }
         let Some(home) = &mut self.home else { return };
         if over {
             let archived = home.store.channel(place.channel).is_none_or(|entry| entry.channel.archived);
@@ -746,9 +752,26 @@ impl App {
         false
     }
 
+    /// Reports whether a modal dialog or full-page utility view covers the composer and must block
+    /// composer drops.
+    fn has_blocking_dialog(&self) -> bool {
+        self.confirm.is_some()
+            || self.invite.is_some()
+            || self.preferences_open.is_some()
+            || self.quick_switcher.open
+            || self.showing_utility_page()
+            || self.browser.is_open()
+            || self.details.is_open()
+            || self.profile.has_dialog()
+            || self.home.as_ref().is_some_and(|home| home.sidebar.dialog.is_some() || home.is_previewing())
+    }
+
     /// Checks whether `place` belongs to an open, non-archived channel and no message is being
-    /// edited inline; toasts an error if the channel is archived.
+    /// edited inline or covered by a modal dialog; toasts an error if the channel is archived.
     fn channel_allows_attachments(&mut self, place: Place) -> bool {
+        if self.has_blocking_dialog() {
+            return false;
+        }
         let Some(home) = &self.home else { return false };
         if home.editing.is_some() {
             return false;
