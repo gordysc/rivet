@@ -13,7 +13,7 @@ use url::Url;
 use crate::app::{App, Home};
 use crate::link_previews::{FocusedPreview, PreviewImageState, can_remove_preview};
 use crate::pages::profile;
-use crate::ui::time;
+use crate::ui::{emoji, time};
 use crate::{icons, theme};
 
 /// Maximum card width in base points, scaled with text size.
@@ -397,7 +397,13 @@ fn expansion_card(ctx: &CardContext<'_>, index: usize, expansion: &MessageExpans
     let excerpt_el = if excerpt.is_empty() {
         text("Open linked message").font(k.ty.small_medium).color(k.c.text_accent)
     } else {
-        text(excerpt.clone()).font(excerpt_style).color(k.c.text_muted).wrap().w_full().min_w(0.0)
+        emoji::attach_inline_images(
+            text(excerpt.clone()).font(excerpt_style).color(k.c.text_muted).wrap().w_full().min_w(0.0),
+            k,
+            home,
+            &excerpt,
+            15.0,
+        )
     };
 
     // Keep the jump button separate from the author avatar/name triggers so profile hover cards

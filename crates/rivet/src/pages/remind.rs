@@ -267,7 +267,7 @@ impl App {
         let zone = self.zone.clone();
         let Some(home) = &mut self.home else { return };
         home.message_menu = None;
-        home.reaction_picker = None;
+        home.emoji_picker = None;
         home.later.schedule_menu = None;
         let id = home.later.next_id();
         let mut note = TextEdit::default();
@@ -289,7 +289,7 @@ impl App {
         let zone = self.zone.clone();
         let Some(home) = &mut self.home else { return };
         home.message_menu = None;
-        home.reaction_picker = None;
+        home.emoji_picker = None;
         home.later.schedule_menu = None;
         let author = home.member_name(message.author).to_owned();
         let plain = home.plain(&message.text);

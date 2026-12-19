@@ -13,7 +13,7 @@ use crate::preferences::{Density, Preferences};
 use crate::providers::{self, Provider};
 use crate::refine::Masked;
 use crate::shortcuts::{self, ShortcutId};
-use crate::ui::{Ui, attach, avatar, widgets};
+use crate::ui::{Ui, attach, avatar, emoji, widgets};
 use crate::{icons, theme};
 
 /// Maximum rows allowed in `auto_grow` before the explicit `max_height` cap takes over.
@@ -43,6 +43,8 @@ struct Keys {
     attach: &'static str,
     /// `@` helper button that starts a mention.
     insert_mention: &'static str,
+    /// Smiley button that opens the unified emoji picker.
+    insert_emoji: &'static str,
     /// Button that refines the draft, and stops refining while it runs.
     refine: &'static str,
     /// Button that brings back the draft from before it was refined.
@@ -75,6 +77,7 @@ const fn keys_for(target: ComposerTarget) -> Keys {
             toggle_toolbar: "toggle-toolbar",
             attach: "attach",
             insert_mention: "insert-mention",
+            insert_emoji: "insert-emoji",
             refine: "refine",
             refine_undo: "refine-undo",
             send: "send",
@@ -93,6 +96,7 @@ const fn keys_for(target: ComposerTarget) -> Keys {
             toggle_toolbar: "reply-toggle-toolbar",
             attach: "reply-attach",
             insert_mention: "reply-insert-mention",
+            insert_emoji: "reply-insert-emoji",
             refine: "reply-refine",
             refine_undo: "reply-refine-undo",
             send: "reply-send",
@@ -111,6 +115,7 @@ const fn keys_for(target: ComposerTarget) -> Keys {
             toggle_toolbar: "edit-toggle-toolbar",
             attach: "edit-attach",
             insert_mention: "edit-insert-mention",
+            insert_emoji: "edit-insert-emoji",
             refine: "edit-refine",
             refine_undo: "edit-refine-undo",
             send: "edit-save",
@@ -159,7 +164,7 @@ fn field_max_height(k: &Kit, window_height: f32, toolbar_open: bool, link_open: 
 
 /// Draws a channel or thread composer card and pushes its suggestion popup into `ui.layer` when
 /// open.
-pub fn channel_view(home: &Home, place: Place, placeholder: &str, ui: &mut Ui<'_>) -> El {
+pub fn channel_view(app: &App, home: &Home, place: Place, placeholder: &str, ui: &mut Ui<'_>) -> El {
     let target = ComposerTarget::Place(place);
     let compact = ui.prefs.density == Density::Compact;
     let empty_edit = TextEdit::default();
@@ -168,7 +173,7 @@ pub fn channel_view(home: &Home, place: Place, placeholder: &str, ui: &mut Ui<'_
     let state = home.composers.get(&place).unwrap_or(&empty_state);
     let has_files = home.attach.has_files(place);
     let max_h = field_max_height(ui.k, ui.height, home.toolbar_visible, state.link.is_some(), has_files, compact);
-    let active_option = mount_suggestions(home, target, edit, state, ui, compact);
+    let active_option = mount_suggestions(app, home, target, edit, state, ui, compact);
     let attachments = attach::composer_strip(ui.k, home, place, ui.height, compact);
     let focused_rename = home.attach.renaming.as_ref().is_some_and(|r| r.place == place && r.edit.focused);
     composer_card(
@@ -230,10 +235,10 @@ pub fn edit_view(k: &Kit, toolbar_visible: bool, editing: &Editing, window_heigh
 
 /// Mounts the floating suggestion popup for [`Home::editing`] when the edited message lives in
 /// `place`.
-pub fn edit_overlay(home: &Home, place: Place, ui: &mut Ui<'_>) {
+pub fn edit_overlay(app: &App, home: &Home, place: Place, ui: &mut Ui<'_>) {
     let compact = ui.prefs.density == Density::Compact;
     if let Some(editing) = home.editing.as_ref().filter(|e| e.place == place) {
-        let _ = mount_suggestions(home, ComposerTarget::Edit, &editing.edit, &editing.ui, ui, compact);
+        let _ = mount_suggestions(app, home, ComposerTarget::Edit, &editing.edit, &editing.ui, ui, compact);
     }
 }
 
@@ -525,7 +530,23 @@ fn footer(k: &Kit, target: ComposerTarget, keys: Keys, spec: &CardSpec<'_>, has_
             .child(icon(&icons::PAPERCLIP, icon_side).color(k.c.icon_muted).a11y_hidden());
         left = left.child(attach_btn);
     }
-    left = left.child(mention).child(refine_button(k, target, keys, spec));
+    let emoji_key = keys.insert_emoji;
+    let emoji_btn = row()
+        .key(emoji_key)
+        .size(btn_h, btn_h)
+        .radius(k.radius.sm)
+        .center()
+        .preserve_focus_on_press(true)
+        .hover_fill(k.c.hover)
+        .role("button")
+        .label("Add emoji")
+        .help("Add emoji")
+        .focusable(true)
+        .keyboard_focus_only()
+        .on_press(move |s: &mut App, tx: &mut Tx| s.open_composer_emoji_picker(target, emoji_key.to_owned(), tx))
+        .child(icon(&icons::SMILE, icon_side).color(k.c.icon_muted).a11y_hidden());
+
+    left = left.child(emoji_btn).child(mention).child(refine_button(k, target, keys, spec));
     if let Some(note) = refine_note(k, target, keys, spec.state) {
         left = left.child(note);
     }
@@ -624,6 +645,7 @@ fn refine_note(k: &Kit, target: ComposerTarget, keys: Keys, state: &ComposerStat
 /// Pushes the floating `@`, `#`, or `:` suggestion [`PopupList`] into `ui.layer` when active, and
 /// returns the active option's accessibility key for `aria-activedescendant`.
 fn mount_suggestions(
+    app: &App,
     home: &Home,
     target: ComposerTarget,
     edit: &TextEdit,
@@ -638,7 +660,7 @@ fn mount_suggestions(
     if state.suggestions.is_dismissed(&trigger) {
         return None;
     }
-    let candidates = compose::suggestions_for(&home.store, &trigger);
+    let candidates = compose::suggestions_for_with_recent(&home.store, &trigger, app.recent_emoji(), app.preferences.emoji_skin_tone);
     if candidates.is_empty() {
         return None;
     }
@@ -751,9 +773,16 @@ fn suggestion_item(k: &Kit, home: &Home, suggestion: &Suggestion, compact: bool)
             }
             item
         }
-        Suggestion::Emoji { shortcode, glyph } => {
-            let leading = row().size(avatar_size, avatar_size).center().child(text(*glyph).font(k.text(TextStyle::new(16.0, 400.0))));
-            PopupItem::new(suggestion.id(), format!(":{shortcode}:")).leading(leading).height(row_h(30.0))
+        Suggestion::Emoji { shortcode, glyph, detail, .. } => {
+            let leading = match glyph {
+                Some(g) => row().size(avatar_size, avatar_size).center().child(text(*g).font(k.text(TextStyle::new(16.0, 400.0)))),
+                None => emoji::boxed(k, home, shortcode, 16.0, avatar_size),
+            };
+            let mut item = PopupItem::new(suggestion.id(), format!(":{shortcode}:")).leading(leading).height(row_h(30.0));
+            if let Some(desc) = detail {
+                item = item.description(desc.clone());
+            }
+            item
         }
     }
 }
@@ -943,12 +972,28 @@ impl App {
 
     /// Updates suggestion highlight and dismissal state after text or caret changes.
     pub(crate) fn composer_sync_suggestions(&mut self, target: ComposerTarget) {
-        let Some(home) = &self.home else { return };
-        let Some(edit) = self.composer_edit(target) else { return };
-        let trigger = compose::detect_trigger(edit);
-        let count = trigger.as_ref().map_or(0, |t| compose::suggestions_for(&home.store, t).len());
+        let recent = self.recent_emoji().to_vec();
+        let tone = self.preferences.emoji_skin_tone;
+        let (trigger, count, custom_ids) = {
+            let Some(home) = &self.home else { return };
+            let Some(edit) = self.composer_edit(target) else { return };
+            let trigger = compose::detect_trigger(edit);
+            let candidates =
+                trigger.as_ref().map(|t| compose::suggestions_for_with_recent(&home.store, t, &recent, tone)).unwrap_or_default();
+            let ids: Vec<_> = candidates
+                .iter()
+                .filter_map(|item| match item {
+                    Suggestion::Emoji { custom_id: Some(id), .. } => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            (trigger, candidates.len(), ids)
+        };
         if let Some(state) = self.composer_state_mut(target) {
             state.suggestions.sync(trigger.as_ref(), count);
+        }
+        if !custom_ids.is_empty() {
+            self.request_emoji_images(custom_ids);
         }
     }
 
@@ -1204,12 +1249,15 @@ impl App {
         if state.is_some_and(|s| s.suggestions.is_dismissed(&trigger)) {
             return None;
         }
-        let candidates = compose::suggestions_for(&home.store, &trigger);
+        let candidates = compose::suggestions_for_with_recent(&home.store, &trigger, self.recent_emoji(), self.preferences.emoji_skin_tone);
         (!candidates.is_empty()).then_some((trigger, candidates))
     }
 
     /// Applies `choice` to `target`, clears suggestion state, and marks the draft changed.
     fn apply_suggestion(&mut self, target: ComposerTarget, trigger: &Trigger, choice: &Suggestion) {
+        if let Suggestion::Emoji { shortcode, .. } = choice {
+            self.record_recent_emoji(shortcode);
+        }
         compose::accept_suggestion(self.composer_edit_mut(target), trigger, choice);
         if let Some(state) = self.composer_state_mut(target) {
             state.suggestions = compose::SuggestionState::default();

@@ -484,7 +484,7 @@ impl App {
             return;
         }
         home.message_menu = None;
-        home.reaction_picker = None;
+        home.emoji_picker = None;
         if home.later.schedule_menu == Some(place) {
             home.later.schedule_menu = None;
         } else {

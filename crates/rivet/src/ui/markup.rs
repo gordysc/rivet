@@ -2,13 +2,22 @@
 
 use rivet_core::markup::{self, Block, Inline};
 use rivet_core::{ChannelId, GroupId, MemberId};
-use rune::{El, Link, LinkPaint, PillStyle, Span, TextStyle, Tx, col, el, rich, row, text};
+use rune::{El, InlineImage, Link, LinkPaint, PillStyle, Pixels, Span, TextStyle, Tx, col, el, rich, row, text};
 use rune_kit::Kit;
 
 use crate::app::App;
 use crate::link::{self, MessageLink};
 use crate::theme;
 use crate::ui::emoji;
+
+/// How a custom emoji or alias resolves when drawing message markup.
+#[derive(Clone, Debug)]
+pub enum MarkupEmoji {
+    /// A built-in Unicode glyph (for an alias pointing to a built-in emoji).
+    Glyph(&'static str),
+    /// Ready-to-paint decoded pixels for a workspace custom emoji.
+    Image(Pixels),
+}
 
 /// Names for what a message refers to by ID.
 pub trait Names {
@@ -23,6 +32,14 @@ pub trait Names {
     }
     /// Whether a mention of this member is a mention of the reader.
     fn is_me(&self, id: MemberId) -> bool;
+    /// Resolves a custom emoji or workspace alias `name` (without colons) for inline rendering.
+    ///
+    /// Returns `None` while loading, after removal, or when unknown so callers show `:name:`.
+    fn custom_emoji(&self, name: &str, reduced_motion: bool) -> Option<MarkupEmoji> {
+        let _ = (name, reduced_motion);
+        None
+    }
+
     /// Whether this member is a workspace app's bot user.
     fn is_bot(&self, id: MemberId) -> bool {
         let _ = id;
@@ -80,15 +97,86 @@ const MAX_CODE_CHIP: usize = 32;
 #[must_use]
 pub fn view(k: &Kit, names: &dyn Names, source: &str) -> El {
     let blocks = markup::parse(source);
-    if let Some(emoji) = only_emoji(&blocks) {
-        return text(emoji).font(k.text(TextStyle { line_height: 40.0, ..TextStyle::new(32.0, 400.0) })).selectable(true).wrap();
+    if let Some(jumbo) = jumbo_emoji(k, names, &blocks) {
+        return jumbo;
     }
     blocks.iter().fold(col().w_full().min_w(0.0).gap(4.0), |body, part| body.child(block(k, names, part)))
 }
 
-/// The emoji of a message that is nothing else.
-fn only_emoji(blocks: &[Block]) -> Option<String> {
+/// One resolved emoji inside an emoji-only jumbo message.
+#[derive(Clone, Debug)]
+enum JumboPart {
+    /// A built-in Unicode emoji glyph.
+    Glyph(&'static str),
+    /// A loaded custom workspace emoji picture with its original `:name:` for copy/a11y.
+    Custom {
+        /// Short name without colons.
+        name: String,
+        /// Decoded pixels to paint at jumbo size.
+        pixels: Pixels,
+    },
+}
+
+/// Checks whether `blocks` is a single paragraph containing only 1..=[`MAX_JUMBO`] resolved emoji
+/// (built-in or loaded custom) and whitespace, returning a jumbo selectable element when so.
+fn jumbo_emoji(k: &Kit, names: &dyn Names, blocks: &[Block]) -> Option<El> {
+    let parts = only_emoji_parts(blocks, names, theme::tokens(k).reduced_motion)?;
+    let mut body = String::new();
+    let mut images: Vec<(std::ops::Range<usize>, InlineImage)> = Vec::new();
+    let side = k.text_size(32.0);
+    let ascent = side * 0.84;
+    let descent = side - ascent;
+    for (idx, part) in parts.into_iter().enumerate() {
+        if idx > 0 {
+            body.push(' ');
+        }
+        match part {
+            JumboPart::Glyph(g) => body.push_str(g),
+            JumboPart::Custom { name, pixels } => {
+                let start = body.len();
+                let code = format!(":{name}:");
+                body.push_str(&code);
+                let end = body.len();
+                images.push((start..end, InlineImage::new(pixels, side, ascent, descent).label(code.clone()).help(code)));
+            }
+        }
+    }
+    let mut el =
+        rich(body, Vec::new()).font(k.text(TextStyle { line_height: 40.0, ..TextStyle::new(32.0, 400.0) })).selectable(true).wrap();
+    for (range, img) in images {
+        el = el.inline_image(range, img);
+    }
+    Some(el)
+}
+
+/// Extracts the emoji sequence from a message that contains only 1..=[`MAX_JUMBO`] resolved emoji
+/// and optional whitespace.
+fn only_emoji_parts(blocks: &[Block], names: &dyn Names, reduced_motion: bool) -> Option<Vec<JumboPart>> {
     // A slice pattern matches only a slice containing one single paragraph block.
+    let [Block::Paragraph(line)] = blocks else { return None };
+    let mut parts = Vec::new();
+    for part in line {
+        match part {
+            Inline::Emoji(name) => {
+                if let Some(custom) = names.custom_emoji(name, reduced_motion) {
+                    match custom {
+                        MarkupEmoji::Glyph(g) => parts.push(JumboPart::Glyph(g)),
+                        MarkupEmoji::Image(pixels) => parts.push(JumboPart::Custom { name: name.clone(), pixels }),
+                    }
+                } else {
+                    parts.push(JumboPart::Glyph(emoji::glyph(name)?));
+                }
+            }
+            Inline::Text { text, .. } if text.trim().is_empty() => {}
+            _ => return None,
+        }
+    }
+    (1..=MAX_JUMBO).contains(&parts.len()).then_some(parts)
+}
+
+/// The Unicode emoji of a message that holds only built-in emoji, used by unit tests.
+#[cfg(test)]
+fn only_emoji(blocks: &[Block]) -> Option<String> {
     let [Block::Paragraph(line)] = blocks else { return None };
     let mut out = String::new();
     let mut count = 0;
@@ -208,10 +296,27 @@ fn build_line(k: &Kit, names: &dyn Names, content: &[Inline]) -> Line {
                 line.pills.push((range, chip(theme::tokens(k).mention.alpha(0.28)).fg(k.c.text_accent)));
             }
             Inline::Emoji(name) => {
-                match emoji::glyph(name) {
-                    Some(glyph) => line.push(glyph),
-                    None => line.push(&format!(":{name}:")),
-                };
+                if let Some(custom) = names.custom_emoji(name, theme::tokens(k).reduced_motion) {
+                    match custom {
+                        MarkupEmoji::Glyph(glyph) => {
+                            line.push(glyph);
+                        }
+                        MarkupEmoji::Image(pixels) => {
+                            let code = format!(":{name}:");
+                            let range = line.push(&code);
+                            // Size custom emoji to match inline emoji height (~18pt at 100% scale)
+                            // so they sit comfortably on the 15pt/22pt line baseline.
+                            let side = k.text_size(18.0);
+                            let ascent = side * 0.80;
+                            let descent = side - ascent;
+                            line.images.push((range, InlineImage::new(pixels, side, ascent, descent).label(code.clone()).help(code)));
+                        }
+                    }
+                } else if let Some(glyph) = emoji::glyph(name) {
+                    line.push(glyph);
+                } else {
+                    line.push(&format!(":{name}:"));
+                }
             }
         }
     }
@@ -236,6 +341,8 @@ struct Line {
     pills: Vec<(std::ops::Range<usize>, PillStyle)>,
     /// Clickable byte ranges paired with their decoded [`Target`].
     links: Vec<(std::ops::Range<usize>, Target)>,
+    /// Inline custom emoji images replacing `:name:` spans while keeping `:name:` selectable/copyable.
+    images: Vec<(std::ops::Range<usize>, InlineImage)>,
 }
 
 impl Line {
@@ -286,7 +393,8 @@ impl Line {
         self.spans.push(span);
     }
 
-    /// Consumes this builder and returns the finished rich-text Rune element with links attached.
+    /// Consumes this builder and returns the finished rich-text Rune element with links and inline
+    /// custom emoji images attached.
     fn build(self, k: &Kit) -> El {
         let mut el = rich(self.text, self.spans)
             .font(k.text(BODY))
@@ -297,6 +405,9 @@ impl Line {
             .wrap_anywhere()
             .w_full()
             .min_w(0.0);
+        for (range, img) in self.images {
+            el = el.inline_image(range, img);
+        }
         if self.links.is_empty() {
             return el;
         }
