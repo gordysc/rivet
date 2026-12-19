@@ -155,7 +155,7 @@ fn end_of_day(now: Timestamp, zone: &TimeZone, extra_days: i64) -> Option<Timest
 
 /// Computes 9:00 AM tomorrow in `zone` for "Pause notifications until tomorrow".
 #[must_use]
-fn tomorrow_morning(now: Timestamp, zone: &TimeZone) -> Timestamp {
+pub(crate) fn tomorrow_morning(now: Timestamp, zone: &TimeZone) -> Timestamp {
     let fallback = now.saturating_add(SignedDuration::from_hours(12)).unwrap_or(Timestamp::MAX);
     let Ok(tomorrow) = zone.to_datetime(now).date().tomorrow() else { return fallback };
     let dt = tomorrow.to_datetime(Time::constant(9, 0, 0, 0));
@@ -403,6 +403,8 @@ impl App {
     /// rolling back with an error toast if the server refuses.
     pub fn set_dnd_pause(&mut self, pause_until: Update<Timestamp>) {
         self.profile.close_self_menu();
+        self.notifications.custom_pause_open = false;
+        self.notifications.custom_pause_error = None;
         let Some(home) = &mut self.home else { return };
         let next_pause = match &pause_until {
             Update::Keep => return,
@@ -600,7 +602,12 @@ fn validate_profile(display_name: &str, full_name: &str, title: &str, pronouns: 
 
 /// Settles an optimistic member mutation via [`rivet_client::store::Store::finish_member_update`]
 /// on success or [`rivet_client::store::Store::fail_pending`] with an error notice on refusal.
-fn apply_member_answer(app: &mut App, workspace: WorkspaceId, pending_id: PendingId, answer: Result<Member, rivet_core::ApiError>) {
+pub(crate) fn apply_member_answer(
+    app: &mut App,
+    workspace: WorkspaceId,
+    pending_id: PendingId,
+    answer: Result<Member, rivet_core::ApiError>,
+) {
     if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
         return;
     }
@@ -1656,16 +1663,18 @@ fn format_status_short(status: &Status) -> String {
 }
 
 /// Summarises why a member's notifications are paused at `now`.
-fn paused_summary(member: &Member, now: Timestamp, zone: &TimeZone) -> String {
+pub(crate) fn paused_summary(member: &Member, now: Timestamp, zone: &TimeZone) -> String {
     if let Some(until) = member.paused_until.filter(|&until| now < until) {
         format!("Notifications paused {}", time::until(until, now, zone))
+    } else if let Some(schedule) = &member.dnd_schedule {
+        format!("Notifications paused on schedule until {}", schedule.end.strftime("%-I:%M %p"))
     } else {
         "Notifications paused on schedule".into()
     }
 }
 
 /// Formats a daily [`DndSchedule`] into a short human-readable string such as `10:00 PM – 8:00 AM · Mon–Fri`.
-fn format_schedule(schedule: &DndSchedule) -> String {
+pub(crate) fn format_schedule(schedule: &DndSchedule) -> String {
     let start = schedule.start.strftime("%-I:%M %p");
     let end = schedule.end.strftime("%-I:%M %p");
     let days = format_days(&schedule.days);

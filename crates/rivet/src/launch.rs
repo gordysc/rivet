@@ -1,15 +1,16 @@
 //! Starts the app: logging, the window, and the runtime that talks to the server.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rivet_client::session::SavedState;
-use rune::{AppSpec, Chrome};
+use rune::{AppSpec, Chrome, WindowHandle};
 
 use crate::app::App;
 use crate::backend::Backend;
+use crate::notifier::SystemNotifier;
 use crate::{demo, providers, saved, ui};
 
 /// Names the app to the system, for its windows, keychain entries and links.
@@ -54,11 +55,17 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("failed-edit", demo::failed_edit_scene),
     ("channel-draft", demo::channel_draft_scene),
     ("preferences-appearance", demo::preferences_appearance_scene),
+    ("preferences-notifications", demo::preferences_notifications_scene),
+    ("preferences-notifications-paused", demo::preferences_notifications_paused_scene),
+    ("preferences-notifications-unavailable", demo::preferences_notifications_unavailable_scene),
+    ("preferences-notifications-large-text", demo::preferences_notifications_large_text_scene),
     ("preferences-accessibility", demo::preferences_accessibility_scene),
     ("preferences-shortcuts", demo::preferences_shortcuts_scene),
     ("preferences-writing", demo::preferences_writing_scene),
     ("preferences-writing-key", demo::preferences_writing_key_scene),
     ("preferences-writing-signed-out", demo::preferences_writing_signed_out_scene),
+    ("sidebar-paused", demo::sidebar_paused_scene),
+    ("sidebar-channel-notifications", demo::sidebar_channel_notifications_scene),
     ("refining", demo::refining_scene),
     ("refined", demo::refined_scene),
     ("compact", demo::compact_scene),
@@ -218,10 +225,15 @@ pub fn run() {
     // `OnceLock` lets us create `Backend` before the window exists, then fill the handle once.
     // `Arc` shares that slot safely between the UI thread and background tokio tasks.
     let window = Arc::new(OnceLock::new());
+    // Holds the live native `WindowHandle` once Rune creates the window, for taskbar/Dock badges.
+    let window_handle: Arc<Mutex<Option<WindowHandle>>> = Arc::new(Mutex::new(None));
+    let notifier = SystemNotifier::start(runtime.handle().clone(), Arc::clone(&window), Arc::clone(&window_handle));
     let backend = Backend::live(runtime.handle().clone(), Arc::clone(&window));
     // `move` transfers paths, preferences, and `backend` into the init closure because it runs inside Rune later.
     // Disk IO stays off the UI thread once the window opens: `resume` loads `state.json` in the background,
     // and both `SavedState` and `Preferences` save through background `Saver` threads.
+    let window_slot = Arc::clone(&window_handle);
+    let badge_window = Arc::clone(&window);
     let app = spec()
         .with_init(move || {
             let mut app = App::new(backend, SavedState::new(), Timestamp::now(), TimeZone::system());
@@ -235,12 +247,23 @@ pub fn run() {
             if let Some(prefs_path) = prefs_path {
                 app.configure_preferences(prefs_path);
             }
+            app.set_notifier(Box::new(notifier));
             app
         })
         .tab_visits_controls(true)
-        .on_focus(|s, focused, _| {
+        .on_window(move |win| {
+            *window_slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(win.clone());
+            if let Some(handle) = badge_window.get() {
+                handle.update(|s, tx| {
+                    s.sync_notifications_shell();
+                    s.sync_title(tx);
+                });
+            }
+        })
+        .on_focus(|s, focused, tx| {
             s.focused = focused;
             s.changed();
+            s.sync_title(tx);
         })
         .on_quit(|s, _| s.flush_save());
     let handle = app.handle();
@@ -250,12 +273,18 @@ pub fn run() {
     // Nothing else sets it, so it's always empty here.
     let _ = window.set(handle.clone());
     // The window must exist before an answer can reach it, so this runs as its first update.
-    handle.update(|s, _| s.resume());
+    handle.update(|s, tx| {
+        s.resume();
+        s.sync_title(tx);
+    });
     runtime.spawn(async move {
         let mut seconds = tokio::time::interval(Duration::from_secs(1));
         loop {
             seconds.tick().await;
-            clock.update(|s, _| s.tick(Timestamp::now()));
+            clock.update(|s, tx| {
+                s.tick(Timestamp::now());
+                s.sync_title(tx);
+            });
         }
     });
 

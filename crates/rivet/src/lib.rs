@@ -14,6 +14,8 @@ pub mod icons;
 pub mod launch;
 pub mod link;
 pub mod link_previews;
+pub mod notifications;
+pub mod notifier;
 pub mod pages;
 pub mod preferences;
 pub mod providers;
@@ -21,6 +23,7 @@ pub mod refine;
 pub mod saved;
 pub mod shortcuts;
 pub mod sidebar;
+pub mod sound;
 pub mod theme;
 pub mod ui;
 

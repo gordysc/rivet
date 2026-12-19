@@ -208,6 +208,20 @@ enum PendingTarget {
     ChannelArchived(ChannelId),
     /// Channel member count.
     ChannelMemberCount(ChannelId),
+    /// Per-channel notification level override of `channel`.
+    ChannelNotificationLevel(ChannelId),
+    /// Per-channel `@channel`/`@here` override of `channel`.
+    ChannelMentionEveryone(ChannelId),
+    /// Workspace-wide default notification level.
+    NotificationsLevel,
+    /// Workspace-wide followed-thread reply notifications toggle.
+    NotificationsThreadReplies,
+    /// Workspace-wide notification keywords list.
+    NotificationsKeywords,
+    /// Workspace-wide notification message preview toggle.
+    NotificationsShowPreview,
+    /// Workspace-wide notification sound toggle.
+    NotificationsSound,
     /// Member profile fields (display name, full name, title, pronouns, phone, time zone).
     MemberProfile(MemberId),
     /// Member active status.
@@ -296,6 +310,45 @@ enum PendingOp {
         /// Signed delta applied on top of confirmed `member_count`.
         delta: i64,
     },
+    /// Change `channel`'s notification level override via `channels.setNotifications`.
+    ChannelNotificationLevel {
+        /// Target channel.
+        channel: ChannelId,
+        /// Optimistic per-channel level.
+        level: notify::ChannelLevel,
+    },
+    /// Change whether `@channel`/`@here` notify in `channel` via `channels.setNotifications`.
+    ChannelMentionEveryone {
+        /// Target channel.
+        channel: ChannelId,
+        /// Optimistic `@channel`/`@here` flag.
+        mention_everyone: bool,
+    },
+    /// Change workspace-wide notification level via `notifications.set`.
+    NotificationsLevel {
+        /// Optimistic workspace default level.
+        level: notify::Level,
+    },
+    /// Change followed-thread reply notifications via `notifications.set`.
+    NotificationsThreadReplies {
+        /// Optimistic thread-replies flag.
+        enabled: bool,
+    },
+    /// Replace workspace-wide notification keywords via `notifications.set`.
+    NotificationsKeywords {
+        /// Optimistic normalized keyword list.
+        keywords: Vec<String>,
+    },
+    /// Change whether desktop notifications show message previews via `notifications.set`.
+    NotificationsShowPreview {
+        /// Optimistic preview flag.
+        enabled: bool,
+    },
+    /// Change whether desktop notifications play a sound via `notifications.set`.
+    NotificationsSound {
+        /// Optimistic sound flag.
+        enabled: bool,
+    },
     /// Update one or more profile, status, or DND fields of `member`.
     MemberPatch {
         /// Target member.
@@ -348,6 +401,13 @@ impl PendingOp {
             Self::ChannelMuted { channel, .. } => PendingTarget::ChannelMuted(*channel),
             Self::ChannelPatch { channel, patch } => patch.target_for(*channel),
             Self::ChannelMemberCount { channel, .. } => PendingTarget::ChannelMemberCount(*channel),
+            Self::ChannelNotificationLevel { channel, .. } => PendingTarget::ChannelNotificationLevel(*channel),
+            Self::ChannelMentionEveryone { channel, .. } => PendingTarget::ChannelMentionEveryone(*channel),
+            Self::NotificationsLevel { .. } => PendingTarget::NotificationsLevel,
+            Self::NotificationsThreadReplies { .. } => PendingTarget::NotificationsThreadReplies,
+            Self::NotificationsKeywords { .. } => PendingTarget::NotificationsKeywords,
+            Self::NotificationsShowPreview { .. } => PendingTarget::NotificationsShowPreview,
+            Self::NotificationsSound { .. } => PendingTarget::NotificationsSound,
             Self::MemberPatch { member, patch } => patch.target_for(*member),
             Self::Away { .. } => PendingTarget::Away,
             Self::Delete { message, .. } => PendingTarget::Delete(*message),
@@ -1073,8 +1133,13 @@ pub struct Store {
     confirmed_channels: HashMap<ChannelId, Channel>,
     /// Confirmed member snapshots held while pending member profile, status, or DND changes exist.
     confirmed_members: HashMap<MemberId, Member>,
-    /// Confirmed channel memberships held while pending mark-unread changes exist for them.
+    /// Confirmed channel memberships held while pending membership changes exist for them.
     confirmed_memberships: HashMap<ChannelId, Membership>,
+    /// Confirmed workspace-wide notification preferences held while pending `notifications.set`
+    /// changes are in flight.
+    confirmed_notifications: Option<notify::Preferences>,
+    /// Highest `NotificationsUpdated` event sequence observed.
+    notifications_event_seq: EventSeq,
     /// Confirmed user groups held while pending disable/enable changes exist for them.
     confirmed_groups: HashMap<GroupId, Group>,
     /// Highest [`PendingId`] whose successful HTTP answer updated confirmed state for each target.
@@ -1223,6 +1288,8 @@ impl Store {
             confirmed_channels: HashMap::new(),
             confirmed_members: HashMap::new(),
             confirmed_memberships: HashMap::new(),
+            confirmed_notifications: None,
+            notifications_event_seq: EventSeq::ZERO,
             confirmed_groups: HashMap::new(),
             settled_pending: HashMap::new(),
             message_event_seq: HashMap::new(),
@@ -2441,7 +2508,13 @@ impl Store {
                 applied.member = Some(self.me.id);
             }
             Event::NotificationsUpdated { preferences } => {
-                self.notifications = preferences;
+                self.notifications_event_seq = seq;
+                if let Some(confirmed) = &mut self.confirmed_notifications {
+                    *confirmed = preferences;
+                    self.reconcile_notifications();
+                } else {
+                    self.notifications = preferences;
+                }
                 applied.notifications = true;
             }
             Event::MessagePosted { message, mentions, nonce } => {
@@ -3628,6 +3701,135 @@ impl Store {
         self.reconcile_channel(channel);
     }
 
+    /// Queues an optimistic change to `channel`'s notification level override.
+    ///
+    /// Returns `None` if the member is not in `channel`. Pass the returned [`PendingId`] to
+    /// [`Self::finish_channel_notification_level`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_channel_notification_level(&mut self, channel: ChannelId, level: notify::ChannelLevel) -> Option<PendingId> {
+        if !self.ensure_confirmed_membership(channel) {
+            return None;
+        }
+        let id = self.push_pending_change(PendingOp::ChannelNotificationLevel { channel, level });
+        self.reconcile_membership(channel);
+        Some(id)
+    }
+
+    /// Settles a successful `channels.setNotifications` level update identified by `id`.
+    pub fn finish_channel_notification_level(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::ChannelNotificationLevel { channel, level } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            if let Some(confirmed) = self.confirmed_memberships.get_mut(&channel) {
+                confirmed.notifications.level = level;
+            } else if let Some(entry) = self.channels.get_mut(&channel) {
+                entry.membership.notifications.level = level;
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_membership(channel);
+    }
+
+    /// Queues an optimistic change to `channel`'s `@channel`/`@here` notification toggle.
+    ///
+    /// Returns `None` if the member is not in `channel`. Pass the returned [`PendingId`] to
+    /// [`Self::finish_channel_mention_everyone`] on success or [`Self::fail_pending`] on failure.
+    pub fn begin_channel_mention_everyone(&mut self, channel: ChannelId, mention_everyone: bool) -> Option<PendingId> {
+        if !self.ensure_confirmed_membership(channel) {
+            return None;
+        }
+        let id = self.push_pending_change(PendingOp::ChannelMentionEveryone { channel, mention_everyone });
+        self.reconcile_membership(channel);
+        Some(id)
+    }
+
+    /// Settles a successful `channels.setNotifications` `@channel`/`@here` update identified by `id`.
+    pub fn finish_channel_mention_everyone(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        let PendingOp::ChannelMentionEveryone { channel, mention_everyone } = change.op else {
+            self.reconcile_op(&change.op);
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            if let Some(confirmed) = self.confirmed_memberships.get_mut(&channel) {
+                confirmed.notifications.mention_everyone = mention_everyone;
+            } else if let Some(entry) = self.channels.get_mut(&channel) {
+                entry.membership.notifications.mention_everyone = mention_everyone;
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_membership(channel);
+    }
+
+    /// Queues an optimistic change to the workspace-wide default notification [`notify::Level`].
+    pub fn begin_notifications_level(&mut self, level: notify::Level) -> PendingId {
+        self.ensure_confirmed_notifications();
+        let id = self.push_pending_change(PendingOp::NotificationsLevel { level });
+        self.reconcile_notifications();
+        id
+    }
+
+    /// Queues an optimistic change to the workspace-wide followed-thread replies flag.
+    pub fn begin_notifications_thread_replies(&mut self, enabled: bool) -> PendingId {
+        self.ensure_confirmed_notifications();
+        let id = self.push_pending_change(PendingOp::NotificationsThreadReplies { enabled });
+        self.reconcile_notifications();
+        id
+    }
+
+    /// Queues an optimistic replacement of the workspace-wide notification keywords list.
+    pub fn begin_notifications_keywords(&mut self, keywords: Vec<String>) -> PendingId {
+        self.ensure_confirmed_notifications();
+        let id = self.push_pending_change(PendingOp::NotificationsKeywords { keywords });
+        self.reconcile_notifications();
+        id
+    }
+
+    /// Queues an optimistic change to whether desktop notifications show message previews.
+    pub fn begin_notifications_show_preview(&mut self, enabled: bool) -> PendingId {
+        self.ensure_confirmed_notifications();
+        let id = self.push_pending_change(PendingOp::NotificationsShowPreview { enabled });
+        self.reconcile_notifications();
+        id
+    }
+
+    /// Queues an optimistic change to whether desktop notifications play a sound.
+    pub fn begin_notifications_sound(&mut self, enabled: bool) -> PendingId {
+        self.ensure_confirmed_notifications();
+        let id = self.push_pending_change(PendingOp::NotificationsSound { enabled });
+        self.reconcile_notifications();
+        id
+    }
+
+    /// Settles a successful `notifications.set` update identified by `id`.
+    pub fn finish_notifications(&mut self, id: PendingId) {
+        let Some(change) = self.take_pending_change(id) else {
+            return;
+        };
+        if self.can_commit_answer(&change) {
+            let target = self.confirmed_notifications.as_mut().unwrap_or(&mut self.notifications);
+            match &change.op {
+                PendingOp::NotificationsLevel { level } => target.level = *level,
+                PendingOp::NotificationsThreadReplies { enabled } => target.thread_replies = *enabled,
+                PendingOp::NotificationsKeywords { keywords } => target.keywords = keywords.clone(),
+                PendingOp::NotificationsShowPreview { enabled } => target.show_preview = *enabled,
+                PendingOp::NotificationsSound { enabled } => target.sound = *enabled,
+                _ => {
+                    self.reconcile_op(&change.op);
+                    return;
+                }
+            }
+            self.settled_pending.insert(change.op.target(), change.id);
+        }
+        self.reconcile_notifications();
+    }
+
     /// Queues an optimistic field-level update to `member` (`members.updateProfile`,
     /// `members.setStatus`, or `members.setDnd`).
     ///
@@ -3776,9 +3978,10 @@ impl Store {
             PendingTarget::Unread(channel) => {
                 self.read_event_seq.get(channel).copied().max(self.membership_seq.get(channel).copied()).unwrap_or(EventSeq::ZERO)
             }
-            PendingTarget::ChannelStarred(channel) | PendingTarget::ChannelMuted(channel) => {
-                self.membership_seq.get(channel).copied().unwrap_or(EventSeq::ZERO)
-            }
+            PendingTarget::ChannelStarred(channel)
+            | PendingTarget::ChannelMuted(channel)
+            | PendingTarget::ChannelNotificationLevel(channel)
+            | PendingTarget::ChannelMentionEveryone(channel) => self.membership_seq.get(channel).copied().unwrap_or(EventSeq::ZERO),
             PendingTarget::ChannelName(channel)
             | PendingTarget::ChannelTopic(channel)
             | PendingTarget::ChannelPurpose(channel)
@@ -3789,6 +3992,11 @@ impl Store {
                 self.member_seq.get(member).copied().unwrap_or(EventSeq::ZERO)
             }
             PendingTarget::Away => self.away_seq,
+            PendingTarget::NotificationsLevel
+            | PendingTarget::NotificationsThreadReplies
+            | PendingTarget::NotificationsKeywords
+            | PendingTarget::NotificationsShowPreview
+            | PendingTarget::NotificationsSound => self.notifications_event_seq,
             PendingTarget::Delete(message) => self.message_event_seq.get(message).copied().unwrap_or(EventSeq::ZERO),
             PendingTarget::GroupDisabled(group) => self.group_event_seq.get(group).copied().unwrap_or(EventSeq::ZERO),
             PendingTarget::RemovePreview(message, _) => self.previews_event_seq.get(message).copied().unwrap_or(EventSeq::ZERO),
@@ -3822,13 +4030,20 @@ impl Store {
             PendingOp::Unread { channel, .. }
             | PendingOp::MarkRead { channel, .. }
             | PendingOp::ChannelStarred { channel, .. }
-            | PendingOp::ChannelMuted { channel, .. } => self.reconcile_membership(*channel),
+            | PendingOp::ChannelMuted { channel, .. }
+            | PendingOp::ChannelNotificationLevel { channel, .. }
+            | PendingOp::ChannelMentionEveryone { channel, .. } => self.reconcile_membership(*channel),
             PendingOp::ChannelPatch { channel, .. } | PendingOp::ChannelMemberCount { channel, .. } => {
                 self.reconcile_channel(*channel);
             }
             PendingOp::MemberPatch { member, .. } => self.reconcile_member(*member),
             PendingOp::Away { .. } => self.reconcile_away(),
             PendingOp::GroupDisabled { group, .. } => self.reconcile_group(*group),
+            PendingOp::NotificationsLevel { .. }
+            | PendingOp::NotificationsThreadReplies { .. }
+            | PendingOp::NotificationsKeywords { .. }
+            | PendingOp::NotificationsShowPreview { .. }
+            | PendingOp::NotificationsSound { .. } => self.reconcile_notifications(),
         }
     }
 
@@ -4215,8 +4430,8 @@ impl Store {
     }
 
     /// Recomputes visible `self.channels[channel].membership` from
-    /// `self.confirmed_memberships[channel]` plus active pending unread, mark-read, starred, and
-    /// muted changes, freeing the snapshot once none remain.
+    /// `self.confirmed_memberships[channel]` plus active pending unread, mark-read, starred,
+    /// muted, and notification override changes, freeing the snapshot once none remain.
     fn reconcile_membership(&mut self, channel: ChannelId) {
         let Some(confirmed) = self.confirmed_memberships.get(&channel).cloned() else {
             return;
@@ -4240,6 +4455,12 @@ impl Store {
                 PendingOp::ChannelMuted { channel: ch, muted } if ch == channel => {
                     visible.muted = muted;
                 }
+                PendingOp::ChannelNotificationLevel { channel: ch, level } if ch == channel => {
+                    visible.notifications.level = level;
+                }
+                PendingOp::ChannelMentionEveryone { channel: ch, mention_everyone } if ch == channel => {
+                    visible.notifications.mention_everyone = mention_everyone;
+                }
                 _ => {}
             }
         }
@@ -4253,11 +4474,56 @@ impl Store {
                     | PendingOp::MarkRead { channel: ch, .. }
                     | PendingOp::ChannelStarred { channel: ch, .. }
                     | PendingOp::ChannelMuted { channel: ch, .. }
+                    | PendingOp::ChannelNotificationLevel { channel: ch, .. }
+                    | PendingOp::ChannelMentionEveryone { channel: ch, .. }
                     if ch == channel
             )
         });
         if !still_pending {
             self.confirmed_memberships.remove(&channel);
+        }
+    }
+
+    /// Captures confirmed workspace notification preferences before the first pending update.
+    fn ensure_confirmed_notifications(&mut self) {
+        if self.confirmed_notifications.is_none() {
+            self.confirmed_notifications = Some(self.notifications.clone());
+        }
+    }
+
+    /// Recomputes visible `self.notifications` from confirmed state plus active pending changes,
+    /// releasing the snapshot once none remain.
+    fn reconcile_notifications(&mut self) {
+        let Some(confirmed) = self.confirmed_notifications.clone() else {
+            return;
+        };
+        let mut visible = confirmed;
+        for change in &self.pending_changes {
+            if !self.is_pending_active(change) {
+                continue;
+            }
+            match &change.op {
+                PendingOp::NotificationsLevel { level } => visible.level = *level,
+                PendingOp::NotificationsThreadReplies { enabled } => visible.thread_replies = *enabled,
+                PendingOp::NotificationsKeywords { keywords } => visible.keywords = keywords.clone(),
+                PendingOp::NotificationsShowPreview { enabled } => visible.show_preview = *enabled,
+                PendingOp::NotificationsSound { enabled } => visible.sound = *enabled,
+                _ => {}
+            }
+        }
+        self.notifications = visible;
+        let still_pending = self.pending_changes.iter().any(|c| {
+            matches!(
+                c.op,
+                PendingOp::NotificationsLevel { .. }
+                    | PendingOp::NotificationsThreadReplies { .. }
+                    | PendingOp::NotificationsKeywords { .. }
+                    | PendingOp::NotificationsShowPreview { .. }
+                    | PendingOp::NotificationsSound { .. }
+            )
+        });
+        if !still_pending {
+            self.confirmed_notifications = None;
         }
     }
 
@@ -4396,12 +4662,22 @@ impl Store {
             | PendingOp::MarkRead { channel: ch, .. }
             | PendingOp::ChannelStarred { channel: ch, .. }
             | PendingOp::ChannelMuted { channel: ch, .. }
+            | PendingOp::ChannelNotificationLevel { channel: ch, .. }
+            | PendingOp::ChannelMentionEveryone { channel: ch, .. }
             | PendingOp::ChannelPatch { channel: ch, .. }
             | PendingOp::ChannelMemberCount { channel: ch, .. }
             | PendingOp::Delete { channel: ch, .. }
             | PendingOp::RemovePreview { channel: ch, .. } => *ch != channel,
             PendingOp::Saved { record: Some(record), .. } if drop_saved => record.entry.channel != channel,
-            PendingOp::Saved { .. } | PendingOp::MemberPatch { .. } | PendingOp::Away { .. } | PendingOp::GroupDisabled { .. } => true,
+            PendingOp::Saved { .. }
+            | PendingOp::MemberPatch { .. }
+            | PendingOp::Away { .. }
+            | PendingOp::GroupDisabled { .. }
+            | PendingOp::NotificationsLevel { .. }
+            | PendingOp::NotificationsThreadReplies { .. }
+            | PendingOp::NotificationsKeywords { .. }
+            | PendingOp::NotificationsShowPreview { .. }
+            | PendingOp::NotificationsSound { .. } => true,
         });
         self.confirmed_expansions.retain(|msg_id, _| {
             self.pending_changes

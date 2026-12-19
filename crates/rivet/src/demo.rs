@@ -1985,3 +1985,79 @@ pub fn link_expansion_scene(app: &mut App) {
     }
     app.changed();
 }
+
+/// Preferences open to the Notifications section with sample keywords.
+pub fn preferences_notifications_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.store.begin_notifications_keywords(vec!["deploy".into(), "thermal".into(), "on-call".into()]);
+    }
+    app.open_preferences(PrefSection::Notifications);
+}
+
+/// Preferences > Notifications while paused with an active daily schedule.
+pub fn preferences_notifications_paused_scene(app: &mut App) {
+    let now = app.now;
+    let until = now.saturating_add(jiff::SignedDuration::from_hours(1)).unwrap_or(now);
+    let schedule = rivet_core::member::DndSchedule {
+        start: jiff::civil::time(22, 0, 0, 0),
+        end: jiff::civil::time(8, 0, 0, 0),
+        days: vec![
+            rivet_core::member::Weekday::Mon,
+            rivet_core::member::Weekday::Tue,
+            rivet_core::member::Weekday::Wed,
+            rivet_core::member::Weekday::Thu,
+            rivet_core::member::Weekday::Fri,
+        ],
+    };
+    if let Some(home) = &mut app.home {
+        let me = home.store.me().id;
+        home.store.begin_notifications_keywords(vec!["deploy".into(), "thermal".into()]);
+        home.store.begin_member_update(
+            me,
+            rivet_client::store::MemberPatch {
+                time_zone: Some(Some("America/Chicago".into())),
+                paused_until: Some(Some(until)),
+                dnd_schedule: Some(Some(schedule)),
+                ..rivet_client::store::MemberPatch::default()
+            },
+        );
+    }
+    app.open_preferences(PrefSection::Notifications);
+}
+
+/// Preferences > Notifications when no desktop notification service answered.
+pub fn preferences_notifications_unavailable_scene(app: &mut App) {
+    app.set_notifier(Box::new(crate::notifier::NullNotifier::with_availability(crate::notifier::Availability::Unavailable)));
+    app.open_preferences(PrefSection::Notifications);
+}
+
+/// Preferences > Notifications paused with schedule at 150% text size.
+pub fn preferences_notifications_large_text_scene(app: &mut App) {
+    preferences_notifications_paused_scene(app);
+    app.preferences.text_size = 150;
+}
+
+/// Workspace view with notifications paused, showing the sidebar's paused indicator.
+pub fn sidebar_paused_scene(app: &mut App) {
+    let until = app.now.saturating_add(jiff::SignedDuration::from_hours(1)).unwrap_or(app.now);
+    if let Some(home) = &mut app.home {
+        let me = home.store.me().id;
+        home.store.begin_member_update(
+            me,
+            rivet_client::store::MemberPatch { paused_until: Some(Some(until)), ..rivet_client::store::MemberPatch::default() },
+        );
+    }
+}
+
+/// Channel context menu on `#firmware` with the Notifications submenu expanded.
+pub fn sidebar_channel_notifications_scene(app: &mut App) {
+    let firmware = channel_id(FIRMWARE);
+    if let Some(home) = &mut app.home {
+        home.sidebar.menu = Some(SidebarMenu {
+            target: MenuTarget::Channel(firmware),
+            at: Some((210.0, 240.0)),
+            anchor: None,
+            submenu: Some(crate::sidebar::SidebarSubmenu::Notifications),
+        });
+    }
+}
