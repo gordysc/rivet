@@ -15,6 +15,7 @@ use tokio::sync::{Semaphore, watch};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
 
+use crate::apps::{AppEventsOptions, AppEventsRuntime};
 use crate::bus::Bus;
 use crate::compliance::ComplianceOptions;
 use crate::config::Config;
@@ -32,7 +33,7 @@ use crate::storage::Storage;
 use crate::totp::SecretKey;
 use crate::{
     accounts, admin, apps, bookmarks, channels, compliance, drafts, emoji, exports, files, groups, invites, links, members, messages,
-    metrics, notify, ops, pins, presence, reminders, saved, scheduled, search, sections, sso, threads, workspaces,
+    metrics, notify, ops, pins, presence, reminders, saved, scheduled, scim, search, sections, sso, threads, workspaces,
 };
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
@@ -169,6 +170,8 @@ pub struct AppOptions {
     pub sso: SsoOptions,
     /// Timing and TTL settings for message retention, released-hold cleanup, and event log trimming.
     pub compliance: ComplianceOptions,
+    /// Timeouts, retry policy, concurrency limits, and test-only targets for outgoing app events.
+    pub app_events: AppEventsOptions,
     /// Size, duration, retention, concurrency, and lease settings for workspace data exports.
     pub exports: ExportOptions,
 }
@@ -191,6 +194,7 @@ impl Default for AppOptions {
             drain: DrainConfig::default(),
             sso: SsoOptions::default(),
             compliance: ComplianceOptions::default(),
+            app_events: AppEventsOptions::default(),
             exports: ExportOptions::default(),
         }
     }
@@ -239,6 +243,8 @@ pub struct App {
     pub sso: Arc<SsoRuntime>,
     /// Timing and TTL settings for message retention, legal hold cleanup, and event log trimming.
     pub compliance: ComplianceOptions,
+    /// Background outgoing app event runtime, TLS config, concurrency limits, and worker wake handle.
+    pub app_events: Arc<AppEventsRuntime>,
     /// Background export runtime, concurrency permits, limits, and worker wake handle.
     pub exports: Arc<ExportRuntime>,
 }
@@ -330,11 +336,13 @@ impl App {
             drain,
             sso: Arc::new(SsoRuntime::new(options.sso)),
             compliance: options.compliance,
+            app_events: Arc::new(AppEventsRuntime::new(options.app_events)),
             exports: Arc::new(ExportRuntime::new(options.exports)),
         };
         // Clone the cheap shared handles into the spawned tasks so each future is `Send + 'static`.
         tokio::spawn(members::expire_statuses(app.clone()));
         tokio::spawn(links::run_worker(app.clone()));
+        tokio::spawn(apps::run_worker(app.clone()));
         tokio::spawn(reminders::run_due_work(app.clone()));
         tokio::spawn(sso::run_sweep(app.clone()));
         tokio::spawn(compliance::run_retention_worker(app.clone()));
@@ -405,6 +413,7 @@ impl App {
         let rpc = links::routes(rpc);
         let rpc = emoji::routes(rpc);
         let rpc = sso::routes(rpc);
+        let rpc = scim::routes(rpc);
         let rpc = threads::routes(rpc);
         let rpc = search::routes(rpc);
         let rpc = compliance::routes(rpc);
@@ -431,6 +440,7 @@ impl App {
             .merge(emoji::http_routes())
             .merge(sso::http_routes())
             .merge(compliance::http_routes())
+            .merge(scim::http_routes())
             .merge(exports::http_routes())
             .layer(CatchPanicLayer::new())
             .layer(middleware::from_fn(ops::trace_request))

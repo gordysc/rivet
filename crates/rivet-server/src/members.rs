@@ -117,19 +117,19 @@ pub fn routes(rpc: Rpc) -> Rpc {
 #[derive(Debug, sqlx::FromRow)]
 pub(crate) struct MemberRow {
     /// Member ID.
-    id: MemberId,
+    pub(crate) id: MemberId,
     /// Display name shown in mentions and headers.
-    display_name: String,
+    pub(crate) display_name: String,
     /// Full name.
-    full_name: String,
+    pub(crate) full_name: String,
     /// Job title, empty when unset.
-    title: String,
+    pub(crate) title: String,
     /// Pronouns, empty when unset.
     pronouns: String,
     /// Phone number, empty when unset.
-    phone: String,
+    pub(crate) phone: String,
     /// Canonical IANA time zone name, or `None` when unset.
-    time_zone: Option<String>,
+    pub(crate) time_zone: Option<String>,
     /// Status emoji short name, empty when unset.
     status_emoji: String,
     /// Status note, empty when unset.
@@ -331,11 +331,21 @@ pub async fn visible_ids(db: &mut PgConnection, actor: &Actor, ids: &[MemberId])
 ///
 /// When the database does.
 pub async fn announce(change: &mut Change, member: Member) -> Result<()> {
+    announce_tagged(change, member, None).await
+}
+
+/// Logs [`Event::MemberUpdated`] for `member`, tagging only the primary `Audience::Regulars` row
+/// with `app_event_kind` so guest-specific copies never emit duplicate outgoing app events.
+///
+/// # Errors
+///
+/// When the database does.
+pub(crate) async fn announce_tagged(change: &mut Change, member: Member, app_event_kind: Option<&str>) -> Result<()> {
     let id = member.id;
     let is_guest = member.role == Role::Guest;
     // Move `member` into one `Event` value and borrow `&event` for every recipient logged below.
     let event = Event::MemberUpdated { member };
-    change.log(Audience::Regulars, &event).await?;
+    change.log_tagged(Audience::Regulars, &event, app_event_kind).await?;
     if is_guest {
         change.log(Audience::Member(id), &event).await?;
     }
@@ -621,7 +631,7 @@ pub(crate) fn check_line(value: &str, max: usize, label: &str, required: bool) -
 }
 
 /// Validates and canonicalizes an IANA time zone name; an empty string clears it to `None`.
-fn check_time_zone(value: &str) -> Result<Option<String>> {
+pub(crate) fn check_time_zone(value: &str) -> Result<Option<String>> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Ok(None);

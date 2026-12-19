@@ -12,9 +12,12 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use flate2::write::{GzDecoder, ZlibDecoder};
-use http::header::{ACCEPT, ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, USER_AGENT};
+use http::header::{
+    ACCEPT, ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue, LOCATION,
+    RETRY_AFTER, USER_AGENT,
+};
 use http::{HeaderMap, Request, StatusCode};
-use http_body_util::{BodyExt as _, Empty};
+use http_body_util::{BodyExt as _, Empty, Full};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use image::codecs::jpeg::JpegEncoder;
@@ -134,6 +137,35 @@ pub(crate) struct FetchedResponse {
     pub body: Vec<u8>,
 }
 
+/// Parameters controlling how one safe outbound HTTPS `POST` JSON request behaves.
+#[derive(Clone, Debug)]
+pub(crate) struct PostConfig {
+    /// Time limit for one DNS lookup, TCP connect, or TLS handshake.
+    pub connect_timeout: Duration,
+    /// Total time limit across DNS lookups, redirects, headers, and response body reads.
+    pub total_timeout: Duration,
+    /// Maximum total bytes of HTTP response headers accepted per hop.
+    pub max_header_bytes: usize,
+    /// Maximum response body bytes read into memory.
+    pub max_response_bytes: usize,
+    /// When `true`, responses larger than `max_response_bytes` fail with [`FetchFailure::BodyTooLarge`].
+    /// When `false`, reading stops cleanly once `max_response_bytes` have been read.
+    pub fail_on_large_body: bool,
+    /// Explicit loopback `(ip, port)` targets permitted for tests/dev only; always empty in production.
+    pub allowed_loopback_targets: Vec<SocketAddr>,
+}
+
+/// Completed safe HTTP `POST` response with status, optional `Retry-After` header, and bounded body.
+#[derive(Debug)]
+pub(crate) struct PostResponse {
+    /// HTTP status code returned by the receiver.
+    pub status: StatusCode,
+    /// Raw `Retry-After` header value, if the receiver sent one.
+    pub retry_after: Option<String>,
+    /// Bounded response body bytes.
+    pub body: Vec<u8>,
+}
+
 /// Re-encoded raster preview image ready to write into object storage.
 #[derive(Debug)]
 pub(crate) struct ProcessedImage {
@@ -247,6 +279,113 @@ pub(crate) async fn fetch_image(raw_url: &str, tls: &TlsConnector, config: &Fetc
         .ok_or(FetchFailure::UnsupportedContentType)
 }
 
+/// Validates an outbound HTTPS callback URL.
+///
+/// Production requires `https://` on default port 443. Plain `http://` (and custom loopback ports)
+/// are permitted only when explicitly listed in `allowed_loopback_targets` for tests or local
+/// development, and every resolved IP is still verified against [`is_allowed_target`].
+pub(crate) fn validate_https_url(raw: &str, allowed_loopback_targets: &[SocketAddr]) -> Result<Url, FetchFailure> {
+    if raw.is_empty() || raw.len() > MAX_URL_LEN || raw.chars().any(char::is_control) {
+        return Err(FetchFailure::InvalidUrl);
+    }
+    let mut url = Url::parse(raw).map_err(|_| FetchFailure::InvalidUrl)?;
+    if !url.username().is_empty() || url.password().is_some() || url.host().is_none() || url.cannot_be_a_base() {
+        return Err(FetchFailure::InvalidUrl);
+    }
+    match url.scheme() {
+        "https" => {
+            if let Some(port) = url.port()
+                && port != 443
+                && !allowed_loopback_targets.iter().any(|t| t.port() == port)
+            {
+                return Err(FetchFailure::InvalidUrl);
+            }
+        }
+        "http" => {
+            let Some(port) = url.port() else {
+                return Err(FetchFailure::InvalidUrl);
+            };
+            if !allowed_loopback_targets.iter().any(|t| t.port() == port) {
+                return Err(FetchFailure::InvalidUrl);
+            }
+        }
+        _ => return Err(FetchFailure::InvalidUrl),
+    }
+    url.set_fragment(None);
+    Ok(url)
+}
+
+/// Sends a safe HTTP/1.1 `POST` with a JSON body and custom headers using the same DNS pinning,
+/// public-IP verification, TLS configuration, header caps, and timeouts as link preview fetches.
+///
+/// Enforces HTTPS in production (with the same loopback allowlist exception for tests), refuses
+/// redirects to any other host, scheme, or port, refuses non-`307`/`308` redirects on `POST`, and
+/// caps response headers and body bytes.
+pub(crate) async fn post_json(
+    raw_url: &str,
+    body: Bytes,
+    extra_headers: &[(HeaderName, HeaderValue)],
+    tls: &TlsConnector,
+    config: &PostConfig,
+) -> Result<PostResponse, FetchFailure> {
+    let initial = validate_https_url(raw_url, &config.allowed_loopback_targets)?;
+    time::timeout(config.total_timeout, post_json_loop(initial, body, extra_headers, tls, config))
+        .await
+        .map_err(|_| FetchFailure::TimedOut)?
+}
+
+/// Runs the bounded same-origin redirect loop for [`post_json`] inside the outer total timeout.
+async fn post_json_loop(
+    mut current: Url,
+    body: Bytes,
+    extra_headers: &[(HeaderName, HeaderValue)],
+    tls: &TlsConnector,
+    config: &PostConfig,
+) -> Result<PostResponse, FetchFailure> {
+    let initial_origin = origin_key(&current)?;
+    for hop in 0..=MAX_REDIRECTS {
+        let checked = resolve_and_check_target(&current, config.connect_timeout, &config.allowed_loopback_targets).await?;
+        let request = build_post_request(&current, body.clone(), extra_headers)?;
+        let response = send_one_hop_request(&current, &checked, request, tls, config.connect_timeout, config.max_header_bytes).await?;
+        let status = response.status();
+        check_header_size(response.headers(), config.max_header_bytes)?;
+
+        if is_redirect(status) {
+            // Only 307 and 308 preserve POST and its signed body; 301/302/303 are refused.
+            if hop == MAX_REDIRECTS || !matches!(status, StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT) {
+                return Err(FetchFailure::RedirectFailed);
+            }
+            let loc = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or(FetchFailure::RedirectFailed)?;
+            let next = current.join(loc).map_err(|_| FetchFailure::RedirectFailed)?;
+            let next = validate_https_url(next.as_str(), &config.allowed_loopback_targets)?;
+            // Never follow a redirect to another host, scheme, or port.
+            if origin_key(&next)? != initial_origin {
+                return Err(FetchFailure::RedirectFailed);
+            }
+            current = next;
+            continue;
+        }
+
+        let retry_after = response.headers().get(RETRY_AFTER).and_then(|v| v.to_str().ok()).map(|s| s.trim().to_owned());
+        let body = read_raw_bounded_body(response.into_body(), config.max_response_bytes, config.fail_on_large_body).await?;
+        return Ok(PostResponse { status, retry_after, body });
+    }
+    Err(FetchFailure::RedirectFailed)
+}
+
+/// Extracts `(scheme, lowercased host, effective port)` to enforce same-host redirects.
+fn origin_key(url: &Url) -> Result<(String, String, u16), FetchFailure> {
+    let host = url.host_str().ok_or(FetchFailure::InvalidUrl)?.to_ascii_lowercase();
+    let port = url.port_or_known_default().ok_or(FetchFailure::InvalidUrl)?;
+    Ok((url.scheme().to_owned(), host, port))
+}
+
 /// Validates, resolves, connects, follows up to [`MAX_REDIRECTS`] redirects by hand, and reads a
 /// bounded response within `config.total_timeout`.
 async fn fetch_resource(
@@ -343,6 +482,15 @@ pub(crate) fn validate_url(raw: &str, allowed_loopback_targets: &[SocketAddr]) -
 /// Resolves `url`'s host ourselves and refuses if DNS returns nothing or **any** resolved address
 /// fails [`is_allowed_target`].
 async fn resolve_and_check(url: &Url, config: &FetchConfig) -> Result<Vec<SocketAddr>, FetchFailure> {
+    resolve_and_check_target(url, config.connect_timeout, &config.allowed_loopback_targets).await
+}
+
+/// Resolves `url`'s host directly and checks every resolved address against [`is_allowed_target`].
+async fn resolve_and_check_target(
+    url: &Url,
+    connect_timeout: Duration,
+    allowed_loopback_targets: &[SocketAddr],
+) -> Result<Vec<SocketAddr>, FetchFailure> {
     let port = url.port_or_known_default().ok_or(FetchFailure::InvalidUrl)?;
     let addrs: Vec<SocketAddr> = match url.host() {
         Some(Host::Ipv4(v4)) => vec![SocketAddr::new(v4.into(), port)],
@@ -351,7 +499,7 @@ async fn resolve_and_check(url: &Url, config: &FetchConfig) -> Result<Vec<Socket
             if domain.is_empty() || domain.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
                 return Err(FetchFailure::InvalidUrl);
             }
-            let resolved = time::timeout(config.connect_timeout, lookup_host((domain, port)))
+            let resolved = time::timeout(connect_timeout, lookup_host((domain, port)))
                 .await
                 .map_err(|_| FetchFailure::TimedOut)?
                 .map_err(|_| FetchFailure::DnsFailed)?;
@@ -364,7 +512,7 @@ async fn resolve_and_check(url: &Url, config: &FetchConfig) -> Result<Vec<Socket
     }
     // Every single resolved address must pass; a dual-homed or split-horizon record containing any
     // non-public address is refused outright.
-    if addrs.iter().any(|&addr| !is_allowed_target(addr, url.scheme(), &config.allowed_loopback_targets)) {
+    if addrs.iter().any(|&addr| !is_allowed_target(addr, url.scheme(), allowed_loopback_targets)) {
         return Err(FetchFailure::DisallowedAddress);
     }
     Ok(addrs)
@@ -415,18 +563,36 @@ async fn send_one_hop(
     tls: &TlsConnector,
     config: &FetchConfig,
 ) -> Result<LiveResponse, FetchFailure> {
-    let tcp = connect_checked(addrs, config.connect_timeout).await?;
     let request = build_request(url, kind)?;
+    send_one_hop_request(url, addrs, request, tls, config.connect_timeout, config.max_header_bytes).await
+}
+
+/// Connects directly to one of the already-checked `addrs`, wraps TLS for `https`, and sends one
+/// HTTP/1.1 request over the checked connection.
+async fn send_one_hop_request<B>(
+    url: &Url,
+    addrs: &[SocketAddr],
+    request: Request<B>,
+    tls: &TlsConnector,
+    connect_timeout: Duration,
+    max_header_bytes: usize,
+) -> Result<LiveResponse, FetchFailure>
+where
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let tcp = connect_checked(addrs, connect_timeout).await?;
 
     if url.scheme() == "https" {
         let server_name = server_name_for(url)?;
-        let tls_stream = time::timeout(config.connect_timeout, tls.connect(server_name, tcp))
+        let tls_stream = time::timeout(connect_timeout, tls.connect(server_name, tcp))
             .await
             .map_err(|_| FetchFailure::TimedOut)?
             .map_err(|_| FetchFailure::Transport)?;
-        send_http1(tls_stream, request, config.max_header_bytes).await
+        send_http1(tls_stream, request, max_header_bytes).await
     } else {
-        send_http1(tcp, request, config.max_header_bytes).await
+        send_http1(tcp, request, max_header_bytes).await
     }
 }
 
@@ -481,10 +647,40 @@ fn build_request(url: &Url, kind: FetchKind) -> Result<Request<Empty<Bytes>>, Fe
         .map_err(|_| FetchFailure::InvalidUrl)
 }
 
+/// Builds one HTTP/1.1 `POST` JSON request with custom headers and no cookies or referrer.
+fn build_post_request(url: &Url, body: Bytes, extra_headers: &[(HeaderName, HeaderValue)]) -> Result<Request<Full<Bytes>>, FetchFailure> {
+    let host = url.host_str().ok_or(FetchFailure::InvalidUrl)?;
+    let host_header = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    let target = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_owned(),
+    };
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(target)
+        .header(HOST, host_header)
+        .header(USER_AGENT, PRODUCT_USER_AGENT)
+        .header(ACCEPT, "application/json")
+        .header(ACCEPT_ENCODING, "identity")
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, body.len().to_string())
+        .header(CONNECTION, "close");
+    for (name, value) in extra_headers {
+        builder = builder.header(name, value);
+    }
+    builder.body(Full::new(body)).map_err(|_| FetchFailure::InvalidUrl)
+}
+
 /// Performs an HTTP/1.1 handshake over `io` with bounded header buffer and count, then sends `req`.
-async fn send_http1<IO>(io: IO, req: Request<Empty<Bytes>>, max_header_bytes: usize) -> Result<LiveResponse, FetchFailure>
+async fn send_http1<IO, B>(io: IO, req: Request<B>, max_header_bytes: usize) -> Result<LiveResponse, FetchFailure>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     // Hyper requires `max_buf_size >= 8192`; enforce exact `max_header_bytes` separately afterwards.
     let buf_size = max_header_bytes.max(8_192);
@@ -674,6 +870,34 @@ impl BoundedDecoder {
     }
 }
 
+/// Reads a raw HTTP response body up to `max_body_bytes`.
+///
+/// When `fail_on_overflow` is `true`, exceeding `max_body_bytes` returns [`FetchFailure::BodyTooLarge`].
+/// When `false`, reading stops cleanly once `max_body_bytes` bytes have been collected and drops the
+/// connection so oversized receiver responses never exhaust memory.
+async fn read_raw_bounded_body(
+    (mut body, _conn): (Incoming, AbortOnDrop),
+    max_body_bytes: usize,
+    fail_on_overflow: bool,
+) -> Result<Vec<u8>, FetchFailure> {
+    let mut out = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|_| FetchFailure::Transport)?;
+        if let Some(chunk) = frame.data_ref() {
+            let remaining = max_body_bytes.saturating_sub(out.len());
+            if chunk.len() > remaining {
+                if fail_on_overflow {
+                    return Err(FetchFailure::BodyTooLarge);
+                }
+                out.extend_from_slice(&chunk[..remaining]);
+                break;
+            }
+            out.extend_from_slice(chunk);
+        }
+    }
+    Ok(out)
+}
+
 /// Streams `body`, enforcing `max_body_bytes` on both wire input and decompressed output.
 async fn read_bounded_body(
     (mut body, _conn): (Incoming, AbortOnDrop),
@@ -817,5 +1041,26 @@ mod tests {
         let processed = process_preview_image(&png).expect("valid PNG should re-encode");
         assert_eq!((processed.width, processed.height), (16, 12));
         assert_eq!(processed.media_type, "image/jpeg");
+    }
+
+    /// HTTPS-only callback URL validation refuses plain HTTP in production and allows only explicit
+    /// loopback targets in tests.
+    #[test]
+    fn https_url_validation_requires_https_except_for_allowed_loopback() {
+        assert!(validate_https_url("https://hooks.example.com/events", &[]).is_ok());
+        assert!(validate_https_url("https://hooks.example.com:443/events", &[]).is_ok());
+        for bad in [
+            "http://hooks.example.com/events",
+            "http://127.0.0.1:8080/events",
+            "https://hooks.example.com:8443/events",
+            "https://user:pass@hooks.example.com/events",
+            "ftp://hooks.example.com/events",
+        ] {
+            assert_eq!(validate_https_url(bad, &[]), Err(FetchFailure::InvalidUrl), "{bad} must be rejected");
+        }
+
+        let local: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        assert!(validate_https_url("http://127.0.0.1:41234/events", &[local]).is_ok());
+        assert_eq!(validate_https_url("http://127.0.0.1:41235/events", &[local]), Err(FetchFailure::InvalidUrl));
     }
 }

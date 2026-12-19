@@ -314,6 +314,7 @@ impl App {
                 last_workspace: None,
                 last_channels: std::collections::BTreeMap::new(),
                 drafts: std::collections::BTreeMap::new(),
+                recent_searches: std::collections::BTreeMap::new(),
             }),
         }
         self.saved.last_server = Some(server.clone());

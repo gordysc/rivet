@@ -7,8 +7,8 @@ mod membership;
 
 use jiff::Timestamp;
 use rivet_core::channel::{
-    Browse, BrowseEntry, BrowseOutput, Channel, ChannelEntry, ChannelKind, Create, MAX_PURPOSE, Membership, OpenDirect, Permissions,
-    normalize_name,
+    Browse, BrowseEntry, BrowseFilter, BrowseOutput, Channel, ChannelEntry, ChannelKind, Create, MAX_PURPOSE, Membership, OpenDirect,
+    Permissions, normalize_name,
 };
 use rivet_core::compliance::RetentionPolicy;
 use rivet_core::notify::{ChannelLevel, ChannelOverride};
@@ -237,6 +237,18 @@ pub(crate) async fn fetch(db: &mut PgConnection, channel: ChannelId) -> Result<C
 ///
 /// When the database does.
 pub async fn add(change: &mut Change, channel: ChannelId, member: MemberId, now: Timestamp) -> Result<ChannelEntry> {
+    add_tagged(change, channel, member, now, None).await
+}
+
+/// Puts `member` into `channel` and logs the channel update with an optional outgoing app event tag
+/// (used by [`create`] to tag `"channel.created"`).
+async fn add_tagged(
+    change: &mut Change,
+    channel: ChannelId,
+    member: MemberId,
+    now: Timestamp,
+    app_event_kind: Option<&str>,
+) -> Result<ChannelEntry> {
     sqlx::query("insert into channel_members (channel_id, member_id, last_read) select id, $2, last_seq from channels where id = $1")
         .bind(channel)
         .bind(member)
@@ -250,7 +262,7 @@ pub async fn add(change: &mut Change, channel: ChannelId, member: MemberId, now:
     groups::refresh_for_guests(change, channel, &[member]).await?;
     // Restore followed threads in this channel in the same order as `channels.invite`.
     threads::on_channel_access_restored(change, change.workspace(), channel, entry.channel.kind, &[member], now).await?;
-    announce(change, entry.channel.clone()).await?;
+    announce_tagged(change, entry.channel.clone(), app_event_kind).await?;
     Ok(entry)
 }
 
@@ -326,9 +338,19 @@ pub async fn remove(change: &mut Change, channel: ChannelId, member: MemberId) -
 ///
 /// When the database does.
 pub async fn announce(change: &mut Change, channel: Channel) -> Result<()> {
+    announce_tagged(change, channel, None).await
+}
+
+/// Tells everyone who may see a channel what it's like now, tagging only the primary event row
+/// with `app_event_kind` so guest-only copies never produce duplicate outgoing app events.
+///
+/// # Errors
+///
+/// When the database does.
+pub(crate) async fn announce_tagged(change: &mut Change, channel: Channel, app_event_kind: Option<&str>) -> Result<()> {
     let audience = Audience::Channel(channel.id);
     if channel.kind == ChannelKind::Public {
-        change.log(Audience::Regulars, &Event::ChannelUpdated { channel: channel.clone() }).await?;
+        change.log_tagged(Audience::Regulars, &Event::ChannelUpdated { channel: channel.clone() }, app_event_kind).await?;
         // Guests in the channel aren't among the regulars, so they're told as its members.
         let guests: bool = sqlx::query_scalar(
             "select exists(select from channel_members cm join members m on m.id = cm.member_id where cm.channel_id = $1 and m.role = 'guest')",
@@ -339,8 +361,9 @@ pub async fn announce(change: &mut Change, channel: Channel) -> Result<()> {
         if !guests {
             return Ok(());
         }
+        return change.log(audience, &Event::ChannelUpdated { channel }).await;
     }
-    change.log(audience, &Event::ChannelUpdated { channel }).await
+    change.log_tagged(audience, &Event::ChannelUpdated { channel }, app_event_kind).await
 }
 
 /// Escapes SQL `ilike` wildcards so people search for what they type.
@@ -392,12 +415,12 @@ async fn create(app: App, actor: Actor, req: Create) -> Result<ChannelEntry> {
         }
         Err(error) => return Err(error.into()),
     }
-    let entry = add(&mut change, id, actor.member, now).await?;
+    let entry = add_tagged(&mut change, id, actor.member, now, Some("channel.created")).await?;
     change.commit().await?;
     Ok(entry)
 }
 
-/// Handles `channels.browse`, paging non-archived channels visible to regular members.
+/// Handles `channels.browse`, paging visible channels filtered by [`Browse::filter`] for regular members.
 async fn browse(app: App, actor: Actor, req: Browse) -> Result<BrowseOutput> {
     let mut tx = app.snapshot().await?;
     let actor = actor.refresh(&mut tx, app.now()).await?;
@@ -412,13 +435,27 @@ async fn browse(app: App, actor: Actor, req: Browse) -> Result<BrowseOutput> {
         joined: bool,
     }
     let query = escape_like(req.query.trim().trim_start_matches('#'));
+    let filter = match req.filter {
+        BrowseFilter::All => "all",
+        BrowseFilter::Mine => "mine",
+        BrowseFilter::NotJoined => "not_joined",
+        BrowseFilter::Private => "private",
+        BrowseFilter::Archived => "archived",
+    };
     let mut rows: Vec<Row> = sqlx::query_as(
         "select * from (
             select c.*, exists(select from channel_members where channel_id = c.id and member_id = $2) as joined
               from channel_view c
-             where c.workspace_id = $1 and c.kind in ('public', 'private') and not c.archived and c.name > $3
+             where c.workspace_id = $1 and c.kind in ('public', 'private') and c.name > $3
                and (c.name ilike '%' || $4 || '%' or c.purpose ilike '%' || $4 || '%')) found
-          where kind = 'public' or joined
+          where (kind = 'public' or joined)
+            and case $7
+                  when 'mine' then not archived and joined
+                  when 'not_joined' then not archived and not joined
+                  when 'private' then not archived and kind = 'private' and joined
+                  when 'archived' then archived
+                  else ($6 or not archived)
+                end
           order by name limit $5",
     )
     .bind(actor.workspace)
@@ -426,6 +463,8 @@ async fn browse(app: App, actor: Actor, req: Browse) -> Result<BrowseOutput> {
     .bind(req.after.unwrap_or_default())
     .bind(query)
     .bind(PAGE as i64 + 1)
+    .bind(req.include_archived)
+    .bind(filter)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;

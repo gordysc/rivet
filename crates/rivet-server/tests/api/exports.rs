@@ -36,7 +36,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
-use crate::harness::{PASSWORD, Person};
+use crate::harness::{PASSWORD, Person, server_pool};
 
 /// Number of seconds in one 24-hour day.
 const DAY_SECS: u64 = 24 * 60 * 60;
@@ -54,6 +54,7 @@ async fn serve_exports(db: PgPool, clock: Clock, exports: ExportOptions) -> (Str
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
+    let db = server_pool(&db);
     let shutdown_db = db.clone();
     let app = App::with_options(db, Bus::local(), options);
     let router = app.clone().router();

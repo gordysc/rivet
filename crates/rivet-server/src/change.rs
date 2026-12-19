@@ -88,6 +88,9 @@ pub struct Change {
     seq: EventSeq,
     /// Timestamp from `app.now()` stamped on events logged by this change.
     now: Timestamp,
+    /// Earlier workspaces flushed in strictly ascending ID order before [`Self::advance_workspace`],
+    /// paired with the number of events they logged. Empty for single-workspace changes.
+    completed: Vec<(WorkspaceId, u64)>,
 }
 
 impl Change {
@@ -129,7 +132,16 @@ impl Change {
             .fetch_optional(&mut *tx)
             .await?;
         let now = app.now();
-        Ok(seq.map(|seq| Self { tx, bus: app.bus.clone(), metrics: Arc::clone(&app.metrics), workspace, initial_seq: seq, seq, now }))
+        Ok(seq.map(|seq| Self {
+            tx,
+            bus: app.bus.clone(),
+            metrics: Arc::clone(&app.metrics),
+            workspace,
+            initial_seq: seq,
+            seq,
+            completed: Vec::new(),
+            now,
+        }))
     }
 
     /// Goes on from a transaction that has done something else first, such as adding the workspace.
@@ -145,7 +157,47 @@ impl Change {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| ApiError::not_found("That workspace doesn't exist."))?;
-        Ok(Self { tx, bus: app.bus.clone(), metrics: Arc::clone(&app.metrics), workspace, initial_seq: seq, seq, now: app.now() })
+        Ok(Self {
+            tx,
+            bus: app.bus.clone(),
+            metrics: Arc::clone(&app.metrics),
+            workspace,
+            initial_seq: seq,
+            seq,
+            completed: Vec::new(),
+            now: app.now(),
+        })
+    }
+
+    /// Flushes the current workspace's `event_seq` and locks `next_workspace` inside the same
+    /// transaction so multi-workspace writes (such as SCIM deactivation across an organisation)
+    /// stay atomic and strictly follow ascending [`WorkspaceId`] order (Tier 5 of the global lock
+    /// order documented on [`crate::sso::domain_lock_key`]).
+    ///
+    /// # Errors
+    ///
+    /// When `next_workspace` is not strictly greater than the current workspace ID, when
+    /// `next_workspace` does not exist, or when Postgres fails.
+    pub(crate) async fn advance_workspace(&mut self, next_workspace: WorkspaceId) -> Result<()> {
+        if next_workspace <= self.workspace {
+            return Err(anyhow::anyhow!("workspaces in one transaction must be locked in strictly ascending ID order").into());
+        }
+        sqlx::query("update workspaces set event_seq = $2 where id = $1")
+            .bind(self.workspace)
+            .bind(self.seq)
+            .execute(&mut *self.tx)
+            .await?;
+        let published = u64::try_from(self.seq.0.saturating_sub(self.initial_seq.0)).unwrap_or(0);
+        self.completed.push((self.workspace, published));
+        let seq = sqlx::query_scalar("select event_seq from workspaces where id = $1 for no key update")
+            .bind(next_workspace)
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .ok_or_else(|| ApiError::not_found("That workspace doesn't exist."))?;
+        self.workspace = next_workspace;
+        self.initial_seq = seq;
+        self.seq = seq;
+        Ok(())
     }
 
     /// The transaction, to read and write rows with.
@@ -185,7 +237,18 @@ impl Change {
     /// When the database does.
     pub async fn log(&mut self, audience: Audience, event: &Event) -> Result<()> {
         let seq = self.reserve();
-        self.log_at(seq, audience, event).await
+        self.log_at_tagged(seq, audience, event, None).await
+    }
+
+    /// Logs an event at the next position with an optional outgoing app event tag (such as
+    /// `"message.edited"` or `"channel.renamed"`), disambiguating overloaded internal events.
+    ///
+    /// # Errors
+    ///
+    /// When the database does.
+    pub async fn log_tagged(&mut self, audience: Audience, event: &Event, app_event_kind: Option<&str>) -> Result<()> {
+        let seq = self.reserve();
+        self.log_at_tagged(seq, audience, event, app_event_kind).await
     }
 
     /// Logs an event at a position taken with [`reserve`](Self::reserve).
@@ -194,11 +257,20 @@ impl Change {
     ///
     /// When the database does.
     pub async fn log_at(&mut self, seq: EventSeq, audience: Audience, event: &Event) -> Result<()> {
+        self.log_at_tagged(seq, audience, event, None).await
+    }
+
+    /// Logs an event at a reserved position with an optional outgoing app event tag.
+    ///
+    /// # Errors
+    ///
+    /// When the database does.
+    async fn log_at_tagged(&mut self, seq: EventSeq, audience: Audience, event: &Event, app_event_kind: Option<&str>) -> Result<()> {
         let payload = serde_json::to_string(event).context("couldn't write an event as JSON")?;
         let (kind, id) = audience.columns();
         sqlx::query(
-            "insert into events (workspace_id, seq, audience, audience_id, payload, created_at, message_id)
-             values ($1, $2, $3, $4, $5::json, $6, $7)",
+            "insert into events (workspace_id, seq, audience, audience_id, payload, created_at, message_id, app_event_kind)
+             values ($1, $2, $3, $4, $5::json, $6, $7, $8)",
         )
         .bind(self.workspace)
         .bind(seq)
@@ -207,6 +279,7 @@ impl Change {
         .bind(payload)
         .bind(jiff_sqlx::Timestamp::from(self.now))
         .bind(event.message_id())
+        .bind(app_event_kind)
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -224,8 +297,13 @@ impl Change {
             .execute(&mut *self.tx)
             .await?;
         self.tx.commit().await?;
-        let published = u64::try_from(self.seq.0.saturating_sub(self.initial_seq.0)).unwrap_or(0);
-        self.metrics.record_events_published(published);
+        let current_published = u64::try_from(self.seq.0.saturating_sub(self.initial_seq.0)).unwrap_or(0);
+        let mut total_published = current_published;
+        for (workspace, published) in self.completed {
+            total_published = total_published.saturating_add(published);
+            self.bus.publish(Notice::Grew { workspace }).await;
+        }
+        self.metrics.record_events_published(total_published);
         self.bus.publish(Notice::Grew { workspace: self.workspace }).await;
         Ok(())
     }

@@ -17,6 +17,10 @@ use url::{Host, Url};
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default time to wait for a complete HTTP answer.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Largest error response body read from the server before falling back to a generic error (64 KiB).
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+/// Largest JSON response body accepted from an API method call (16 MiB).
+const MAX_API_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Sent in `User-Agent` so servers know which client is talking to them.
 const USER_AGENT: &str = concat!("rivet-client/", env!("CARGO_PKG_VERSION"));
 
@@ -196,14 +200,19 @@ impl Api {
         tracing::debug!(method = M::NAME, "sending request");
         let start = std::time::Instant::now();
         // `map_err` translates `reqwest::Error` into `ApiError` before `?` returns early.
-        let response = req.send().await.map_err(transport_error)?;
+        let mut response = req.send().await.map_err(transport_error)?;
         let status = response.status();
-        let body = response.bytes().await.map_err(|_| {
-            ApiError::new(ErrorCode::Unreachable, "The connection to the server was lost before the answer arrived. Try again.")
-        })?;
+        let lost = || ApiError::new(ErrorCode::Unreachable, "The connection to the server was lost before the answer arrived. Try again.");
 
         tracing::debug!(method = M::NAME, status = status.as_u16(), elapsed_us = start.elapsed().as_micros() as u64, "received response");
         if status.is_success() {
+            let body = read_bounded(
+                &mut response,
+                MAX_API_BODY_BYTES,
+                ApiError::new(ErrorCode::Unreachable, "The server sent an answer larger than this app can read. Try again in a moment."),
+                lost(),
+            )
+            .await?;
             serde_json::from_slice(&body).map_err(|_| {
                 ApiError::new(
                     ErrorCode::Unreachable,
@@ -211,11 +220,65 @@ impl Api {
                 )
             })
         } else {
-            let error = serde_json::from_slice::<ApiError>(&body).unwrap_or_else(|_| {
-                ApiError::new(ErrorCode::Unreachable, "The server sent an answer this app couldn't read. Try again in a moment.")
-            });
+            let fallback =
+                ApiError::new(ErrorCode::Unreachable, "The server sent an answer this app couldn't read. Try again in a moment.");
+            let body = read_bounded(&mut response, MAX_ERROR_BODY_BYTES, fallback.clone(), fallback.clone()).await.unwrap_or_default();
+            let error = serde_json::from_slice::<ApiError>(&body).unwrap_or(fallback);
             Err(error)
         }
+    }
+
+    /// Downloads one stored link-preview image from `path` (such as `/links/images/{id}`) using
+    /// the current session token and workspace, capping the response at `max_bytes`.
+    ///
+    /// Rejects paths outside `/links/images/{id}`, redirects (already disabled on the shared
+    /// client), HTML or SVG content types, and bodies (including error bodies) larger than their
+    /// limits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError`] when `path` is invalid, the caller is not signed in with an active
+    /// workspace, the server rejects the request, the content type is disallowed, or the image
+    /// exceeds `max_bytes`.
+    pub async fn get_preview_image(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
+        let id = parse_preview_image_id(path).ok_or_else(|| ApiError::invalid("That preview image address isn't valid."))?;
+        let token = self.token.as_deref().ok_or_else(|| ApiError::new(ErrorCode::Unauthenticated, "Sign in first."))?;
+        let workspace = self.workspace.ok_or_else(|| ApiError::invalid("Choose a workspace first."))?;
+
+        let mut response = self
+            .http
+            .get(self.endpoint(&["links", "images", id]))
+            .timeout(self.timeout)
+            .bearer_auth(token.expose())
+            .header(WORKSPACE_HEADER, workspace.to_string())
+            .send()
+            .await
+            .map_err(transport_error)?;
+
+        let status = response.status();
+        if !status.is_success() {
+            let fallback = ApiError::new(ErrorCode::Unreachable, "Couldn't load the preview image.");
+            let error_limit = MAX_ERROR_BODY_BYTES.min(max_bytes);
+            let body = read_bounded(&mut response, error_limit, fallback.clone(), fallback.clone()).await.unwrap_or_default();
+            let error = serde_json::from_slice::<ApiError>(&body).unwrap_or(fallback);
+            return Err(error);
+        }
+
+        if let Some(content_type) = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+            let mime = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            // Never accept active document formats, even if a server mislabels an image.
+            if !mime.starts_with("image/") || mime == "image/svg+xml" {
+                return Err(ApiError::invalid("The preview image has an unsupported file type."));
+            }
+        }
+
+        read_bounded(
+            &mut response,
+            max_bytes,
+            ApiError::invalid("The preview image is too large to display."),
+            ApiError::new(ErrorCode::Unreachable, "The preview image stopped loading before it finished."),
+        )
+        .await
     }
 
     /// The underlying pooled HTTP client, for [`crate::upload`].
@@ -307,6 +370,44 @@ pub(crate) fn transport_error(error: reqwest::Error) -> ApiError {
     } else {
         ApiError::new(ErrorCode::Unreachable, "The connection to the server was lost. Try again.")
     }
+}
+
+/// Reads a response body chunk by chunk up to `max_bytes`, failing immediately without buffering
+/// past the limit when `Content-Length` or the streamed body exceeds `max_bytes`.
+async fn read_bounded(
+    response: &mut reqwest::Response,
+    max_bytes: usize,
+    too_large: ApiError,
+    lost: ApiError,
+) -> Result<Vec<u8>, ApiError> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(too_large);
+    }
+    // Cap initial pre-allocation so an exaggerated `Content-Length` cannot force a huge upfront buffer.
+    let initial =
+        response.content_length().and_then(|len| usize::try_from(len).ok()).map_or(0, |len| len.min(max_bytes).min(MAX_ERROR_BODY_BYTES));
+    let mut bytes = Vec::with_capacity(initial);
+    while let Some(chunk) = response.chunk().await.map_err(|_| lost.clone())? {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(too_large);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+/// Extracts the single image ID segment from a server-relative preview image path.
+///
+/// Only paths of the form `/links/images/{id}` with a single safe path segment are accepted, so
+/// credentials are never sent to arbitrary URLs or traversed paths.
+fn parse_preview_image_id(path: &str) -> Option<&str> {
+    let id = path.strip_prefix("/links/images/")?;
+    if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\', '?', '#']) || id.chars().any(char::is_control) {
+        return None;
+    }
+    Some(id)
 }
 
 #[cfg(test)]
@@ -418,5 +519,94 @@ mod tests {
             .with_token(Secret::new("tok"))
             .with_timeout(Duration::from_millis(80));
         assert_eq!(api.call(Me {}).await.unwrap_err().code, ErrorCode::Unreachable);
+    }
+
+    /// Checks that preview image paths only accept single segments under `/links/images/`.
+    #[test]
+    fn preview_image_path_validation() {
+        assert_eq!(
+            parse_preview_image_id("/links/images/0197a5f0-0000-7000-8000-000000000001"),
+            Some("0197a5f0-0000-7000-8000-000000000001")
+        );
+        for bad in [
+            "",
+            "/links/images/",
+            "/links/images/..",
+            "/links/images/a/b",
+            "/links/images/a?b=1",
+            "/links/images/a#frag",
+            "https://evil.example/links/images/1",
+            "/files/1",
+        ] {
+            assert_eq!(parse_preview_image_id(bad), None, "expected rejection for {bad}");
+        }
+    }
+
+    /// Checks that oversized error bodies on both `get_preview_image` and `call` are aborted
+    /// instead of buffered into memory (both with `Content-Length` and chunked/unbounded streams).
+    #[tokio::test]
+    async fn oversized_error_bodies_are_capped() {
+        use rivet_core::account::Me;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        // 1. `get_preview_image` with a 500 error whose Content-Length exceeds `max_bytes`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            // Advertise a 10 MiB error body and never send it; client must reject from headers.
+            let _ = sock.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 10485760\r\n\r\n").await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let api = Api::new(Url::parse(&format!("http://{addr}")).unwrap())
+            .unwrap()
+            .with_token(Secret::new("tok"))
+            .with_workspace(WorkspaceId::new())
+            .with_timeout(Duration::from_secs(2));
+        let err = api.get_preview_image("/links/images/img1", 1024).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unreachable);
+        server.abort();
+
+        // 2. `get_preview_image` with a streaming 502 error body (no Content-Length) that exceeds `max_bytes`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n").await;
+            let chunk = vec![b'x'; 2048];
+            let _ = sock.write_all(&chunk).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let api = Api::new(Url::parse(&format!("http://{addr}")).unwrap())
+            .unwrap()
+            .with_token(Secret::new("tok"))
+            .with_workspace(WorkspaceId::new())
+            .with_timeout(Duration::from_secs(2));
+        let err = api.get_preview_image("/links/images/img2", 512).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unreachable);
+        server.abort();
+
+        // 3. `Api::call` with an oversized error body also stops immediately without timing out.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 10485760\r\n\r\n").await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let api = Api::new(Url::parse(&format!("http://{addr}")).unwrap())
+            .unwrap()
+            .with_token(Secret::new("tok"))
+            .with_timeout(Duration::from_secs(2));
+        let err = api.call(Me {}).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unreachable);
+        server.abort();
     }
 }

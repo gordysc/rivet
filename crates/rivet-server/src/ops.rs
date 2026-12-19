@@ -535,7 +535,7 @@ mod tests {
         let logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
         assert!(logged.contains("request completed"), "expected completion event in log: {logged}");
         assert!(logged.contains("/hooks/{id}/{secret}"), "expected route template in log: {logged}");
-        assert!(logged.contains("http.route=\"unmatched\""), "expected unmatched route in log: {logged}");
+        assert!(logged.contains("http.route=unmatched"), "expected unmatched route in log: {logged}");
         assert!(logged.contains("http.status=200"), "expected 200 status in log: {logged}");
         assert!(logged.contains("http.status=404"), "expected 404 status in log: {logged}");
         assert!(logged.contains("latency_ms="), "expected latency_ms in log: {logged}");

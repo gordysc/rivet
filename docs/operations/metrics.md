@@ -44,9 +44,9 @@ Tokens, passwords, webhook secrets, webhook IDs, message text, email addresses, 
 - **`method`**: Any registered RPC method name (such as `messages.post`), plus `webhooks.receive` for incoming webhooks.
 - **`outcome`**: `ok`, `invalid`, `unauthenticated`, `forbidden`, `not_found`, `conflict`, `rate_limited`, or `internal`.
 - **`state`**: `in_use` or `idle`.
-- **`worker`**: `files_sweep`, `thumbnails`, `status_expiry`, `reminders_due`, `saved_due`, `scheduled_messages`, `link_previews`, `link_preview_sweep`, `presence_refresh`, `presence_sweep`, `scheduled_statuses`, `message_retention`, `released_holds`, `event_log_trim`, `sso_sweep`, `workspace_exports`, or `exports_sweep`.
+- **`worker`**: `files_sweep`, `thumbnails`, `status_expiry`, `reminders_due`, `saved_due`, `scheduled_messages`, `link_previews`, `link_preview_sweep`, `presence_refresh`, `presence_sweep`, `scheduled_statuses`, `message_retention`, `released_holds`, `event_log_trim`, `sso_sweep`, `app_events`, `workspace_exports`, or `exports_sweep`.
 
-Eleven workers publish `rivet_worker_oldest_due_age_seconds`: `files_sweep`, `status_expiry`, `reminders_due`, `saved_due`, `scheduled_messages`, `link_previews`, `presence_sweep`, `scheduled_statuses`, `event_log_trim`, `workspace_exports`, and `exports_sweep`. Each uses an indexed query during its pass so scrapes add no database load.
+Twelve workers publish `rivet_worker_oldest_due_age_seconds`: `files_sweep`, `status_expiry`, `reminders_due`, `saved_due`, `scheduled_messages`, `link_previews`, `presence_sweep`, `scheduled_statuses`, `event_log_trim`, `app_events`, `workspace_exports`, and `exports_sweep`. Each uses an indexed query during its pass so scrapes add no database load.
 
 `files_sweep` covers unshared uploads (outside forwards and scheduled messages) and queued storage deletions for files, thumbnails, and custom emoji. `thumbnails` tracks background image thumbnail generation, which updates both owning and forwarded messages.
 

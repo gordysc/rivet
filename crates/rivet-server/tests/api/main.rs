@@ -6,6 +6,7 @@
 
 mod accounts;
 mod admin;
+mod app_events;
 mod apps;
 mod bookmarks;
 mod channels;
@@ -30,6 +31,7 @@ mod reminders;
 mod saved;
 mod scheduled;
 mod scheduled_statuses;
+mod scim;
 mod search;
 mod sections;
 mod sessions;
