@@ -9,12 +9,20 @@ cd "$(git rev-parse --show-toplevel)"
 address=${RIVET_LISTEN:-127.0.0.1:7400}
 health=http://$address/health
 
+command -v curl >/dev/null || {
+  echo "This needs curl, to see when the server is ready. Install it, then try again." >&2
+  exit 1
+}
+
 # Another server would answer the health check below, and the app would then use the wrong one.
 # Any answer counts, even an error, so this doesn't use --fail.
-if curl --silent --output /dev/null --max-time 2 "$health"; then
-  echo "Something already listens on $address. Stop it, then try again." >&2
-  exit 1
-fi
+refuse_busy_address() {
+  if curl --silent --output /dev/null --max-time 2 "$health"; then
+    echo "Something already listens on $address. Stop it, then try again." >&2
+    exit 1
+  fi
+}
+refuse_busy_address
 
 # What `make dev/up` starts. `cargo run` reads the same addresses from .cargo/config.toml, but this
 # script starts the programs without Cargo.
@@ -25,6 +33,8 @@ export REDIS_URL=${REDIS_URL:-redis://127.0.0.1:63799}
 # the same features as `make server/run` and `make app/dev` do, so they all share their work.
 cargo build --locked -p rivet-server
 cargo build --locked -p rivet
+# The builds can take minutes, and another server may have started since.
+refuse_busy_address
 
 server=
 stop() {
