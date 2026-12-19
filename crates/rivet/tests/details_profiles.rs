@@ -611,7 +611,7 @@ fn refused_changes_guard_per_object_and_preserve_intervening_events() {
     press(&mut edit_rt, "profile-edit-save");
     let mut event_me = edit_rt.state.home.as_ref().unwrap().store.me().clone();
     event_me.title = original_title.clone();
-    event_me.status = Some(Status { emoji: "coffee".into(), text: "Coffee break".into(), until: None });
+    event_me.status = Some(Status { emoji: "coffee".into(), text: "Coffee break".into(), until: None, pause_notifications: false });
     deliver_event(&mut edit_rt, Event::MemberUpdated { member: event_me });
     let prof_call = edit_rt.state.backend.take_call(UpdateProfile::NAME).expect("members.updateProfile called");
     edit_rt.update(|s, _| prof_call.deliver_err(s, ApiError::forbidden("Refused.")));
@@ -848,6 +848,37 @@ fn dialogs_block_file_drops_and_pins_render_rich_messages() {
     settle(&mut runtime);
     assert!(runtime.state.home.as_ref().unwrap().attach.drop_hover.is_none());
     assert!(runtime.state.home.as_ref().unwrap().attach.items(place).is_empty());
+}
+
+/// A new text for a status that pauses notifications keeps the pause. A suggestion is a new status,
+/// so it ends the pause.
+#[test]
+fn editing_a_status_keeps_its_pause_and_a_suggestion_ends_it() {
+    let mut runtime = window("profile", DEFAULT_SIZE);
+    runtime.update(|s, _| {
+        let store = &mut s.home.as_mut().unwrap().store;
+        let mut member = store.me().clone();
+        member.status = Some(Status { emoji: "palm_tree".into(), text: "Holiday".into(), until: None, pause_notifications: true });
+        let seq = EventSeq(store.seq().0 + 1);
+        store.apply(seq, Event::MemberUpdated { member });
+    });
+
+    runtime.update(|s, tx| {
+        s.open_status_dialog(tx);
+        s.profile.status_dialog.as_mut().expect("dialog open").text = TextEdit::new("Holiday in Norway");
+        s.save_status();
+    });
+    let call = runtime.state.backend.take_call(SetStatus::NAME).expect("members.setStatus called");
+    assert_eq!(call.request["status"]["text"], "Holiday in Norway");
+    assert_eq!(call.request["status"]["pause_notifications"], true);
+
+    runtime.update(|s, tx| s.open_status_dialog(tx));
+    settle(&mut runtime);
+    press(&mut runtime, "status-preset-1");
+    press(&mut runtime, "status-save");
+    let call = runtime.state.backend.take_call(SetStatus::NAME).expect("members.setStatus called");
+    assert_eq!(call.request["status"]["text"], "Commuting");
+    assert!(call.request["status"].get("pause_notifications").is_none(), "false is left out of the request");
 }
 
 /// Clicking `Message` in a profile pane closes the profile once the DM opens so a narrow window

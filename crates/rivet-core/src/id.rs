@@ -84,6 +84,8 @@ ids! {
     BotTokenId,
     /// One incoming webhook that posts into a fixed channel as an app's bot.
     WebhookId,
+    /// A member status scheduled to start later.
+    ScheduledStatusId,
 }
 
 /// A position in a workspace's event log.

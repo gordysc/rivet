@@ -122,6 +122,7 @@ fn members() -> Vec<Member> {
                         emoji: "sparkles".into(),
                         text: "Reviewing Mk II launch checklist".into(),
                         until: now().checked_add(SignedDuration::from_hours(3)).ok(),
+                        pause_notifications: false,
                     }),
                     Some(DndSchedule {
                         start: jiff::civil::Time::constant(22, 0, 0, 0),
@@ -138,6 +139,7 @@ fn members() -> Vec<Member> {
                         emoji: "headphones".into(),
                         text: "In the thermal lab".into(),
                         until: now().checked_add(SignedDuration::from_hours(2)).ok(),
+                        pause_notifications: false,
                     }),
                     None,
                     Role::Admin,
@@ -1488,6 +1490,7 @@ pub fn set_status_scene(app: &mut App) {
         emoji: "calendar".into(),
         text: TextEdit::new("In a meeting"),
         clear_after: profile::ClearAfter::OneHour,
+        pause_notifications: false,
         emoji_picker: false,
         error: None,
     });
