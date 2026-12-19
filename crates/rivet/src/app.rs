@@ -32,8 +32,10 @@ use crate::backend::Backend;
 use crate::cache::{self, CacheStore};
 use crate::compose::{self, ComposerState, Editing};
 use crate::find::{DirectoryState, QuickSwitcherState, SearchState, record_recent_search, remove_recent_search};
+use crate::link_previews::PreviewImageCache;
 use crate::pages::browse::Browser;
 use crate::pages::details::DetailsUi;
+use crate::pages::groups::GroupsState;
 use crate::pages::message_actions::{JumpTarget, MessageMenu, ReactionPicker};
 use crate::pages::profile::ProfileUi;
 use crate::pages::sidebar;
@@ -170,6 +172,8 @@ pub struct Home {
     pub composers: HashMap<Place, ComposerState>,
     /// Staged composer file attachments, drop-hover state, and pending-send files.
     pub attach: AttachState,
+    /// Bounded cache of decoded link-preview images and preview-card focus state.
+    pub link_previews: PreviewImageCache,
     /// Whether the composer formatting toolbar is shown.
     pub toolbar_visible: bool,
     /// Whether any draft changed since the last save to disk.
@@ -182,6 +186,8 @@ pub struct Home {
     pub message_menu: Option<MessageMenu>,
     /// Open emoji reaction picker popover on a message, if any.
     pub reaction_picker: Option<ReactionPicker>,
+    /// Open group card and user groups management dialog state.
+    pub groups: GroupsState,
     /// Thread composers currently checked for "Also send to #channel".
     pub broadcast_places: HashSet<Place>,
     /// Exponential backoff per channel for initial `pins.list` fetches (in-flight or retrying).
@@ -232,12 +238,14 @@ impl Home {
             drafts: HashMap::new(),
             composers: HashMap::new(),
             attach: AttachState::default(),
+            link_previews: PreviewImageCache::new(),
             toolbar_visible: true,
             drafts_dirty: false,
             editing: None,
             sidebar: SidebarOrg::default(),
             message_menu: None,
             reaction_picker: None,
+            groups: GroupsState::default(),
             broadcast_places: HashSet::new(),
             pins_retry: HashMap::new(),
             saved_loaded: false,
@@ -651,6 +659,7 @@ impl App {
         }
         self.load_if_empty();
         self.mark_read();
+        self.request_preview_images();
     }
 
     /// Moves the clock on, expiring old notices and hover cards, and firing due backoff retries and search debounces.
@@ -917,6 +926,12 @@ impl App {
                     }
                     _ => false,
                 });
+                let expand_candidate = match &event {
+                    rivet_core::Event::MessagePosted { message, .. } | rivet_core::Event::MessageUpdated { message } => {
+                        Some(message.clone())
+                    }
+                    _ => None,
+                };
                 let applied = home.store.apply(seq, event);
                 if applied.applied {
                     home.synced_at = Some(now);
@@ -930,6 +945,9 @@ impl App {
                 }
                 if let Some(ch) = details_membership_changed {
                     self.on_channel_membership_changed(ch);
+                }
+                if let Some(message) = expand_candidate {
+                    self.request_expansions_for(&message);
                 }
             }
             Update::Reload => self.reload_workspace(),
@@ -955,6 +973,7 @@ impl App {
             self.browser.forget_chosen(member);
             self.details.forget_member(member);
             self.profile.forget_member(member);
+            home.groups.forget_member(member);
         }
         if let Some(channel) = applied.channel
             && self.details.channel == Some(channel)
@@ -1889,21 +1908,23 @@ impl App {
         let matches_session = home.editing.as_ref().is_some_and(|e| e.session == session);
         match answer {
             Ok(updated) => {
-                let _ = home.store.apply_local_message_update(updated, since);
-                if !matches_session {
-                    return;
-                }
-                let unchanged_since_save = home.editing.as_ref().is_some_and(|e| compose::to_markup(&e.edit) == submitted_raw);
-                if unchanged_since_save {
-                    if let Some(editing) = home.editing.take() {
-                        home.focus(editing.place);
+                let applied = home.store.apply_local_message_update(updated.clone(), since);
+                if matches_session {
+                    let unchanged_since_save = home.editing.as_ref().is_some_and(|e| compose::to_markup(&e.edit) == submitted_raw);
+                    if unchanged_since_save {
+                        if let Some(editing) = home.editing.take() {
+                            home.focus(editing.place);
+                        }
+                    } else if let Some(editing) = home.editing.as_mut() {
+                        // The reader kept editing while Save ran; keep the newer text open and advance
+                        // the saved baseline to what the server now stores.
+                        editing.saving = false;
+                        editing.submitted = None;
+                        editing.original_markup = submitted_trimmed;
                     }
-                } else if let Some(editing) = home.editing.as_mut() {
-                    // The reader kept editing while Save ran; keep the newer text open and advance
-                    // the saved baseline to what the server now stores.
-                    editing.saving = false;
-                    editing.submitted = None;
-                    editing.original_markup = submitted_trimmed;
+                }
+                if applied {
+                    self.request_expansions_for(&updated);
                 }
             }
             Err(error) => {
@@ -2088,6 +2109,20 @@ impl App {
         self.save_preferences();
     }
 
+    /// Toggles link preview cards and message expansions below messages and saves immediately.
+    pub fn toggle_link_previews(&mut self) {
+        self.preferences.show_link_previews = !self.preferences.show_link_previews;
+        self.save_preferences();
+        self.request_preview_images();
+    }
+
+    /// Toggles pictures inside external link preview cards and saves immediately.
+    pub fn toggle_link_preview_images(&mut self) {
+        self.preferences.show_link_preview_images = !self.preferences.show_link_preview_images;
+        self.save_preferences();
+        self.request_preview_images();
+    }
+
     /// Moves to the next (`forward == true`) or previous channel in sidebar order.
     ///
     /// When `unread_only` is `true`, skips muted channels and already-read channels, staying put if
@@ -2164,26 +2199,28 @@ impl App {
     /// 7. Create-channel, add-people, or direct-message dialog (`browser` dialogs)
     /// 8. Channel details inner editor or add-people picker (`details` inner)
     /// 9. Channel details dialog (`details`)
-    /// 10. Workspace menu (`workspace_menu`)
-    /// 11. Own-avatar account menu (`profile.self_menu`)
-    /// 12. Search filter or sort menu (`search.menu`)
-    /// 13. Reaction picker (`home.reaction_picker`)
-    /// 14. Message context menu (`home.message_menu`)
-    /// 15. Sidebar section dialog (`home.sidebar.dialog`)
-    /// 16. Sidebar context menu (`home.sidebar.menu`)
-    /// 17. File-drop highlight (`home.attach.drop_hover`)
-    /// 18. Member hover card (`profile` hover card)
-    /// 19. Composer suggestions or link form
-    /// 20. Inline attachment rename (`home.attach.renaming`)
-    /// 21. Waiting-to-send attachment bar (`cancel_active_waiting_send`)
-    /// 22. Inline message edit (`home.editing`)
-    /// 23. Thread pane (`home.thread`)
-    /// 24. Profile pane (`profile.open`)
-    /// 25. Full search page (`search.is_page()`)
-    /// 26. Channel browser page (`browser.is_page()`)
-    /// 27. People directory page (`directory.open`)
-    /// 28. Read-only channel preview (`home.is_previewing()`)
-    /// 29. Docked search results pane (`search.is_docked()`)
+    /// 10. User groups dialog, or a group card opened over it (`home.groups.manager`)
+    /// 11. Workspace menu (`workspace_menu`)
+    /// 12. Own-avatar account menu (`profile.self_menu`)
+    /// 13. Search filter or sort menu (`search.menu`)
+    /// 14. Reaction picker (`home.reaction_picker`)
+    /// 15. Message context menu (`home.message_menu`)
+    /// 16. Sidebar section dialog (`home.sidebar.dialog`)
+    /// 17. Sidebar context menu (`home.sidebar.menu`)
+    /// 18. File-drop highlight (`home.attach.drop_hover`)
+    /// 19. Member hover card (`profile` hover card)
+    /// 20. Standalone user group card (`home.groups.card`)
+    /// 21. Composer suggestions or link form
+    /// 22. Inline attachment rename (`home.attach.renaming`)
+    /// 23. Waiting-to-send attachment bar (`cancel_active_waiting_send`)
+    /// 24. Inline message edit (`home.editing`)
+    /// 25. Thread pane (`home.thread`)
+    /// 26. Profile pane (`profile.open`)
+    /// 27. Full search page (`search.is_page()`)
+    /// 28. Channel browser page (`browser.is_page()`)
+    /// 29. People directory page (`directory.open`)
+    /// 30. Read-only channel preview (`home.is_previewing()`)
+    /// 31. Docked search results pane (`search.is_docked()`)
     ///
     /// Restores keyboard focus cleanly on close. Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
@@ -2221,6 +2258,9 @@ impl App {
             self.details.close_with_focus(tx);
             return true;
         }
+        if self.close_groups_manager_top(tx) {
+            return true;
+        }
         if self.workspace_menu {
             self.workspace_menu = false;
             tx.focus("workspace", false);
@@ -2255,6 +2295,9 @@ impl App {
         }
         if self.profile.has_hover_card() {
             self.profile.close_hover_card();
+            return true;
+        }
+        if self.close_standalone_group_card() {
             return true;
         }
         if self.close_composer_overlays(tx) {

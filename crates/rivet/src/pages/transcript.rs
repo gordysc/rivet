@@ -17,7 +17,7 @@ use crate::pages::message_actions::{self, ActionContext, MenuAnchor};
 use crate::pages::profile;
 use crate::preferences::Density;
 use crate::shortcuts;
-use crate::ui::{Ui, attach, avatar, composer as ui_composer, emoji, markup, time, widgets};
+use crate::ui::{Ui, attach, avatar, composer as ui_composer, emoji, link_preview, markup, time, widgets};
 use crate::{icons, theme};
 
 /// Messages from one person this close together share one face and name.
@@ -295,7 +295,7 @@ impl Transcript {
     /// Returns the loaded [`Timeline`] for this transcript from `store`, if any.
     ///
     /// The lifetime `'a` ties the returned reference to `store` rather than `self`.
-    fn timeline<'a>(&self, store: &'a Store) -> Option<&'a Timeline> {
+    pub(crate) fn timeline<'a>(&self, store: &'a Store) -> Option<&'a Timeline> {
         let place = self.place?;
         place.thread.map_or_else(|| store.timeline(place.channel), |thread| store.thread(thread))
     }
@@ -436,8 +436,16 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
             move |s: &App, i| row_key(s, place, i).into(),
             move |s: &App, i| row_at(s, &kit, place, i, window_height),
         )
-        // Include appearance, load state, and preference flags so virtual rows redraw immediately.
-        .virtual_rows_version((transcript.version, transcript.rows.len(), transcript.load_version, k.dark, ui.prefs));
+        // Include appearance, load state, preview states, and preference flags so virtual rows redraw immediately.
+        .virtual_rows_version((
+            transcript.version,
+            transcript.rows.len(),
+            transcript.load_version,
+            home.store.expansions_version(),
+            home.link_previews.version(),
+            k.dark,
+            ui.prefs,
+        ));
     if let Some(active) = active_descendant {
         rows = rows.active_descendant(active);
     }
@@ -1079,6 +1087,9 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row_da
         }
         if !message.files.is_empty() {
             body = body.child(attach::message_files(k, &message.files, compact));
+        }
+        if let Some(previews) = link_preview::view(app, home, k, message, compact) {
+            body = body.child(previews);
         }
         if message.edited_at.is_some() {
             body = body.child(text("Edited").font(k.ty.small).color(k.c.text_faint));

@@ -763,7 +763,7 @@ impl App {
             || self.browser.is_open()
             || self.details.is_open()
             || self.profile.has_dialog()
-            || self.home.as_ref().is_some_and(|home| home.sidebar.dialog.is_some() || home.is_previewing())
+            || self.home.as_ref().is_some_and(|home| home.sidebar.dialog.is_some() || home.groups.manager.is_some() || home.is_previewing())
     }
 
     /// Checks whether `place` belongs to an open, non-archived channel and no message is being

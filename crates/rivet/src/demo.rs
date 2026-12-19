@@ -12,7 +12,7 @@ use rivet_core::channel::{BrowseEntry, Channel, ChannelEntry, ChannelKind, Membe
 use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::file::{File, FileKind};
 use rivet_core::group::Group;
-use rivet_core::links::LinkPreview;
+use rivet_core::links::{LinkPreview, MessageExpansion, MessageLink};
 use rivet_core::member::{DndSchedule, Member, Status, Weekday};
 use rivet_core::message::{Anchor, Forwarded, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post, Reaction, ThreadSummary};
 use rivet_core::pins::{self, Pin};
@@ -32,6 +32,7 @@ use crate::attach::{Attachment, Renaming, UploadState, demo_preview_pixels};
 use crate::backend::Backend;
 use crate::compose::ComposerTarget;
 use crate::find::{QuickItemId, SearchTab, SearchViewMode};
+use crate::link_previews::{DemoImage, demo_card_image};
 use crate::pages::message_actions::{JUMP_HIGHLIGHT_DURATION, MenuAnchor, ReactionPicker};
 use crate::pages::{details, profile};
 use crate::preferences::{Density, Section as PrefSection, ThemeId};
@@ -283,12 +284,44 @@ fn design_group() -> Group {
         name: "Design".into(),
         handle: "design".into(),
         description: "Enclosures, print and the web".into(),
-        default_channels: vec![channel_id(LAUNCH)],
+        default_channels: vec![channel_id(LAUNCH), channel_id(3)],
         member_count: 3,
         created_by: Some(member_id(MAYA)),
         created_at: ago(60 * 24 * 30),
         updated_at: ago(60 * 24 * 30),
         disabled: false,
+    }
+}
+
+/// Active engineering user group shown alongside [`design_group`] in demo scenes.
+fn firmware_group() -> Group {
+    Group {
+        id: GroupId(id(5, 3)),
+        name: "Firmware".into(),
+        handle: "firmware".into(),
+        description: "Bootloader, sensors and OTA updates".into(),
+        default_channels: vec![channel_id(FIRMWARE)],
+        member_count: 3,
+        created_by: Some(member_id(MAYA)),
+        created_at: ago(60 * 24 * 25),
+        updated_at: ago(60 * 24 * 12),
+        disabled: false,
+    }
+}
+
+/// Disabled user group kept in demo data to show disabled cards and list separation.
+fn legacy_group() -> Group {
+    Group {
+        id: GroupId(id(5, 4)),
+        name: "Mk I Support".into(),
+        handle: "mk1-support".into(),
+        description: "Retired first-generation field escalation".into(),
+        default_channels: Vec::new(),
+        member_count: 2,
+        created_by: Some(member_id(INGRID)),
+        created_at: ago(60 * 24 * 80),
+        updated_at: ago(60 * 24 * 5),
+        disabled: true,
     }
 }
 
@@ -439,7 +472,7 @@ fn store() -> Option<Store> {
         away: false,
         members: members(),
         channels: channels(),
-        groups: vec![design_group()],
+        groups: vec![design_group(), firmware_group(), legacy_group()],
         unread_threads: 0,
         followed_threads: Vec::new(),
         sections: demo_sections(),
@@ -1708,4 +1741,272 @@ pub fn people_directory_compact_scene(app: &mut App) {
     app.directory.open = true;
     app.preferences.density = Density::Compact;
     app.preferences.theme = ThemeId::Forest;
+}
+
+/// Mention suggestions matching both a person (`Dev`) and an enabled group (`@design`).
+pub fn suggest_mention_groups_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    if let Some(home) = &mut app.home {
+        let mut edit = TextEdit::new("Looping in @de");
+        edit.focused = true;
+        home.drafts.insert(place, edit);
+    }
+}
+
+/// Floating group card opened from a `@design` mention, showing members and current membership.
+pub fn group_card_scene(app: &mut App) {
+    group_mention_scene(app);
+    if let Some(home) = &mut app.home {
+        home.groups.show_card_demo(design_group().id, vec![member_id(MAYA), member_id(YUKI), member_id(NOOR)]);
+    }
+}
+
+/// Floating group card for a disabled user group, showing its disabled state and non-membership.
+pub fn group_card_disabled_scene(app: &mut App) {
+    group_mention_scene(app);
+    if let Some(home) = &mut app.home {
+        home.groups.show_card_demo(legacy_group().id, vec![member_id(SAM), member_id(INGRID)]);
+    }
+}
+
+/// Workspace user groups dialog listing active groups and disabled groups apart.
+pub fn groups_list_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.groups.show_list_demo("");
+    }
+}
+
+/// Workspace user groups dialog when no groups exist yet.
+pub fn groups_empty_scene(app: &mut App) {
+    let workspace = Workspace {
+        id: WorkspaceId(id(0, 1)),
+        org_id: OrgId(id(0, 2)),
+        name: "Northwind".into(),
+        slug: "northwind".into(),
+        icon_file: None,
+        settings: WorkspaceSettings::default(),
+        created_at: ago(60 * 24 * 90),
+    };
+    let boot = BootOutput {
+        workspace,
+        me: member_id(MAYA),
+        away: false,
+        members: members(),
+        channels: channels(),
+        groups: Vec::new(),
+        unread_threads: 0,
+        followed_threads: Vec::new(),
+        sections: demo_sections(),
+        max_file_bytes: Some(rivet_core::file::DEFAULT_MAX_FILE_BYTES),
+        emoji: Vec::new(),
+        notifications: rivet_core::notify::Preferences::default(),
+        seq: EventSeq(1_000),
+    };
+    if let Ok(store) = Store::new(boot) {
+        app.show(store);
+        if let Some(home) = &mut app.home {
+            home.connection = Connection::Online;
+            home.groups.show_list_demo("");
+        }
+    }
+}
+
+/// Create user group form showing an inline server error beneath the taken handle field.
+pub fn groups_form_error_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.groups.show_form_demo(
+            None,
+            "Design Systems",
+            "design",
+            "Shared components and typography",
+            vec![channel_id(LAUNCH), channel_id(3)],
+            Some("There's already a group called @design."),
+        );
+    }
+}
+
+/// Group members editor with a new member checked and the default-channel auto-join notice visible.
+pub fn groups_members_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let initial = vec![member_id(MAYA), member_id(YUKI), member_id(NOOR)];
+        let chosen = vec![member_id(MAYA), member_id(YUKI), member_id(NOOR), member_id(TOMAS)];
+        home.groups.show_members_demo(design_group().id, initial, chosen);
+    }
+}
+
+/// User groups list as a regular member who is not allowed to manage groups.
+pub fn groups_readonly_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let mut me = home.store.me().clone();
+        me.role = Role::Member;
+        home.store.apply(EventSeq(1_001), Event::MemberUpdated { member: me });
+        home.groups.show_list_demo("");
+    }
+}
+
+/// Builds a demo external [`LinkPreview`] with optional server image path and dimensions.
+fn demo_link_preview(
+    url: &str,
+    site_name: Option<&str>,
+    title: Option<&str>,
+    description: Option<&str>,
+    image: Option<&str>,
+) -> LinkPreview {
+    LinkPreview {
+        url: url.into(),
+        site_name: site_name.map(str::to_owned),
+        title: title.map(str::to_owned),
+        description: description.map(str::to_owned),
+        image: image.map(str::to_owned),
+        image_width: image.map(|_| 1200),
+        image_height: image.map(|_| 630),
+    }
+}
+
+/// Page preview with a loaded picture under a message.
+pub fn link_preview_scene(app: &mut App) {
+    let image_path = "/links/images/0197a5f0-0000-7000-8000-000000000901";
+    if let Some(home) = &mut app.home {
+        home.link_previews.seed_ready(image_path, demo_card_image(DemoImage::WarmHorizon));
+        let mut msg =
+            message(90, LAUNCH, MAYA, 2, "The thermal enclosure write-up is live: https://hardware.example.com/mk2/thermal-guide");
+        msg.seq = EventSeq(1_010);
+        msg.previews = vec![demo_link_preview(
+            "https://hardware.example.com/mk2/thermal-guide",
+            Some("Northstar Hardware Journal"),
+            Some("Designing passive heat spreaders for compact sealed enclosures"),
+            Some(
+                "Bench notes from our 40 °C soak tests, pad thickness trade-offs, and how a 1.5 mm copper bridge shaved nine degrees off the regulator.",
+            ),
+            Some(image_path),
+        )];
+        home.store.apply(EventSeq(1_010), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Page preview without a picture under a message.
+pub fn link_preview_no_image_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let mut msg = message(91, LAUNCH, TOMAS, 2, "Full checklist is published here: https://specs.example.com/rev3/fcc-precheck");
+        msg.seq = EventSeq(1_011);
+        msg.previews = vec![demo_link_preview(
+            "https://specs.example.com/rev3/fcc-precheck",
+            Some("Compliance Docs"),
+            Some("Pre-certification EMC and radiated emissions checklist"),
+            Some("Required shielding measurements, cable ferrite placement, and lab sign-off criteria before the final chamber run."),
+            None,
+        )];
+        home.store.apply(EventSeq(1_011), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Several link preview cards stacked under one message, mixing pictured and text-only links.
+pub fn link_previews_stacked_scene(app: &mut App) {
+    let image_two = "/links/images/0197a5f0-0000-7000-8000-000000000903";
+    if let Some(home) = &mut app.home {
+        home.link_previews.seed_ready(image_two, demo_card_image(DemoImage::CoastalChart));
+        let mut msg = message(
+            92,
+            LAUNCH,
+            MAYA,
+            2,
+            "Three references for tomorrow's launch review:\nhttps://specs.example.com/rev3/fcc-precheck\nhttps://notes.example.com/battery-curve\nhttps://hardware.example.com/mk2/bom-freeze",
+        );
+        msg.seq = EventSeq(1_012);
+        msg.previews = vec![
+            demo_link_preview(
+                "https://specs.example.com/rev3/fcc-precheck",
+                Some("Compliance Docs"),
+                Some("Pre-certification EMC checklist"),
+                Some("Required shielding measurements and lab sign-off criteria before chamber testing."),
+                None,
+            ),
+            demo_link_preview(
+                "https://notes.example.com/battery-curve",
+                Some("Field Telemetry"),
+                Some("Cold-weather discharge curves across firmware 2.3 and 2.4"),
+                Some("Comparing cell voltage sag at -10 °C under continuous radio transmission."),
+                Some(image_two),
+            ),
+            demo_link_preview(
+                "https://hardware.example.com/mk2/bom-freeze",
+                Some("Northstar Hardware Journal"),
+                Some("Revision 3 bill of materials sign-off"),
+                Some("Approved second-source regulators and enclosure fasteners for the pilot build."),
+                None,
+            ),
+        ];
+        home.store.apply(EventSeq(1_012), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Page preview whose image is still loading, keeping vertical space reserved.
+pub fn link_preview_loading_scene(app: &mut App) {
+    let image_path = "/links/images/0197a5f0-0000-7000-8000-000000000904";
+    if let Some(home) = &mut app.home {
+        home.link_previews.seed_loading(image_path);
+        let mut msg = message(93, LAUNCH, MAYA, 2, "Fresh photos from the pilot line: https://factory.example.com/runs/pilot-04");
+        msg.seq = EventSeq(1_013);
+        msg.previews = vec![demo_link_preview(
+            "https://factory.example.com/runs/pilot-04",
+            Some("Assembly Log"),
+            Some("Pilot run #4 fixture calibration and optical inspection"),
+            Some("First twenty enclosures passed seam tolerance checks with zero cosmetic rejects."),
+            Some(image_path),
+        )];
+        home.store.apply(EventSeq(1_013), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Page preview whose image failed to load, showing the calm text-only card without an error box.
+pub fn link_preview_failed_scene(app: &mut App) {
+    let image_path = "/links/images/0197a5f0-0000-7000-8000-000000000905";
+    if let Some(home) = &mut app.home {
+        home.link_previews.seed_failed(image_path);
+        let mut msg = message(94, LAUNCH, MAYA, 2, "Release summary is up: https://status.example.com/releases/2-4");
+        msg.seq = EventSeq(1_014);
+        msg.previews = vec![demo_link_preview(
+            "https://status.example.com/releases/2-4",
+            Some("Release Notes"),
+            Some("Firmware 2.4.0-rc2 changelog and rollout schedule"),
+            Some("Includes lower standby draw, faster wake-from-sleep handshake, and updated calibration tables."),
+            Some(image_path),
+        )];
+        home.store.apply(EventSeq(1_014), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Same-workspace message expansion card under a message quoting an earlier message.
+pub fn link_expansion_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let workspace = home.store.workspace().id;
+        let target_channel = channel_id(FIRMWARE);
+        let target_msg = MessageId(id(3, 500));
+        let link = MessageLink { workspace, channel: target_channel, message: target_msg, thread: None, seq: Some(EventSeq(400)) };
+        let url = link.to_url_string();
+        let mut msg = message(95, LAUNCH, MAYA, 2, &format!("Here is the exact firmware sign-off from earlier: {url}"));
+        msg.seq = EventSeq(1_015);
+        let source_id = msg.id;
+        home.store.apply(EventSeq(1_015), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+        home.store.set_expansions(
+            source_id,
+            vec![MessageExpansion {
+                source: source_id,
+                url,
+                message: target_msg,
+                channel: target_channel,
+                channel_name: "firmware".into(),
+                author: member_id(TOMAS),
+                created_at: ago(48),
+                text: "Cut `2.4.0-rc2` with the corrected regulator table. Four-hour soak stayed below 62 °C across all five test units."
+                    .into(),
+            }],
+        );
+    }
+    app.changed();
 }

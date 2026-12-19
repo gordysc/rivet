@@ -252,6 +252,12 @@ pub struct Preferences {
     /// person chooses one.
     #[serde(default)]
     pub refine_with: Option<Provider>,
+    /// Show link preview cards and same-workspace message expansions below messages.
+    #[serde(default = "default_true")]
+    pub show_link_previews: bool,
+    /// Show images inside external link preview cards when previews are enabled.
+    #[serde(default = "default_true")]
+    pub show_link_preview_images: bool,
 }
 
 /// Returns [`VERSION`] for serde default initialization.
@@ -262,6 +268,11 @@ const fn current_version() -> u32 {
 /// Returns [`DEFAULT_TEXT_SIZE`] for serde default initialization.
 const fn default_text_size() -> u16 {
     DEFAULT_TEXT_SIZE
+}
+
+/// Returns `true` for serde default initialization of opt-out boolean preferences.
+const fn default_true() -> bool {
+    true
 }
 
 impl Default for Preferences {
@@ -283,6 +294,8 @@ impl Preferences {
             reduced_motion: None,
             underline_links: false,
             refine_with: None,
+            show_link_previews: true,
+            show_link_preview_images: true,
         }
     }
 
@@ -394,6 +407,8 @@ mod tests {
             reduced_motion: Some(true),
             underline_links: true,
             refine_with: Some(Provider::Antigravity),
+            show_link_previews: false,
+            show_link_preview_images: false,
         };
         let bytes = serde_json::to_vec(&prefs).unwrap();
         assert_eq!(Preferences::from_json(&bytes), Some(prefs));
