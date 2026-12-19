@@ -12,7 +12,7 @@ use rivet_core::file::File;
 use rivet_core::message::{Message, Post};
 use rivet_core::method::WORKSPACE_HEADER;
 use rivet_core::workspace::{AcceptInvite, Boot, BootOutput, Create, CreateInvite, Role, WorkspaceEntry};
-use rivet_core::{ApiError, ChannelId, ErrorCode, Event, EventSeq, FileId, MemberId, Method};
+use rivet_core::{ApiError, ChannelId, EmojiId, ErrorCode, Event, EventSeq, FileId, MemberId, Method};
 use rivet_server::App;
 use rivet_server::app::AppOptions;
 use rivet_server::bus::Bus;
@@ -300,6 +300,21 @@ impl Person {
     pub async fn get_file(&self, id: FileId, thumbnail: bool, headers: &[(&str, &str)]) -> reqwest::Response {
         let suffix = if thumbnail { "/thumbnail" } else { "" };
         let mut req = self.http.get(format!("http://{}/files/{id}{suffix}", self.address));
+        if let Some(token) = &self.token {
+            req = req.bearer_auth(token.expose());
+        }
+        if let Some(entry) = &self.workspace {
+            req = req.header(WORKSPACE_HEADER, entry.workspace.id.to_string());
+        }
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        req.send().await.unwrap()
+    }
+
+    /// Sends a `GET` request to `/emoji/{id}` with optional extra headers.
+    pub async fn get_emoji(&self, id: EmojiId, headers: &[(&str, &str)]) -> reqwest::Response {
+        let mut req = self.http.get(format!("http://{}/emoji/{id}", self.address));
         if let Some(token) = &self.token {
             req = req.bearer_auth(token.expose());
         }

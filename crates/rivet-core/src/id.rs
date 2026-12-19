@@ -68,6 +68,8 @@ ids! {
     FileId,
     /// A stored image copy fetched for a link preview.
     PreviewImageId,
+    /// A custom emoji or alias in a workspace.
+    EmojiId,
     /// One entry in a workspace's administrative audit log.
     AuditLogId,
     /// A mentionable group of members in a workspace, such as `@design`.

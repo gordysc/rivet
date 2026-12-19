@@ -26,8 +26,8 @@ use crate::rpc::Rpc;
 use crate::storage::Storage;
 use crate::totp::SecretKey;
 use crate::{
-    accounts, admin, bookmarks, channels, drafts, files, groups, invites, links, members, messages, pins, presence, reminders, saved,
-    scheduled, search, sections, threads, workspaces,
+    accounts, admin, bookmarks, channels, drafts, emoji, files, groups, invites, links, members, messages, pins, presence, reminders,
+    saved, scheduled, search, sections, threads, workspaces,
 };
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
@@ -326,15 +326,17 @@ impl App {
         let rpc = drafts::routes(rpc);
         let rpc = files::routes(rpc);
         let rpc = links::routes(rpc);
+        let rpc = emoji::routes(rpc);
         let rpc = threads::routes(rpc);
         let rpc = search::routes(rpc);
         Router::new()
             .route("/health", get(health))
             .route("/gateway", get(gateway::connect))
-            // Keep gzip off `/files` and `/links/images` so streamed downloads and byte ranges keep exact lengths.
+            // Keep gzip off `/files`, `/links/images`, and `/emoji` so streamed downloads and byte ranges keep exact lengths.
             .merge(rpc.into_router().layer(CompressionLayer::new()))
             .merge(files::http_routes())
             .merge(links::http_routes())
+            .merge(emoji::http_routes())
             .layer(CatchPanicLayer::new())
             .layer(TraceLayer::new_for_http())
             .with_state(self)

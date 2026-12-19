@@ -2437,6 +2437,7 @@ dependencies = [
 name = "rivet-core"
 version = "0.1.0"
 dependencies = [
+ "emojis",
  "jiff",
  "serde",
  "serde_json",

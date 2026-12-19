@@ -246,6 +246,7 @@ fn boot_output_from(app: &rivet::app::App, workspace_id: WorkspaceId, seq: Event
         unread_threads: 0,
         sections: home.store.sections().snapshot(),
         max_file_bytes: home.store.max_file_bytes(),
+        emoji: Vec::new(),
         seq,
         ..samples::boot()
     }

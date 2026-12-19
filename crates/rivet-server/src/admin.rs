@@ -558,6 +558,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     let next_invite_members = req.invite_members.unwrap_or(before.settings.invite_members);
     let next_mention_everyone = req.mention_everyone.unwrap_or(before.settings.mention_everyone);
     let next_manage_groups = req.manage_groups.unwrap_or(before.settings.manage_groups);
+    let next_add_emoji = req.add_emoji.unwrap_or(before.settings.add_emoji);
     let next_edit_window = edit_window.unwrap_or(before.settings.message_edit_window);
     let next_domains = allowed_domains.unwrap_or_else(|| before.settings.allowed_domains.clone());
     let next_link_previews = req.link_previews.unwrap_or(before.settings.link_previews);
@@ -568,6 +569,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
         (before.settings.invite_members, next_invite_members),
         (before.settings.mention_everyone, next_mention_everyone),
         (before.settings.manage_groups, next_manage_groups),
+        (before.settings.add_emoji, next_add_emoji),
     ]
     .into_iter()
     .any(|(old, new)| old != new && (old == WhoCan::Owners || new == WhoCan::Owners));
@@ -594,6 +596,9 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     if next_manage_groups != before.settings.manage_groups {
         details.insert("manage_groups".into(), json!({ "from": before.settings.manage_groups, "to": next_manage_groups }));
     }
+    if next_add_emoji != before.settings.add_emoji {
+        details.insert("add_emoji".into(), json!({ "from": before.settings.add_emoji, "to": next_add_emoji }));
+    }
     if next_edit_window != before.settings.message_edit_window {
         details.insert("message_edit_window".into(), json!({ "from": before.settings.message_edit_window, "to": next_edit_window }));
     }
@@ -615,9 +620,10 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
                 who_can_invite = $5,
                 who_can_mention_everyone = $6,
                 who_can_manage_groups = $7,
-                message_edit_window_secs = $8,
-                allowed_domains = $9,
-                link_previews = $10
+                who_can_add_emoji = $8,
+                message_edit_window_secs = $9,
+                allowed_domains = $10,
+                link_previews = $11
           where id = $1",
     )
     .bind(actor.workspace)
@@ -627,6 +633,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     .bind(next_invite_members)
     .bind(next_mention_everyone)
     .bind(next_manage_groups)
+    .bind(next_add_emoji)
     .bind(next_edit_window.to_db_secs())
     .bind(&next_domains)
     .bind(next_link_previews)

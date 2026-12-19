@@ -9,6 +9,7 @@ mod admin;
 mod bookmarks;
 mod channels;
 mod drafts;
+mod emoji;
 mod files;
 mod forward;
 mod gateway;

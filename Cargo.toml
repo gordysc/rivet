@@ -23,6 +23,8 @@ base64 = "0.23"
 # Authenticated encryption (XChaCha20-Poly1305) for two-factor secrets at rest.
 chacha20poly1305 = "0.11"
 clap = { version = "4", features = ["derive", "env"] }
+# Unicode emoji metadata and GitHub/Slack shortcodes for built-in name checks (MIT OR Apache-2.0, Unicode-3.0).
+emojis = "0.9"
 # Streaming gzip and deflate decompression for bounded link preview fetches.
 flate2 = "1"
 futures-util = "0.3"

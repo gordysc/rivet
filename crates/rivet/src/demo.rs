@@ -393,6 +393,7 @@ fn store() -> Option<Store> {
         followed_threads: Vec::new(),
         sections: demo_sections(),
         max_file_bytes: Some(rivet_core::file::DEFAULT_MAX_FILE_BYTES),
+        emoji: Vec::new(),
         seq: EventSeq(1_000),
     };
     let mut store = Store::new(boot).ok()?;

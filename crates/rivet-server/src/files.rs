@@ -970,7 +970,7 @@ fn is_plain_text(head: &[u8]) -> bool {
 
 /// Builds a `Content-Disposition` header value with an ASCII fallback and an RFC 5987 UTF-8 name.
 /// Every byte in the output is printable ASCII, so header injection isn't possible.
-fn content_disposition(name: &str, inline: bool) -> String {
+pub(crate) fn content_disposition(name: &str, inline: bool) -> String {
     let kind = if inline { "inline" } else { "attachment" };
     let safe: String = name.chars().filter(|c| !c.is_control()).collect();
     let safe = if safe.is_empty() { "file" } else { safe.as_str() };

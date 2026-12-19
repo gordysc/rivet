@@ -1014,6 +1014,7 @@ mod tests {
             unread_threads,
             followed_threads,
             max_file_bytes: None,
+            emoji: Vec::new(),
             seq: EventSeq(5),
             ..samples::boot()
         };
@@ -1384,6 +1385,7 @@ mod tests {
                 has_mention: false,
             }],
             max_file_bytes: None,
+            emoji: Vec::new(),
             seq: EventSeq(5),
             ..samples::boot()
         };
@@ -1424,6 +1426,7 @@ mod tests {
                 has_mention: false,
             }],
             max_file_bytes: None,
+            emoji: Vec::new(),
             seq: EventSeq(5),
             ..samples::boot()
         };

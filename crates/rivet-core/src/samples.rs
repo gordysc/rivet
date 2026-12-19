@@ -113,6 +113,7 @@ pub fn boot() -> BootOutput {
         followed_threads: Vec::new(),
         sections: Default::default(),
         max_file_bytes: None,
+        emoji: Vec::new(),
         seq: EventSeq(1),
     }
 }

@@ -9,6 +9,7 @@ use jiff::{SignedDuration, Timestamp};
 use rivet_core::bookmarks::{self, Bookmark};
 use rivet_core::channel::{ChannelEntry, ChannelKind, Membership};
 use rivet_core::drafts::{self, Draft};
+use rivet_core::emoji::{CustomEmoji, EmojiSource, MAX_ALIAS_DEPTH, is_builtin_name};
 use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::group::Group;
 use rivet_core::links::{LinkPreview, MessageExpansion, message_links};
@@ -79,6 +80,8 @@ pub struct Applied {
     pub saved: bool,
     /// Followed threads or the unread-threads count changed.
     pub threads: bool,
+    /// Custom emoji or aliases in the workspace changed.
+    pub emoji: bool,
     /// A followed thread whose preview text is stale or missing and should be reloaded with `threads.get`.
     pub reload_thread: Option<(ChannelId, MessageId)>,
     /// One of the current member's sidebar sections or built-in group settings changed.
@@ -93,6 +96,15 @@ pub struct Applied {
     pub notify: Option<Notify>,
     /// A personal reminder or saved item whose due time just fired.
     pub reminder_due: Option<ReminderNotice>,
+}
+
+/// Outcome of resolving an emoji short name through any custom workspace aliases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedEmoji<'a> {
+    /// A custom emoji backed by an uploaded picture in this workspace.
+    Custom(&'a CustomEmoji),
+    /// A built-in Unicode emoji short name (either directly or reached via aliases).
+    Builtin(&'a str),
 }
 
 /// One of the current member's saved items held in [`Store`].
@@ -802,6 +814,8 @@ pub struct Store {
     dismissed_links: HashMap<MessageId, HashSet<String>>,
     /// Followed threads and the unread-threads badge count.
     followed: ThreadStore,
+    /// Custom emoji and aliases in this workspace, keyed by short name.
+    emoji: HashMap<String, CustomEmoji>,
 }
 
 impl Store {
@@ -828,6 +842,7 @@ impl Store {
             groups_by_handle.insert(group.handle.clone(), group.id);
             groups.insert(group.id, group);
         }
+        let emoji: HashMap<String, CustomEmoji> = boot.emoji.into_iter().map(|e| (e.name.clone(), e)).collect();
         Ok(Self {
             workspace: boot.workspace,
             max_file_bytes: boot.max_file_bytes,
@@ -887,6 +902,7 @@ impl Store {
             expansions: HashMap::new(),
             dismissed_links: HashMap::new(),
             followed,
+            emoji,
         })
     }
 
@@ -936,6 +952,72 @@ impl Store {
     #[must_use]
     pub fn can_manage_groups(&self) -> bool {
         self.workspace.settings.manage_groups.allows(self.me.role)
+    }
+
+    /// Whether the current member may add custom emoji and aliases under the workspace's settings.
+    #[must_use]
+    pub fn can_add_emoji(&self) -> bool {
+        self.workspace.settings.add_emoji.allows(self.me.role)
+    }
+
+    /// Looks up a custom emoji or alias by its short name (without colons).
+    #[must_use]
+    pub fn custom_emoji(&self, name: &str) -> Option<&CustomEmoji> {
+        self.emoji.get(name)
+    }
+
+    /// Every custom emoji and alias in the workspace.
+    pub fn custom_emojis(&self) -> impl ExactSizeIterator<Item = &CustomEmoji> {
+        self.emoji.values()
+    }
+
+    /// Resolves an emoji short name through any custom aliases to either its backing custom picture
+    /// or a built-in Unicode short name.
+    ///
+    /// Stops after [`MAX_ALIAS_DEPTH`] hops or on any cycle, returning `None` for loops, over-deep
+    /// chains, or unknown names.
+    #[must_use]
+    pub fn resolve_emoji<'a>(&'a self, name: &'a str) -> Option<ResolvedEmoji<'a>> {
+        let mut current = name;
+        // Stack-allocated visited list catches cycles in O(depth) with zero heap allocations.
+        let mut visited = [""; MAX_ALIAS_DEPTH + 1];
+        for depth in 0..=MAX_ALIAS_DEPTH {
+            if visited[..depth].contains(&current) {
+                return None;
+            }
+            visited[depth] = current;
+            match self.emoji.get(current) {
+                Some(entry) => match &entry.source {
+                    EmojiSource::Image(_) => return Some(ResolvedEmoji::Custom(entry)),
+                    EmojiSource::Alias { target } => current = target.as_str(),
+                },
+                None => return is_builtin_name(current).then_some(ResolvedEmoji::Builtin(current)),
+            }
+        }
+        None
+    }
+
+    /// Resolves a custom emoji or alias to its backing picture [`CustomEmoji`], returning `None`
+    /// for built-in emoji, aliases to built-in emoji, cycles, or unknown names.
+    ///
+    /// Unlike [`Self::resolve_emoji`], the returned reference borrows only from `self`, so callers
+    /// can pass a short-lived `name` slice.
+    #[must_use]
+    pub fn resolve_emoji_image(&self, name: &str) -> Option<&CustomEmoji> {
+        let mut current = name;
+        let mut visited = [""; MAX_ALIAS_DEPTH + 1];
+        for depth in 0..=MAX_ALIAS_DEPTH {
+            if visited[..depth].contains(&current) {
+                return None;
+            }
+            visited[depth] = current;
+            let entry = self.emoji.get(current)?;
+            match &entry.source {
+                EmojiSource::Image(_) => return Some(entry),
+                EmojiSource::Alias { target } => current = target.as_str(),
+            }
+        }
+        None
     }
 
     /// Whether the current member may edit `message` at `now` under the workspace's edit window.
@@ -1947,6 +2029,20 @@ impl Store {
                     self.drafts.remove(&key);
                     applied.drafts = true;
                 }
+            }
+            Event::EmojiAdded { emoji } | Event::EmojiUpdated { emoji } => {
+                // Remove any prior name for the same ID so renames never leave stale keys behind.
+                self.emoji.retain(|_, existing| existing.id != emoji.id);
+                self.emoji.insert(emoji.name.clone(), emoji);
+                applied.emoji = true;
+            }
+            Event::EmojiRemoved { emoji, name } => {
+                if self.emoji.get(&name).is_some_and(|existing| existing.id == emoji) {
+                    self.emoji.remove(&name);
+                } else {
+                    self.emoji.retain(|_, existing| existing.id != emoji);
+                }
+                applied.emoji = true;
             }
             Event::Unknown => {
                 // We couldn't decode this event, so buffered history before it may be incomplete.
@@ -5692,6 +5788,7 @@ mod tests {
             invite_members: WhoCan::Owners,
             mention_everyone: WhoCan::Admins,
             manage_groups: WhoCan::Owners,
+            add_emoji: WhoCan::Admins,
             message_edit_window: EditWindow::Seconds(60),
             allowed_domains: vec!["acme.example".into()],
             link_previews: true,
@@ -5782,6 +5879,7 @@ mod tests {
             followed_threads: Vec::new(),
             sections: Default::default(),
             max_file_bytes: None,
+            emoji: Vec::new(),
             seq: EventSeq(5),
         };
         store = Store::new(boot).unwrap();
@@ -6691,5 +6789,106 @@ mod tests {
             Item::Pending { .. } => panic!("expected confirmed message"),
         };
         assert!(updated_fwd.files.is_empty());
+    }
+
+    /// Custom emoji load from boot, stay in sync across events, and resolve aliases with cycle
+    /// and depth bounds.
+    #[test]
+    fn custom_emoji_boot_events_and_alias_resolution() {
+        use rivet_core::EmojiId;
+        use rivet_core::emoji::EmojiImage;
+
+        let (mut store, me, _, _, _) = fixture();
+        assert!(store.can_add_emoji());
+        assert_eq!(store.custom_emojis().len(), 0);
+        assert_eq!(store.resolve_emoji("tada"), Some(ResolvedEmoji::Builtin("tada")));
+        assert_eq!(store.resolve_emoji("missing"), None);
+
+        let pic_id = EmojiId::new();
+        let pic = CustomEmoji {
+            id: pic_id,
+            name: "party_parrot".into(),
+            source: EmojiSource::Image(EmojiImage { media_type: "image/gif".into(), size: 4_096, width: 128, height: 128, animated: true }),
+            created_by: me.id,
+            created_at: ts(1),
+        };
+        let alias_id = EmojiId::new();
+        let alias = CustomEmoji {
+            id: alias_id,
+            name: "polly".into(),
+            source: EmojiSource::Alias { target: "party_parrot".into() },
+            created_by: me.id,
+            created_at: ts(2),
+        };
+        let builtin_alias = CustomEmoji {
+            id: EmojiId::new(),
+            name: "celebrate".into(),
+            source: EmojiSource::Alias { target: "tada".into() },
+            created_by: me.id,
+            created_at: ts(3),
+        };
+
+        assert!(store.apply(EventSeq(6), Event::EmojiAdded { emoji: pic.clone() }).emoji);
+        assert!(store.apply(EventSeq(7), Event::EmojiAdded { emoji: alias.clone() }).emoji);
+        assert!(store.apply(EventSeq(8), Event::EmojiAdded { emoji: builtin_alias.clone() }).emoji);
+
+        assert_eq!(store.resolve_emoji("party_parrot"), Some(ResolvedEmoji::Custom(&pic)));
+        assert_eq!(store.resolve_emoji("polly"), Some(ResolvedEmoji::Custom(&pic)));
+        assert_eq!(store.resolve_emoji_image("polly"), Some(&pic));
+        assert_eq!(store.resolve_emoji("celebrate"), Some(ResolvedEmoji::Builtin("tada")));
+        assert_eq!(store.resolve_emoji_image("celebrate"), None);
+
+        // Renaming updates the key and dependent aliases keep resolving.
+        let mut renamed_pic = pic.clone();
+        renamed_pic.name = "disco_parrot".into();
+        let mut updated_alias = alias.clone();
+        updated_alias.source = EmojiSource::Alias { target: "disco_parrot".into() };
+        assert!(store.apply(EventSeq(9), Event::EmojiUpdated { emoji: renamed_pic.clone() }).emoji);
+        assert!(store.apply(EventSeq(10), Event::EmojiUpdated { emoji: updated_alias }).emoji);
+        assert_eq!(store.custom_emoji("party_parrot"), None);
+        assert_eq!(store.resolve_emoji_image("polly"), Some(&renamed_pic));
+
+        // Removing clears both entries.
+        assert!(store.apply(EventSeq(11), Event::EmojiRemoved { emoji: pic_id, name: "disco_parrot".into() }).emoji);
+        assert!(store.apply(EventSeq(12), Event::EmojiRemoved { emoji: alias_id, name: "polly".into() }).emoji);
+        assert_eq!(store.custom_emoji("disco_parrot"), None);
+        assert_eq!(store.custom_emoji("polly"), None);
+        assert_eq!(store.resolve_emoji("polly"), None);
+
+        // Cycles terminate cleanly without looping.
+        let loop_a = CustomEmoji {
+            id: EmojiId::new(),
+            name: "loop_a".into(),
+            source: EmojiSource::Alias { target: "loop_b".into() },
+            created_by: me.id,
+            created_at: ts(4),
+        };
+        let loop_b = CustomEmoji {
+            id: EmojiId::new(),
+            name: "loop_b".into(),
+            source: EmojiSource::Alias { target: "loop_a".into() },
+            created_by: me.id,
+            created_at: ts(5),
+        };
+        store.apply(EventSeq(13), Event::EmojiAdded { emoji: loop_a });
+        store.apply(EventSeq(14), Event::EmojiAdded { emoji: loop_b });
+        assert_eq!(store.resolve_emoji("loop_a"), None);
+
+        // Chains up to `MAX_ALIAS_DEPTH` resolve; one hop deeper returns `None`.
+        let mut prev = "tada".to_owned();
+        for (seq, depth) in (15..).zip(1..=(MAX_ALIAS_DEPTH + 1)) {
+            let name = format!("hop_{depth}");
+            let hop = CustomEmoji {
+                id: EmojiId::new(),
+                name: name.clone(),
+                source: EmojiSource::Alias { target: prev.clone() },
+                created_by: me.id,
+                created_at: ts(6),
+            };
+            store.apply(EventSeq(seq), Event::EmojiAdded { emoji: hop });
+            prev = name;
+        }
+        assert_eq!(store.resolve_emoji(&format!("hop_{MAX_ALIAS_DEPTH}")), Some(ResolvedEmoji::Builtin("tada")));
+        assert_eq!(store.resolve_emoji(&format!("hop_{}", MAX_ALIAS_DEPTH + 1)), None);
     }
 }

@@ -61,6 +61,9 @@ stored_events!(
     ScheduledMessageRemoved,
     DraftUpdated,
     DraftCleared,
+    EmojiAdded,
+    EmojiUpdated,
+    EmojiRemoved,
 );
 
 /// Each stored event still decodes and keeps every value the server wrote.

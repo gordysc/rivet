@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::bookmarks::Bookmark;
 use crate::channel::{Channel, ChannelEntry, Membership};
 use crate::drafts::Draft;
+use crate::emoji::CustomEmoji;
 use crate::group::Group;
 use crate::links::LinkPreview;
 use crate::message::Message;
@@ -21,7 +22,7 @@ use crate::scheduled::ScheduledMessage;
 use crate::sections::{BuiltInSection, SectionMeta};
 use crate::thread::ThreadState;
 use crate::workspace::{Member, Workspace};
-use crate::{ApiError, BookmarkId, ChannelId, EventSeq, GroupId, MemberId, MessageId, ReminderId, ScheduledMessageId, SectionId};
+use crate::{ApiError, BookmarkId, ChannelId, EmojiId, EventSeq, GroupId, MemberId, MessageId, ReminderId, ScheduledMessageId, SectionId};
 
 /// Something that changed for good. It's in the workspace's log, at one position.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -255,6 +256,23 @@ pub enum Event {
         thread: Option<MessageId>,
         /// The server version recorded for this clear.
         version: EventSeq,
+    },
+    /// A custom emoji or alias was added to the workspace.
+    EmojiAdded {
+        /// The new custom emoji or alias.
+        emoji: CustomEmoji,
+    },
+    /// A custom emoji or alias was renamed, or its alias target name changed.
+    EmojiUpdated {
+        /// The custom emoji or alias as it is now.
+        emoji: CustomEmoji,
+    },
+    /// A custom emoji or alias was removed from the workspace.
+    EmojiRemoved {
+        /// The removed emoji's ID.
+        emoji: EmojiId,
+        /// The short name that was removed.
+        name: String,
     },
     /// From a newer server. The position still counts.
     #[serde(other)]
