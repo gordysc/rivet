@@ -29,8 +29,13 @@ use uuid::Uuid;
 use crate::attach::{AttachState, UploadState};
 use crate::backend::Backend;
 use crate::compose::{self, ComposerState, Editing};
+use crate::find::{DirectoryState, QuickSwitcherState, SearchState, record_recent_search, remove_recent_search};
+use crate::link_previews::PreviewImageCache;
 use crate::pages::browse::Browser;
+use crate::pages::details::DetailsUi;
+use crate::pages::groups::GroupsState;
 use crate::pages::message_actions::{JumpTarget, MessageMenu, ReactionPicker};
+use crate::pages::profile::ProfileUi;
 use crate::pages::sidebar;
 use crate::pages::sign_in::SignIn;
 use crate::pages::transcript::Transcript;
@@ -38,7 +43,7 @@ use crate::pages::writing_help::WritingHelp;
 use crate::preferences::{Appearance, Density, Preferences, Section, ThemeId};
 use crate::saved;
 use crate::sidebar::SidebarOrg;
-use crate::ui::dialogs::{Confirm, InviteCode};
+use crate::ui::dialogs::{Confirm, InviteCode, IssuedInvite};
 use crate::ui::markup::Names;
 
 /// Messages asked for at a time: about three screens.
@@ -157,6 +162,8 @@ pub struct Home {
     pub composers: HashMap<Place, ComposerState>,
     /// Staged composer file attachments, drop-hover state, and pending-send files.
     pub attach: AttachState,
+    /// Bounded cache of decoded link-preview images and preview-card focus state.
+    pub link_previews: PreviewImageCache,
     /// Whether the composer formatting toolbar is shown.
     pub toolbar_visible: bool,
     /// Whether any draft changed since the last save to disk.
@@ -169,6 +176,8 @@ pub struct Home {
     pub message_menu: Option<MessageMenu>,
     /// Open emoji reaction picker popover on a message, if any.
     pub reaction_picker: Option<ReactionPicker>,
+    /// Open group card and user groups management dialog state.
+    pub groups: GroupsState,
     /// Thread composers currently checked for "Also send to #channel".
     pub broadcast_places: HashSet<Place>,
     /// Exponential backoff per channel for initial `pins.list` fetches (in-flight or retrying).
@@ -192,6 +201,12 @@ pub struct Home {
     reload: Option<Retry>,
     /// A channel just joined or made, to open as soon as the event that adds it arrives.
     heading_to: Option<ChannelId>,
+    /// Recently visited channels in this session, newest first, for the quick switcher.
+    pub recent_channels: Vec<ChannelId>,
+    /// An unjoined public channel being previewed read-only before joining, if any.
+    pub previewing: Option<Channel>,
+    /// Last joined channel open before entering preview mode, so exiting preview returns cleanly.
+    pub(crate) before_preview: Option<ChannelId>,
 }
 
 impl Home {
@@ -199,6 +214,7 @@ impl Home {
     fn new(store: Store, channel: Option<ChannelId>) -> Self {
         let first = || store.channels().min_by_key(|entry| (entry.channel.kind != ChannelKind::Public, entry.channel.name.as_str()));
         let channel = channel.and_then(|id| store.channel(id)).or_else(first).map(|entry| (entry.channel.id, entry.membership.last_read));
+        let recent_channels = channel.map(|(id, _)| vec![id]).unwrap_or_default();
         Self {
             store,
             connection: Connection::Connecting,
@@ -208,12 +224,14 @@ impl Home {
             drafts: HashMap::new(),
             composers: HashMap::new(),
             attach: AttachState::default(),
+            link_previews: PreviewImageCache::new(),
             toolbar_visible: true,
             drafts_dirty: false,
             editing: None,
             sidebar: SidebarOrg::default(),
             message_menu: None,
             reaction_picker: None,
+            groups: GroupsState::default(),
             broadcast_places: HashSet::new(),
             pins_retry: HashMap::new(),
             saved_loaded: false,
@@ -225,13 +243,33 @@ impl Home {
             read_retry: HashMap::new(),
             reload: None,
             heading_to: None,
+            recent_channels,
+            previewing: None,
+            before_preview: None,
         }
     }
 
-    /// The channel in the main panel. `None` when the reader is in none.
+    /// The channel in the main panel, including an unjoined public channel being previewed.
+    /// `None` when the reader is in none.
     #[must_use]
     pub fn channel(&self) -> Option<&Channel> {
-        Some(&self.store.channel(self.transcript.place()?.channel)?.channel)
+        let id = self.transcript.place()?.channel;
+        self.store.channel(id).map(|entry| &entry.channel).or_else(|| self.previewing.as_ref().filter(|channel| channel.id == id))
+    }
+
+    /// Whether the main panel is previewing an unjoined public channel.
+    #[must_use]
+    pub fn is_previewing(&self) -> bool {
+        self.transcript.place().is_some_and(|place| {
+            self.store.channel(place.channel).is_none() && self.previewing.as_ref().is_some_and(|ch| ch.id == place.channel)
+        })
+    }
+
+    /// Records `channel` at the front of [`Self::recent_channels`], keeping up to 20 entries.
+    pub fn record_recent(&mut self, channel: ChannelId) {
+        self.recent_channels.retain(|id| *id != channel);
+        self.recent_channels.insert(0, channel);
+        self.recent_channels.truncate(20);
     }
 
     /// What to call a channel: its name, or the people in a direct message.
@@ -413,6 +451,20 @@ pub struct App {
     pub sign_in: SignIn,
     /// Finding, joining and making channels.
     pub browser: Browser,
+    /// Channel details dialog: about, members, pins, files, and settings.
+    pub details: DetailsUi,
+    /// Member profiles, hover cards, status editor, profile editor, and self menu.
+    pub profile: ProfileUi,
+    /// Quick switcher modal (`Ctrl+K` / `Cmd+K`).
+    pub quick_switcher: QuickSwitcherState,
+    /// Message, file, channel, and people search page and docked results pane.
+    pub search: SearchState,
+    /// People directory page (`Ctrl+Shift+E` / `Cmd+Shift+E`).
+    pub directory: DirectoryState,
+    /// `true` when the open thread or profile pane was opened on top of an active utility page
+    /// (such as opening a colleague's profile from the People directory), so it stays above the
+    /// utility page in narrow windows and closes first on Escape.
+    pub(crate) inspector_over_utility: bool,
     /// The sidebar's width, and whether it's open.
     pub sidebar: PaneState,
     /// The same for the pane on the right.
@@ -421,8 +473,10 @@ pub struct App {
     pub confirm: Option<Confirm>,
     /// Notices, oldest first.
     pub toasts: Vec<Toast>,
-    /// An invite just made, to copy and send.
+    /// An invite dialog, loading or showing a code to copy and send.
     pub invite: Option<InviteCode>,
+    /// Monotonic counter identifying the newest workspace-invite request so stale codes never apply.
+    invite_asked: u64,
     /// The menu under the workspace's name is open.
     pub workspace_menu: bool,
     /// Preferences kept on this computer across workspaces.
@@ -468,11 +522,18 @@ impl App {
             home: None,
             sign_in: SignIn::default(),
             browser: Browser::default(),
+            details: DetailsUi::default(),
+            profile: ProfileUi::default(),
+            quick_switcher: QuickSwitcherState::default(),
+            search: SearchState::default(),
+            directory: DirectoryState::default(),
+            inspector_over_utility: false,
             sidebar: PaneState::new(304.0).range(240.0, 420.0),
             pane: PaneState::new(400.0).range(320.0, 640.0),
             confirm: None,
             toasts: Vec::new(),
             invite: None,
+            invite_asked: 0,
             workspace_menu: false,
             preferences: Preferences::default(),
             preferences_saver: None,
@@ -505,17 +566,40 @@ impl App {
         self.preferences_saver = Some(saved::Saver::new(path));
     }
 
-    /// Whether an open thread replaces the main conversation at `window_width`.
+    /// Whether the right-hand thread or profile pane is currently visible: either no utility page
+    /// is open, or the pane was opened on top of the active utility page.
+    #[must_use]
+    pub fn inspector_visible(&self) -> bool {
+        let has_pane = self.home.as_ref().is_some_and(|home| home.thread.is_some()) || self.profile.open.is_some();
+        has_pane && (!self.showing_utility_page() || self.inspector_over_utility)
+    }
+
+    /// Whether an open right-hand pane (thread or profile) replaces the main view at `window_width`.
     #[must_use]
     pub fn thread_hides_channel(&self, window_width: f32) -> bool {
-        let has_thread = self.home.as_ref().is_some_and(|home| home.thread.is_some());
-        has_thread && window_width - self.sidebar.shown_width() - self.pane.width() < crate::ui::MIN_CONVERSATION
+        self.inspector_visible() && window_width - self.sidebar.shown_width() - self.pane.width() < crate::ui::MIN_CONVERSATION
+    }
+
+    /// Whether a docked search pane fits beside the conversation at `window_width`.
+    #[must_use]
+    pub fn docked_search_fits_beside(&self, window_width: f32) -> bool {
+        self.search.is_docked()
+            && self.profile.open.is_none()
+            && self.home.as_ref().is_some_and(|home| home.thread.is_none())
+            && window_width - self.sidebar.shown_width() - self.pane.width() >= crate::ui::MIN_CONVERSATION
+    }
+
+    /// Whether the main panel is showing a full-page workspace view (search, channel browser, or
+    /// people directory) instead of a conversation.
+    #[must_use]
+    pub fn showing_utility_page(&self) -> bool {
+        self.search.is_page() || self.browser.is_page() || self.directory.open
     }
 
     /// Whether the main conversation is currently visible on screen.
     #[must_use]
     pub fn channel_visible(&self) -> bool {
-        self.home.is_some() && !self.thread_hides_channel(self.window_width)
+        self.home.is_some() && !self.showing_utility_page() && !self.thread_hides_channel(self.window_width)
     }
 
     /// Records the laid-out window width in points and updates read state when visibility changes.
@@ -538,6 +622,14 @@ impl App {
             // This calls `changed` again, once: opening a channel clears `heading_to`.
             return self.open_channel(channel);
         }
+        // Clear preview metadata automatically once the reader joins that channel.
+        if let Some(home) = &mut self.home
+            && let Some(preview) = &home.previewing
+            && home.store.channel(preview.id).is_some()
+        {
+            home.previewing = None;
+            home.before_preview = None;
+        }
         let zone = self.zone.clone();
         let channel_visible = self.channel_visible();
         if let Some(home) = &mut self.home {
@@ -550,9 +642,10 @@ impl App {
         }
         self.load_if_empty();
         self.mark_read();
+        self.request_preview_images();
     }
 
-    /// Moves the clock on, expiring old notices and firing due backoff retries.
+    /// Moves the clock on, expiring old notices and hover cards, and firing due backoff retries and search debounces.
     pub fn tick(&mut self, now: Timestamp) {
         self.now = now;
         self.toasts.retain(|toast| toast.until > now);
@@ -562,6 +655,7 @@ impl App {
                 thread.clear_expired_highlight(now);
             }
         }
+        self.profile.tick(now);
         if self.home.as_ref().is_some_and(|home| home.reload.is_some_and(|retry| retry.ready(now))) {
             self.reload_workspace();
         }
@@ -582,6 +676,7 @@ impl App {
         if saved_due {
             self.load_saved(None);
         }
+        self.flush_due_find_debounces(now);
         if self.home.as_ref().is_some_and(|home| home.drafts_dirty) {
             self.save();
         }
@@ -612,6 +707,12 @@ impl App {
                     }
                     app.save();
                     app.browser.close();
+                    app.details.close();
+                    app.profile.reset();
+                    app.quick_switcher.close();
+                    app.search.close();
+                    app.directory.close();
+                    app.inspector_over_utility = false;
                     let seq = store.seq();
                     app.show(store);
                     app.backend.follow(seq);
@@ -679,6 +780,7 @@ impl App {
         if let Some(old) = &old {
             store.carry_pending_from(&old.store);
         }
+        let switching_workspace = old.is_none();
         let mut home = Home::new(store, last);
         if let Some(old) = old {
             home.drafts = old.drafts;
@@ -700,6 +802,12 @@ impl App {
                     home.drafts.insert(place, edit);
                 }
             }
+        }
+        if switching_workspace {
+            self.close_invite();
+            self.browser.close();
+            self.details.close();
+            self.profile.reset();
         }
         if let Some(place) = home.transcript.place() {
             home.focus(place);
@@ -732,8 +840,31 @@ impl App {
                 if let rivet_core::Event::MessagePosted { nonce: Some(nonce), .. } = &event {
                     home.attach.finish_pending(*nonce);
                 }
+                // Detect membership changes for the channel currently open in Details before `apply`
+                // updates the store's confirmed member count.
+                let details_membership_changed = self.details.channel.filter(|&ch| match &event {
+                    rivet_core::Event::ChannelUpdated { channel } if channel.id == ch => {
+                        home.store.confirmed_member_count(ch).is_some_and(|prev| prev != channel.member_count)
+                    }
+                    rivet_core::Event::MessagePosted { message, .. } if message.channel == ch => {
+                        matches!(message.kind, MessageKind::Joined | MessageKind::Left | MessageKind::Notice)
+                    }
+                    _ => false,
+                });
+                let expand_candidate = match &event {
+                    rivet_core::Event::MessagePosted { message, .. } | rivet_core::Event::MessageUpdated { message } => {
+                        Some(message.clone())
+                    }
+                    _ => None,
+                };
                 let applied = home.store.apply(seq, event);
                 self.react_to(applied);
+                if let Some(ch) = details_membership_changed {
+                    self.on_channel_membership_changed(ch);
+                }
+                if let Some(message) = expand_candidate {
+                    self.request_expansions_for(&message);
+                }
             }
             Update::Reload => self.reload_workspace(),
             Update::SignedOut(error) => {
@@ -750,6 +881,15 @@ impl App {
             && home.store.member(member).is_none()
         {
             self.browser.forget_chosen(member);
+            self.details.forget_member(member);
+            self.profile.forget_member(member);
+            home.groups.forget_member(member);
+        }
+        if let Some(channel) = applied.channel
+            && self.details.channel == Some(channel)
+            && home.store.channel(channel).is_none()
+        {
+            self.details.close();
         }
         let shown = home.transcript.place().map(|place| place.channel);
         if let Some(channel) = applied.channel
@@ -781,14 +921,56 @@ impl App {
         self.backend.unfollow();
         self.backend.set_workspace(None);
         self.home = None;
+        self.close_invite();
+        self.browser.close();
+        self.details.close();
+        self.profile.reset();
+        self.quick_switcher.close();
+        self.search.close();
+        self.directory.close();
+        self.inspector_over_utility = false;
         self.sign_in.error = None;
+    }
+
+    /// Closes the workspace invite dialog and invalidates any in-flight invite request.
+    pub fn close_invite(&mut self) {
+        self.invite_asked += 1;
+        self.invite = None;
     }
 
     /// Makes an invite to the workspace, for the reader to send.
     pub fn invite(&mut self) {
-        self.backend.call(CreateInvite { role: Role::Member, max_uses: None, expires_in_days: INVITE_DAYS }, |app, answer| match answer {
-            Ok(invite) => app.invite = Some(InviteCode { code: invite.code, expires: invite.expires_at }),
-            Err(error) => app.toast_error(error.message),
+        self.invite_with_role(Role::Member);
+    }
+
+    /// Requests a fresh workspace invite granting `role`, clearing any previously issued code at
+    /// once so a Member code can never be copied while a Guest code is loading.
+    pub fn invite_with_role(&mut self, role: Role) {
+        let can_pick_role = self.home.as_ref().is_some_and(|h| h.store.me().role >= Role::Admin);
+        let role = if can_pick_role { role } else { Role::Member };
+        let workspace = self.home.as_ref().map(|h| h.store.workspace().id);
+        self.invite_asked += 1;
+        let asked = self.invite_asked;
+        self.invite = Some(InviteCode::loading(role));
+        self.backend.call(CreateInvite { role, max_uses: None, expires_in_days: INVITE_DAYS }, move |app, answer| {
+            if app.invite_asked != asked || app.home.as_ref().map(|h| h.store.workspace().id) != workspace {
+                return;
+            }
+            let Some(dialog) = &mut app.invite else { return };
+            if dialog.role != role {
+                return;
+            }
+            match answer {
+                Ok(invite) => {
+                    dialog.issued = Some(IssuedInvite { code: invite.code, expires: invite.expires_at });
+                    dialog.error = None;
+                }
+                Err(error) => {
+                    dialog.issued = None;
+                    dialog.error = Some(error.message.clone());
+                    app.toast_error(error.message);
+                }
+            }
         });
     }
 
@@ -831,8 +1013,14 @@ impl App {
         // `mem::take` moves the typed server field out and leaves a default `TextEdit` in place.
         let server = std::mem::take(&mut self.sign_in.server);
         self.sign_in = SignIn { server, ..SignIn::default() };
-        self.invite = None;
+        self.close_invite();
         self.browser.close();
+        self.details.close();
+        self.profile.reset();
+        self.quick_switcher.close();
+        self.search.close();
+        self.directory.close();
+        self.inspector_over_utility = false;
     }
 
     // What's kept
@@ -915,11 +1103,19 @@ impl App {
 
     /// Opens `channel`, optionally moving keyboard focus into its composer.
     fn open_channel_with_focus(&mut self, channel: ChannelId, focus_composer: bool) {
+        if self.search.is_page() {
+            self.search.close();
+        }
+        if self.browser.is_page() {
+            self.browser.close();
+        }
+        self.directory.close();
         let Some(home) = &mut self.home else { return };
         let Some(entry) = home.store.channel(channel) else {
             self.backend.call(Join { channel }, |app, answer| app.entered(answer.map(|entry| entry.channel.id)));
             return;
         };
+        let last_read = entry.membership.last_read;
         home.editing = None;
         home.message_menu = None;
         home.reaction_picker = None;
@@ -927,11 +1123,14 @@ impl App {
         if home.pending_jump.is_some_and(|jump| jump.place.channel != channel) {
             home.pending_jump = None;
         }
+        home.previewing = None;
+        home.before_preview = None;
+        home.record_recent(channel);
         if home.transcript.place().is_none_or(|place| place.channel != channel) {
             if let Some(prev) = home.transcript.place() {
                 home.manual_unread.remove(&prev.channel);
             }
-            home.transcript = Transcript::new(Place { channel, thread: None }, Some(entry.membership.last_read));
+            home.transcript = Transcript::new(Place { channel, thread: None }, Some(last_read));
             home.thread = None;
         }
         if focus_composer {
@@ -948,9 +1147,179 @@ impl App {
         self.changed();
     }
 
-    /// Opens the direct message with these people.
+    /// Opens an existing direct message with `member`, or asks the server to start one.
+    pub fn open_or_start_direct(&mut self, member: MemberId) {
+        let existing = self.home.as_ref().and_then(|home| {
+            let me = home.store.me().id;
+            home.store.channels().find_map(|entry| {
+                if entry.channel.kind != ChannelKind::Dm {
+                    return None;
+                }
+                let matches = if member == me {
+                    entry.channel.dm_members.len() == 1 && entry.channel.dm_members[0] == me
+                } else {
+                    entry.channel.dm_members.len() == 2
+                        && entry.channel.dm_members.contains(&me)
+                        && entry.channel.dm_members.contains(&member)
+                };
+                matches.then_some(entry.channel.id)
+            })
+        });
+        if let Some(channel) = existing {
+            self.open_channel(channel);
+        } else {
+            let members = if self.home.as_ref().is_some_and(|home| home.store.me().id == member) { Vec::new() } else { vec![member] };
+            self.open_direct(members);
+        }
+    }
+
+    /// Opens `member`'s profile in the right-hand profile pane.
+    pub fn open_member_profile(&mut self, member: MemberId) {
+        self.open_profile(member);
+    }
+
+    /// Opens an unjoined public channel in read-only preview mode so the reader can inspect its
+    /// messages before joining.
+    pub fn preview_channel(&mut self, channel: Channel) {
+        if self.home.as_ref().is_some_and(|home| home.store.channel(channel.id).is_some()) {
+            self.open_channel(channel.id);
+            return;
+        }
+        self.enter_channel_preview(channel);
+        self.changed();
+    }
+
+    /// Switches the main panel into read-only preview state for an unjoined public `channel`
+    /// without firing `changed` yet, so callers jumping to a specific message can queue an
+    /// `Anchor::Around` jump through [`App::open_message_link`] without racing `Anchor::Latest`.
+    pub(crate) fn enter_channel_preview(&mut self, channel: Channel) {
+        if self.search.is_page() {
+            self.search.close();
+        }
+        if self.browser.is_page() {
+            self.browser.close();
+        }
+        self.directory.close();
+        let Some(home) = &mut self.home else { return };
+        if home.before_preview.is_none()
+            && let Some(prev) = home.transcript.place().map(|p| p.channel).filter(|id| home.store.channel(*id).is_some())
+        {
+            home.before_preview = Some(prev);
+        }
+        home.editing = None;
+        home.message_menu = None;
+        home.reaction_picker = None;
+        home.thread = None;
+        let id = channel.id;
+        home.previewing = Some(channel);
+        home.transcript = Transcript::new(Place { channel: id, thread: None }, None);
+    }
+
+    /// Leaves read-only channel preview mode, returning to the prior joined channel and optionally
+    /// reopening the channel browser.
+    pub fn exit_preview(&mut self, return_to_browser: bool, tx: &mut Tx) {
+        let fallback = self.home.as_mut().and_then(|home| {
+            home.previewing = None;
+            home.before_preview.take().filter(|id| home.store.channel(*id).is_some()).or_else(|| {
+                home.store
+                    .channels()
+                    .min_by_key(|entry| (entry.channel.kind != ChannelKind::Public, entry.channel.name.as_str()))
+                    .map(|entry| entry.channel.id)
+            })
+        });
+        if let Some(channel) = fallback {
+            self.open_channel_with_focus(channel, !return_to_browser);
+        } else if let Some(home) = &mut self.home {
+            home.transcript = Transcript::nowhere();
+            self.changed();
+        }
+        if return_to_browser {
+            self.open_channel_browser(tx);
+        }
+    }
+
+    /// Recent searches saved locally for the open workspace, newest first.
+    #[must_use]
+    pub fn recent_searches(&self) -> &[String] {
+        let Some(workspace) = self.home.as_ref().map(|home| home.store.workspace().id) else { return &[] };
+        self.saved_account().and_then(|account| account.recent_searches.get(&workspace)).map_or(&[], Vec::as_slice)
+    }
+
+    /// Records `query` in the open workspace's local recent searches and queues a save.
+    pub fn record_recent_search(&mut self, query: &str) {
+        let Some(workspace) = self.home.as_ref().map(|home| home.store.workspace().id) else { return };
+        if query.trim().is_empty() {
+            return;
+        }
+        if let Some(account) = self.saved_account_mut() {
+            let list = account.recent_searches.entry(workspace).or_default();
+            record_recent_search(list, query);
+        }
+        self.save();
+    }
+
+    /// Removes one saved recent search from the open workspace and queues a save.
+    pub fn remove_recent_search(&mut self, query: &str) {
+        let Some(workspace) = self.home.as_ref().map(|home| home.store.workspace().id) else { return };
+        if let Some(account) = self.saved_account_mut()
+            && let Some(list) = account.recent_searches.get_mut(&workspace)
+        {
+            remove_recent_search(list, query);
+            if list.is_empty() {
+                account.recent_searches.remove(&workspace);
+            }
+        }
+        self.save();
+    }
+
+    /// Clears every saved recent search for the open workspace and queues a save.
+    pub fn clear_recent_searches(&mut self) {
+        let Some(workspace) = self.home.as_ref().map(|home| home.store.workspace().id) else { return };
+        if let Some(account) = self.saved_account_mut() {
+            account.recent_searches.remove(&workspace);
+        }
+        self.save();
+    }
+
+    /// Default focus target when returning from a modal or utility page to what sits underneath.
+    #[must_use]
+    pub fn default_return_focus(&self) -> Option<String> {
+        if self.profile.open.is_some() {
+            return Some("close-profile".to_owned());
+        }
+        if let Some(home) = &self.home {
+            if let Some(place) = home.thread.as_ref().and_then(Transcript::place) {
+                return Some(crate::pages::composer::composer_key(place).to_owned());
+            }
+            if !home.is_previewing()
+                && let Some(place) = home.transcript.place()
+            {
+                return Some(crate::pages::composer::composer_key(place).to_owned());
+            }
+        }
+        Some("find".to_owned())
+    }
+
+    /// Restores keyboard focus to `saved`, falling back to [`Self::default_return_focus`].
+    pub fn restore_focus(&self, saved: Option<String>, tx: &mut Tx) {
+        if let Some(key) = saved.or_else(|| self.default_return_focus()) {
+            tx.focus_when_shown(key, false);
+        }
+    }
+
+    /// Opens the direct message with these people, closing any open profile pane once the DM opens.
     pub fn open_direct(&mut self, members: Vec<MemberId>) {
-        self.backend.call(OpenDirect { members }, |app, answer| app.entered(answer.map(|entry| entry.channel.id)));
+        let workspace = self.home.as_ref().map(|home| home.store.workspace().id);
+        self.backend.call(OpenDirect { members }, move |app, answer| {
+            if app.home.as_ref().map(|home| home.store.workspace().id) != workspace {
+                return;
+            }
+            if answer.is_ok() {
+                app.profile.open = None;
+                app.profile.close_hover_card();
+            }
+            app.entered(answer.map(|entry| entry.channel.id));
+        });
     }
 
     /// Shows a channel just joined or made. The answer often comes before the event that adds the
@@ -985,9 +1354,12 @@ impl App {
 
     /// Opens a message's thread beside the conversation.
     pub fn open_thread(&mut self, message: MessageId) {
+        let over_utility = self.showing_utility_page();
         let Some(home) = &mut self.home else { return };
         let Some(place) = home.transcript.place() else { return };
         let place = Place { channel: place.channel, thread: Some(message) };
+        self.profile.open = None;
+        self.inspector_over_utility = over_utility;
         home.thread = Some(Transcript::new(place, None));
         home.focus(place);
         self.pane.set_open(true);
@@ -996,6 +1368,7 @@ impl App {
 
     /// Closes the thread.
     pub fn close_thread(&mut self) {
+        self.inspector_over_utility = false;
         if let Some(home) = &mut self.home {
             home.thread = None;
             if let Some(place) = home.transcript.place() {
@@ -1038,7 +1411,7 @@ impl App {
 
     /// Fetches pinned messages for `channel` and stores them in [`Store`], retrying with
     /// exponential backoff on transport failure or when the store refuses a stale snapshot.
-    fn load_pins(&mut self, channel: ChannelId) {
+    pub(crate) fn load_pins(&mut self, channel: ChannelId) {
         let now = self.now;
         let Some(home) = &mut self.home else { return };
         if home.store.pins_loaded(channel) {
@@ -1062,6 +1435,20 @@ impl App {
                 home.pins_retry.entry(channel).or_insert_with(Retry::in_flight).failed(now);
             }
         });
+    }
+
+    /// Clears any backoff for `channel`'s `pins.list` retry and fetches it immediately.
+    pub(crate) fn reload_pins(&mut self, channel: ChannelId) {
+        if let Some(home) = &mut self.home {
+            home.pins_retry.remove(&channel);
+        }
+        self.load_pins(channel);
+    }
+
+    /// Reports whether `pins.list` for `channel` failed at least once and is waiting to retry.
+    #[must_use]
+    pub(crate) fn pins_load_failed(&self, channel: ChannelId) -> bool {
+        self.home.as_ref().is_some_and(|home| home.pins_retry.get(&channel).is_some_and(|retry| retry.failures > 0))
     }
 
     /// Fetches one page of the signed-in member's in-progress saved items and follows `next`,
@@ -1403,21 +1790,23 @@ impl App {
         let matches_session = home.editing.as_ref().is_some_and(|e| e.session == session);
         match answer {
             Ok(updated) => {
-                let _ = home.store.apply_local_message_update(updated, since);
-                if !matches_session {
-                    return;
-                }
-                let unchanged_since_save = home.editing.as_ref().is_some_and(|e| compose::to_markup(&e.edit) == submitted_raw);
-                if unchanged_since_save {
-                    if let Some(editing) = home.editing.take() {
-                        home.focus(editing.place);
+                let applied = home.store.apply_local_message_update(updated.clone(), since);
+                if matches_session {
+                    let unchanged_since_save = home.editing.as_ref().is_some_and(|e| compose::to_markup(&e.edit) == submitted_raw);
+                    if unchanged_since_save {
+                        if let Some(editing) = home.editing.take() {
+                            home.focus(editing.place);
+                        }
+                    } else if let Some(editing) = home.editing.as_mut() {
+                        // The reader kept editing while Save ran; keep the newer text open and advance
+                        // the saved baseline to what the server now stores.
+                        editing.saving = false;
+                        editing.submitted = None;
+                        editing.original_markup = submitted_trimmed;
                     }
-                } else if let Some(editing) = home.editing.as_mut() {
-                    // The reader kept editing while Save ran; keep the newer text open and advance
-                    // the saved baseline to what the server now stores.
-                    editing.saving = false;
-                    editing.submitted = None;
-                    editing.original_markup = submitted_trimmed;
+                }
+                if applied {
+                    self.request_expansions_for(&updated);
                 }
             }
             Err(error) => {
@@ -1602,6 +1991,20 @@ impl App {
         self.save_preferences();
     }
 
+    /// Toggles link preview cards and message expansions below messages and saves immediately.
+    pub fn toggle_link_previews(&mut self) {
+        self.preferences.show_link_previews = !self.preferences.show_link_previews;
+        self.save_preferences();
+        self.request_preview_images();
+    }
+
+    /// Toggles pictures inside external link preview cards and saves immediately.
+    pub fn toggle_link_preview_images(&mut self) {
+        self.preferences.show_link_preview_images = !self.preferences.show_link_preview_images;
+        self.save_preferences();
+        self.request_preview_images();
+    }
+
     /// Moves to the next (`forward == true`) or previous channel in sidebar order.
     ///
     /// When `unread_only` is `true`, skips muted channels and already-read channels, staying put if
@@ -1652,30 +2055,105 @@ impl App {
         }
     }
 
-    /// Closes the topmost open overlay in one consistent Escape order: confirmation dialog,
-    /// invite dialog, preferences, channel browser, workspace menu, reaction picker, message
-    /// context menu, sidebar section dialog, sidebar context menu, file-drop highlight, composer
-    /// suggestions or link form, inline attachment rename, waiting-to-send bar, inline editor,
-    /// then thread pane.
+    /// Fires any debounced quick switcher, message search, or channel browser request due at `now`.
     ///
-    /// Returns `true` when something closed.
+    /// Consumes the same [`crate::find::Debounce`] slot as `Backend::delay`, so whichever fires
+    /// first sends one request set and invalidates the other.
+    fn flush_due_find_debounces(&mut self, now: Timestamp) {
+        if self.quick_switcher.open && self.quick_switcher.debounce.take_due(now) {
+            self.dispatch_quick_search();
+        }
+        if self.search.is_open() && self.search.debounce.take_due(now) {
+            self.dispatch_search();
+        }
+        if self.browser.is_page() && self.browser.take_due_debounce(now) {
+            self.search_channels();
+        }
+    }
+
+    /// Closes the topmost open overlay in one consistent Escape order:
+    /// 1. Confirmation dialog (`confirm`)
+    /// 2. Workspace invite dialog (`invite`)
+    /// 3. Status dialog emoji picker (`profile` inner)
+    /// 4. Status or edit-profile dialog (`profile` dialogs)
+    /// 5. Preferences dialog (`preferences_open`)
+    /// 6. Quick switcher (`quick_switcher`)
+    /// 7. Create-channel, add-people, or direct-message dialog (`browser` dialogs)
+    /// 8. Channel details inner editor or add-people picker (`details` inner)
+    /// 9. Channel details dialog (`details`)
+    /// 10. User groups dialog, or a group card opened over it (`home.groups.manager`)
+    /// 11. Workspace menu (`workspace_menu`)
+    /// 12. Own-avatar account menu (`profile.self_menu`)
+    /// 13. Search filter or sort menu (`search.menu`)
+    /// 14. Reaction picker (`home.reaction_picker`)
+    /// 15. Message context menu (`home.message_menu`)
+    /// 16. Sidebar section dialog (`home.sidebar.dialog`)
+    /// 17. Sidebar context menu (`home.sidebar.menu`)
+    /// 18. File-drop highlight (`home.attach.drop_hover`)
+    /// 19. Member hover card (`profile` hover card)
+    /// 20. Standalone user group card (`home.groups.card`)
+    /// 21. Composer suggestions or link form
+    /// 22. Inline attachment rename (`home.attach.renaming`)
+    /// 23. Waiting-to-send attachment bar (`cancel_active_waiting_send`)
+    /// 24. Inline message edit (`home.editing`)
+    /// 25. Thread pane (`home.thread`)
+    /// 26. Profile pane (`profile.open`)
+    /// 27. Full search page (`search.is_page()`)
+    /// 28. Channel browser page (`browser.is_page()`)
+    /// 29. People directory page (`directory.open`)
+    /// 30. Read-only channel preview (`home.is_previewing()`)
+    /// 31. Docked search results pane (`search.is_docked()`)
+    ///
+    /// Restores keyboard focus cleanly on close. Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
         if self.confirm.take().is_some() {
             return true;
         }
-        if self.invite.take().is_some() {
+        if self.invite.is_some() {
+            self.close_invite();
+            tx.focus("workspace", false);
+            return true;
+        }
+        if self.profile.close_inner_escape(tx) {
+            return true;
+        }
+        if self.profile.close_dialogs(tx) {
             return true;
         }
         if self.preferences_open.is_some() {
             self.close_preferences();
+            tx.focus("workspace", false);
             return true;
         }
-        if self.browser.is_open() {
-            self.browser.close();
+        if self.quick_switcher.open {
+            self.close_quick_switcher(tx);
+            return true;
+        }
+        if self.browser.is_dialog_open() {
+            self.browser.close_dialog_with_focus(tx);
+            return true;
+        }
+        if self.details.close_inner_escape(tx) {
+            return true;
+        }
+        if self.details.is_open() {
+            self.details.close_with_focus(tx);
+            return true;
+        }
+        if self.close_groups_manager_top(tx) {
             return true;
         }
         if self.workspace_menu {
             self.workspace_menu = false;
+            tx.focus("workspace", false);
+            return true;
+        }
+        if self.profile.self_menu {
+            self.profile.self_menu = false;
+            tx.focus("self-menu-trigger", false);
+            return true;
+        }
+        if self.search.menu.take().is_some() {
             return true;
         }
         if self.home.as_ref().is_some_and(|home| home.reaction_picker.is_some()) {
@@ -1697,6 +2175,13 @@ impl App {
         if self.home.as_mut().is_some_and(|home| home.attach.drop_hover.take().is_some()) {
             return true;
         }
+        if self.profile.has_hover_card() {
+            self.profile.close_hover_card();
+            return true;
+        }
+        if self.close_standalone_group_card() {
+            return true;
+        }
         if self.close_composer_overlays(tx) {
             return true;
         }
@@ -1711,8 +2196,53 @@ impl App {
             self.cancel_editing(tx);
             return true;
         }
+        // When a utility page was opened over an existing thread or profile, dismiss the visible
+        // utility page first so Escape always closes what is on screen and returns to what sat
+        // underneath.
+        if self.showing_utility_page() && !self.inspector_over_utility {
+            if self.search.is_page() {
+                self.close_search(tx);
+                return true;
+            }
+            if self.browser.is_page() {
+                self.close_channel_browser(tx);
+                return true;
+            }
+            if self.directory.open {
+                self.close_directory(tx);
+                return true;
+            }
+        }
         if self.home.as_ref().is_some_and(|home| home.thread.is_some()) {
+            let main_place = self.home.as_ref().and_then(|home| home.transcript.place());
             self.close_thread();
+            if let Some(place) = main_place {
+                tx.focus(crate::pages::transcript::focus_key(place), false);
+            }
+            return true;
+        }
+        if self.profile.open.is_some() {
+            self.close_profile_with_focus(tx);
+            return true;
+        }
+        if self.search.is_page() {
+            self.close_search(tx);
+            return true;
+        }
+        if self.browser.is_page() {
+            self.close_channel_browser(tx);
+            return true;
+        }
+        if self.directory.open {
+            self.close_directory(tx);
+            return true;
+        }
+        if self.home.as_ref().is_some_and(Home::is_previewing) {
+            self.exit_preview(false, tx);
+            return true;
+        }
+        if self.search.is_docked() {
+            self.close_search(tx);
             return true;
         }
         false

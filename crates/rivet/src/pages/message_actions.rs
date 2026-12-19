@@ -557,9 +557,24 @@ fn mount_context_menu(home: &Home, ui: &mut Ui<'_>) {
     }
 
     let mut previous_group = None;
+    let preview_count = message.previews.len() + home.store.expansions(message.id).len();
+    let show_remove_preview = preview_count > 0 && crate::link_previews::can_remove_preview(home, message);
+    let mut remove_preview_added = false;
     for entry in actions {
         if previous_group.is_some_and(|prev| prev != entry.group) {
             menu = menu.separator();
+        }
+        if show_remove_preview && !remove_preview_added && entry.group == ActionGroup::Manage && entry.id == ActionId::Delete {
+            let channel = message.channel;
+            let msg_id = message.id;
+            let remove_label = if preview_count == 1 { "Remove preview" } else { "Remove previews" };
+            menu = menu.item(MenuItem::new(remove_label).key("menu-remove-preview").icon(&icons::CLOSE).on_select_tx(
+                move |s: &mut App, _: &mut Tx| {
+                    s.close_message_menu();
+                    s.remove_link_preview(channel, msg_id, None);
+                },
+            ));
+            remove_preview_added = true;
         }
         previous_group = Some(entry.group);
         let target = message.clone();
@@ -575,6 +590,20 @@ fn mount_context_menu(home: &Home, ui: &mut Ui<'_>) {
                 run(s, place, &target, tx);
             });
         menu = menu.item(item);
+    }
+    if show_remove_preview && !remove_preview_added {
+        if previous_group.is_some_and(|prev| prev != ActionGroup::Manage) {
+            menu = menu.separator();
+        }
+        let channel = message.channel;
+        let msg_id = message.id;
+        let remove_label = if preview_count == 1 { "Remove preview" } else { "Remove previews" };
+        menu = menu.item(MenuItem::new(remove_label).key("menu-remove-preview").icon(&icons::CLOSE).on_select_tx(
+            move |s: &mut App, _: &mut Tx| {
+                s.close_message_menu();
+                s.remove_link_preview(channel, msg_id, None);
+            },
+        ));
     }
 
     menu.build_overlay(ui.k, &mut ui.layer);
@@ -680,6 +709,8 @@ fn matching_emojis(query: &str) -> Vec<(String, &'static str)> {
 impl App {
     /// Opens the message context menu for `(place, message)` at `anchor`.
     pub fn open_message_menu(&mut self, place: Place, message: MessageId, anchor: MenuAnchor) {
+        self.profile.close_hover_card();
+        self.close_group_card();
         let Some(home) = &mut self.home else { return };
         home.reaction_picker = None;
         home.message_menu = Some(MessageMenu { place, message, anchor });
@@ -694,6 +725,8 @@ impl App {
 
     /// Opens the emoji reaction picker for `(place, message)` anchored to `anchor_key`.
     pub fn open_reaction_picker(&mut self, place: Place, message: MessageId, anchor_key: String, tx: &mut Tx) {
+        self.profile.close_hover_card();
+        self.close_group_card();
         let Some(home) = &mut self.home else { return };
         home.message_menu = None;
         let mut query = TextEdit::default();
@@ -922,6 +955,9 @@ impl App {
     /// Jumps to a `rivet://` message link inside the open workspace: opens the channel (and thread
     /// if the target is a reply), loads history around the message when needed, scrolls to it, and
     /// highlights it momentarily.
+    ///
+    /// Also works for an unjoined public channel already entered into read-only preview mode via
+    /// [`App::preview_channel`].
     pub fn open_message_link(&mut self, link: MessageLink, tx: &mut Tx) {
         let now = self.now;
         let Some(home) = &self.home else { return };
@@ -929,7 +965,9 @@ impl App {
             self.toast_error("That link is for another workspace.");
             return;
         }
-        if home.store.channel(link.channel).is_none() {
+        let joined = home.store.channel(link.channel).is_some();
+        let previewing = home.previewing.as_ref().is_some_and(|ch| ch.id == link.channel);
+        if !joined && !previewing {
             self.toast_error("Join that channel first to open the linked message.");
             return;
         }
@@ -944,7 +982,9 @@ impl App {
         }
 
         // Open the channel first (and the thread pane when the linked message is a reply).
-        self.open_channel(link.channel);
+        if joined {
+            self.open_channel(link.channel);
+        }
         if let Some(root) = link.thread {
             self.open_thread(root);
         }

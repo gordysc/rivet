@@ -1,32 +1,40 @@
 //! An invented team, for snapshots, tests and trying the app without a server.
 
+use std::collections::BTreeMap;
+
 use jiff::civil::date;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use rivet_client::session::SavedState;
+use rivet_client::session::{SavedAccount, SavedServer, SavedState};
 use rivet_client::store::Store;
 use rivet_core::account::{Account, Secret};
 use rivet_core::channel::{BrowseEntry, Channel, ChannelEntry, ChannelKind, Membership};
 use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::file::{File, FileKind};
 use rivet_core::group::Group;
-use rivet_core::member::Member;
-use rivet_core::message::{Anchor, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post, Reaction, ThreadSummary};
+use rivet_core::links::{LinkPreview, MessageExpansion, MessageLink};
+use rivet_core::member::{DndSchedule, Member, Status, Weekday};
+use rivet_core::message::{Anchor, Forwarded, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post, Reaction, ThreadSummary};
 use rivet_core::pins::{self, Pin};
 use rivet_core::saved::{self, SavedItem, SavedState as CoreSavedState};
+use rivet_core::search::{Excerpt, FileHit, Highlight, MessageHit, QuickChannel};
 use rivet_core::sections::{BuiltInGroup, BuiltInSection, Section, SectionSort, SidebarSections};
 use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceEntry, WorkspaceSettings};
 use rivet_core::{
     AccountId, ApiError, ChannelId, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, OrgId, SectionId, WorkspaceId,
 };
 use rune::TextEdit;
+use url::Url;
 use uuid::Uuid;
 
 use crate::app::{App, Connection, Place};
 use crate::attach::{Attachment, Renaming, UploadState, demo_preview_pixels};
 use crate::backend::Backend;
 use crate::compose::ComposerTarget;
+use crate::find::{QuickItemId, SearchTab, SearchViewMode};
+use crate::link_previews::{DemoImage, demo_card_image};
 use crate::pages::message_actions::{JUMP_HIGHLIGHT_DURATION, MenuAnchor, ReactionPicker};
+use crate::pages::{details, profile};
 use crate::preferences::{Density, Section as PrefSection, ThemeId};
 use crate::providers::{Provider, Readiness};
 use crate::sidebar::{MenuTarget, SectionDialog, SidebarMenu, SidebarSubmenu};
@@ -104,22 +112,64 @@ fn ago(minutes: i64) -> Timestamp {
 fn members() -> Vec<Member> {
     let people = PEOPLE.iter().zip(0..);
     people
-        .map(|((display_name, full_name, title), n)| Member {
-            id: member_id(n),
-            display_name: (*display_name).into(),
-            full_name: (*full_name).into(),
-            title: (*title).into(),
-            pronouns: String::new(),
-            phone: String::new(),
-            time_zone: None,
-            status: None,
-            paused_until: None,
-            dnd_schedule: None,
-            role: if n == MAYA { Role::Owner } else { Role::Member },
-            bot: false,
-            deactivated: false,
-            guest_expires_at: None,
-            joined_at: ago(60 * 24 * 90),
+        .map(|((display_name, full_name, title), n)| {
+            let (pronouns, phone, time_zone, status, dnd_schedule, role) = match n {
+                MAYA => (
+                    "she/her",
+                    "+44 20 7946 0182",
+                    Some("Europe/London"),
+                    Some(Status {
+                        emoji: "sparkles".into(),
+                        text: "Reviewing Mk II launch checklist".into(),
+                        until: now().checked_add(SignedDuration::from_hours(3)).ok(),
+                        pause_notifications: false,
+                    }),
+                    Some(DndSchedule {
+                        start: jiff::civil::Time::constant(22, 0, 0, 0),
+                        end: jiff::civil::Time::constant(8, 0, 0, 0),
+                        days: vec![Weekday::Mon, Weekday::Tue, Weekday::Wed, Weekday::Thu, Weekday::Fri],
+                    }),
+                    Role::Owner,
+                ),
+                TOMAS => (
+                    "he/him",
+                    "+1 415 555 0148",
+                    Some("America/New_York"),
+                    Some(Status {
+                        emoji: "headphones".into(),
+                        text: "In the thermal lab".into(),
+                        until: now().checked_add(SignedDuration::from_hours(2)).ok(),
+                        pause_notifications: false,
+                    }),
+                    None,
+                    Role::Admin,
+                ),
+                YUKI => ("she/her", "+81 3 5555 0190", Some("Asia/Tokyo"), None, None, Role::Member),
+                INGRID => ("she/her", "", Some("Europe/Oslo"), None, None, Role::Member),
+                DEV => ("he/him", "", Some("Asia/Kolkata"), None, None, Role::Member),
+                SAM => ("", "", Some("Europe/London"), None, None, Role::Member),
+                AMARA => ("", "", Some("Africa/Lagos"), None, None, Role::Member),
+                LUCA => ("", "", Some("Europe/Rome"), None, None, Role::Member),
+                NOOR => ("", "", Some("America/Los_Angeles"), None, None, Role::Guest),
+                _ => ("", "", None, None, None, Role::Member),
+            };
+            Member {
+                id: member_id(n),
+                display_name: (*display_name).into(),
+                full_name: (*full_name).into(),
+                title: (*title).into(),
+                pronouns: pronouns.into(),
+                phone: phone.into(),
+                time_zone: time_zone.map(str::to_owned),
+                status,
+                paused_until: None,
+                dnd_schedule,
+                role,
+                bot: false,
+                deactivated: false,
+                guest_expires_at: None,
+                joined_at: ago(60 * 24 * 90),
+            }
         })
         .collect()
 }
@@ -234,12 +284,44 @@ fn design_group() -> Group {
         name: "Design".into(),
         handle: "design".into(),
         description: "Enclosures, print and the web".into(),
-        default_channels: vec![channel_id(LAUNCH)],
+        default_channels: vec![channel_id(LAUNCH), channel_id(3)],
         member_count: 3,
         created_by: Some(member_id(MAYA)),
         created_at: ago(60 * 24 * 30),
         updated_at: ago(60 * 24 * 30),
         disabled: false,
+    }
+}
+
+/// Active engineering user group shown alongside [`design_group`] in demo scenes.
+fn firmware_group() -> Group {
+    Group {
+        id: GroupId(id(5, 3)),
+        name: "Firmware".into(),
+        handle: "firmware".into(),
+        description: "Bootloader, sensors and OTA updates".into(),
+        default_channels: vec![channel_id(FIRMWARE)],
+        member_count: 3,
+        created_by: Some(member_id(MAYA)),
+        created_at: ago(60 * 24 * 25),
+        updated_at: ago(60 * 24 * 12),
+        disabled: false,
+    }
+}
+
+/// Disabled user group kept in demo data to show disabled cards and list separation.
+fn legacy_group() -> Group {
+    Group {
+        id: GroupId(id(5, 4)),
+        name: "Mk I Support".into(),
+        handle: "mk1-support".into(),
+        description: "Retired first-generation field escalation".into(),
+        default_channels: Vec::new(),
+        member_count: 2,
+        created_by: Some(member_id(INGRID)),
+        created_at: ago(60 * 24 * 80),
+        updated_at: ago(60 * 24 * 5),
+        disabled: true,
     }
 }
 
@@ -390,7 +472,7 @@ fn store() -> Option<Store> {
         away: false,
         members: members(),
         channels: channels(),
-        groups: vec![design_group()],
+        groups: vec![design_group(), firmware_group(), legacy_group()],
         unread_threads: 0,
         followed_threads: Vec::new(),
         sections: demo_sections(),
@@ -449,7 +531,24 @@ pub fn app(backend: Backend) -> App {
     let Some(store) = store() else { return app };
     let workspace = store.workspace().id;
     let seq = store.seq();
-    app.account = Some(account());
+    let acc = account();
+    if let Ok(server_url) = Url::parse("https://chat.northwind.example") {
+        app.saved.last_server = Some(server_url.clone());
+        app.saved.servers = vec![SavedServer {
+            url: server_url,
+            last_account: Some(acc.id),
+            accounts: vec![SavedAccount {
+                id: acc.id,
+                email: acc.email.clone(),
+                name: acc.name.clone(),
+                last_workspace: Some(workspace),
+                last_channels: BTreeMap::from([(workspace, channel_id(LAUNCH))]),
+                drafts: BTreeMap::new(),
+                recent_searches: BTreeMap::new(),
+            }],
+        }];
+    }
+    app.account = Some(acc);
     app.workspaces = workspaces();
     app.backend.set_workspace(Some(workspace));
     app.show(store);
@@ -618,13 +717,17 @@ pub fn menu_scene(app: &mut App) {
 
 /// The list of channels to join.
 pub fn find_scene(app: &mut App) {
-    let joined = channels().into_iter().filter(|entry| entry.channel.kind == ChannelKind::Public);
+    let joined = channels().into_iter().filter(|entry| !entry.channel.kind.is_direct());
     let mut found: Vec<BrowseEntry> = joined.map(|entry| BrowseEntry { channel: entry.channel, joined: true }).collect();
     let others = [(10, "book-club", "One book a month, no homework."), (11, "cycling", "Routes, repairs and Thursday rides.")];
     found.extend(others.map(|(n, name, purpose)| BrowseEntry {
         channel: channel(n, ChannelKind::Public, name, ("", purpose), Standing::Read).channel,
         joined: false,
     }));
+    let mut archived = channel(12, ChannelKind::Public, "launch-mk1", ("", "First generation launch archive."), Standing::Read).channel;
+    archived.archived = true;
+    archived.member_count = 6;
+    found.push(BrowseEntry { channel: archived, joined: false });
     found.sort_by(|a, b| a.channel.name.cmp(&b.channel.name));
     app.browser.show_find();
     app.browser.show_found(found);
@@ -643,7 +746,7 @@ pub fn people_scene(app: &mut App) {
 /// An invite to send.
 pub fn invite_scene(app: &mut App) {
     let expires = now().saturating_add(SignedDuration::from_hours(24 * 14)).unwrap_or(Timestamp::MAX);
-    app.invite = Some(InviteCode { code: Secret::new("northwind-7f3k-q2mx-84tz"), expires });
+    app.invite = Some(InviteCode::member(Secret::new("northwind-7f3k-q2mx-84tz"), expires));
 }
 
 /// A question before deleting.
@@ -1211,4 +1314,674 @@ pub fn composer_attachments_compact_scene(app: &mut App) {
     composer_attachments_scene(app);
     app.preferences.density = Density::Compact;
     app.preferences.theme = ThemeId::Forest;
+}
+
+/// Builds sample pinned messages for `#launch-mk2`, including an attachment, link preview, and
+/// forwarded message so the Pins tab exercises every message content shape.
+fn demo_pins() -> Vec<Pin> {
+    let msgs = launch_messages();
+    let files = demo_files();
+    let first = msgs.iter().find(|m| m.id == MessageId(id(3, THREAD))).cloned().map(|mut message| {
+        message.files = vec![files[0].clone()];
+        message.previews = vec![LinkPreview {
+            url: "https://foundry.example/mk2/thermal-spec".into(),
+            site_name: Some("Foundry Docs".into()),
+            title: Some("Mk2 Thermal Sign-off Checklist".into()),
+            description: Some("Continuous 4-hour soak limits and enclosure tolerances for Rev 3 boards.".into()),
+            image: None,
+            image_width: None,
+            image_height: None,
+        }];
+        Pin { channel: channel_id(LAUNCH), message, pinned_by: member_id(MAYA), pinned_at: ago(40) }
+    });
+    let second = msgs.iter().find(|m| m.id == MessageId(id(3, 4))).cloned().map(|mut message| {
+        message.forwarded = Some(Box::new(Forwarded {
+            message: MessageId(id(3, 99)),
+            channel: channel_id(3),
+            author: member_id(YUKI),
+            created_at: ago(180),
+            text: "Packaging sign-off is locked for Monday's print run.".into(),
+            files: vec![files[1].clone()],
+        }));
+        Pin { channel: channel_id(LAUNCH), message, pinned_by: member_id(INGRID), pinned_at: ago(95) }
+    });
+    [first, second].into_iter().flatten().collect()
+}
+
+/// Builds sample shared files for `#launch-mk2`.
+fn demo_files() -> Vec<File> {
+    vec![
+        File {
+            id: FileId(id(5, 11)),
+            name: "mk2-thermal-report-rev3.pdf".into(),
+            size: 2_480_128,
+            media_type: "application/pdf".into(),
+            kind: FileKind::Pdf,
+            width: None,
+            height: None,
+            has_thumbnail: false,
+            uploaded_by: member_id(TOMAS),
+            created_at: ago(62),
+        },
+        File {
+            id: FileId(id(5, 12)),
+            name: "packaging-orange-proof.png".into(),
+            size: 1_842_900,
+            media_type: "image/png".into(),
+            kind: FileKind::Image,
+            width: Some(2400),
+            height: Some(1600),
+            has_thumbnail: true,
+            uploaded_by: member_id(YUKI),
+            created_at: ago(33),
+        },
+        File {
+            id: FileId(id(5, 13)),
+            name: "battery-cold-chamber.csv".into(),
+            size: 18_432,
+            media_type: "text/csv".into(),
+            kind: FileKind::Text,
+            width: None,
+            height: None,
+            has_thumbnail: false,
+            uploaded_by: member_id(DEV),
+            created_at: ago(51),
+        },
+        File {
+            id: FileId(id(5, 14)),
+            name: "enclosure-drop-test.mp4".into(),
+            size: 14_680_064,
+            media_type: "video/mp4".into(),
+            kind: FileKind::Video,
+            width: Some(1920),
+            height: Some(1080),
+            has_thumbnail: true,
+            uploaded_by: member_id(LUCA),
+            created_at: ago(210),
+        },
+    ]
+}
+
+/// Channel details dialog on the About tab.
+pub fn details_about_scene(app: &mut App) {
+    app.details.show_demo(channel_id(LAUNCH), details::Tab::About);
+}
+
+/// Channel details dialog editing the channel name in place.
+pub fn details_about_edit_scene(app: &mut App) {
+    app.details.show_demo(channel_id(LAUNCH), details::Tab::About);
+    app.details.show_demo_edit(details::AboutField::Name, "Launch Mk2 Final");
+}
+
+/// Channel details dialog on the Members tab.
+pub fn details_members_scene(app: &mut App) {
+    app.details.show_demo(channel_id(LAUNCH), details::Tab::Members);
+    app.details.set_demo_members([MAYA, TOMAS, INGRID, DEV, YUKI, SAM, AMARA, LUCA, NOOR].map(member_id).to_vec());
+}
+
+/// Channel details Members tab with the "Add people" picker open.
+pub fn details_add_members_scene(app: &mut App) {
+    app.details.show_demo(channel_id(LAUNCH), details::Tab::Members);
+    app.details.set_demo_members([MAYA, TOMAS, INGRID].map(member_id).to_vec());
+    app.details.show_demo_add_members(vec![member_id(DEV), member_id(YUKI)]);
+}
+
+/// Channel details dialog on the Pins tab.
+pub fn details_pins_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.store.set_pins(channel_id(LAUNCH), pins::ListOutput { pins: demo_pins(), seq: EventSeq(1_000) });
+    }
+    app.details.show_demo(channel_id(LAUNCH), details::Tab::Pins);
+}
+
+/// Channel details dialog on the Files tab.
+pub fn details_files_scene(app: &mut App) {
+    app.details.show_demo(channel_id(LAUNCH), details::Tab::Files);
+    app.details.set_demo_files(demo_files());
+}
+
+/// Channel details dialog on the Settings tab.
+pub fn details_settings_scene(app: &mut App) {
+    app.details.show_demo(channel_id(LAUNCH), details::Tab::Settings);
+}
+
+/// Create-channel dialog showing live name rules and Public/Private explanations.
+pub fn create_filled_scene(app: &mut App) {
+    app.browser.show_create();
+    app.browser.fill_create("Design Crit", "Weekly hardware and packaging reviews.", true);
+}
+
+/// Follow-up "Add people" dialog straight after creating a channel.
+pub fn create_add_people_scene(app: &mut App) {
+    app.browser.show_add_people(channel_id(3), "design-crit", true, vec![member_id(DEV), member_id(INGRID)]);
+}
+
+/// Right-hand profile pane open for Tomás.
+pub fn profile_scene(app: &mut App) {
+    app.open_profile(member_id(TOMAS));
+}
+
+/// Right-hand profile pane open for a deactivated colleague.
+pub fn profile_deactivated_scene(app: &mut App) {
+    if let Some(home) = &mut app.home
+        && let Some(mut member) = home.store.member(member_id(LUCA)).cloned()
+    {
+        member.deactivated = true;
+        let next_seq = EventSeq(home.store.seq().0 + 1);
+        home.store.apply(next_seq, Event::MemberUpdated { member });
+    }
+    app.open_profile(member_id(LUCA));
+}
+
+/// Floating hover card anchored to Tomás's author name in `#launch-mk2`.
+pub fn hover_card_scene(app: &mut App) {
+    let msg_id = MessageId(id(3, THREAD));
+    app.profile.show_hover_card(member_id(TOMAS), profile::HoverAnchor::Key(format!("msg-author-{msg_id}")));
+}
+
+/// The reader's own avatar menu open in the toolbar.
+pub fn self_menu_scene(app: &mut App) {
+    app.profile.self_menu = true;
+}
+
+/// The "Set a status" dialog with presets and clear-after options.
+pub fn set_status_scene(app: &mut App) {
+    app.profile.status_dialog = Some(profile::StatusDialog {
+        emoji: "calendar".into(),
+        text: TextEdit::new("In a meeting"),
+        clear_after: profile::ClearAfter::OneHour,
+        pause_notifications: false,
+        emoji_picker: false,
+        error: None,
+    });
+}
+
+/// The "Edit profile" dialog pre-filled with Maya's profile details.
+pub fn edit_profile_scene(app: &mut App) {
+    if let Some(home) = &app.home {
+        let me = home.store.me();
+        app.profile.edit_dialog = Some(profile::EditProfileDialog {
+            display_name: TextEdit::new(me.display_name.clone()),
+            full_name: TextEdit::new(me.full_name.clone()),
+            title: TextEdit::new(me.title.clone()),
+            pronouns: TextEdit::new(me.pronouns.clone()),
+            phone: TextEdit::new(me.phone.clone()),
+            time_zone: TextEdit::new(me.time_zone.clone().unwrap_or_default()),
+            error: None,
+        });
+    }
+}
+
+/// Channel details dialog at 150% text size for verifying large-text layout in small windows.
+pub fn details_large_text_scene(app: &mut App) {
+    details_about_scene(app);
+    app.preferences.text_size = 150;
+}
+
+/// Profile pane at 150% text size for verifying large-text layout in small windows.
+pub fn profile_large_text_scene(app: &mut App) {
+    profile_scene(app);
+    app.preferences.text_size = 150;
+}
+
+/// Builds sample message and file hits for demo search scenes.
+fn sample_search_data() -> (Vec<MessageHit>, Vec<FileHit>, Vec<QuickChannel>, Vec<Member>) {
+    let launch_ch = channels().into_iter().find(|e| e.channel.id == channel_id(LAUNCH)).map(|e| e.channel).expect("launch channel");
+    let firmware_ch = channels().into_iter().find(|e| e.channel.id == channel_id(FIRMWARE)).map(|e| e.channel).expect("firmware channel");
+    let msgs = launch_messages();
+    let thermal_msg = msgs.iter().find(|m| m.id == MessageId(id(3, THREAD))).cloned().expect("thermal message");
+    let firmware_msg = msgs.iter().find(|m| m.id == MessageId(id(3, 6))).cloned().expect("firmware message");
+    let proofs_msg = msgs.iter().find(|m| m.id == MessageId(id(3, 8))).cloned().expect("proofs message");
+
+    let message_hits = vec![
+        MessageHit {
+            message: thermal_msg,
+            channel: launch_ch.clone(),
+            excerpt: Excerpt {
+                text: "Thermal results are in. With the new pad the regulator stays at 61 °C under full load, down from 78.".into(),
+                highlights: vec![Highlight { start: 0, end: 7 }],
+            },
+        },
+        MessageHit {
+            message: firmware_msg,
+            channel: launch_ch.clone(),
+            excerpt: Excerpt {
+                text:
+                    "Firmware side is ready too. 2.4.0-rc2 is on the bench units, notes are in #firmware. Battery gauge drifts when cold."
+                        .into(),
+                highlights: vec![Highlight { start: 0, end: 8 }, Highlight { start: 75, end: 83 }],
+            },
+        },
+        MessageHit {
+            message: proofs_msg,
+            channel: launch_ch.clone(),
+            excerpt: Excerpt {
+                text: "Packaging proofs arrived and the orange is right this time. Photos here: proof photos".into(),
+                highlights: vec![Highlight { start: 10, end: 16 }],
+            },
+        },
+    ];
+
+    let mut file1 = demo_file(11, "mk2-thermal-report.pdf", 482_304, "application/pdf", FileKind::Pdf, TOMAS);
+    file1.created_at = ago(62);
+    let mut file2 = demo_file(12, "firmware-2.4.0-rc2-notes.md", 18_420, "text/markdown", FileKind::Text, DEV);
+    file2.created_at = ago(50);
+    let file_hits = vec![
+        FileHit {
+            file: file1,
+            channel: launch_ch.clone(),
+            message: MessageId(id(3, THREAD)),
+            thread: None,
+            seq: Some(EventSeq(900 + THREAD as i64)),
+            excerpt: Excerpt { text: "mk2-thermal-report.pdf".into(), highlights: vec![Highlight { start: 4, end: 11 }] },
+        },
+        FileHit {
+            file: file2,
+            channel: firmware_ch.clone(),
+            message: MessageId(id(3, 6)),
+            thread: None,
+            seq: Some(EventSeq(906)),
+            excerpt: Excerpt { text: "firmware-2.4.0-rc2-notes.md".into(), highlights: vec![Highlight { start: 0, end: 8 }] },
+        },
+    ];
+
+    let quick_channels = vec![
+        QuickChannel { channel: launch_ch, joined: true },
+        QuickChannel { channel: firmware_ch, joined: true },
+        QuickChannel {
+            channel: channel(10, ChannelKind::Public, "book-club", ("", "One book a month, no homework."), Standing::Read).channel,
+            joined: false,
+        },
+    ];
+    let quick_members: Vec<Member> = members().into_iter().filter(|m| m.id == member_id(TOMAS) || m.id == member_id(DEV)).collect();
+    (message_hits, file_hits, quick_channels, quick_members)
+}
+
+/// Quick switcher opened with unread and recent conversations from the store.
+pub fn quick_switcher_scene(app: &mut App) {
+    app.quick_switcher.open = true;
+    app.quick_switcher.query = TextEdit::default();
+    app.quick_switcher.selected = Some(QuickItemId::Channel(channel_id(4)));
+}
+
+/// Quick switcher while typing, showing store matches joined by server channels, files, and the
+/// trailing "Search messages" row.
+pub fn quick_switcher_typing_scene(app: &mut App) {
+    let (_, files, chans, _) = sample_search_data();
+    app.quick_switcher.open = true;
+    app.quick_switcher.query = TextEdit::new("mk2");
+    app.quick_switcher.selected = Some(QuickItemId::Channel(channel_id(LAUNCH)));
+    app.quick_switcher.server_channels = vec![chans[2].clone()];
+    app.quick_switcher.server_files = vec![files[0].clone()];
+}
+
+/// Message search open with empty query, showing saved recent searches and filter tips.
+pub fn search_recent_scene(app: &mut App) {
+    app.record_recent_search("in:#launch-mk2 thermal");
+    app.record_recent_search("from:@Tomás has:file");
+    app.record_recent_search("battery gauge is:thread");
+    app.search.mode = Some(SearchViewMode::Page);
+    app.search.query = TextEdit::default();
+}
+
+/// Message search full results page with active filter chips, tabs with counts, and highlighted hits.
+pub fn search_results_scene(app: &mut App) {
+    let (messages, files, chans, people) = sample_search_data();
+    app.search.mode = Some(SearchViewMode::Page);
+    app.search.tab = SearchTab::Messages;
+    app.search.query = TextEdit::new("in:#launch-mk2 from:@Tomás has:link thermal");
+    app.search.submitted_query = app.search.query.text.clone();
+    app.search.messages.hits = messages;
+    app.search.messages.next = Some("cursor-2".into());
+    app.search.files.hits = files;
+    app.search.server_channels = chans;
+    app.search.server_members = people;
+    app.search.selected = Some(0);
+}
+
+/// Message search docked beside `#launch-mk2` after opening a hit in place with highlight.
+pub fn search_docked_scene(app: &mut App) {
+    search_results_scene(app);
+    app.search.mode = Some(SearchViewMode::Docked);
+    app.search.messages.next = None;
+    let target = MessageId(id(3, 8));
+    app.search.active_message = Some(target);
+    app.search.selected = Some(2);
+    let until = app.now.saturating_add(JUMP_HIGHLIGHT_DURATION).unwrap_or(Timestamp::MAX);
+    if let Some(home) = &mut app.home {
+        home.transcript.highlight_message(target, until);
+    }
+}
+
+/// Message search on the Files tab with highlighted filenames.
+pub fn search_files_scene(app: &mut App) {
+    search_results_scene(app);
+    app.search.tab = SearchTab::Files;
+}
+
+/// Message search showing a helpful empty state with a "Clear filters" action.
+pub fn search_empty_scene(app: &mut App) {
+    app.search.mode = Some(SearchViewMode::Page);
+    app.search.tab = SearchTab::Messages;
+    app.search.query = TextEdit::new("in:#launch-mk2 has:file quantum-flux");
+    app.search.submitted_query = app.search.query.text.clone();
+}
+
+/// Message search showing an in-place error with a "Try again" button.
+pub fn search_error_scene(app: &mut App) {
+    app.search.mode = Some(SearchViewMode::Page);
+    app.search.tab = SearchTab::Messages;
+    app.search.query = TextEdit::new("thermal");
+    app.search.submitted_query = "thermal".into();
+    app.search.messages.error = Some("The server can't be reached. Check your connection and try again.".into());
+}
+
+/// Message search results at 150% text size for verifying narrow and large-text layout.
+pub fn search_large_text_scene(app: &mut App) {
+    search_results_scene(app);
+    app.preferences.text_size = 150;
+}
+
+/// Read-only preview of an unjoined public channel before joining.
+pub fn channel_preview_scene(app: &mut App) {
+    let preview = channel(
+        10,
+        ChannelKind::Public,
+        "book-club",
+        ("Monthly read: The Design of Everyday Things", "One book a month, no homework."),
+        Standing::Read,
+    )
+    .channel;
+    let preview_msgs = vec![
+        message(90, 10, YUKI, 180, "Chapters 1–3 discussion is on Thursday at 4 PM."),
+        message(91, 10, INGRID, 120, "Loved the section on affordances and signifiers — bringing coffee."),
+    ];
+    if let Some(home) = &mut app.home {
+        let req = History { channel: preview.id, thread: None, from: Anchor::Latest, limit: MAX_PAGE };
+        home.store.add_page(
+            req,
+            HistoryOutput { messages: preview_msgs, more_before: false, more_after: false, seq: EventSeq(1_000), expansions: Vec::new() },
+        );
+    }
+    app.preview_channel(preview);
+}
+
+/// People directory showing roles, titles, active statuses, and local times.
+pub fn people_directory_scene(app: &mut App) {
+    app.directory.open = true;
+}
+
+/// People directory in compact density using the Forest theme.
+pub fn people_directory_compact_scene(app: &mut App) {
+    app.directory.open = true;
+    app.preferences.density = Density::Compact;
+    app.preferences.theme = ThemeId::Forest;
+}
+
+/// Mention suggestions matching both a person (`Dev`) and an enabled group (`@design`).
+pub fn suggest_mention_groups_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    if let Some(home) = &mut app.home {
+        let mut edit = TextEdit::new("Looping in @de");
+        edit.focused = true;
+        home.drafts.insert(place, edit);
+    }
+}
+
+/// Floating group card opened from a `@design` mention, showing members and current membership.
+pub fn group_card_scene(app: &mut App) {
+    group_mention_scene(app);
+    if let Some(home) = &mut app.home {
+        home.groups.show_card_demo(design_group().id, vec![member_id(MAYA), member_id(YUKI), member_id(NOOR)]);
+    }
+}
+
+/// Floating group card for a disabled user group, showing its disabled state and non-membership.
+pub fn group_card_disabled_scene(app: &mut App) {
+    group_mention_scene(app);
+    if let Some(home) = &mut app.home {
+        home.groups.show_card_demo(legacy_group().id, vec![member_id(SAM), member_id(INGRID)]);
+    }
+}
+
+/// Workspace user groups dialog listing active groups and disabled groups apart.
+pub fn groups_list_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.groups.show_list_demo("");
+    }
+}
+
+/// Workspace user groups dialog when no groups exist yet.
+pub fn groups_empty_scene(app: &mut App) {
+    let workspace = Workspace {
+        id: WorkspaceId(id(0, 1)),
+        org_id: OrgId(id(0, 2)),
+        name: "Northwind".into(),
+        slug: "northwind".into(),
+        icon_file: None,
+        settings: WorkspaceSettings::default(),
+        created_at: ago(60 * 24 * 90),
+    };
+    let boot = BootOutput {
+        workspace,
+        me: member_id(MAYA),
+        away: false,
+        members: members(),
+        channels: channels(),
+        groups: Vec::new(),
+        unread_threads: 0,
+        followed_threads: Vec::new(),
+        sections: demo_sections(),
+        max_file_bytes: Some(rivet_core::file::DEFAULT_MAX_FILE_BYTES),
+        emoji: Vec::new(),
+        notifications: rivet_core::notify::Preferences::default(),
+        seq: EventSeq(1_000),
+    };
+    if let Ok(store) = Store::new(boot) {
+        app.show(store);
+        if let Some(home) = &mut app.home {
+            home.connection = Connection::Online;
+            home.groups.show_list_demo("");
+        }
+    }
+}
+
+/// Create user group form showing an inline server error beneath the taken handle field.
+pub fn groups_form_error_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.groups.show_form_demo(
+            None,
+            "Design Systems",
+            "design",
+            "Shared components and typography",
+            vec![channel_id(LAUNCH), channel_id(3)],
+            Some("There's already a group called @design."),
+        );
+    }
+}
+
+/// Group members editor with a new member checked and the default-channel auto-join notice visible.
+pub fn groups_members_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let initial = vec![member_id(MAYA), member_id(YUKI), member_id(NOOR)];
+        let chosen = vec![member_id(MAYA), member_id(YUKI), member_id(NOOR), member_id(TOMAS)];
+        home.groups.show_members_demo(design_group().id, initial, chosen);
+    }
+}
+
+/// User groups list as a regular member who is not allowed to manage groups.
+pub fn groups_readonly_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let mut me = home.store.me().clone();
+        me.role = Role::Member;
+        home.store.apply(EventSeq(1_001), Event::MemberUpdated { member: me });
+        home.groups.show_list_demo("");
+    }
+}
+
+/// Builds a demo external [`LinkPreview`] with optional server image path and dimensions.
+fn demo_link_preview(
+    url: &str,
+    site_name: Option<&str>,
+    title: Option<&str>,
+    description: Option<&str>,
+    image: Option<&str>,
+) -> LinkPreview {
+    LinkPreview {
+        url: url.into(),
+        site_name: site_name.map(str::to_owned),
+        title: title.map(str::to_owned),
+        description: description.map(str::to_owned),
+        image: image.map(str::to_owned),
+        image_width: image.map(|_| 1200),
+        image_height: image.map(|_| 630),
+    }
+}
+
+/// Page preview with a loaded picture under a message.
+pub fn link_preview_scene(app: &mut App) {
+    let image_path = "/links/images/0197a5f0-0000-7000-8000-000000000901";
+    if let Some(home) = &mut app.home {
+        home.link_previews.seed_ready(image_path, demo_card_image(DemoImage::WarmHorizon));
+        let mut msg =
+            message(90, LAUNCH, MAYA, 2, "The thermal enclosure write-up is live: https://hardware.example.com/mk2/thermal-guide");
+        msg.seq = EventSeq(1_010);
+        msg.previews = vec![demo_link_preview(
+            "https://hardware.example.com/mk2/thermal-guide",
+            Some("Northstar Hardware Journal"),
+            Some("Designing passive heat spreaders for compact sealed enclosures"),
+            Some(
+                "Bench notes from our 40 °C soak tests, pad thickness trade-offs, and how a 1.5 mm copper bridge shaved nine degrees off the regulator.",
+            ),
+            Some(image_path),
+        )];
+        home.store.apply(EventSeq(1_010), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Page preview without a picture under a message.
+pub fn link_preview_no_image_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let mut msg = message(91, LAUNCH, TOMAS, 2, "Full checklist is published here: https://specs.example.com/rev3/fcc-precheck");
+        msg.seq = EventSeq(1_011);
+        msg.previews = vec![demo_link_preview(
+            "https://specs.example.com/rev3/fcc-precheck",
+            Some("Compliance Docs"),
+            Some("Pre-certification EMC and radiated emissions checklist"),
+            Some("Required shielding measurements, cable ferrite placement, and lab sign-off criteria before the final chamber run."),
+            None,
+        )];
+        home.store.apply(EventSeq(1_011), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Several link preview cards stacked under one message, mixing pictured and text-only links.
+pub fn link_previews_stacked_scene(app: &mut App) {
+    let image_two = "/links/images/0197a5f0-0000-7000-8000-000000000903";
+    if let Some(home) = &mut app.home {
+        home.link_previews.seed_ready(image_two, demo_card_image(DemoImage::CoastalChart));
+        let mut msg = message(
+            92,
+            LAUNCH,
+            MAYA,
+            2,
+            "Three references for tomorrow's launch review:\nhttps://specs.example.com/rev3/fcc-precheck\nhttps://notes.example.com/battery-curve\nhttps://hardware.example.com/mk2/bom-freeze",
+        );
+        msg.seq = EventSeq(1_012);
+        msg.previews = vec![
+            demo_link_preview(
+                "https://specs.example.com/rev3/fcc-precheck",
+                Some("Compliance Docs"),
+                Some("Pre-certification EMC checklist"),
+                Some("Required shielding measurements and lab sign-off criteria before chamber testing."),
+                None,
+            ),
+            demo_link_preview(
+                "https://notes.example.com/battery-curve",
+                Some("Field Telemetry"),
+                Some("Cold-weather discharge curves across firmware 2.3 and 2.4"),
+                Some("Comparing cell voltage sag at -10 °C under continuous radio transmission."),
+                Some(image_two),
+            ),
+            demo_link_preview(
+                "https://hardware.example.com/mk2/bom-freeze",
+                Some("Northstar Hardware Journal"),
+                Some("Revision 3 bill of materials sign-off"),
+                Some("Approved second-source regulators and enclosure fasteners for the pilot build."),
+                None,
+            ),
+        ];
+        home.store.apply(EventSeq(1_012), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Page preview whose image is still loading, keeping vertical space reserved.
+pub fn link_preview_loading_scene(app: &mut App) {
+    let image_path = "/links/images/0197a5f0-0000-7000-8000-000000000904";
+    if let Some(home) = &mut app.home {
+        home.link_previews.seed_loading(image_path);
+        let mut msg = message(93, LAUNCH, MAYA, 2, "Fresh photos from the pilot line: https://factory.example.com/runs/pilot-04");
+        msg.seq = EventSeq(1_013);
+        msg.previews = vec![demo_link_preview(
+            "https://factory.example.com/runs/pilot-04",
+            Some("Assembly Log"),
+            Some("Pilot run #4 fixture calibration and optical inspection"),
+            Some("First twenty enclosures passed seam tolerance checks with zero cosmetic rejects."),
+            Some(image_path),
+        )];
+        home.store.apply(EventSeq(1_013), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Page preview whose image failed to load, showing the calm text-only card without an error box.
+pub fn link_preview_failed_scene(app: &mut App) {
+    let image_path = "/links/images/0197a5f0-0000-7000-8000-000000000905";
+    if let Some(home) = &mut app.home {
+        home.link_previews.seed_failed(image_path);
+        let mut msg = message(94, LAUNCH, MAYA, 2, "Release summary is up: https://status.example.com/releases/2-4");
+        msg.seq = EventSeq(1_014);
+        msg.previews = vec![demo_link_preview(
+            "https://status.example.com/releases/2-4",
+            Some("Release Notes"),
+            Some("Firmware 2.4.0-rc2 changelog and rollout schedule"),
+            Some("Includes lower standby draw, faster wake-from-sleep handshake, and updated calibration tables."),
+            Some(image_path),
+        )];
+        home.store.apply(EventSeq(1_014), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Same-workspace message expansion card under a message quoting an earlier message.
+pub fn link_expansion_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let workspace = home.store.workspace().id;
+        let target_channel = channel_id(FIRMWARE);
+        let target_msg = MessageId(id(3, 500));
+        let link = MessageLink { workspace, channel: target_channel, message: target_msg, thread: None, seq: Some(EventSeq(400)) };
+        let url = link.to_url_string();
+        let mut msg = message(95, LAUNCH, MAYA, 2, &format!("Here is the exact firmware sign-off from earlier: {url}"));
+        msg.seq = EventSeq(1_015);
+        let source_id = msg.id;
+        home.store.apply(EventSeq(1_015), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+        home.store.set_expansions(
+            source_id,
+            vec![MessageExpansion {
+                source: source_id,
+                url,
+                message: target_msg,
+                channel: target_channel,
+                channel_name: "firmware".into(),
+                author: member_id(TOMAS),
+                created_at: ago(48),
+                text: "Cut `2.4.0-rc2` with the corrected regulator table. Four-hour soak stayed below 62 °C across all five test units."
+                    .into(),
+            }],
+        );
+    }
+    app.changed();
 }

@@ -77,6 +77,6 @@ async fn guests_see_only_what_they_are_added_to(db: PgPool) {
     assert!(guest.boot().await.channels.is_empty());
     let general = ada.channel("general").await;
     assert_eq!(guest.refused(rivet_core::channel::Join { channel: general }).await, ErrorCode::NotFound);
-    assert_eq!(guest.refused(Browse { query: String::new(), after: None }).await, ErrorCode::Forbidden);
+    assert_eq!(guest.refused(Browse::default()).await, ErrorCode::Forbidden);
     assert_eq!(guest.refused(CreateChannel { name: "mine".into(), purpose: String::new(), private: false }).await, ErrorCode::Forbidden);
 }
