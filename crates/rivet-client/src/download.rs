@@ -26,8 +26,11 @@ const EVENT_BUFFER: usize = 32;
 const PROGRESS_STEP_BYTES: u64 = 32 * 1024;
 /// Largest error body read from a failed download response (64 KiB).
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
-/// Maximum sanitized file name length in characters, safely under OS component limits.
-const MAX_SAFE_NAME_CHARS: usize = 180;
+/// Maximum sanitized file name length in UTF-8 bytes, leaving room under the 255-byte filesystem
+/// component limit for collision suffixes such as ` (12)` or ` (10000)`.
+pub const MAX_SAFE_NAME_BYTES: usize = 200;
+/// Maximum UTF-8 byte length kept for a file extension before treating the whole token as a stem.
+const MAX_EXTENSION_BYTES: usize = 32;
 /// Maximum numbered collision suffixes (`name (1).ext`, …) tried before falling back to a UUID.
 const MAX_COLLISION_TRIES: usize = 10_000;
 
@@ -140,22 +143,39 @@ pub fn safe_download_name(raw: &str) -> String {
         safe_stem.insert(0, '_');
     }
 
-    // Cap total character length while keeping the extension intact when possible.
-    let ext_chars = ext.map_or(0, |e| e.chars().count() + 1);
-    let max_stem = MAX_SAFE_NAME_CHARS.saturating_sub(ext_chars).max(1);
-    if safe_stem.chars().count() > max_stem {
-        safe_stem = safe_stem.chars().take(max_stem).collect::<String>().trim_end_matches([' ', '.']).to_owned();
+    // Cap total UTF-8 byte length at a character boundary while keeping the extension intact and
+    // leaving room for collision suffixes like ` (12)` or ` (10000)`.
+    let ext_bytes = ext.map_or(0, |e| e.len() + 1);
+    let max_stem_bytes = MAX_SAFE_NAME_BYTES.saturating_sub(ext_bytes).max(1);
+    if safe_stem.len() > max_stem_bytes {
+        safe_stem = truncate_utf8_bytes(&safe_stem, max_stem_bytes).trim_end_matches([' ', '.']).to_owned();
         if safe_stem.is_empty() {
             safe_stem = "file".to_owned();
+        }
+        // Truncating can expose a Windows reserved device name (for example `CON...` cut to `CON`).
+        if is_windows_reserved(&safe_stem) {
+            safe_stem.insert(0, '_');
+            if safe_stem.len() > max_stem_bytes {
+                safe_stem = truncate_utf8_bytes(&safe_stem, max_stem_bytes).trim_end_matches([' ', '.']).to_owned();
+            }
         }
     }
 
     match ext {
-        Some(ext) if !ext.is_empty() && safe_stem.chars().count() + 1 + ext.chars().count() <= MAX_SAFE_NAME_CHARS => {
+        Some(ext) if !ext.is_empty() && safe_stem.len() + 1 + ext.len() <= MAX_SAFE_NAME_BYTES => {
             format!("{safe_stem}.{ext}")
         }
         _ => safe_stem,
     }
+}
+
+/// Returns the longest prefix of `s` whose UTF-8 byte length is at most `max_bytes`, always
+/// stopping on a valid UTF-8 character boundary.
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    &s[..s.floor_char_boundary(max_bytes)]
 }
 
 /// Returns `true` for Unicode bidirectional formatting characters that can spoof file extensions
@@ -178,6 +198,7 @@ fn split_stem_ext(name: &str) -> (&str, Option<&str>) {
     if let Some((stem, ext)) = name.rsplit_once('.')
         && !stem.is_empty()
         && !ext.is_empty()
+        && ext.len() <= MAX_EXTENSION_BYTES
         && ext.chars().count() <= 16
         && !ext.contains(' ')
     {
@@ -431,7 +452,37 @@ mod tests {
         let long = format!("{}.png", "a".repeat(250));
         let cleaned = safe_download_name(&long);
         assert!(cleaned.ends_with(".png"));
-        assert!(cleaned.chars().count() <= MAX_SAFE_NAME_CHARS);
+        assert!(cleaned.len() <= MAX_SAFE_NAME_BYTES);
+    }
+
+    /// Multibyte UTF-8 names (CJK and 4-byte emoji) are truncated by UTF-8 bytes on character
+    /// boundaries, keeping the extension and room for collision suffixes like ` (12)` and ` (10000)`.
+    #[test]
+    fn safe_download_name_caps_utf8_bytes_with_room_for_extension_and_suffix() {
+        // 120 3-byte Japanese characters (360 UTF-8 bytes) plus `.png`.
+        let cjk = format!("{}.png", "漢".repeat(120));
+        let cleaned_cjk = safe_download_name(&cjk);
+        assert!(cleaned_cjk.ends_with(".png"));
+        assert!(cleaned_cjk.len() <= MAX_SAFE_NAME_BYTES);
+        assert!(numbered_name(&cleaned_cjk, 12).len() <= 255);
+        assert!(numbered_name(&cleaned_cjk, MAX_COLLISION_TRIES).len() <= 255);
+
+        // 80 4-byte emoji characters (320 UTF-8 bytes) plus `.tar.gz`.
+        let emoji = format!("{}.gz", "🚀".repeat(80));
+        let cleaned_emoji = safe_download_name(&emoji);
+        assert!(cleaned_emoji.ends_with(".gz"));
+        assert!(cleaned_emoji.len() <= MAX_SAFE_NAME_BYTES);
+        assert!(numbered_name(&cleaned_emoji, 12).len() <= 255);
+        assert!(numbered_name(&cleaned_emoji, MAX_COLLISION_TRIES).len() <= 255);
+        // Must end on a full emoji before `.gz`.
+        let stem = cleaned_emoji.strip_suffix(".gz").unwrap();
+        assert!(stem.chars().all(|c| c == '🚀'));
+
+        // Overlong multibyte extension is treated as part of the stem and still capped safely.
+        let huge_ext = format!("doc.{}", "é".repeat(40));
+        let cleaned_ext = safe_download_name(&huge_ext);
+        assert!(cleaned_ext.len() <= MAX_SAFE_NAME_BYTES);
+        assert!(numbered_name(&cleaned_ext, MAX_COLLISION_TRIES).len() <= 255);
     }
 
     /// `place_without_overwrite` never overwrites an existing file and removes the `.part` file.

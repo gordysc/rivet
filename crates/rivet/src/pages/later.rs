@@ -852,7 +852,16 @@ impl App {
             match answer {
                 Ok(output) => {
                     let next = output.next.clone();
-                    let stored = app.home.as_mut().is_some_and(|home| home.store.add_saved_page(output));
+                    let origins = crate::files::collect_saved_origins(&output.items);
+                    let stored = app.home.as_mut().is_some_and(|home| {
+                        let ok = home.store.add_saved_page(output);
+                        if ok {
+                            for (file_id, origin) in origins {
+                                home.files.record_origin(file_id, origin);
+                            }
+                        }
+                        ok
+                    });
                     if !stored {
                         if let Some(home) = &mut app.home {
                             home.later.saved_state_retry.entry(state).or_insert_with(LaterRetry::in_flight).failed(now);

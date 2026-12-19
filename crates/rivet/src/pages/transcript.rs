@@ -1,5 +1,7 @@
 //! A conversation: a channel's messages or a thread's, day by day, newest at the bottom.
 
+use std::ops::Range;
+
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
@@ -79,6 +81,8 @@ pub struct Transcript {
     highlight: Option<(MessageId, Timestamp)>,
     /// Message waiting to be scrolled into view on the next layout pass after its page loads.
     pending_scroll: Option<MessageId>,
+    /// Range of [`Self::rows`] indices currently visible in the scroll viewport, reported by Rune.
+    visible_rows: Option<Range<usize>>,
 }
 
 impl Transcript {
@@ -301,6 +305,38 @@ impl Transcript {
         place.thread.map_or_else(|| store.timeline(place.channel), |thread| store.thread(thread))
     }
 
+    /// Records the visible slice of display rows reported by the virtual list, returning `true`
+    /// when the range changed.
+    pub fn set_visible_rows(&mut self, range: Range<usize>) -> bool {
+        if self.visible_rows.as_ref() == Some(&range) {
+            return false;
+        }
+        self.visible_rows = Some(range);
+        true
+    }
+
+    /// Maps the currently visible display-row slice to the corresponding [`Timeline::items`]
+    /// index span, or `None` before the first layout pass or when no message rows are visible.
+    #[must_use]
+    pub fn visible_item_range(&self) -> Option<Range<usize>> {
+        let range = self.visible_rows.as_ref()?;
+        let len = self.rows.len();
+        let start = range.start.min(len);
+        let end = range.end.min(len);
+        if start >= end {
+            return None;
+        }
+        let mut first: Option<usize> = None;
+        let mut last: Option<usize> = None;
+        for row in &self.rows[start..end] {
+            if let Row::Item { index, .. } = *row {
+                first = Some(first.map_or(index, |cur| cur.min(index)));
+                last = Some(last.map_or(index, |cur| cur.max(index)));
+            }
+        }
+        first.zip(last).map(|(lo, hi)| lo..hi + 1)
+    }
+
     /// Brings the rows up to date with the messages. Does nothing when no message has changed.
     pub fn sync(&mut self, store: &Store, zone: &TimeZone) {
         let Some(timeline) = self.timeline(store) else { return };
@@ -309,6 +345,9 @@ impl Transcript {
             return;
         }
         self.rows = rows(timeline.items(), self.unread_after, self.manual_unread, store.me().id, zone);
+        if self.rows.is_empty() {
+            self.visible_rows = None;
+        }
         self.version = Some(version);
     }
 }
@@ -451,7 +490,16 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
             theme::tokens(k).reduced_motion,
             k.dark,
             ui.prefs,
-        ));
+        ))
+        .on_visible_rows(move |s: &mut App, range| {
+            let changed = s.home.as_mut().and_then(|home| home.transcript_at(place)).is_some_and(|tr| tr.set_visible_rows(range));
+            if !changed {
+                return false;
+            }
+            let before = s.home.as_ref().map(|h| h.files.version());
+            s.request_file_previews();
+            s.home.as_ref().map(|h| h.files.version()) != before
+        });
     if let Some(active) = active_descendant {
         rows = rows.active_descendant(active);
     }

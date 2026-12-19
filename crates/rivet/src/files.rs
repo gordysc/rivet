@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::env;
+use std::ops::Range;
 use std::path::PathBuf;
 
 use jiff::{SignedDuration, Timestamp};
@@ -15,6 +16,8 @@ use rivet_client::download::DownloadProgress;
 use rivet_client::store::Item;
 use rivet_core::file::{File, FileKind, FileShare, List as ListFiles};
 use rivet_core::message::Message;
+use rivet_core::pins::Pin;
+use rivet_core::saved::{SavedItem, SavedState};
 use rivet_core::{ApiError, ChannelId, ErrorCode, Event, EventSeq, FileId, MemberId, MessageId};
 use rune::{ImageLimits, Pixels, TextEdit, Tx};
 use rune_kit::ImageZoom;
@@ -546,6 +549,9 @@ struct TextEntry {
     state: FileTextState,
     /// UTF-8 byte footprint (`0` when failed).
     bytes: usize,
+    /// Byte limit satisfied or failed at, preventing repeated automatic retries at the same or
+    /// smaller limit while still allowing snippet-to-viewer upgrades or explicit retries.
+    limit_bytes: usize,
     /// Monotonic LRU stamp.
     touched: u64,
 }
@@ -677,7 +683,7 @@ impl TextCache {
         if let Some(entry) = self.entries.get(&file) {
             match &entry.state {
                 FileTextState::Ready(content) if !content.truncated || content.limit_bytes >= limit_bytes => return None,
-                FileTextState::Failed(_) if limit_bytes <= MAX_SNIPPET_BYTES => return None,
+                FileTextState::Failed(_) if entry.limit_bytes >= limit_bytes => return None,
                 _ => {}
             }
         }
@@ -693,11 +699,11 @@ impl TextCache {
         if self.in_flight.get(&file).map(|r| r.token) != Some(token) {
             return false;
         }
-        self.in_flight.remove(&file);
+        let limit_bytes = self.in_flight.remove(&file).map_or(MAX_VIEWER_TEXT_BYTES, |req| req.limit_bytes);
         self.demo_loading.remove(&file);
         match result {
             Ok(content) => self.insert_ready(file, content),
-            Err(message) => self.insert_failed(file, message),
+            Err(message) => self.insert_failed(file, message, limit_bytes),
         }
         true
     }
@@ -738,24 +744,25 @@ impl TextCache {
     pub fn seed_failed(&mut self, file: FileId, message: impl Into<String>) {
         self.in_flight.remove(&file);
         self.demo_loading.remove(&file);
-        self.insert_failed(file, message.into());
+        self.insert_failed(file, message.into(), MAX_VIEWER_TEXT_BYTES);
     }
 
     /// Inserts ready text content and evicts oldest settled entries until within bounds.
     fn insert_ready(&mut self, file: FileId, content: TextContent) {
         self.remove_settled(file);
         let bytes = content.text.len();
+        let limit_bytes = content.limit_bytes;
         let stamp = self.next_stamp();
         self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.entries.insert(file, TextEntry { state: FileTextState::Ready(content), bytes, touched: stamp });
+        self.entries.insert(file, TextEntry { state: FileTextState::Ready(content), bytes, limit_bytes, touched: stamp });
         self.evict_if_needed(Some(file));
     }
 
     /// Inserts a failed marker and evicts oldest settled entries until within bounds.
-    fn insert_failed(&mut self, file: FileId, message: String) {
+    fn insert_failed(&mut self, file: FileId, message: String, limit_bytes: usize) {
         self.remove_settled(file);
         let stamp = self.next_stamp();
-        self.entries.insert(file, TextEntry { state: FileTextState::Failed(message), bytes: 0, touched: stamp });
+        self.entries.insert(file, TextEntry { state: FileTextState::Failed(message), bytes: 0, limit_bytes, touched: stamp });
         self.evict_if_needed(Some(file));
     }
 
@@ -961,18 +968,44 @@ pub struct FileBrowserState {
     pub return_focus: Option<String>,
     /// Keyboard-selected file row ID.
     pub selected: Option<FileId>,
+    /// Approximate index range of [`Self::items`] currently visible in the scroll viewport.
+    pub visible_range: Option<Range<usize>>,
 }
 
 impl FileBrowserState {
-    /// Closes the File browser, cancels pending debounces, and bumps [`Self::request_gen`] so
-    /// late responses are discarded.
-    pub fn close(&mut self) {
-        self.open = false;
-        self.menu = None;
+    /// Cancels pending debounces and advances [`Self::request_gen`] so any outstanding
+    /// `files.list` response is ignored.
+    pub fn invalidate_requests(&mut self) {
         self.loading = false;
         self.loading_more = false;
         self.debounce.cancel();
         self.request_gen = self.request_gen.wrapping_add(1);
+    }
+
+    /// Closes the File browser page within the same workspace while keeping its search text,
+    /// filters, and rows for the next time it is opened, invalidating any in-flight requests.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.menu = None;
+        self.invalidate_requests();
+    }
+
+    /// Resets the entire File browser state (filters, query, rows, pagination, selection, and
+    /// focus target) when switching workspaces or signing out, while preserving a monotonic
+    /// [`Self::request_gen`] so late responses from the old workspace are still rejected.
+    pub fn reset(&mut self) {
+        let next_gen = self.request_gen.wrapping_add(1);
+        *self = Self { request_gen: next_gen, ..Self::default() };
+    }
+
+    /// Records the visible slice of [`Self::items`] reported by the scroll container, returning
+    /// `true` when the range changed.
+    pub fn set_visible_range(&mut self, range: Range<usize>) -> bool {
+        if self.visible_range.as_ref() == Some(&range) {
+            return false;
+        }
+        self.visible_range = Some(range);
+        true
     }
 
     /// Whether any search text or filter is currently applied.
@@ -1018,6 +1051,9 @@ pub struct FilesState {
     pub downloads: HashMap<FileId, ActiveDownload>,
     /// Known `(channel, message)` origins per file, for access-loss cleanup and "Show in channel".
     origins: HashMap<FileId, HashSet<FileOrigin>>,
+    /// Channels this member lost access to during the current session so late responses or stale
+    /// records from those channels are never re-recorded until access is regained.
+    lost_channels: HashSet<ChannelId>,
     /// Files known to have been deleted in this workspace session so stale list answers skip them.
     deleted: HashSet<FileId>,
     /// Optional known media durations (in seconds) seeded by demos or future metadata.
@@ -1048,6 +1084,7 @@ impl FilesState {
             expanded_snippets: HashSet::new(),
             downloads: HashMap::new(),
             origins: HashMap::new(),
+            lost_channels: HashSet::new(),
             deleted: HashSet::new(),
             durations: HashMap::new(),
             viewer: None,
@@ -1067,17 +1104,56 @@ impl FilesState {
         self.version = self.version.wrapping_add(1);
     }
 
-    /// Records that `file` was observed at `origin`.
+    /// Records that `file` was observed at `origin`, unless `file` was deleted or `origin.channel`
+    /// was already lost.
     pub fn record_origin(&mut self, file: FileId, origin: FileOrigin) {
-        if !self.deleted.contains(&file) {
+        if !self.deleted.contains(&file) && !self.lost_channels.contains(&origin.channel) {
             self.origins.entry(file).or_default().insert(origin);
         }
+    }
+
+    /// Records origins for every file directly attached to or forwarded inside `message`.
+    pub fn record_message_origins(&mut self, message: &Message) {
+        if message.deleted {
+            return;
+        }
+        let origin = FileOrigin::from_message(message);
+        for file in &message.files {
+            self.record_origin(file.id, origin);
+        }
+        if let Some(fwd) = &message.forwarded {
+            for file in &fwd.files {
+                self.record_origin(file.id, origin);
+            }
+        }
+    }
+
+    /// Marks `channel` as lost for the current session so stale list answers cannot re-introduce it.
+    pub fn mark_channel_lost(&mut self, channel: ChannelId) {
+        self.lost_channels.insert(channel);
+    }
+
+    /// Clears a previous access-loss marker when the member joins or regains access to `channel`.
+    pub fn mark_channel_accessible(&mut self, channel: ChannelId) {
+        self.lost_channels.remove(&channel);
+    }
+
+    /// Whether `channel` was lost in this workspace session.
+    #[must_use]
+    pub fn is_channel_lost(&self, channel: ChannelId) -> bool {
+        self.lost_channels.contains(&channel)
+    }
+
+    /// Returns one known readable [`FileOrigin`] for `file` outside `lost_channel`, if any.
+    #[must_use]
+    pub fn surviving_origin(&self, file: FileId, lost_channel: ChannelId) -> Option<FileOrigin> {
+        self.origins.get(&file)?.iter().find(|o| o.channel != lost_channel && !self.lost_channels.contains(&o.channel)).copied()
     }
 
     /// Returns one known readable [`FileOrigin`] for `file`, if recorded.
     #[must_use]
     pub fn origin_for(&self, file: FileId) -> Option<FileOrigin> {
-        self.origins.get(&file).and_then(|set| set.iter().next().copied())
+        self.origins.get(&file).and_then(|set| set.iter().find(|o| !self.lost_channels.contains(&o.channel)).copied())
     }
 
     /// Whether `file` was already observed as deleted in this workspace.
@@ -1432,6 +1508,115 @@ fn priority_indices(len: usize, focus: Option<usize>, newest_first: bool) -> Vec
     if newest_first { (0..len).rev().collect() } else { (0..len).collect() }
 }
 
+/// Returns the clamped slice of indices currently visible inside `0..len`.
+fn visible_window_indices(len: usize, visible: Option<Range<usize>>) -> Vec<usize> {
+    let Some(range) = visible else { return Vec::new() };
+    let lo = range.start.min(len);
+    let hi = range.end.min(len);
+    if lo >= hi {
+        return Vec::new();
+    }
+    (lo..hi).collect()
+}
+
+/// Returns indices outside `visible` fanning outward from the visible window (or falls back to
+/// [`priority_indices`] when no visible window has been reported yet).
+fn nearby_window_indices(len: usize, visible: Option<Range<usize>>, focus: Option<usize>, newest_first: bool) -> Vec<usize> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let Some(range) = visible else {
+        return priority_indices(len, focus, newest_first);
+    };
+    let lo = range.start.min(len);
+    let hi = range.end.min(len);
+    if lo >= hi {
+        return priority_indices(len, focus, newest_first);
+    }
+    let mut order = Vec::with_capacity(len.saturating_sub(hi - lo));
+    let mut step = 0usize;
+    while order.len() < len - (hi - lo) {
+        let mut pushed = false;
+        if let Some(after) = hi.checked_add(step)
+            && after < len
+        {
+            order.push(after);
+            pushed = true;
+        }
+        if let Some(before) = lo.checked_sub(step + 1) {
+            order.push(before);
+            pushed = true;
+        }
+        if !pushed {
+            break;
+        }
+        step += 1;
+    }
+    order
+}
+
+/// Collects `(file_id, origin)` pairs for all non-deleted `messages`, including forwarded files.
+pub(crate) fn collect_message_origins(messages: &[Message]) -> Vec<(FileId, FileOrigin)> {
+    let mut out = Vec::new();
+    for msg in messages {
+        if msg.deleted {
+            continue;
+        }
+        let origin = FileOrigin::from_message(msg);
+        for file in &msg.files {
+            out.push((file.id, origin));
+        }
+        if let Some(fwd) = &msg.forwarded {
+            for file in &fwd.files {
+                out.push((file.id, origin));
+            }
+        }
+    }
+    out
+}
+
+/// Collects `(file_id, origin)` pairs for all non-deleted pinned messages.
+pub(crate) fn collect_pin_origins(pins: &[Pin]) -> Vec<(FileId, FileOrigin)> {
+    let mut out = Vec::new();
+    for pin in pins {
+        let msg = &pin.message;
+        if msg.deleted {
+            continue;
+        }
+        let origin = FileOrigin::from_message(msg);
+        for file in &msg.files {
+            out.push((file.id, origin));
+        }
+        if let Some(fwd) = &msg.forwarded {
+            for file in &fwd.files {
+                out.push((file.id, origin));
+            }
+        }
+    }
+    out
+}
+
+/// Collects `(file_id, origin)` pairs for all non-deleted Later saved items.
+pub(crate) fn collect_saved_origins(items: &[SavedItem]) -> Vec<(FileId, FileOrigin)> {
+    let mut out = Vec::new();
+    for item in items {
+        let msg = &item.message;
+        if msg.deleted {
+            continue;
+        }
+        let origin = FileOrigin::from_message(msg);
+        for file in &msg.files {
+            out.push((file.id, origin));
+        }
+        if let Some(fwd) = &msg.forwarded {
+            for file in &fwd.files {
+                out.push((file.id, origin));
+            }
+        }
+    }
+    out
+}
+
 /// Returns `true` if `file` is still referenced by at least one readable non-deleted message in
 /// `home.store` (excluding `ignore_channel` when a channel is being removed).
 fn file_still_in_store(home: &Home, file: FileId, ignore_channel: Option<ChannelId>) -> bool {
@@ -1459,7 +1644,58 @@ fn file_still_in_store(home: &Home, file: FileId, ignore_channel: Option<Channel
     {
         return true;
     }
+    for state in [SavedState::InProgress, SavedState::Archived, SavedState::Completed] {
+        for record in home.store.saved_items(state) {
+            if Some(record.entry.channel) == ignore_channel || home.store.channel(record.entry.channel).is_none() {
+                continue;
+            }
+            if record.message.as_ref().is_some_and(|msg| !msg.deleted && message_has_file(msg, file)) {
+                return true;
+            }
+        }
+    }
     false
+}
+
+/// Returns one surviving [`FileOrigin`] for `file` from `home.store` outside `ignore_channel`.
+fn store_origin_for(home: &Home, file: FileId, ignore_channel: Option<ChannelId>) -> Option<FileOrigin> {
+    for entry in home.store.channels() {
+        let ch = entry.channel.id;
+        if Some(ch) == ignore_channel {
+            continue;
+        }
+        if let Some(tl) = home.store.timeline(ch) {
+            for item in tl.items() {
+                if let Item::Message(msg) = item
+                    && !msg.deleted
+                    && message_has_file(msg, file)
+                {
+                    return Some(FileOrigin::from_message(msg));
+                }
+            }
+        }
+        if let Some(pins) = home.store.pins(ch) {
+            for pin in pins {
+                if !pin.message.deleted && message_has_file(&pin.message, file) {
+                    return Some(FileOrigin::from_message(&pin.message));
+                }
+            }
+        }
+    }
+    for state in [SavedState::InProgress, SavedState::Archived, SavedState::Completed] {
+        for record in home.store.saved_items(state) {
+            if Some(record.entry.channel) == ignore_channel || home.store.channel(record.entry.channel).is_none() {
+                continue;
+            }
+            if let Some(msg) = &record.message
+                && !msg.deleted
+                && message_has_file(msg, file)
+            {
+                return Some(FileOrigin::from_message(msg));
+            }
+        }
+    }
+    None
 }
 
 /// Whether any confirmed non-deleted message in `items` carries or forwards `file`.
@@ -1633,6 +1869,8 @@ impl App {
                 && matches!(error.code, ErrorCode::NotFound | ErrorCode::Forbidden)
             {
                 app.evict_lost_file(file_id, error.code == ErrorCode::NotFound);
+                // A freed in-flight slot lets the currently viewed file start immediately.
+                app.request_viewer_content();
                 return;
             }
             if let Some(home) = &mut app.home
@@ -1640,6 +1878,9 @@ impl App {
             {
                 home.files.bump();
             }
+            // Retry only the currently displayed viewer item now that a full-image slot is free;
+            // items the user already stepped past are never requested.
+            app.request_viewer_content();
         });
     }
 
@@ -1654,26 +1895,31 @@ impl App {
         if let Some(home) = &mut self.home {
             home.files.bump();
         }
-        self.backend.fetch_file_text(file_id, limit_bytes, move |app, answer| match answer {
-            Ok(bytes) => {
-                let decoded = decode_text_bytes(&bytes, file_size, limit_bytes);
-                if let Some(home) = &mut app.home
-                    && home.files.texts.finish_load(file_id, token, decoded)
-                {
-                    home.files.bump();
+        self.backend.fetch_file_text(file_id, limit_bytes, move |app, answer| {
+            match answer {
+                Ok(bytes) => {
+                    let decoded = decode_text_bytes(&bytes, file_size, limit_bytes);
+                    if let Some(home) = &mut app.home
+                        && home.files.texts.finish_load(file_id, token, decoded)
+                    {
+                        home.files.bump();
+                    }
+                }
+                Err(error) => {
+                    if matches!(error.code, ErrorCode::NotFound | ErrorCode::Forbidden) {
+                        app.evict_lost_file(file_id, error.code == ErrorCode::NotFound);
+                        app.request_viewer_content();
+                        return;
+                    }
+                    if let Some(home) = &mut app.home
+                        && home.files.texts.finish_load(file_id, token, Err(error.message))
+                    {
+                        home.files.bump();
+                    }
                 }
             }
-            Err(error) => {
-                if matches!(error.code, ErrorCode::NotFound | ErrorCode::Forbidden) {
-                    app.evict_lost_file(file_id, error.code == ErrorCode::NotFound);
-                    return;
-                }
-                if let Some(home) = &mut app.home
-                    && home.files.texts.finish_load(file_id, token, Err(error.message))
-                {
-                    home.files.bump();
-                }
-            }
+            // Prioritize the currently viewed text file if it waited for a free text slot.
+            app.request_viewer_content();
         });
     }
 
@@ -1708,16 +1954,106 @@ impl App {
         self.start_text_fetch(file_id, file_size, limit);
     }
 
+    /// Records every known [`FileOrigin`] for `file_id` from loaded timelines, threads, pins,
+    /// Later saved items, the viewer, the file browser, channel details, and search results.
+    fn sync_known_origins_for(&mut self, file_id: FileId) {
+        let mut found: Vec<FileOrigin> = Vec::new();
+        for item in &self.file_browser.items {
+            if item.file.id == file_id
+                && let Some(origin) = item.origin
+            {
+                found.push(origin);
+            }
+        }
+        for hit in &self.search.files.hits {
+            if hit.file.id == file_id {
+                found.push(FileOrigin { channel: hit.channel.id, message: hit.message, thread: hit.thread, seq: hit.seq });
+            }
+        }
+        for hit in &self.search.messages.hits {
+            if !hit.message.deleted && message_has_file(&hit.message, file_id) {
+                found.push(FileOrigin::from_message(&hit.message));
+            }
+        }
+        let Some(home) = &mut self.home else { return };
+        if let Some(viewer) = &home.files.viewer {
+            for item in &viewer.items {
+                if item.file.id == file_id
+                    && let Some(origin) = item.origin
+                {
+                    found.push(origin);
+                }
+            }
+        }
+        for entry in home.store.channels() {
+            let ch = entry.channel.id;
+            if let Some(tl) = home.store.timeline(ch) {
+                for item in tl.items() {
+                    if let Item::Message(msg) = item
+                        && !msg.deleted
+                        && message_has_file(msg, file_id)
+                    {
+                        found.push(FileOrigin::from_message(msg));
+                    }
+                }
+            }
+            if let Some(pins) = home.store.pins(ch) {
+                for pin in pins {
+                    if !pin.message.deleted && message_has_file(&pin.message, file_id) {
+                        found.push(FileOrigin::from_message(&pin.message));
+                    }
+                }
+            }
+        }
+        if let Some(thread) = &home.thread
+            && let Some(tl) = thread.timeline(&home.store)
+        {
+            for item in tl.items() {
+                if let Item::Message(msg) = item
+                    && !msg.deleted
+                    && message_has_file(msg, file_id)
+                {
+                    found.push(FileOrigin::from_message(msg));
+                }
+            }
+        }
+        for state in [SavedState::InProgress, SavedState::Archived, SavedState::Completed] {
+            for record in home.store.saved_items(state) {
+                if let Some(msg) = &record.message
+                    && !msg.deleted
+                    && message_has_file(msg, file_id)
+                {
+                    found.push(FileOrigin::from_message(msg));
+                }
+            }
+        }
+        for origin in found {
+            home.files.record_origin(file_id, origin);
+        }
+    }
+
     /// Starts a streaming download of `file` to the user's Downloads folder (or the open-cache
     /// folder when `open_after` is `true`, opening it in the default desktop app on completion).
     ///
     /// Refuses `open_after == true` for any file that can run code ([`can_open_externally`]).
     pub fn download_workspace_file(&mut self, file: File, open_after: bool) {
+        self.download_workspace_file_from(file, None, open_after);
+    }
+
+    /// Like [`Self::download_workspace_file`], recording `origin` and any other known origins in
+    /// `home.files` before starting the download so access loss cancels it reliably.
+    pub fn download_workspace_file_from(&mut self, file: File, origin: Option<FileOrigin>, open_after: bool) {
         if open_after && !can_open_externally(&file) {
             self.toast_error("This file type can't be opened directly. Download it instead.");
             return;
         }
         let file_id = file.id;
+        if let Some(orig) = origin
+            && let Some(home) = &mut self.home
+        {
+            home.files.record_origin(file_id, orig);
+        }
+        self.sync_known_origins_for(file_id);
         let expected_size = u64::try_from(file.size).ok();
         let download_id = {
             let Some(home) = &mut self.home else { return };
@@ -1801,7 +2137,9 @@ impl App {
     }
 
     /// Starts bounded background fetches for visible image thumbnails (`/files/{id}/thumbnail`)
-    /// and inline text/code snippets (`MAX_SNIPPET_BYTES`).
+    /// and inline text/code snippets (`MAX_SNIPPET_BYTES`), following the visible rows of the
+    /// channel transcript, thread, and workspace Files page and recording every file's origin
+    /// before any request starts.
     ///
     /// Never fetches full-resolution images (those load only inside the viewer) and never fetches
     /// for closed dialogs or inactive tabs, so an idle window always settles to zero requests.
@@ -1809,47 +2147,127 @@ impl App {
         let open_pins_channel = self.details.channel.filter(|_| self.details.tab == details::Tab::Pins);
         let open_details_files = self.details.is_open() && self.details.tab == details::Tab::Files;
         let browser_open = self.file_browser.open;
+        let browser_visible = self.file_browser.visible_range.clone();
+        let browser_selected = self.file_browser.selected;
         let details_files: Vec<File> = if open_details_files { self.details.files.files.clone() } else { Vec::new() };
-        let browser_files: Vec<File> =
-            if browser_open { self.file_browser.items.iter().map(|i| i.file.clone()).collect() } else { Vec::new() };
+        let browser_items: Vec<BrowserFile> = if browser_open { self.file_browser.items.clone() } else { Vec::new() };
 
-        let (active_thumbs, active_texts): (Vec<FileId>, Vec<(FileId, i64)>) = {
+        let (active_thumbs, active_texts, discovered_origins): (Vec<FileId>, Vec<(FileId, i64)>, Vec<(FileId, FileOrigin)>) = {
             let Some(home) = &self.home else { return };
-            let mut thumbs = Vec::with_capacity(MAX_PREFETCH_THUMBS);
-            let mut seen_thumbs = HashSet::with_capacity(MAX_PREFETCH_THUMBS);
-            let mut texts = Vec::with_capacity(MAX_PREFETCH_TEXT);
-            let mut seen_texts = HashSet::with_capacity(MAX_PREFETCH_TEXT);
+            /// Bounded working-set accumulator collecting visible thumbnails, text previews, and
+            /// file origins in priority order.
+            struct PrefetchPlan<'a> {
+                /// File cache state checked for deleted markers.
+                files: &'a FilesState,
+                /// Thumbnail IDs prioritized for fetching.
+                thumbs: Vec<FileId>,
+                /// Deduplication set for [`Self::thumbs`].
+                seen_thumbs: HashSet<FileId>,
+                /// Text file `(id, size)` pairs prioritized for fetching.
+                texts: Vec<(FileId, i64)>,
+                /// Deduplication set for [`Self::texts`].
+                seen_texts: HashSet<FileId>,
+                /// Every `(file, origin)` encountered so origins are recorded before fetching.
+                origins: Vec<(FileId, FileOrigin)>,
+            }
+            impl PrefetchPlan<'_> {
+                /// Whether thumbnail slots remain in the prefetch working set.
+                fn need_thumbs(&self) -> bool {
+                    self.thumbs.len() < MAX_PREFETCH_THUMBS
+                }
 
-            let mut consider_file = |file: &File, include_text: bool| -> (bool, bool) {
-                if !home.files.is_deleted(file.id) {
+                /// Whether text snippet slots remain in the prefetch working set.
+                fn need_texts(&self) -> bool {
+                    self.texts.len() < MAX_PREFETCH_TEXT
+                }
+
+                /// Records `file`'s origin and adds it to the active thumbnail/text lists if room
+                /// remains.
+                fn consider_file(&mut self, file: &File, origin: Option<FileOrigin>, include_text: bool) {
+                    if let Some(orig) = origin {
+                        self.origins.push((file.id, orig));
+                    }
+                    if self.files.is_deleted(file.id) {
+                        return;
+                    }
                     if file.kind == FileKind::Image
                         && file.has_thumbnail
-                        && thumbs.len() < MAX_PREFETCH_THUMBS
-                        && seen_thumbs.insert(file.id)
+                        && self.thumbs.len() < MAX_PREFETCH_THUMBS
+                        && self.seen_thumbs.insert(file.id)
                     {
-                        thumbs.push(file.id);
+                        self.thumbs.push(file.id);
                     }
-                    if include_text && file.kind == FileKind::Text && texts.len() < MAX_PREFETCH_TEXT && seen_texts.insert(file.id) {
-                        texts.push((file.id, file.size));
+                    if include_text
+                        && file.kind == FileKind::Text
+                        && self.texts.len() < MAX_PREFETCH_TEXT
+                        && self.seen_texts.insert(file.id)
+                    {
+                        self.texts.push((file.id, file.size));
                     }
                 }
-                (thumbs.len() < MAX_PREFETCH_THUMBS, texts.len() < MAX_PREFETCH_TEXT)
+
+                /// Considers every file directly attached to or forwarded inside `msg`.
+                fn consider_message(&mut self, msg: &Message) {
+                    if msg.deleted {
+                        return;
+                    }
+                    let origin = Some(FileOrigin::from_message(msg));
+                    for file in &msg.files {
+                        self.consider_file(file, origin, true);
+                    }
+                    if let Some(fwd) = &msg.forwarded {
+                        for file in &fwd.files {
+                            self.consider_file(file, origin, false);
+                        }
+                    }
+                }
+            }
+
+            let mut plan = PrefetchPlan {
+                files: &home.files,
+                thumbs: Vec::with_capacity(MAX_PREFETCH_THUMBS),
+                seen_thumbs: HashSet::with_capacity(MAX_PREFETCH_THUMBS),
+                texts: Vec::with_capacity(MAX_PREFETCH_TEXT),
+                seen_texts: HashSet::with_capacity(MAX_PREFETCH_TEXT),
+                origins: Vec::new(),
             };
 
-            let mut need_thumbs = true;
-            let mut need_texts = true;
+            let browser_focus = browser_selected.and_then(|sel| browser_items.iter().position(|item| item.file.id == sel));
+            let browser_vis_indices = visible_window_indices(browser_items.len(), browser_visible.clone());
+            let browser_near_indices = nearby_window_indices(browser_items.len(), browser_visible, browser_focus, false);
+
+            // Precompute visible and nearby timeline indices for both main transcript and thread so
+            // visible rows across every open pane take priority before off-screen prefetching.
+            let mut transcript_slices: Vec<(&[Item], Vec<usize>, Vec<usize>)> = Vec::new();
+            if !self.showing_utility_page() {
+                for transcript in [Some(&home.transcript), home.thread.as_ref()].into_iter().flatten() {
+                    let Some(timeline) = transcript.timeline(&home.store) else { continue };
+                    let items = timeline.items();
+                    let visible = transcript.visible_item_range();
+                    let focus = transcript
+                        .selected()
+                        .and_then(|sel| items.iter().position(|item| matches!(item, Item::Message(msg) if msg.id == sel)));
+                    let vis_idx = visible_window_indices(items.len(), visible.clone());
+                    let near_idx = nearby_window_indices(items.len(), visible, focus, true);
+                    transcript_slices.push((items, vis_idx, near_idx));
+                }
+            }
+
+            // Pass 1: strictly visible rows on every open surface (browser, details, pins,
+            // channel transcript, and thread).
             if browser_open {
-                for file in &browser_files {
-                    (need_thumbs, need_texts) = consider_file(file, false);
-                    if !need_thumbs {
+                for &idx in &browser_vis_indices {
+                    let item = &browser_items[idx];
+                    plan.consider_file(&item.file, item.origin, false);
+                    if !plan.need_thumbs() {
                         break;
                     }
                 }
             }
-            if open_details_files && need_thumbs {
+            if open_details_files && plan.need_thumbs() {
                 for file in &details_files {
-                    (need_thumbs, need_texts) = consider_file(file, false);
-                    if !need_thumbs {
+                    plan.consider_file(file, home.files.origin_for(file.id), false);
+                    if !plan.need_thumbs() {
                         break;
                     }
                 }
@@ -1858,47 +2276,60 @@ impl App {
                 && let Some(pins) = home.store.pins(channel)
             {
                 for pin in pins {
-                    if !pin.message.deleted {
-                        for file in &pin.message.files {
-                            (need_thumbs, need_texts) = consider_file(file, true);
-                        }
-                    }
-                }
-            }
-            if !self.showing_utility_page() {
-                for transcript in [Some(&home.transcript), home.thread.as_ref()].into_iter().flatten() {
-                    if !need_thumbs && !need_texts {
+                    plan.consider_message(&pin.message);
+                    if !plan.need_thumbs() && !plan.need_texts() {
                         break;
                     }
-                    let Some(timeline) = transcript.timeline(&home.store) else { continue };
-                    let items = timeline.items();
-                    let focus_idx = transcript
-                        .selected()
-                        .and_then(|sel| items.iter().position(|item| matches!(item, Item::Message(msg) if msg.id == sel)));
-                    for idx in priority_indices(items.len(), focus_idx, true) {
-                        if let Item::Message(msg) = &items[idx]
-                            && !msg.deleted
-                        {
-                            for file in &msg.files {
-                                (need_thumbs, need_texts) = consider_file(file, true);
-                            }
-                            if let Some(fwd) = &msg.forwarded {
-                                for file in &fwd.files {
-                                    (need_thumbs, need_texts) = consider_file(file, false);
-                                }
-                            }
-                        }
-                        if !need_thumbs && !need_texts {
-                            break;
-                        }
+                }
+            }
+            for (items, vis_idx, _) in &transcript_slices {
+                if !plan.need_thumbs() && !plan.need_texts() {
+                    break;
+                }
+                for &idx in vis_idx {
+                    if let Item::Message(msg) = &items[idx] {
+                        plan.consider_message(msg);
+                    }
+                    if !plan.need_thumbs() && !plan.need_texts() {
+                        break;
                     }
                 }
             }
-            (thumbs, texts)
+
+            // Pass 2: prefetch buffer fanning outward around the visible rows (or newest-first /
+            // top-first before the first layout pass reports a visible window).
+            if browser_open && plan.need_thumbs() {
+                for &idx in &browser_near_indices {
+                    let item = &browser_items[idx];
+                    plan.consider_file(&item.file, item.origin, false);
+                    if !plan.need_thumbs() {
+                        break;
+                    }
+                }
+            }
+            for (items, _, near_idx) in &transcript_slices {
+                if !plan.need_thumbs() && !plan.need_texts() {
+                    break;
+                }
+                for &idx in near_idx {
+                    if let Item::Message(msg) = &items[idx] {
+                        plan.consider_message(msg);
+                    }
+                    if !plan.need_thumbs() && !plan.need_texts() {
+                        break;
+                    }
+                }
+            }
+
+            (plan.thumbs, plan.texts, plan.origins)
         };
 
-        // Keep active on-screen entries hot in LRU before starting missing fetches.
+        // Record every discovered origin and keep active on-screen entries hot in LRU BEFORE
+        // starting any missing thumbnail or text fetch.
         if let Some(home) = &mut self.home {
+            for (file_id, origin) in discovered_origins {
+                home.files.record_origin(file_id, origin);
+            }
             for &id in &active_thumbs {
                 home.files.thumbs.touch(id);
             }
@@ -1946,18 +2377,8 @@ impl App {
     pub(crate) fn on_files_gateway_event(&mut self, event: &Event, prev_message_files: Option<(MessageId, Vec<FileId>)>) {
         match event {
             Event::MessagePosted { message, .. } => {
-                if let Some(home) = &mut self.home
-                    && !message.deleted
-                {
-                    let origin = FileOrigin::from_message(message);
-                    for file in &message.files {
-                        home.files.record_origin(file.id, origin);
-                    }
-                    if let Some(fwd) = &message.forwarded {
-                        for file in &fwd.files {
-                            home.files.record_origin(file.id, origin);
-                        }
-                    }
+                if let Some(home) = &mut self.home {
+                    home.files.record_message_origins(message);
                 }
             }
             Event::MessageUpdated { message } => {
@@ -1991,14 +2412,15 @@ impl App {
                     }
                 }
                 if !message.deleted {
-                    let origin = FileOrigin::from_message(message);
-                    for file in &message.files {
-                        if let Some(home) = &mut self.home {
-                            home.files.record_origin(file.id, origin);
+                    if let Some(home) = &mut self.home {
+                        home.files.record_message_origins(message);
+                        for file in &message.files {
                             if let Some(viewer) = &mut home.files.viewer {
                                 viewer.update_file(file);
                             }
                         }
+                    }
+                    for file in &message.files {
                         self.file_browser.update_file(file);
                         for existing in &mut self.details.files.files {
                             if existing.id == file.id {
@@ -2006,6 +2428,20 @@ impl App {
                             }
                         }
                     }
+                }
+            }
+            Event::ChannelJoined { entry } => {
+                if let Some(home) = &mut self.home
+                    && home.store.channel(entry.channel.id).is_some()
+                {
+                    home.files.mark_channel_accessible(entry.channel.id);
+                }
+            }
+            Event::ChannelUpdated { channel } => {
+                if let Some(home) = &mut self.home
+                    && home.store.channel(channel.id).is_some()
+                {
+                    home.files.mark_channel_accessible(channel.id);
                 }
             }
             Event::ChannelLeft { channel } | Event::ChannelDeleted { channel } => {
@@ -2031,41 +2467,139 @@ impl App {
         self.search.files.hits.retain(|hit| hit.file.id != file_id);
     }
 
-    /// Removes every file whose readable origins belonged only to `channel`, when the reader leaves
-    /// or loses access to `channel`.
+    /// Removes every file whose readable origins belonged only to `channel` when the reader leaves
+    /// or loses access to `channel`, keeping files still readable through another channel, and
+    /// invalidating any outstanding `files.list` request (reloading when the browser is open).
     fn evict_lost_channel(&mut self, channel: ChannelId) {
-        let mut to_evict: Vec<FileId> = Vec::new();
+        let mut candidates: Vec<FileId> = Vec::new();
+        let mut add_candidate = |id: FileId| {
+            if !candidates.contains(&id) {
+                candidates.push(id);
+            }
+        };
+
         if let Some(home) = &mut self.home {
+            home.files.mark_channel_lost(channel);
             for (&file_id, origins) in &mut home.files.origins {
                 let had_channel = origins.iter().any(|o| o.channel == channel);
                 origins.retain(|o| o.channel != channel);
-                if had_channel && origins.is_empty() {
-                    to_evict.push(file_id);
+                if had_channel {
+                    add_candidate(file_id);
                 }
             }
             if let Some(viewer) = &home.files.viewer {
                 for item in &viewer.items {
-                    if item.origin.is_some_and(|o| o.channel == channel) && !to_evict.contains(&item.file.id) {
-                        to_evict.push(item.file.id);
+                    if item.origin.is_some_and(|o| o.channel == channel) {
+                        add_candidate(item.file.id);
                     }
                 }
             }
         }
         for item in &self.file_browser.items {
-            if item.origin.is_some_and(|o| o.channel == channel) && !to_evict.contains(&item.file.id) {
-                to_evict.push(item.file.id);
+            if item.origin.is_some_and(|o| o.channel == channel) {
+                add_candidate(item.file.id);
             }
         }
-        for file_id in to_evict {
-            let still_readable = self.home.as_ref().is_some_and(|home| file_still_in_store(home, file_id, Some(channel)));
+        if self.details.channel == Some(channel) {
+            for file in &self.details.files.files {
+                add_candidate(file.id);
+            }
+        }
+        for hit in &self.search.files.hits {
+            if hit.channel.id == channel {
+                add_candidate(hit.file.id);
+            }
+        }
+        for hit in &self.search.messages.hits {
+            if hit.channel.id == channel {
+                for id in message_file_ids(&hit.message) {
+                    add_candidate(id);
+                }
+            }
+        }
+        self.search.files.hits.retain(|hit| hit.channel.id != channel);
+        self.search.messages.hits.retain(|hit| hit.channel.id != channel);
+
+        for file_id in candidates {
+            let surviving = self
+                .home
+                .as_ref()
+                .and_then(|home| home.files.surviving_origin(file_id, channel).or_else(|| store_origin_for(home, file_id, Some(channel))));
+            let still_readable =
+                surviving.is_some() || self.home.as_ref().is_some_and(|home| file_still_in_store(home, file_id, Some(channel)));
             if !still_readable {
                 self.evict_lost_file(file_id, false);
+            } else {
+                // Keep the file and re-point any viewer or browser entry away from the lost channel.
+                if let Some(home) = &mut self.home
+                    && let Some(viewer) = &mut home.files.viewer
+                {
+                    for item in &mut viewer.items {
+                        if item.file.id == file_id && item.origin.is_some_and(|o| o.channel == channel) {
+                            item.origin = surviving;
+                        }
+                    }
+                }
+                for item in &mut self.file_browser.items {
+                    if item.file.id == file_id && item.origin.is_some_and(|o| o.channel == channel) {
+                        item.origin = surviving;
+                    }
+                }
             }
         }
+
+        // Invalidate every in-flight `files.list` request (even when the filter is All channels)
+        // so a late response from before access loss can never bring lost files back.
+        self.file_browser.invalidate_requests();
         if self.file_browser.channel == Some(channel) {
             self.file_browser.channel = None;
-            if self.file_browser.open {
-                self.dispatch_file_browser(false);
+        }
+        if self.file_browser.open {
+            self.dispatch_file_browser(false);
+        }
+    }
+
+    /// Invalidates outstanding `files.list` requests after a same-workspace reload (`Update::Reload`
+    /// or reconnect boot), drops filters pointing to removed channels or members, and reloads the
+    /// open File browser or Details Files tab cleanly.
+    pub(crate) fn on_workspace_reloaded_files(&mut self) {
+        self.file_browser.invalidate_requests();
+        self.file_browser.items.clear();
+        self.file_browser.next = None;
+        self.file_browser.selected = None;
+        self.file_browser.visible_range = None;
+        self.file_browser.error = None;
+        self.file_browser.more_error = None;
+        if let Some(home) = &self.home {
+            if let Some(ch) = self.file_browser.channel
+                && home.store.channel(ch).is_none()
+            {
+                self.file_browser.channel = None;
+            }
+            if let Some(member) = self.file_browser.from
+                && home.store.member(member).is_none()
+            {
+                self.file_browser.from = None;
+            }
+        }
+        if self.file_browser.open {
+            self.dispatch_file_browser(false);
+        }
+        if let Some(ch) = self.details.channel {
+            if self.home.as_ref().is_some_and(|home| home.store.channel(ch).is_none()) {
+                self.details.close();
+            } else {
+                self.details.files.asked += 1;
+                self.details.files.loaded = false;
+                self.details.files.busy = false;
+                self.details.files.loading_more = false;
+                self.details.files.files.clear();
+                self.details.files.next = None;
+                self.details.files.error = None;
+                self.details.files.more_error = None;
+                if self.details.tab == details::Tab::Files {
+                    self.load_channel_files(ch, false);
+                }
             }
         }
     }
@@ -2216,6 +2750,7 @@ impl App {
             self.file_browser.more_error = None;
         } else {
             self.file_browser.submitted_query = trimmed;
+            self.file_browser.visible_range = None;
             self.file_browser.loading = true;
             self.file_browser.loading_more = false;
             self.file_browser.error = None;
@@ -2241,10 +2776,13 @@ impl App {
                         }
                         let origin =
                             share_map.get(&file.id).copied().or_else(|| app.home.as_ref().and_then(|h| h.files.origin_for(file.id)));
-                        // Drop files whose share channel is no longer readable locally.
+                        // Drop files whose share channel was already lost in this session.
                         if let Some(orig) = origin
                             && let Some(home) = &mut app.home
                         {
+                            if home.files.is_channel_lost(orig.channel) {
+                                continue;
+                            }
                             home.files.record_origin(file.id, orig);
                         }
                         incoming.push(BrowserFile { file, origin });

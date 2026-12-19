@@ -741,6 +741,7 @@ impl App {
         self.load_if_empty();
         self.mark_read();
         self.request_preview_images();
+        self.request_viewer_content();
         self.request_file_previews();
         self.pump_emoji_images();
         self.sync_notifications_shell();
@@ -943,7 +944,9 @@ impl App {
         let switching_workspace = old.is_none();
         let mut home = Home::new(store, last);
         home.synced_at = Some(self.now);
+        let mut cancelled_downloads: Vec<u64> = Vec::new();
         if let Some(old) = old {
+            cancelled_downloads.extend(old.files.downloads.values().map(|dl| dl.id));
             home.cache = old.cache;
             home.outbox_in_flight = old.outbox_in_flight;
             home.drafts = old.drafts;
@@ -970,11 +973,12 @@ impl App {
                 }
             }
         }
+        for id in cancelled_downloads {
+            self.backend.cancel_download(id);
+        }
         if switching_workspace {
             self.close_invite();
-            self.browser.close();
-            self.details.close();
-            self.profile.reset();
+            self.close_workspace_pages();
         }
         if let Some(place) = home.transcript.place() {
             home.focus(place);
@@ -983,6 +987,7 @@ impl App {
         self.home = Some(home);
         if !switching_workspace {
             self.on_workspace_reloaded_status();
+            self.on_workspace_reloaded_files();
         }
         if had_cache {
             // A fresh `workspaces.boot` may have jumped over missed events; clear stale cached
@@ -1187,7 +1192,7 @@ impl App {
         self.quick_switcher.close();
         self.search.close();
         self.directory.close();
-        self.file_browser.close();
+        self.file_browser.reset();
         self.inspector_over_utility = false;
     }
 
@@ -1763,7 +1768,16 @@ impl App {
             let now = app.now;
             let Some(home) = &mut app.home else { return };
             let stored = match answer {
-                Ok(output) => home.store.set_pins(channel, output),
+                Ok(output) => {
+                    let origins = crate::files::collect_pin_origins(&output.pins);
+                    let ok = home.store.set_pins(channel, output);
+                    if ok {
+                        for (file_id, origin) in origins {
+                            home.files.record_origin(file_id, origin);
+                        }
+                    }
+                    ok
+                }
                 Err(_) => false,
             };
             if stored || home.store.pins_loaded(channel) || home.store.channel(channel).is_none() {
@@ -1810,7 +1824,16 @@ impl App {
                 match answer {
                     Ok(output) => {
                         let next = output.next.clone();
-                        let stored = app.home.as_mut().is_some_and(|home| home.store.add_saved_page(output));
+                        let origins = crate::files::collect_saved_origins(&output.items);
+                        let stored = app.home.as_mut().is_some_and(|home| {
+                            let ok = home.store.add_saved_page(output);
+                            if ok {
+                                for (file_id, origin) in origins {
+                                    home.files.record_origin(file_id, origin);
+                                }
+                            }
+                            ok
+                        });
                         if !stored {
                             if let Some(home) = &mut app.home {
                                 home.saved_retry.get_or_insert_with(Retry::in_flight).failed(now);
@@ -1855,7 +1878,20 @@ impl App {
         let Some(home) = &mut self.home else { return };
         let failed = answer.as_ref().err().map(|error| error.message.clone());
         let had_error = failed.is_some();
-        let refused = answer.is_ok_and(|page| !home.store.add_page(request.clone(), page));
+        let refused = match answer {
+            Ok(page) => {
+                let origins = crate::files::collect_message_origins(&page.messages);
+                if home.store.add_page(request.clone(), page) {
+                    for (file_id, origin) in origins {
+                        home.files.record_origin(file_id, origin);
+                    }
+                    false
+                } else {
+                    true
+                }
+            }
+            Err(_) => false,
+        };
         if let Some(transcript) = home.transcript_at(place) {
             transcript.finish_loading(failed);
         }

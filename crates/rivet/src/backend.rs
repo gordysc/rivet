@@ -1028,6 +1028,14 @@ impl Backend {
         if null.file_texts.is_empty() { None } else { Some(null.file_texts.remove(0)) }
     }
 
+    /// Removes and returns the oldest held-back file-text fetch matching `file` on
+    /// [`Backend::Null`].
+    pub fn take_file_text_for(&mut self, file: FileId) -> Option<PendingFileText> {
+        let Self::Null(null) = self else { return None };
+        let pos = null.file_texts.iter().position(|pending| pending.file == file)?;
+        Some(null.file_texts.remove(pos))
+    }
+
     /// How many held-back file-text fetches are waiting on [`Backend::Null`].
     #[must_use]
     pub fn file_text_count(&self) -> usize {
