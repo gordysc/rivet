@@ -61,6 +61,13 @@ services:
       RIVET_SMTP_PASSWORD:
       RIVET_SMTP_FROM:
       RIVET_SMTP_TLS:
+      RIVET_MAX_FILE_MB:
+      RIVET_S3_BUCKET:
+      RIVET_S3_REGION:
+      RIVET_S3_ENDPOINT:
+      RIVET_S3_ACCESS_KEY:
+      RIVET_S3_SECRET_KEY:
+      RIVET_S3_PATH_STYLE:
     volumes:
       - server_data:/data
     depends_on:

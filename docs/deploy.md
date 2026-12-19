@@ -66,9 +66,25 @@ Rivet mails codes to verify an email address and to reset a password. Until you 
    docker compose up -d server
    ```
 
-## Back up the database
+## Store files in S3
 
-Postgres holds every account, workspace, channel and message. Redis holds only short-lived notices and presence, so it needs no backup.
+Rivet keeps uploaded files in `/data/files`, on the `server_data` volume. It can use a bucket in S3, or in a service with the same API, instead.
+
+Choose before people upload files. Rivet does not move files from one place to the other.
+
+1. Set `RIVET_S3_BUCKET` and `RIVET_S3_REGION` in `deploy/.env`.
+2. Set `RIVET_S3_ACCESS_KEY` and `RIVET_S3_SECRET_KEY`.
+3. Set `RIVET_S3_ENDPOINT` if the bucket is not in Amazon S3.
+4. Set `RIVET_S3_PATH_STYLE=true` if your service needs the bucket name in the path.
+5. Recreate the server container.
+
+   ```sh
+   docker compose up -d server
+   ```
+
+## Back up the database and files
+
+Postgres holds every account, workspace, channel and message. The `server_data` volume holds uploaded files, unless you use S3. Redis holds only short-lived notices and presence, so it needs no backup.
 
 1. Dump the database to a compressed file.
 
@@ -76,7 +92,15 @@ Postgres holds every account, workspace, channel and message. Redis holds only s
    docker compose exec -T postgres pg_dump -U rivet -Fc rivet > "rivet-$(date -u +%Y%m%dT%H%M%SZ).dump"
    ```
 
-2. Copy the dump file to off-host storage.
+2. Copy the uploaded files to a compressed file. Skip this step if you use S3.
+
+   ```sh
+   docker compose exec -T server tar -C /data -czf - files > "rivet-files-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+   ```
+
+3. Copy both files to off-host storage.
+
+Back up the database first. A file that people add between the two steps is then extra, and no message loses its file.
 
 To restore a backup:
 
@@ -92,7 +116,13 @@ To restore a backup:
    docker compose exec -T postgres pg_restore -U rivet -d rivet --clean --if-exists < rivet-backup.dump
    ```
 
-3. Start the Rivet server again.
+3. Put the uploaded files back. Skip this step if you use S3.
+
+   ```sh
+   docker compose run --rm -T --no-deps --entrypoint tar server -C /data -xzf - < rivet-files-backup.tar.gz
+   ```
+
+4. Start the Rivet server again.
 
    ```sh
    docker compose start server
@@ -100,7 +130,7 @@ To restore a backup:
 
 ## Upgrade the server
 
-1. Back up the database before you upgrade.
+1. Back up the database and files before you upgrade.
 2. Set `RIVET_IMAGE` in `deploy/.env` to the new release tag, or keep `:latest`.
 3. Pull the new image.
 

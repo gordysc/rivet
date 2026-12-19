@@ -3,7 +3,7 @@
 #
 # Intended for CI on Linux. Builds the server image unless RIVET_IMAGE is already set, brings up
 # deploy/compose.yaml on spare localhost ports, and verifies HTTPS /health, sign-up, the /gateway
-# WebSocket and persistence across restart.
+# WebSocket, a file upload, and persistence across a restart.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
@@ -147,6 +147,14 @@ workspace_id = json.loads(raw)["workspace"]["id"]
 status, _ = request("POST", "/api/accounts.startTwoFactor", {}, headers=auth)
 assert status == 200, f"accounts.startTwoFactor status {status}"
 
+# Upload a file, to look for it again after the restart.
+in_workspace = {**auth, "rivet-workspace": workspace_id, "Content-Type": "application/octet-stream"}
+upload = urllib.request.Request(
+    base + "/files?name=note.txt", data=b"kept across a restart", headers=in_workspace, method="POST"
+)
+with urllib.request.urlopen(upload, context=ctx, timeout=15) as resp:
+    file_id = json.loads(resp.read().decode("utf-8"))["id"]
+
 # Open a TLS WebSocket to /gateway and verify the Hello -> Ready handshake.
 ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
 expected_accept = base64.b64encode(
@@ -224,8 +232,8 @@ finally:
     tls_sock.close()
 
 with open(token_file, "w", encoding="utf-8") as fh:
-    fh.write(token)
-print("TLS /health, accounts.signUp, workspaces.create and /gateway WebSocket succeeded.")
+    json.dump({"token": token, "workspace": workspace_id, "file": file_id}, fh)
+print("TLS /health, accounts.signUp, workspaces.create, /files and /gateway WebSocket succeeded.")
 PY
 
 # Without a mail server, the sign-up's verification message lands in the data volume.
@@ -243,8 +251,10 @@ if [ "$mail_found" -ne 1 ]; then
   exit 1
 fi
 
-# 4. Restart the stack and verify data survives in Postgres.
-docker compose -p "$project" --env-file "$env_file" -f deploy/compose.yaml restart
+# 4. Replace the server's container, restart the rest, and verify that data in Postgres and files in the
+# data volume survive. A plain restart would also keep files written outside the volume.
+docker compose -p "$project" --env-file "$env_file" -f deploy/compose.yaml restart postgres redis caddy
+docker compose -p "$project" --env-file "$env_file" -f deploy/compose.yaml up --detach --wait --force-recreate --no-deps server
 python3 - "$https_port" "$ca_cert" "$token_file" <<'PY'
 import json
 import ssl
@@ -255,7 +265,8 @@ import urllib.request
 port = int(sys.argv[1])
 ca_cert = sys.argv[2]
 with open(sys.argv[3], encoding="utf-8") as fh:
-    token = fh.read().strip()
+    saved = json.load(fh)
+token = saved["token"]
 
 base = f"https://localhost:{port}"
 ctx = ssl.create_default_context(cafile=ca_cert)
@@ -274,6 +285,12 @@ for _ in range(45):
                 me = json.loads(resp.read().decode("utf-8"))
                 assert me["account"]["email"] == "ci@example.com"
                 assert any(w["workspace"]["name"] == "Acme" for w in me["workspaces"])
+                download = urllib.request.Request(
+                    f"{base}/files/{saved['file']}",
+                    headers={"Authorization": f"Bearer {token}", "rivet-workspace": saved["workspace"]},
+                )
+                with urllib.request.urlopen(download, context=ctx, timeout=15) as file:
+                    assert file.read() == b"kept across a restart"
                 last_err = None
                 break
     except Exception as exc:
@@ -282,7 +299,7 @@ for _ in range(45):
 
 if last_err is not None:
     raise SystemExit(f"Persistence check failed after restart: {last_err}")
-print("Data persisted across stack restart.")
+print("Data and files persisted across a restart with a new server container.")
 PY
 
 echo "The server image and its stack passed every check."

@@ -61,6 +61,8 @@ COPY --from=builder /src/target/release/rivet-server /usr/local/bin/rivet-server
 ENV RIVET_LISTEN=0.0.0.0:7400
 # Outgoing mail lands here until an SMTP server is set. Mount a volume on /data to keep it.
 ENV RIVET_MAIL_DIR=/data/mail
+# Uploaded files live here until an S3 bucket is set. Without a volume on /data, they are lost.
+ENV RIVET_FILES=/data/files
 
 EXPOSE 7400
 USER rivet
