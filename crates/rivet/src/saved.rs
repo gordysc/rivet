@@ -208,6 +208,11 @@ impl<T> Drop for Saver<T> {
     }
 }
 
+/// The local proxy port for a temporary developer session without disk or keychain access.
+pub(crate) fn diagnostics_port() -> Option<u16> {
+    env::var("RIVET_DIAGNOSTICS_PORT").ok()?.parse().ok().filter(|port| *port != 0)
+}
+
 /// The keychain keeps one entry for each account on each server.
 fn service(server: &Url) -> String {
     format!("dev.rivet.Rivet {server}")
@@ -220,6 +225,9 @@ fn service(server: &Url) -> String {
 ///
 /// When the system has no keychain, or the person refuses.
 pub fn keep_token(server: &Url, account: AccountId, token: &Secret) -> Result<(), CredentialError> {
+    if diagnostics_port().is_some() {
+        return Ok(());
+    }
     Credentials::system().write_account(&service(server), &account.to_string(), token.expose().as_bytes())
 }
 
@@ -229,6 +237,9 @@ pub fn keep_token(server: &Url, account: AccountId, token: &Secret) -> Result<()
 ///
 /// When the system has no keychain, or the person refuses.
 pub fn token(server: &Url, account: AccountId) -> Result<Option<Secret>, CredentialError> {
+    if diagnostics_port().is_some() {
+        return Ok(None);
+    }
     let found = Credentials::system().read_account(&service(server), &account.to_string())?;
     Ok(found.and_then(|found| String::from_utf8(found.secret().to_vec()).ok()).map(Secret::new))
 }
@@ -239,6 +250,9 @@ pub fn token(server: &Url, account: AccountId) -> Result<Option<Secret>, Credent
 ///
 /// When the system has no keychain, or the person refuses.
 pub fn forget_token(server: &Url, account: AccountId) -> Result<(), CredentialError> {
+    if diagnostics_port().is_some() {
+        return Ok(());
+    }
     // `.map(drop)` discards the returned inner value to produce `Result<(), CredentialError>`.
     Credentials::system().delete_account(&service(server), &account.to_string()).map(drop)
 }
