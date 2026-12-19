@@ -705,6 +705,8 @@ async fn retries_retry_after_auto_pause_and_410_gone(db: PgPool) {
     };
     let address = serve_with(db, Bus::local(), options).await;
     let owner = Person::founder(&address, "Ada").await;
+    // Signing up sends its own email. Take it now, so that the next one is about the app.
+    let _ada_verify = mailbox.next_email().await;
     let general = owner.channel("general").await;
 
     let app =
@@ -886,7 +888,11 @@ async fn live_permissions_private_channels_deleted_messages_and_workspace_isolat
     wait_history_len(&owner, app.id, before_2 + 1).await;
     owner.call(UpdateApp { app: app.id, name: None, description: None, scopes: Some(vec![BotScope::ChannelsRead]) }).await.unwrap();
     owner.post(general, "posted without scope").await;
+    // Deliveries of one channel keep their order, and a rename needs only `channels:read`. When the
+    // rename arrives, the worker has dropped both messages, so it's safe to give the scope back.
+    owner.call(UpdateChannel { channel: general, name: Some("town-square".into()), topic: None, purpose: None }).await.unwrap();
     clock.advance(Duration::from_secs(20));
+    wait_history_len(&owner, app.id, before_2 + 2).await;
 
     // 3. Restore scope, place a legal hold on #general, fail first try, then delete message before retry:
     //    the held message's text MUST NOT be resent on retry.
@@ -915,7 +921,7 @@ async fn live_permissions_private_channels_deleted_messages_and_workspace_isolat
         })
         .await;
     // Expected: allowed private (1), attempt 1 of queued before removal (2), attempt 1 of queued before scope drop (3),
-    // attempt 1 of held message (4), message.deleted (5), final fence (6).
+    // channel.renamed (4), attempt 1 of held message (5), message.deleted (6), final fence (7).
     let texts: Vec<String> = all
         .iter()
         .filter_map(|r| match &r.parsed {
