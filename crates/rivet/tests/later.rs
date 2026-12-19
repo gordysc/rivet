@@ -10,6 +10,7 @@ use rivet::demo;
 use rivet::later::{self, ForwardTarget, LaterTab};
 use rivet::launch::{DEFAULT_SIZE, SCENES, spec};
 use rivet_client::gateway::Update;
+use rivet_client::store::Store;
 use rivet_core::channel::{Channel, ChannelEntry, ChannelKind, MarkRead, OpenDirect};
 use rivet_core::drafts::{self, Draft};
 use rivet_core::event::{Event, Mentions};
@@ -18,6 +19,7 @@ use rivet_core::message::{Forward, Forwarded, Message, Post};
 use rivet_core::reminders::{self, Reminder};
 use rivet_core::saved::{self, DueChange, SavedItem, SavedState};
 use rivet_core::scheduled::{self, ScheduledMessage, ScheduledStatus};
+use rivet_core::workspace::BootOutput;
 use rivet_core::{ApiError, ChannelId, ErrorCode, EventSeq, FileId, MemberId, MessageId, Method, ReminderId, ScheduledMessageId, samples};
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 
@@ -82,6 +84,17 @@ fn sample_file(id: FileId, name: &str, uploaded_by: MemberId, created_at: Timest
     }
 }
 
+/// Builds a freshly booted [`Store`] for the same workspace as `app` with no reminders, scheduled
+/// messages, saved items, or drafts loaded yet.
+fn unloaded_store_for(app: &rivet::app::App) -> Store {
+    let home = app.home.as_ref().expect("demo workspace open");
+    let workspace = home.store.workspace().clone();
+    let me = home.store.me().clone();
+    let channels: Vec<ChannelEntry> = home.store.channels().cloned().collect();
+    Store::new(BootOutput { workspace, me: me.id, members: vec![me], channels, seq: EventSeq(1_000), ..samples::boot() })
+        .expect("valid boot store")
+}
+
 /// Forwarding to a channel sends `messages.forward`, posts the returned message, and keeps the
 /// dialog open with an inline error on refusal; forwarding to a person without a DM opens the DM
 /// first and ignores a late `channels.openDirect` answer after the dialog closes.
@@ -93,7 +106,8 @@ fn forward_sends_handles_refusal_and_ignores_late_open_direct() {
     let now = runtime.state.now;
 
     assert!(runtime.state.has_blocking_dialog());
-    assert!(runtime.find("forward-dialog").is_some());
+    assert!(runtime.find("forward-dialog-dialog").is_some());
+    assert!(runtime.find("forward-search").is_some());
     assert!(runtime.find("forward-preview").is_some());
 
     // Refusal keeps the dialog open with the note intact and shows the error.
@@ -414,6 +428,7 @@ fn schedule_rejects_past_preserves_fields_and_opens_later_from_bar() {
     assert!(runtime.state.home.as_ref().unwrap().store.scheduled_message(created.id).is_none());
     let send_now = runtime.state.backend.take_call(scheduled::SendNow::NAME).expect("scheduled.sendNow sent");
     runtime.update(|s, _| send_now.deliver_err(s, ApiError::new(ErrorCode::Forbidden, "Channel archived.")));
+    settle(&mut runtime);
     assert!(runtime.state.home.as_ref().unwrap().store.scheduled_message(created.id).is_some());
 
     // Cancel optimistically removes and settles cleanly.
@@ -818,4 +833,274 @@ fn draft_sync_debounces_conflicts_inline_edit_guard_and_workspace_leave() {
     let leave_save = app.backend.take_call(drafts::Set::NAME).expect("leaving workspace flushes unsaved draft");
     assert_eq!(leave_save.workspace, Some(ws));
     assert_eq!(leave_save.request["text"], "Draft waiting behind inline edit");
+}
+
+/// Failed draft saves and clears retry with exponential backoff on transient failures, flush
+/// immediately on reconnect, and stop retrying on permanent refusals (such as no access or invalid).
+#[test]
+fn draft_sync_retries_transient_failures_and_stops_on_permanent_errors() {
+    let mut app = demo::app(Backend::null());
+    let launch = channel_by_name(&app, "launch-mk2");
+    let place = Place { channel: launch, thread: None };
+    let t0 = app.now;
+    app.backend.clear_pending();
+
+    // 1. Offline `drafts.set` fails transiently -> stays dirty, backs off 2s -> 4s, flushes on Online.
+    *app.draft(place) = TextEdit::new("Offline edit");
+    app.home.as_mut().unwrap().later.draft_sync.note_edited(place, t0);
+    let t1 = t0.saturating_add(SignedDuration::from_secs(1)).unwrap();
+    app.tick(t1);
+    let set1 = app.backend.take_call(drafts::Set::NAME).expect("initial drafts.set sent");
+    set1.deliver_err(&mut app, ApiError::new(ErrorCode::Unreachable, "Offline."));
+    assert!(app.home.as_ref().unwrap().later.draft_sync.is_dirty(place));
+
+    // Too early (1s < 2s backoff): must not retry yet.
+    app.tick(t1.saturating_add(SignedDuration::from_secs(1)).unwrap());
+    assert_eq!(app.backend.pending_count(drafts::Set::NAME), 0);
+
+    // At 2s backoff: retries automatically.
+    let t2 = t1.saturating_add(SignedDuration::from_secs(2)).unwrap();
+    app.tick(t2);
+    let set2 = app.backend.take_call(drafts::Set::NAME).expect("drafts.set retried after 2s backoff");
+    set2.deliver_err(&mut app, ApiError::new(ErrorCode::Internal, "Server busy."));
+
+    // Second failure doubles backoff to 4s: 2s later is still waiting.
+    app.tick(t2.saturating_add(SignedDuration::from_secs(2)).unwrap());
+    assert_eq!(app.backend.pending_count(drafts::Set::NAME), 0);
+
+    // Reconnect resets waiting retry delays and flushes immediately.
+    app.apply(Update::Online { active: Vec::new() });
+    let set3 = app.backend.take_call(drafts::Set::NAME).expect("reconnect flushes failed draft immediately");
+    let now = app.now;
+    set3.deliver(
+        &mut app,
+        Ok(drafts::SetOutput {
+            draft: Some(Draft { channel: launch, thread: None, text: "Offline edit".into(), version: EventSeq(1_010), updated_at: now }),
+            version: EventSeq(1_010),
+        }),
+    );
+    assert!(!app.home.as_ref().unwrap().later.draft_sync.is_dirty(place));
+
+    // 2. Offline `drafts.clear` fails transiently -> stays queued, blocks remote refill, retries
+    // after backoff, and flushes immediately on reconnect.
+    app.backend.clear_pending();
+    app.send(place);
+    let clear1 = app.backend.take_call(drafts::Clear::NAME).expect("drafts.clear sent on send");
+    clear1.deliver_err(&mut app, ApiError::new(ErrorCode::Unreachable, "Offline."));
+    assert!(app.home.as_ref().unwrap().later.draft_sync.has_pending_clear(place));
+
+    // A stale remote draft update arriving while clear is queued must not refill the sent composer.
+    app.apply(Update::Event {
+        seq: EventSeq(1_011),
+        event: Event::DraftUpdated {
+            draft: Draft { channel: launch, thread: None, text: "Offline edit".into(), version: EventSeq(1_011), updated_at: app.now },
+        },
+    });
+    assert_eq!(app.draft(place).text, "", "pending clear must not be refilled by stale remote draft");
+
+    let t_clear = app.now;
+    app.tick(t_clear.saturating_add(SignedDuration::from_secs(1)).unwrap());
+    assert_eq!(app.backend.pending_count(drafts::Clear::NAME), 0);
+    app.tick(t_clear.saturating_add(SignedDuration::from_secs(2)).unwrap());
+    let clear2 = app.backend.take_call(drafts::Clear::NAME).expect("drafts.clear retried after 2s backoff");
+    clear2.deliver_err(&mut app, ApiError::new(ErrorCode::RateLimited, "Too many requests."));
+
+    app.apply(Update::Online { active: Vec::new() });
+    let clear3 = app.backend.take_call(drafts::Clear::NAME).expect("reconnect flushes failed clear immediately");
+    clear3.deliver(&mut app, Ok(drafts::ClearOutput { version: EventSeq(1_012) }));
+    assert!(!app.home.as_ref().unwrap().later.draft_sync.has_pending_clear(place));
+
+    // 3. Permanent refusals (`Forbidden` on set, `Invalid` on clear) must not keep retrying.
+    app.backend.clear_pending();
+    let t_perm = app.now;
+    *app.draft(place) = TextEdit::new("Forbidden draft");
+    app.home.as_mut().unwrap().later.draft_sync.note_edited(place, t_perm);
+    app.tick(t_perm.saturating_add(SignedDuration::from_secs(1)).unwrap());
+    let perm_set = app.backend.take_call(drafts::Set::NAME).expect("drafts.set sent");
+    perm_set.deliver_err(&mut app, ApiError::new(ErrorCode::Forbidden, "Channel is archived."));
+    assert!(!app.home.as_ref().unwrap().later.draft_sync.is_dirty(place));
+    app.tick(t_perm.saturating_add(SignedDuration::from_secs(10)).unwrap());
+    app.apply(Update::Online { active: Vec::new() });
+    assert_eq!(app.backend.pending_count(drafts::Set::NAME), 0, "permanent drafts.set refusal must not retry");
+
+    // Seed a server draft and verify a permanent `Invalid` refusal on `drafts.clear` does not loop.
+    app.apply(Update::Event {
+        seq: EventSeq(1_013),
+        event: Event::DraftUpdated {
+            draft: Draft { channel: launch, thread: None, text: "Stale".into(), version: EventSeq(1_013), updated_at: app.now },
+        },
+    });
+    app.backend.clear_pending();
+    app.send(place);
+    let perm_clear = app.backend.take_call(drafts::Clear::NAME).expect("drafts.clear sent");
+    perm_clear.deliver_err(&mut app, ApiError::new(ErrorCode::Invalid, "Invalid channel."));
+    assert!(!app.home.as_ref().unwrap().later.draft_sync.has_pending_clear(place));
+    let t_after = app.now;
+    app.tick(t_after.saturating_add(SignedDuration::from_secs(10)).unwrap());
+    app.apply(Update::Online { active: Vec::new() });
+    assert_eq!(app.backend.pending_count(drafts::Clear::NAME), 0, "permanent drafts.clear refusal must not retry");
+}
+
+/// While a quick `scheduled.create` request is in flight for a place, competing sends and
+/// schedules for that place are blocked until the request settles (on either success or failure).
+#[test]
+fn quick_schedule_blocks_competing_send_and_schedule_until_settled() {
+    let mut app = demo::app(Backend::null());
+    let launch = channel_by_name(&app, "launch-mk2");
+    let place = Place { channel: launch, thread: None };
+    let future = app.now.saturating_add(SignedDuration::from_hours(2)).unwrap();
+    *app.draft(place) = TextEdit::new("Send once, not twice");
+    app.backend.clear_pending();
+
+    app.schedule_place(place, future, None);
+    assert!(app.home.as_ref().unwrap().later.is_scheduling(place));
+    assert_eq!(app.backend.pending_count(scheduled::Create::NAME), 1);
+
+    // Competing quick schedule, menu toggle, and immediate send must all be blocked while in flight.
+    app.schedule_place(place, future, None);
+    app.toggle_schedule_menu(place);
+    app.send(place);
+    assert_eq!(app.backend.pending_count(scheduled::Create::NAME), 1, "cannot schedule the same draft twice");
+    assert_eq!(app.backend.pending_count(Post::NAME), 0, "cannot send while scheduling is in flight");
+    assert!(app.home.as_ref().unwrap().later.schedule_menu.is_none());
+    assert_eq!(app.draft(place).text, "Send once, not twice");
+
+    // On failure, the lock releases so the user can retry scheduling (or send).
+    let first = app.backend.take_call(scheduled::Create::NAME).expect("first scheduled.create");
+    first.deliver_err(&mut app, ApiError::new(ErrorCode::Unreachable, "Offline."));
+    assert!(!app.home.as_ref().unwrap().later.is_scheduling(place));
+
+    app.schedule_place(place, future, None);
+    assert!(app.home.as_ref().unwrap().later.is_scheduling(place));
+    let retry = app.backend.take_call(scheduled::Create::NAME).expect("retry scheduled.create allowed after failure");
+    let created = ScheduledMessage {
+        id: ScheduledMessageId::new(),
+        channel: launch,
+        thread: None,
+        broadcast: false,
+        text: "Send once, not twice".into(),
+        files: Vec::new(),
+        send_at: future,
+        status: ScheduledStatus::Pending,
+        failure_reason: None,
+        message: None,
+        created_at: app.now,
+        updated_at: app.now,
+    };
+    retry.deliver(&mut app, Ok(created));
+    assert!(!app.home.as_ref().unwrap().later.is_scheduling(place));
+    assert_eq!(app.draft(place).text, "");
+}
+
+/// Reloading the same workspace with a fresh `Store` via `App::show` resets Later's loaded flags
+/// (so archived saved items and completed reminders load again) while preserving what the person
+/// was doing (open page, tab, filters, and open dialogs).
+#[test]
+fn store_reload_resets_later_loaded_flags_while_keeping_ui_state() {
+    let mut app = demo::app(Backend::null());
+    let now = app.now;
+    app.backend.clear_pending();
+
+    app.open_later(Some(LaterTab::Saved));
+    app.set_saved_filter(SavedState::Archived);
+    let archived_call = app.backend.take_call(saved::List::NAME).expect("saved.list(archived) sent");
+    archived_call.deliver(&mut app, Ok(saved::ListOutput { items: Vec::new(), next: None, seq: EventSeq(1_010) }));
+
+    app.toggle_completed_reminders();
+    let completed_call = app.backend.take_call(reminders::List::NAME).expect("reminders.list(include_completed) sent");
+    completed_call.deliver(&mut app, Ok(reminders::ListOutput { reminders: Vec::new(), seq: EventSeq(1_010) }));
+
+    // Open a dialog so we verify UI dialogs survive store replacement too.
+    let default_at = later::default_custom_time(now, &app.zone);
+    let zone = app.zone.clone();
+    app.home.as_mut().unwrap().later.remind = Some(later::RemindDialog {
+        id: 42,
+        mode: later::RemindMode::Create { message: None, channel: None, preview: None, replace: None },
+        note: TextEdit::new("Keep me open"),
+        when: later::date_time_state(default_at, &zone),
+        busy: false,
+        error: None,
+    });
+    assert!(app.home.as_ref().unwrap().later.saved_states_loaded.contains(&SavedState::Archived));
+    assert!(app.home.as_ref().unwrap().later.completed_reminders_loaded);
+
+    // Replace the store for the same workspace with a freshly booted unloaded store.
+    let fresh_store = unloaded_store_for(&app);
+    app.backend.clear_pending();
+    app.show(fresh_store);
+
+    let home = app.home.as_ref().unwrap();
+    assert!(home.later.open, "Later page stays open across reload");
+    assert_eq!(home.later.tab, LaterTab::Saved);
+    assert_eq!(home.later.saved_filter, SavedState::Archived);
+    assert!(home.later.show_completed_reminders);
+    assert!(home.later.remind.is_some(), "open dialog stays open across reload");
+    assert!(!home.later.saved_states_loaded.contains(&SavedState::Archived), "saved_states_loaded reset on store replace");
+    assert!(!home.later.completed_reminders_loaded, "completed_reminders_loaded reset on store replace");
+
+    // `show` -> `load_if_empty` must immediately re-fetch both archived saved items and completed reminders.
+    let mut saw_archived = false;
+    while let Some(call) = app.backend.take_call(saved::List::NAME) {
+        if call.request["state"] == "archived" {
+            saw_archived = true;
+        }
+    }
+    assert!(saw_archived, "reload re-fetches active non-default saved tab");
+    let rem_call = app.backend.take_call(reminders::List::NAME).expect("reload re-fetches reminders");
+    assert_eq!(rem_call.request["include_completed"], true, "reload preserves include_completed: true");
+}
+
+/// A late `reminders.list(include_completed: false)` response arriving after "Show completed" has
+/// loaded must be dropped so it cannot erase completed reminders from the store.
+#[test]
+fn late_open_reminders_response_cannot_erase_completed_reminders() {
+    let mut app = demo::app(Backend::null());
+    let now = app.now;
+    let fresh_store = unloaded_store_for(&app);
+    app.backend.clear_pending();
+    app.show(fresh_store);
+    let open_call = app.backend.take_call(reminders::List::NAME).expect("initial open reminders.list in flight");
+    assert_eq!(open_call.request["include_completed"], false);
+
+    // User toggles "Show completed" while the open-only fetch is still in flight.
+    app.toggle_completed_reminders();
+    let completed_call = app.backend.take_call(reminders::List::NAME).expect("include_completed reminders.list sent");
+    assert_eq!(completed_call.request["include_completed"], true);
+
+    let open_rem = Reminder {
+        id: ReminderId::new(),
+        text: "Still open".into(),
+        channel: None,
+        message: None,
+        due_at: now.saturating_add(SignedDuration::from_hours(1)).unwrap(),
+        fired_at: None,
+        completed_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let done_rem = Reminder {
+        id: ReminderId::new(),
+        text: "Already completed".into(),
+        channel: None,
+        message: None,
+        due_at: now.saturating_sub(SignedDuration::from_hours(1)).unwrap(),
+        fired_at: Some(now),
+        completed_at: Some(now),
+        created_at: now,
+        updated_at: now,
+    };
+
+    // Completed-inclusive response arrives first.
+    completed_call
+        .deliver(&mut app, Ok(reminders::ListOutput { reminders: vec![open_rem.clone(), done_rem.clone()], seq: EventSeq(1_010) }));
+    assert!(app.home.as_ref().unwrap().later.completed_reminders_loaded);
+    assert!(app.home.as_ref().unwrap().store.reminder(done_rem.id).is_some());
+
+    // Earlier open-only response arrives late with a higher seq: must be dropped so `done_rem` stays!
+    open_call.deliver(&mut app, Ok(reminders::ListOutput { reminders: vec![open_rem.clone()], seq: EventSeq(1_020) }));
+    assert!(
+        app.home.as_ref().unwrap().store.reminder(done_rem.id).is_some(),
+        "late open-only reminders.list must not erase completed reminders"
+    );
+    assert!(app.home.as_ref().unwrap().store.reminder(open_rem.id).is_some());
 }

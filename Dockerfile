@@ -21,15 +21,17 @@ RUN rustup toolchain install --no-self-update
 COPY Cargo.toml Cargo.lock ./
 COPY crates/rivet-core/Cargo.toml crates/rivet-core/Cargo.toml
 COPY crates/rivet-server/Cargo.toml crates/rivet-server/Cargo.toml
+COPY crates/rivet-cache/Cargo.toml crates/rivet-cache/Cargo.toml
 COPY crates/rivet-client/Cargo.toml crates/rivet-client/Cargo.toml
 COPY crates/rivet/Cargo.toml crates/rivet/Cargo.toml
 COPY crates/rivet-diagnostics/Cargo.toml crates/rivet-diagnostics/Cargo.toml
 
 # Stub workspace members and compile only rivet-server's dependencies into the layer cache.
-RUN mkdir -p crates/rivet-core/src crates/rivet-server/src crates/rivet-client/src crates/rivet/src crates/rivet-diagnostics/src \
+RUN for crate in crates/*/; do mkdir -p "${crate}src"; done \
     && printf 'pub fn _stub() {}\n' > crates/rivet-core/src/lib.rs \
     && printf 'pub fn _stub() {}\n' > crates/rivet-server/src/lib.rs \
     && printf 'fn main() {}\n' > crates/rivet-server/src/main.rs \
+    && printf 'pub fn _stub() {}\n' > crates/rivet-cache/src/lib.rs \
     && printf 'pub fn _stub() {}\n' > crates/rivet-client/src/lib.rs \
     && printf 'pub fn _stub() {}\n' > crates/rivet/src/lib.rs \
     && printf 'fn main() {}\n' > crates/rivet/src/main.rs \
