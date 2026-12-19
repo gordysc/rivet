@@ -37,6 +37,9 @@ make app/run     # sign in to the server above, at localhost:7400
 make app/demo    # or look at a made-up workspace, without a server
 ```
 
+To work on both, use `make dev/run`. It runs the server and a debug build of the app in one terminal.
+Close the app or press Ctrl+C to stop both.
+
 On Linux, install the headers for libxkbcommon and Wayland first. On Debian and Ubuntu, the packages are
 `libxkbcommon-dev` and `libwayland-dev`.
 
