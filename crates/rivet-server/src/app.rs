@@ -19,9 +19,10 @@ use crate::config::Config;
 use crate::gateway::{self, Hub};
 use crate::limits::{LimitRules, Limiter};
 use crate::mail::Mailer;
+use crate::presence::{Presence, PresenceTimings};
 use crate::rpc::Rpc;
 use crate::totp::SecretKey;
-use crate::{accounts, channels, invites, members, messages, workspaces};
+use crate::{accounts, channels, invites, members, messages, presence, workspaces};
 
 /// The server's clock. Production uses wall time; tests can advance it without sleeping.
 #[derive(Clone, Debug, Default)]
@@ -95,6 +96,8 @@ pub struct AppOptions {
     pub clock: Clock,
     /// Sign-in lifetimes and attempt limits.
     pub timing: AuthTiming,
+    /// Heartbeat, sweep, grace, and rate-limit intervals for presence.
+    pub presence: PresenceTimings,
 }
 
 impl Default for AppOptions {
@@ -107,6 +110,7 @@ impl Default for AppOptions {
             trusted_proxies: 0,
             clock: Clock::default(),
             timing: AuthTiming::default(),
+            presence: PresenceTimings::default(),
         }
     }
 }
@@ -120,6 +124,8 @@ pub struct App {
     pub bus: Bus,
     /// The clients connected to this one.
     pub hub: Arc<Hub>,
+    /// Tracks who is here and announces presence changes.
+    pub presence: Arc<Presence>,
     /// Rate limits, shared through Redis when configured.
     pub limits: Limiter,
     /// Outgoing mail, over SMTP or into a folder.
@@ -176,12 +182,15 @@ impl App {
     #[must_use]
     pub fn with_options(db: PgPool, bus: Bus, options: AppOptions) -> Self {
         let hub = Arc::new(Hub::new(db.clone()));
+        hub.attach(bus.clone());
+        let presence = Arc::new(Presence::start(db.clone(), bus.clone(), options.presence));
         let limits = Limiter::with_prefix(bus.redis_connection(), options.limit_prefix, options.clock.clone(), options.limits);
         tokio::spawn(gateway::listen(bus.clone(), Arc::clone(&hub)));
         let app = Self {
             db,
             bus,
             hub,
+            presence,
             limits,
             mailer: options.mailer,
             secret_key: options.secret_key,
@@ -221,6 +230,7 @@ impl App {
         let rpc = members::routes(rpc);
         let rpc = channels::routes(rpc);
         let rpc = messages::routes(rpc);
+        let rpc = presence::routes(rpc);
         Router::new()
             .route("/health", get(health))
             .route("/gateway", get(gateway::connect))

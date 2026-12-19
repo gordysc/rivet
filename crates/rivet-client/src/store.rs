@@ -362,6 +362,8 @@ pub struct Store {
     workspace: Workspace,
     /// The signed-in member's own record.
     me: Member,
+    /// Whether the current member chose to appear away on all devices.
+    away: bool,
     /// Highest event sequence number applied to this store.
     seq: EventSeq,
     /// All workspace members currently visible to the caller, indexed by ID for O(1) lookup.
@@ -413,6 +415,7 @@ impl Store {
         Ok(Self {
             workspace: boot.workspace,
             me,
+            away: boot.away,
             seq: boot.seq,
             members,
             removed_names: HashMap::new(),
@@ -446,6 +449,12 @@ impl Store {
     #[must_use]
     pub fn me(&self) -> &Member {
         &self.me
+    }
+
+    /// Whether the current member chose to appear away on all devices.
+    #[must_use]
+    pub fn away(&self) -> bool {
+        self.away
     }
 
     /// Looks up a member by ID.
@@ -612,6 +621,10 @@ impl Store {
                     entry.membership = membership;
                     applied.channel = Some(channel);
                 }
+            }
+            Event::AwayUpdated { away } => {
+                self.away = away;
+                applied.member = Some(self.me.id);
             }
             Event::MessagePosted { message, mentions, nonce } => {
                 self.record_recent(seq, RecentEvent::Posted { message: message.clone() });
@@ -1375,6 +1388,7 @@ mod tests {
                 created_at: ts(0),
             },
             me: me.id,
+            away: false,
             members: vec![me.clone(), bob.clone()],
             channels: vec![general, dm],
             seq: EventSeq(5),
@@ -1741,6 +1755,16 @@ mod tests {
 
         store.signal(Signal::Presence { member: bob.id, presence: Presence::Active }, ts(2));
         assert!(store.is_active(bob.id));
+
+        assert!(!store.away());
+        let applied = store.apply(EventSeq(6), Event::AwayUpdated { away: true });
+        assert!(applied.applied);
+        assert_eq!(applied.member, Some(store.me().id));
+        assert!(store.away());
+
+        let applied = store.apply(EventSeq(7), Event::AwayUpdated { away: false });
+        assert!(applied.applied);
+        assert!(!store.away());
     }
 
     /// Checks catching up on missed events plus joining and leaving channels.
@@ -1804,6 +1828,7 @@ mod tests {
                 created_at: ts(0),
             },
             me: me.id,
+            away: false,
             members,
             channels,
             seq: EventSeq(10),
@@ -2005,6 +2030,7 @@ mod tests {
                 created_at: ts(0),
             },
             me: MemberId::new(),
+            away: false,
             members: vec![bob],
             channels: Vec::new(),
             seq: EventSeq(1),

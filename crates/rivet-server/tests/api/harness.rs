@@ -42,9 +42,18 @@ pub async fn serve(db: PgPool, bus: Bus) -> String {
 pub async fn serve_with(db: PgPool, bus: Bus, options: AppOptions) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
+    let shutdown_db = db.clone();
     let app = App::with_options(db, bus, options);
     tokio::spawn(async move {
-        axum::serve(listener, app.router().into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        // Stop accepting connections once `sqlx::test` closes the test pool so `App` drops and
+        // returns its permits to sqlx's shared master pool.
+        let _ = axum::serve(listener, app.router().into_make_service_with_connect_info::<SocketAddr>())
+            .with_graceful_shutdown(async move {
+                while !shutdown_db.is_closed() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await;
     });
     address
 }
@@ -202,6 +211,10 @@ impl Person {
     }
 
     /// Calls a method with the caller's bearer token and workspace header, if set.
+    ///
+    /// # Errors
+    ///
+    /// Returns the server's [`ApiError`] when the HTTP status is not a success.
     pub async fn call<M: Method>(&self, request: M) -> Result<M::Output, ApiError> {
         self.call_with_headers(request, &[]).await
     }
@@ -267,11 +280,18 @@ impl Person {
         gateway
     }
 
+    /// Opens the gateway from now, waits until it's live, and returns the active members from `Ready`.
+    pub async fn listen_ready(&self) -> (Gateway, Vec<MemberId>) {
+        let mut gateway = self.connect(self.boot().await.seq).await;
+        match gateway.next().await {
+            ServerFrame::Ready { active, .. } => (gateway, active),
+            other => panic!("expected Ready, got {other:?}"),
+        }
+    }
+
     /// Opens the gateway from now, and waits until it's live.
     pub async fn listen(&self) -> Gateway {
-        let mut gateway = self.connect(self.boot().await.seq).await;
-        assert!(matches!(gateway.next().await, ServerFrame::Ready { .. }));
-        gateway
+        self.listen_ready().await.0
     }
 }
 
@@ -287,6 +307,11 @@ impl Gateway {
     /// Serialises and sends one [`ClientFrame`] over the WebSocket.
     pub async fn send(&mut self, frame: &ClientFrame) {
         self.socket.send(Frame::text(serde_json::to_string(frame).unwrap())).await.unwrap();
+    }
+
+    /// Closes the WebSocket cleanly.
+    pub async fn close(mut self) {
+        let _ = self.socket.close(None).await;
     }
 
     /// The next frame, which must come soon.

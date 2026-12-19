@@ -3,7 +3,7 @@
 use std::env;
 
 use rivet_core::channel::{Create, Join, Leave};
-use rivet_core::event::{ClientFrame, ServerFrame, Signal};
+use rivet_core::event::{ClientFrame, Presence, ServerFrame, Signal};
 use rivet_core::workspace::Role;
 use rivet_core::{ErrorCode, Event, EventSeq};
 use rivet_server::bus::Bus;
@@ -11,6 +11,7 @@ use sqlx::PgPool;
 
 use crate::harness::{Person, serve};
 
+/// Regular members hear public channels and their own channels; guests hear nothing outside theirs.
 #[sqlx::test]
 async fn members_hear_only_what_they_may(db: PgPool) {
     let address = serve(db, Bus::local()).await;
@@ -46,6 +47,7 @@ async fn members_hear_only_what_they_may(db: PgPool) {
     assert_eq!(guests.next().await, ServerFrame::Pong);
 }
 
+/// Reconnecting from an older sequence replays missed events in order or asks for a reload.
 #[sqlx::test]
 async fn a_client_that_was_away_misses_nothing(db: PgPool) {
     let address = serve(db.clone(), Bus::local()).await;
@@ -76,6 +78,7 @@ async fn a_client_that_was_away_misses_nothing(db: PgPool) {
     }
 }
 
+/// Typing signals reach other members in the same channel and never echo back to the typer.
 #[sqlx::test]
 async fn typing_shows_to_others_in_the_channel(db: PgPool) {
     let address = serve(db, Bus::local()).await;
@@ -83,6 +86,8 @@ async fn typing_shows_to_others_in_the_channel(db: PgPool) {
     let bob = ada.invite("Bob", Role::Member).await;
     let general = ada.channel("general").await;
     let (mut adas, mut bobs) = (ada.listen().await, bob.listen().await);
+    // Bob just connected, so Ada learns he is here.
+    assert_eq!(adas.next().await, ServerFrame::Signal { signal: Signal::Presence { member: bob.member(), presence: Presence::Active } });
     adas.send(&ClientFrame::Typing { channel: general, thread: None }).await;
     let typing = Signal::Typing { channel: general, thread: None, member: ada.member() };
     assert_eq!(bobs.next().await, ServerFrame::Signal { signal: typing });
@@ -90,6 +95,7 @@ async fn typing_shows_to_others_in_the_channel(db: PgPool) {
     assert_eq!(adas.next().await, ServerFrame::Pong, "she isn't told about herself");
 }
 
+/// Sending a second `Hello` frame closes the connection with an `Invalid` error.
 #[sqlx::test]
 async fn nonsense_closes_the_connection(db: PgPool) {
     let address = serve(db, Bus::local()).await;

@@ -11,6 +11,7 @@ mod harness;
 mod limits;
 mod members;
 mod messages;
+mod presence;
 mod sessions;
 mod two_factor;
 mod workspaces;
