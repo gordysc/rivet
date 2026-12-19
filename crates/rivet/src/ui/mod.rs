@@ -5,6 +5,7 @@ pub mod avatar;
 pub mod composer;
 pub mod dialogs;
 pub mod emoji;
+pub mod files;
 pub mod link_preview;
 pub mod markup;
 pub mod settings;
@@ -18,7 +19,8 @@ use rune_kit::shell::{self, SidebarToggle, SplitView, Toolbar};
 
 use crate::app::{App, Home};
 use crate::pages::{
-    browse, channel, details, directory, groups, message_actions, preferences, profile, quick_switcher, search, sidebar, sign_in,
+    browse, channel, details, directory, file_viewer, files as files_page, groups, message_actions, preferences, profile, quick_switcher,
+    search, sidebar, sign_in,
 };
 use crate::preferences::{Preferences, Section};
 use crate::shortcuts::{self, Handler, ShortcutId};
@@ -71,6 +73,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     preferences::view(app, &mut ui, cx);
     profile::dialogs(app, &mut ui);
     dialogs::invite(app, &mut ui);
+    file_viewer::view(app, &mut ui);
     dialogs::confirm(app, &mut ui);
     toasts::view(app, &mut ui);
     rune_kit::root(body, ui.layer).chain_on_layout_tx(|s: &mut App, [_, _, width, _], tx| {
@@ -89,6 +92,8 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
         (browse::toolbar(app, home, ui), browse::page(app, home, ui))
     } else if app.directory.open {
         (directory::toolbar(app, home, ui), directory::view(app, home, ui))
+    } else if app.file_browser.open {
+        (files_page::toolbar(app, home, ui), files_page::view(app, home, ui))
     } else {
         // `fold` threads each trailing action through `Toolbar::trailing` without a mutable binding.
         let toolbar = channel::actions(app, home, ui).into_iter().fold(Toolbar::new().leading(channel::title(home, ui)), Toolbar::trailing);
@@ -213,6 +218,10 @@ fn dispatch(app: &mut App, id: ShortcutId, handler: Handler, tx: &mut Tx) -> boo
         }
         ShortcutId::PeopleDirectory => {
             app.open_directory(tx);
+            true
+        }
+        ShortcutId::FileBrowser => {
+            app.open_file_browser(tx);
             true
         }
         ShortcutId::ChannelDetails => {

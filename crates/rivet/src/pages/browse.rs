@@ -324,6 +324,9 @@ impl App {
             self.search.close();
         }
         self.directory.close();
+        if self.file_browser.open {
+            self.file_browser.close();
+        }
         let return_focus = self.browser.return_focus.take().or_else(|| self.default_return_focus());
         self.browser.find(tx);
         self.browser.return_focus = return_focus;

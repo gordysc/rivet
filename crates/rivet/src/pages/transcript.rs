@@ -429,13 +429,14 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
             move |s: &App, i| row_key(s, place, i).into(),
             move |s: &App, i| row_at(s, &kit, place, i, window_height),
         )
-        // Include appearance, load state, preview states, and preference flags so virtual rows redraw immediately.
+        // Include appearance, load state, preview states, file cache state, and preference flags so virtual rows redraw immediately.
         .virtual_rows_version((
             transcript.version,
             transcript.rows.len(),
             transcript.load_version,
             home.store.expansions_version(),
             home.link_previews.version(),
+            home.files.version(),
             k.dark,
             ui.prefs,
         ));
@@ -511,6 +512,7 @@ fn handle_list_key(app: &mut App, place: Place, event: &KeyEvent, tx: &mut Tx) -
             || home.reaction_picker.is_some()
             || home.sidebar.dialog.is_some()
             || home.sidebar.menu.is_some()
+            || home.files.viewer.is_some()
     });
     if overlay_open {
         return false;
@@ -1079,7 +1081,18 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row_da
             body = body.child(markup::view(k, home, &message.text));
         }
         if !message.files.is_empty() {
-            body = body.child(attach::message_files(k, &message.files, compact));
+            body = body.child(crate::ui::files::message_files(
+                home,
+                k,
+                &message.files,
+                crate::ui::files::MessageContext {
+                    channel: place.channel,
+                    thread: place.thread,
+                    origin: Some(crate::files::FileOrigin::from_message(message)),
+                    key_prefix: "msg",
+                    compact,
+                },
+            ));
         }
         if let Some(previews) = link_preview::view(app, home, k, message, compact) {
             body = body.child(previews);

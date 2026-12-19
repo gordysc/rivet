@@ -150,7 +150,7 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
     if let Some(paused) = crate::notifications::sidebar_paused_banner(app, home, k) {
         bar = bar.header(paused);
     }
-    bar.header(find(ui)).header(controls(home, ui)).body(body).footer(connection(home, ui)).build(k)
+    bar.header(find(ui)).header(files_nav(app, ui)).header(controls(home, ui)).body(body).footer(connection(home, ui)).build(k)
 }
 
 /// Builds the filter bar below "Find a channel": an "Unread only" toggle and a "New section" button.
@@ -1202,6 +1202,12 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         .item(MenuItem::new("User groups…").key("user-groups").on_select(|s: &mut App| {
             s.open_groups();
         }))
+        .item(
+            MenuItem::new("Files")
+                .key("workspace-files")
+                .shortcut(shortcuts::hint(ShortcutId::FileBrowser))
+                .on_select_tx(|s: &mut App, tx: &mut Tx| s.open_file_browser(tx)),
+        )
         .separator()
         .item(
             MenuItem::new("Preferences…")
@@ -1226,6 +1232,19 @@ fn find(ui: &Ui<'_>) -> El {
         .on_select(|s: &mut App, tx| s.open_quick_switcher(Some("find".to_owned()), tx))
         .build(k)
         .key("find")
+}
+
+/// Draws the Files browser shortcut row in the sidebar header.
+fn files_nav(app: &App, ui: &Ui<'_>) -> El {
+    let k = ui.k;
+    SidebarRow::new("Files")
+        .icon(&icons::FILE)
+        .detail(shortcuts::hint(ShortcutId::FileBrowser))
+        .selected(app.file_browser.open)
+        .height(k.text_size(ROW_HEIGHT))
+        .on_select(|s: &mut App, tx| s.open_file_browser(tx))
+        .build(k)
+        .key("sidebar-files")
 }
 
 /// What stands before a conversation's name: a face for one person, a count for several, or a sign.

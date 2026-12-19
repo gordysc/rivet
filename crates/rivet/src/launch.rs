@@ -11,7 +11,7 @@ use rune::{AppSpec, Chrome, WindowHandle};
 use crate::app::App;
 use crate::backend::Backend;
 use crate::notifier::SystemNotifier;
-use crate::{demo, providers, saved, ui};
+use crate::{demo, demo_files, providers, saved, ui};
 
 /// Names the app to the system, for its windows, keychain entries and links.
 pub const APP_ID: &str = "dev.rivet.Rivet";
@@ -140,6 +140,13 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("link-preview-loading", demo::link_preview_loading_scene),
     ("link-preview-failed", demo::link_preview_failed_scene),
     ("link-expansion", demo::link_expansion_scene),
+    ("files-gallery", demo_files::files_gallery_scene),
+    ("files-messages", demo_files::files_messages_scene),
+    ("files-states", demo_files::files_states_scene),
+    ("file-viewer-image", demo_files::file_viewer_image_scene),
+    ("file-viewer-text", demo_files::file_viewer_text_scene),
+    ("file-browser", demo_files::file_browser_scene),
+    ("file-browser-empty", demo_files::file_browser_empty_scene),
 ];
 
 /// The app with the demo in it, which is what snapshots and tests draw.
@@ -150,6 +157,9 @@ pub fn spec() -> AppSpec<App> {
         scenes: SCENES,
         fonts: FONTS,
         families: ("Geist", "Geist Mono"),
+        poll: Some(|app, now, tx| {
+            app.home.as_mut().and_then(|home| home.files.viewer.as_mut()).is_some_and(|viewer| viewer.zoom.poll(now, tx))
+        }),
         on_key: Some(ui::on_key),
         ..AppSpec::new("Rivet", DEFAULT_SIZE, || demo::app(Backend::null()), ui::view)
     }

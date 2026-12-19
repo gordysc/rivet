@@ -344,6 +344,13 @@ pub fn view(app: &App, ui: &mut Ui<'_>) {
                         s.open_directory(tx);
                     })
                     .key("quick-open-directory"),
+                )
+                .child(
+                    widgets::quiet(k, "Files", |s: &mut App, tx: &mut Tx| {
+                        s.quick_switcher.close();
+                        s.open_file_browser(tx);
+                    })
+                    .key("quick-open-files"),
                 ),
         )
         .child(

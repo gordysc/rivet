@@ -5,8 +5,10 @@
 //! - [`store`] applies `workspaces.boot` and each event into one in-memory copy of the workspace.
 //! - [`session`] holds the plain data an app saves between runs, without tokens.
 //! - [`upload`] streams files to `/files` with progress updates and cancellation.
+//! - [`download`] streams files from `/files/{id}` safely to disk with progress and cancellation.
 
 pub mod api;
+pub mod download;
 pub mod gateway;
 pub mod sections;
 pub mod session;
@@ -15,6 +17,7 @@ mod threads;
 pub mod upload;
 
 pub use api::{Api, ClientError};
+pub use download::{DownloadEvent, DownloadHandle, DownloadProgress, safe_download_name};
 pub use gateway::{GatewayHandle, Update};
 pub use sections::SectionStore;
 pub use store::{

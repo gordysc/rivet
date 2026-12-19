@@ -50,6 +50,9 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        if self.file_browser.open {
+            self.file_browser.close();
+        }
         if self.search.return_focus.is_none() {
             self.search.return_focus = self.default_return_focus();
         }
@@ -76,6 +79,9 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        if self.file_browser.open {
+            self.file_browser.close();
+        }
         if self.search.return_focus.is_none() {
             self.search.return_focus = self.default_return_focus();
         }
@@ -1626,7 +1632,7 @@ fn file_hit_card(app: &App, home: &Home, hit: &FileHit, style: HitCardStyle, ui:
                 .radius(k.radius.md)
                 .fill(k.c.layer_02)
                 .center()
-                .child(icon(&icons::FILE, k.text_size(17.0).min(24.0)).color(k.c.icon_muted))
+                .child(icon(crate::ui::files::icon_for_file(&hit.file), k.text_size(17.0).min(24.0)).color(k.c.icon_muted))
                 .a11y_hidden(),
         )
         .child(col().grow(1.0).min_w(0.0).gap(2.0).child(name_el).child(text(meta).font(k.ty.text_small).color(k.c.text_muted).truncate()));

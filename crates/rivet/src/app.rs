@@ -22,13 +22,14 @@ use rivet_core::saved as core_saved;
 use rivet_core::workspace::{Boot, CreateInvite, Role, WorkspaceEntry};
 use rivet_core::{ApiError, ChannelId, EventSeq, MemberId, MessageId, WorkspaceId};
 use rune::{TextEdit, Tx};
-use rune_kit::SortableState;
 use rune_kit::shell::PaneState;
+use rune_kit::{ImageZoom, SortableState};
 use uuid::Uuid;
 
 use crate::attach::{AttachState, UploadState};
 use crate::backend::Backend;
 use crate::compose::{self, ComposerState, Editing};
+use crate::files::{FileBrowserState, FilesState, message_file_ids};
 use crate::find::{DirectoryState, QuickSwitcherState, SearchState, record_recent_search, remove_recent_search};
 use crate::link_previews::PreviewImageCache;
 use crate::notifications::NotificationsState;
@@ -163,6 +164,8 @@ pub struct Home {
     pub composers: HashMap<Place, ComposerState>,
     /// Staged composer file attachments, drop-hover state, and pending-send files.
     pub attach: AttachState,
+    /// Bounded workspace file preview caches, active downloads, origin index, and file viewer.
+    pub files: FilesState,
     /// Bounded cache of decoded link-preview images and preview-card focus state.
     pub link_previews: PreviewImageCache,
     /// Whether the composer formatting toolbar is shown.
@@ -225,6 +228,7 @@ impl Home {
             drafts: HashMap::new(),
             composers: HashMap::new(),
             attach: AttachState::default(),
+            files: FilesState::new(),
             link_previews: PreviewImageCache::new(),
             toolbar_visible: true,
             drafts_dirty: false,
@@ -462,6 +466,8 @@ pub struct App {
     pub search: SearchState,
     /// People directory page (`Ctrl+Shift+E` / `Cmd+Shift+E`).
     pub directory: DirectoryState,
+    /// Workspace file browser page (`Ctrl+Shift+F` / `Cmd+Shift+F`).
+    pub file_browser: FileBrowserState,
     /// `true` when the open thread or profile pane was opened on top of an active utility page
     /// (such as opening a colleague's profile from the People directory), so it stays above the
     /// utility page in narrow windows and closes first on Escape.
@@ -494,6 +500,8 @@ pub struct App {
     pub(crate) stray: TextEdit,
     /// Fallback sortable state if a sidebar drag handler ever fires after a workspace closes.
     pub(crate) stray_sort: SortableState,
+    /// Fallback zoom state if a viewer pane callback ever fires right after the viewer closes.
+    pub(crate) stray_zoom: ImageZoom,
     /// Monotonic counter assigning a unique ID to each [`Toast`].
     next_id: u64,
     /// Monotonic counter identifying the newest in-flight workspace switch.
@@ -530,6 +538,7 @@ impl App {
             quick_switcher: QuickSwitcherState::default(),
             search: SearchState::default(),
             directory: DirectoryState::default(),
+            file_browser: FileBrowserState::default(),
             inspector_over_utility: false,
             sidebar: PaneState::new(304.0).range(240.0, 420.0),
             pane: PaneState::new(400.0).range(320.0, 640.0),
@@ -545,6 +554,7 @@ impl App {
             notifications: NotificationsState::default(),
             stray: TextEdit::default(),
             stray_sort: SortableState::default(),
+            stray_zoom: ImageZoom::new(),
             next_id: 0,
             switch_id: 0,
             switching: None,
@@ -593,11 +603,11 @@ impl App {
             && window_width - self.sidebar.shown_width() - self.pane.width() >= crate::ui::MIN_CONVERSATION
     }
 
-    /// Whether the main panel is showing a full-page workspace view (search, channel browser, or
-    /// people directory) instead of a conversation.
+    /// Whether the main panel is showing a full-page workspace view (search, channel browser,
+    /// people directory, or file browser) instead of a conversation.
     #[must_use]
     pub fn showing_utility_page(&self) -> bool {
-        self.search.is_page() || self.browser.is_page() || self.directory.open
+        self.search.is_page() || self.browser.is_page() || self.directory.open || self.file_browser.open
     }
 
     /// Whether the main conversation is currently visible on screen.
@@ -647,6 +657,7 @@ impl App {
         self.load_if_empty();
         self.mark_read();
         self.request_preview_images();
+        self.request_file_previews();
         self.sync_notifications_shell();
     }
 
@@ -682,6 +693,7 @@ impl App {
             self.load_saved(None);
         }
         self.flush_due_find_debounces(now);
+        self.flush_due_file_browser_debounce(now);
         if self.home.as_ref().is_some_and(|home| home.drafts_dirty) {
             self.save();
         }
@@ -718,6 +730,7 @@ impl App {
                     app.quick_switcher.close();
                     app.search.close();
                     app.directory.close();
+                    app.file_browser.close();
                     app.inspector_over_utility = false;
                     let seq = store.seq();
                     app.show(store);
@@ -866,9 +879,16 @@ impl App {
                     }
                     _ => None,
                 };
+                let prev_message_files = match &event {
+                    rivet_core::Event::MessageUpdated { message } => {
+                        home.store.find_message(message.channel, message.thread, message.id).map(|prev| (prev.id, message_file_ids(prev)))
+                    }
+                    _ => None,
+                };
                 let notify_event = event.clone();
                 let applied = home.store.apply(seq, event);
                 self.react_to(applied.clone());
+                self.on_files_gateway_event(&notify_event, prev_message_files);
                 if let Some(ch) = details_membership_changed {
                     self.on_channel_membership_changed(ch);
                 }
@@ -939,6 +959,7 @@ impl App {
         self.quick_switcher.close();
         self.search.close();
         self.directory.close();
+        self.file_browser.close();
         self.inspector_over_utility = false;
         self.on_workspace_left_notifications();
         self.sign_in.error = None;
@@ -1032,6 +1053,7 @@ impl App {
         self.quick_switcher.close();
         self.search.close();
         self.directory.close();
+        self.file_browser.close();
         self.inspector_over_utility = false;
         self.on_signed_out_notifications();
     }
@@ -1123,6 +1145,9 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        if self.file_browser.open {
+            self.file_browser.close();
+        }
         let Some(home) = &mut self.home else { return };
         let Some(entry) = home.store.channel(channel) else {
             self.backend.call(Join { channel }, |app, answer| app.entered(answer.map(|entry| entry.channel.id)));
@@ -1213,6 +1238,9 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        if self.file_browser.open {
+            self.file_browser.close();
+        }
         let Some(home) = &mut self.home else { return };
         if home.before_preview.is_none()
             && let Some(prev) = home.transcript.place().map(|p| p.channel).filter(|id| home.store.channel(*id).is_some())
@@ -2095,41 +2123,48 @@ impl App {
 
     /// Closes the topmost open overlay in one consistent Escape order:
     /// 1. Confirmation dialog (`confirm`)
-    /// 2. Workspace invite dialog (`invite`)
-    /// 3. Status dialog emoji picker (`profile` inner)
-    /// 4. Status or edit-profile dialog (`profile` dialogs)
-    /// 5. Custom notification pause input inside Preferences (`notifications.custom_pause_open`)
-    /// 6. Preferences dialog (`preferences_open`)
-    /// 7. Quick switcher (`quick_switcher`)
-    /// 8. Create-channel, add-people, or direct-message dialog (`browser` dialogs)
-    /// 9. Channel details inner editor or add-people picker (`details` inner)
-    /// 10. Channel details dialog (`details`)
-    /// 11. User groups dialog, or a group card opened over it (`home.groups.manager`)
-    /// 12. Workspace menu (`workspace_menu`)
-    /// 13. Own-avatar account menu (`profile.self_menu`)
-    /// 14. Search filter or sort menu (`search.menu`)
-    /// 15. Reaction picker (`home.reaction_picker`)
-    /// 16. Message context menu (`home.message_menu`)
-    /// 17. Sidebar section dialog (`home.sidebar.dialog`)
-    /// 18. Sidebar context menu (`home.sidebar.menu`)
-    /// 19. File-drop highlight (`home.attach.drop_hover`)
-    /// 20. Member hover card (`profile` hover card)
-    /// 21. Standalone user group card (`home.groups.card`)
-    /// 22. Composer suggestions or link form
-    /// 23. Inline attachment rename (`home.attach.renaming`)
-    /// 24. Waiting-to-send attachment bar (`cancel_active_waiting_send`)
-    /// 25. Inline message edit (`home.editing`)
-    /// 26. Thread pane (`home.thread`)
-    /// 27. Profile pane (`profile.open`)
-    /// 28. Full search page (`search.is_page()`)
-    /// 29. Channel browser page (`browser.is_page()`)
-    /// 30. People directory page (`directory.open`)
-    /// 31. Read-only channel preview (`home.is_previewing()`)
-    /// 32. Docked search results pane (`search.is_docked()`)
+    /// 2. Full-window file viewer (`home.files.viewer`)
+    /// 3. Workspace invite dialog (`invite`)
+    /// 4. Status dialog emoji picker (`profile` inner)
+    /// 5. Status or edit-profile dialog (`profile` dialogs)
+    /// 6. Custom notification pause input inside Preferences (`notifications.custom_pause_open`)
+    /// 7. Preferences dialog (`preferences_open`)
+    /// 8. Quick switcher (`quick_switcher`)
+    /// 9. Create-channel, add-people, or direct-message dialog (`browser` dialogs)
+    /// 10. Channel details inner editor or add-people picker (`details` inner)
+    /// 11. Channel details dialog (`details`)
+    /// 12. User groups dialog, or a group card opened over it (`home.groups.manager`)
+    /// 13. Workspace menu (`workspace_menu`)
+    /// 14. Own-avatar account menu (`profile.self_menu`)
+    /// 15. Search filter or sort menu (`search.menu`)
+    /// 16. File browser filter menu (`file_browser.menu`)
+    /// 17. Reaction picker (`home.reaction_picker`)
+    /// 18. Message context menu (`home.message_menu`)
+    /// 19. Sidebar section dialog (`home.sidebar.dialog`)
+    /// 20. Sidebar context menu (`home.sidebar.menu`)
+    /// 21. File-drop highlight (`home.attach.drop_hover`)
+    /// 22. Member hover card (`profile` hover card)
+    /// 23. Standalone user group card (`home.groups.card`)
+    /// 24. Composer suggestions or link form
+    /// 25. Inline attachment rename (`home.attach.renaming`)
+    /// 26. Waiting-to-send attachment bar (`cancel_active_waiting_send`)
+    /// 27. Inline message edit (`home.editing`)
+    /// 28. Thread pane (`home.thread`)
+    /// 29. Profile pane (`profile.open`)
+    /// 30. Full search page (`search.is_page()`)
+    /// 31. Channel browser page (`browser.is_page()`)
+    /// 32. People directory page (`directory.open`)
+    /// 33. File browser page (`file_browser.open`)
+    /// 34. Read-only channel preview (`home.is_previewing()`)
+    /// 35. Docked search results pane (`search.is_docked()`)
     ///
     /// Restores keyboard focus cleanly on close. Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
         if self.confirm.take().is_some() {
+            return true;
+        }
+        if self.home.as_ref().is_some_and(|home| home.files.viewer.is_some()) {
+            self.close_file_viewer(tx);
             return true;
         }
         if self.invite.is_some() {
@@ -2183,6 +2218,9 @@ impl App {
             return true;
         }
         if self.search.menu.take().is_some() {
+            return true;
+        }
+        if self.file_browser.menu.take().is_some() {
             return true;
         }
         if self.home.as_ref().is_some_and(|home| home.reaction_picker.is_some()) {
@@ -2241,6 +2279,10 @@ impl App {
                 self.close_directory(tx);
                 return true;
             }
+            if self.file_browser.open {
+                self.close_file_browser(tx);
+                return true;
+            }
         }
         if self.home.as_ref().is_some_and(|home| home.thread.is_some()) {
             let main_place = self.home.as_ref().and_then(|home| home.transcript.place());
@@ -2264,6 +2306,10 @@ impl App {
         }
         if self.directory.open {
             self.close_directory(tx);
+            return true;
+        }
+        if self.file_browser.open {
+            self.close_file_browser(tx);
             return true;
         }
         if self.home.as_ref().is_some_and(Home::is_previewing) {

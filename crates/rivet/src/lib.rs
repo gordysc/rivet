@@ -9,6 +9,8 @@ pub mod attach;
 pub mod backend;
 pub mod compose;
 pub mod demo;
+pub mod demo_files;
+pub mod files;
 pub mod find;
 pub mod icons;
 pub mod launch;

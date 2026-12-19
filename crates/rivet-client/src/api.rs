@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use rivet_core::account::Secret;
 use rivet_core::method::{Scope, WORKSPACE_HEADER};
-use rivet_core::{ApiError, ErrorCode, Method, WorkspaceId};
+use rivet_core::{ApiError, ErrorCode, FileId, Method, WorkspaceId};
 use url::{Host, Url};
 
 /// How long to wait for a TCP/TLS connection to open.
@@ -281,6 +281,69 @@ impl Api {
         .await
     }
 
+    /// Downloads up to `max_bytes` of a workspace file or its thumbnail into memory.
+    ///
+    /// When `range_end` is `Some(last)` (inclusive byte index), sends an HTTP `Range` header so
+    /// large text files transfer only the requested prefix while still enforcing `max_bytes`
+    /// client-side via `read_bounded`. Rejects redirects, SVG thumbnails, and oversized bodies.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ApiError`] when not signed in with an active workspace, when access is denied,
+    /// when `thumbnail` returns a non-raster content type, or when the body exceeds `max_bytes`.
+    pub async fn get_file_bytes(
+        &self,
+        id: FileId,
+        thumbnail: bool,
+        range_end: Option<usize>,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ApiError> {
+        let token = self.token.as_deref().ok_or_else(|| ApiError::new(ErrorCode::Unauthenticated, "Sign in first."))?;
+        let workspace = self.workspace.ok_or_else(|| ApiError::invalid("Choose a workspace first."))?;
+        let id_str = id.to_string();
+        let url = if thumbnail { self.endpoint(&["files", &id_str, "thumbnail"]) } else { self.endpoint(&["files", &id_str]) };
+
+        let mut req = self.http.get(url).timeout(self.timeout).bearer_auth(token.expose()).header(WORKSPACE_HEADER, workspace.to_string());
+        if let Some(last) = range_end {
+            req = req.header(reqwest::header::RANGE, format!("bytes=0-{last}"));
+        }
+
+        let mut response = req.send().await.map_err(transport_error)?;
+        let status = response.status();
+        // A 416 response on a 0-byte file with a Range header simply means the file is empty.
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && range_end.is_some() {
+            return Ok(Vec::new());
+        }
+        if !status.is_success() {
+            let fallback = if status == reqwest::StatusCode::NOT_FOUND {
+                ApiError::not_found("That file is no longer available.")
+            } else if status == reqwest::StatusCode::FORBIDDEN {
+                ApiError::forbidden("You can't open that file.")
+            } else {
+                ApiError::new(ErrorCode::Unreachable, "Couldn't load the file.")
+            };
+            let error_limit = MAX_ERROR_BODY_BYTES.min(max_bytes.max(1));
+            let body = read_bounded(&mut response, error_limit, fallback.clone(), fallback.clone()).await.unwrap_or_default();
+            let error = serde_json::from_slice::<ApiError>(&body).unwrap_or(fallback);
+            return Err(error);
+        }
+
+        if thumbnail && let Some(content_type) = response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
+            let mime = content_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+            if !mime.starts_with("image/") || mime == "image/svg+xml" {
+                return Err(ApiError::invalid("That preview has an unsupported file type."));
+            }
+        }
+
+        read_bounded(
+            &mut response,
+            max_bytes,
+            ApiError::invalid("That file is too large to preview here."),
+            ApiError::new(ErrorCode::Unreachable, "The file stopped loading before it finished."),
+        )
+        .await
+    }
+
     /// The underlying pooled HTTP client, for [`crate::upload`].
     pub(crate) fn http(&self) -> &reqwest::Client {
         &self.http
@@ -374,7 +437,7 @@ pub(crate) fn transport_error(error: reqwest::Error) -> ApiError {
 
 /// Reads a response body chunk by chunk up to `max_bytes`, failing immediately without buffering
 /// past the limit when `Content-Length` or the streamed body exceeds `max_bytes`.
-async fn read_bounded(
+pub(crate) async fn read_bounded(
     response: &mut reqwest::Response,
     max_bytes: usize,
     too_large: ApiError,

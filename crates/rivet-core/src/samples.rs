@@ -6,11 +6,12 @@ use jiff::Timestamp;
 use uuid::Uuid;
 
 use crate::channel::{Channel, ChannelEntry, ChannelKind, Membership};
+use crate::file::{File, FileKind};
 use crate::group::Group;
 use crate::member::Member;
 use crate::message::{Message, MessageKind};
 use crate::workspace::{BootOutput, Role, Workspace, WorkspaceSettings};
-use crate::{ChannelId, EventSeq, GroupId, MemberId, MessageId, OrgId, WorkspaceId};
+use crate::{ChannelId, EventSeq, FileId, GroupId, MemberId, MessageId, OrgId, WorkspaceId};
 
 /// The caller in the sample workspace and the author of the sample message.
 const MEMBER: MemberId = MemberId(Uuid::from_u128(1));
@@ -124,6 +125,23 @@ pub fn group() -> Group {
         created_at: Timestamp::UNIX_EPOCH,
         updated_at: Timestamp::UNIX_EPOCH,
         disabled: false,
+    }
+}
+
+/// A sample uploaded text file from the sample member.
+#[must_use]
+pub fn file() -> File {
+    File {
+        id: FileId(Uuid::from_u128(7)),
+        name: "notes.txt".into(),
+        size: 128,
+        media_type: "text/plain".into(),
+        kind: FileKind::Text,
+        width: None,
+        height: None,
+        has_thumbnail: false,
+        uploaded_by: MEMBER,
+        created_at: Timestamp::UNIX_EPOCH,
     }
 }
 
