@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 
+use rivet_core::channel::Membership;
 use rivet_core::event::Mentions;
 use rivet_core::message::{
     Anchor, Delete, Edit, History, HistoryOutput, MAX_PAGE, MAX_TEXT, Message, MessageKind, Post, React, Reaction, ThreadSummary,
@@ -127,12 +128,17 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
     }
     writable(change.db(), &actor, req.channel).await?;
     if let Some(root) = req.thread {
-        let begins: bool =
-            sqlx::query_scalar("select exists(select from messages where id = $1 and channel_id = $2 and thread_id is null)")
-                .bind(root)
-                .bind(req.channel)
-                .fetch_one(change.db())
-                .await?;
+        // Match history's visibility rule (and Slack's): a deleted root with no replies is gone
+        // and can't start a new thread, while one with existing replies keeps its tombstone.
+        let begins: bool = sqlx::query_scalar(
+            "select exists(select from messages
+              where id = $1 and channel_id = $2 and thread_id is null
+                and (deleted_at is null or reply_count > 0))",
+        )
+        .bind(root)
+        .bind(req.channel)
+        .fetch_one(change.db())
+        .await?;
         if !begins {
             return Err(ApiError::not_found("The message you're replying to doesn't exist any more.").into());
         }
@@ -260,6 +266,70 @@ async fn update_thread(change: &mut Change, root: MessageId) -> Result<()> {
     change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message }).await
 }
 
+/// One affected member's refreshed channel membership, read inside the write transaction.
+#[derive(Debug, sqlx::FromRow)]
+struct MemberMembershipRow {
+    member_id: MemberId,
+    last_read: EventSeq,
+    mentions: i64,
+    muted: bool,
+    starred: bool,
+}
+
+/// Logs `MembershipUpdated` to each affected member whose `last_read` is behind `msg_seq`.
+///
+/// When `all_unread` is true, every unread member other than `author` is notified except those in
+/// `members` (whose mention count didn't change). When false, only members in `members` (other
+/// than `author`) who haven't read past `msg_seq` are notified.
+async fn notify_mention_changes(
+    change: &mut Change,
+    channel: ChannelId,
+    msg_seq: EventSeq,
+    author: MemberId,
+    all_unread: bool,
+    members: &[MemberId],
+) -> Result<()> {
+    if !all_unread && members.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<MemberMembershipRow> = if all_unread {
+        sqlx::query_as(
+            "select cm.member_id, cm.last_read, cm.muted, cm.starred,
+                    unread_mentions(cm.channel_id, cm.member_id, cm.last_read) as mentions
+               from channel_members cm
+              where cm.channel_id = $1 and cm.last_read < $2 and cm.member_id <> $3
+                and not (cm.member_id = any($4))
+              order by cm.member_id",
+        )
+        .bind(channel)
+        .bind(msg_seq)
+        .bind(author)
+        .bind(members)
+        .fetch_all(change.db())
+        .await?
+    } else {
+        sqlx::query_as(
+            "select cm.member_id, cm.last_read, cm.muted, cm.starred,
+                    unread_mentions(cm.channel_id, cm.member_id, cm.last_read) as mentions
+               from channel_members cm
+              where cm.channel_id = $1 and cm.last_read < $2 and cm.member_id <> $3
+                and cm.member_id = any($4)
+              order by cm.member_id",
+        )
+        .bind(channel)
+        .bind(msg_seq)
+        .bind(author)
+        .bind(members)
+        .fetch_all(change.db())
+        .await?
+    };
+    for row in rows {
+        let membership = Membership { last_read: row.last_read, mentions: row.mentions, muted: row.muted, starred: row.starred };
+        change.log(Audience::Member(row.member_id), &Event::MembershipUpdated { channel, membership }).await?;
+    }
+    Ok(())
+}
+
 async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
     let text = check_text(&req.text)?;
     let mentions = markup::mentions(text);
@@ -268,10 +338,15 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
     if before.author != actor.member || before.kind != MessageKind::Text {
         return Err(ApiError::forbidden("You can only edit your own messages.").into());
     }
-    writable(change.db(), &actor, before.channel).await?;
+    let channel = writable(change.db(), &actor, before.channel).await?;
     if before.text == text {
         return Ok(before);
     }
+    let old_everyone: bool =
+        sqlx::query_scalar("select mentions_everyone from messages where id = $1").bind(before.id).fetch_one(change.db()).await?;
+    let old_mentions: Vec<MemberId> =
+        sqlx::query_scalar("select member_id from mentions where message_id = $1").bind(before.id).fetch_all(change.db()).await?;
+
     sqlx::query("update messages set text = $2, edited_at = now(), mentions_everyone = $3 where id = $1")
         .bind(before.id)
         .bind(text)
@@ -279,11 +354,31 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
         .execute(change.db())
         .await?;
     sqlx::query("delete from mentions where message_id = $1").bind(before.id).execute(change.db()).await?;
-    if !mentions.members.is_empty() {
-        insert_mentions(change.db(), &actor, before.channel, before.seq, before.id, &mentions.members).await?;
-    }
+    let new_mentions = if mentions.members.is_empty() {
+        Vec::new()
+    } else {
+        insert_mentions(change.db(), &actor, before.channel, before.seq, before.id, &mentions.members).await?
+    };
     let message = fetch(change.db(), before.id).await?;
     change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message: message.clone() }).await?;
+    // Direct messages count unread messages regardless of `@mentions`, so edits never change their counts.
+    if !channel.kind.is_direct() {
+        match (old_everyone, mentions.everyone) {
+            (false, true) => {
+                notify_mention_changes(&mut change, before.channel, before.seq, before.author, true, &old_mentions).await?;
+            }
+            (true, false) => {
+                notify_mention_changes(&mut change, before.channel, before.seq, before.author, true, &new_mentions).await?;
+            }
+            (false, false) => {
+                let old_set: HashSet<MemberId> = old_mentions.into_iter().collect();
+                let new_set: HashSet<MemberId> = new_mentions.into_iter().collect();
+                let changed: Vec<MemberId> = old_set.symmetric_difference(&new_set).copied().collect();
+                notify_mention_changes(&mut change, before.channel, before.seq, before.author, false, &changed).await?;
+            }
+            (true, true) => {}
+        }
+    }
     change.commit().await?;
     Ok(message)
 }
@@ -291,12 +386,18 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
 async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     let mut change = Change::begin(&app, actor.workspace).await?;
     let before = find(change.db(), &actor, req.message).await?;
-    if access(change.db(), &actor, before.channel).await?.channel.archived {
+    let channel = access(change.db(), &actor, before.channel).await?.channel;
+    if channel.archived {
         return Err(ApiError::forbidden("That channel is archived, so its messages can't be deleted.").into());
     }
     if before.author != actor.member && actor.role < Role::Admin {
         return Err(ApiError::forbidden("You can only delete your own messages.").into());
     }
+    let old_everyone: bool =
+        sqlx::query_scalar("select mentions_everyone from messages where id = $1").bind(before.id).fetch_one(change.db()).await?;
+    let old_mentions: Vec<MemberId> =
+        sqlx::query_scalar("select member_id from mentions where message_id = $1").bind(before.id).fetch_all(change.db()).await?;
+
     // The row stays, emptied, because a thread may hang from it.
     sqlx::query("update messages set text = '', mentions_everyone = false, deleted_at = now() where id = $1")
         .bind(before.id)
@@ -308,6 +409,15 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message }).await?;
     if let Some(root) = before.thread {
         update_thread(&mut change, root).await?;
+    }
+    if channel.kind.is_direct() {
+        if before.kind == MessageKind::Text && (before.thread.is_none() || before.broadcast) {
+            notify_mention_changes(&mut change, before.channel, before.seq, before.author, true, &[]).await?;
+        }
+    } else if old_everyone {
+        notify_mention_changes(&mut change, before.channel, before.seq, before.author, true, &[]).await?;
+    } else if !old_mentions.is_empty() {
+        notify_mention_changes(&mut change, before.channel, before.seq, before.author, false, &old_mentions).await?;
     }
     change.commit().await?;
     Ok(Empty {})

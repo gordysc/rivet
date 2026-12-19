@@ -28,12 +28,15 @@ const INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// How long a connection must stay online before its retry wait resets to [`INITIAL_BACKOFF`].
 const STABLE_AFTER: Duration = Duration::from_secs(15);
-/// How long the socket may stay quiet before sending a [`ClientFrame::Ping`].
+/// How often to send a [`ClientFrame::Ping`] regardless of incoming traffic, so the server's
+/// 90-second client-inactivity check never closes a read-only connection.
 const PING_INTERVAL: Duration = Duration::from_secs(25);
 /// How long to wait for [`ServerFrame::Pong`] before treating the connection as lost.
 const PONG_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long to wait for the WebSocket upgrade and `Hello` send.
+/// How long to wait for the WebSocket upgrade and `Hello` handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long to wait when writing a live frame to the WebSocket.
+const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long to wait for a clean close frame when shutting down.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -91,6 +94,7 @@ pub(crate) struct Timings {
     pub ping_interval: Duration,
     pub pong_timeout: Duration,
     pub handshake_timeout: Duration,
+    pub send_timeout: Duration,
 }
 
 impl Default for Timings {
@@ -102,6 +106,7 @@ impl Default for Timings {
             ping_interval: PING_INTERVAL,
             pong_timeout: PONG_TIMEOUT,
             handshake_timeout: HANDSHAKE_TIMEOUT,
+            send_timeout: SEND_TIMEOUT,
         }
     }
 }
@@ -141,27 +146,27 @@ enum AttemptEnd {
 async fn run(api: Api, mut last_seq: EventSeq, timings: Timings, mut outbound: mpsc::Receiver<ClientFrame>, updates: mpsc::Sender<Update>) {
     // Check credentials before entering the retry loop.
     if api.token().is_none() {
-        let _ = updates.send(Update::SignedOut(ApiError::new(ErrorCode::Unauthenticated, "Sign in first."))).await;
+        let _ = deliver(&updates, &mut outbound, Update::SignedOut(ApiError::new(ErrorCode::Unauthenticated, "Sign in first."))).await;
         return;
     }
     if api.workspace().is_none() {
-        let _ = updates.send(Update::SignedOut(ApiError::invalid("Choose a workspace first."))).await;
+        let _ = deliver(&updates, &mut outbound, Update::SignedOut(ApiError::invalid("Choose a workspace first."))).await;
         return;
     }
 
     let mut attempt: u32 = 0;
     loop {
-        if updates.send(Update::Connecting).await.is_err() {
+        if !deliver(&updates, &mut outbound, Update::Connecting).await {
             return;
         }
         match run_once(&api, &mut last_seq, timings, &mut outbound, &updates).await {
             AttemptEnd::Stopped => return,
             AttemptEnd::Reload => {
-                let _ = updates.send(Update::Reload).await;
+                let _ = deliver(&updates, &mut outbound, Update::Reload).await;
                 return;
             }
             AttemptEnd::SignedOut(error) => {
-                let _ = updates.send(Update::SignedOut(error)).await;
+                let _ = deliver(&updates, &mut outbound, Update::SignedOut(error)).await;
                 return;
             }
             AttemptEnd::Lost { online_since } => {
@@ -170,7 +175,7 @@ async fn run(api: Api, mut last_seq: EventSeq, timings: Timings, mut outbound: m
                 }
                 let retry_in = backoff_delay(attempt, timings.initial_backoff, timings.max_backoff);
                 attempt = attempt.saturating_add(1);
-                if updates.send(Update::Offline { retry_in }).await.is_err() {
+                if !deliver(&updates, &mut outbound, Update::Offline { retry_in }).await {
                     return;
                 }
                 if !wait_or_closed(retry_in, &mut outbound, &updates).await {
@@ -217,21 +222,36 @@ async fn run_once(
         Ok(frame) => frame,
         Err(_) => return AttemptEnd::Lost { online_since: None },
     };
-    if !matches!(time::timeout(timings.handshake_timeout, socket.send(hello)).await, Ok(Ok(()))) {
-        return AttemptEnd::Lost { online_since: None };
+    match send_or_stop(&mut socket, hello, timings.handshake_timeout, outbound, updates).await {
+        SendResult::Sent => {}
+        SendResult::Stopped => {
+            close_quietly(&mut socket).await;
+            return AttemptEnd::Stopped;
+        }
+        SendResult::Failed => return AttemptEnd::Lost { online_since: None },
     }
 
-    // Drain any transient frames queued while offline before forwarding live ones.
-    while outbound.try_recv().is_ok() {}
+    // Drain any transient frames queued while offline before forwarding live ones, stopping if the
+    // handle was already dropped.
+    loop {
+        match outbound.try_recv() {
+            Ok(_) => {}
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                close_quietly(&mut socket).await;
+                return AttemptEnd::Stopped;
+            }
+        }
+    }
 
     let mut online_since: Option<Instant> = None;
-    let mut last_received = Instant::now();
+    let mut next_ping = Instant::now() + timings.ping_interval;
     let mut awaiting_pong: Option<Instant> = None;
 
     loop {
         let deadline = match awaiting_pong {
             Some(sent_at) => sent_at + timings.pong_timeout,
-            None => last_received + timings.ping_interval,
+            None => next_ping,
         };
         let keepalive = time::sleep_until(deadline);
         tokio::pin!(keepalive);
@@ -250,31 +270,41 @@ async fn run_once(
                     // The gateway already sent Hello for this connection.
                 }
                 Some(frame) => {
-                    if let Ok(encoded) = encode_frame(&frame)
-                        && !matches!(time::timeout(timings.handshake_timeout, socket.send(encoded)).await, Ok(Ok(())))
-                    {
-                        return AttemptEnd::Lost { online_since };
+                    if let Ok(encoded) = encode_frame(&frame) {
+                        match send_or_stop(&mut socket, encoded, timings.send_timeout, outbound, updates).await {
+                            SendResult::Sent => {}
+                            SendResult::Stopped => {
+                                close_quietly(&mut socket).await;
+                                return AttemptEnd::Stopped;
+                            }
+                            SendResult::Failed => return AttemptEnd::Lost { online_since },
+                        }
                     }
                 }
             },
             () = &mut keepalive => {
                 if awaiting_pong.is_some() {
                     tracing::debug!("gateway pong timed out");
+                    close_quietly(&mut socket).await;
                     return AttemptEnd::Lost { online_since };
                 }
                 let Ok(ping) = encode_frame(&ClientFrame::Ping) else {
                     return AttemptEnd::Lost { online_since };
                 };
-                if !matches!(time::timeout(timings.handshake_timeout, socket.send(ping)).await, Ok(Ok(()))) {
-                    return AttemptEnd::Lost { online_since };
+                match send_or_stop(&mut socket, ping, timings.send_timeout, outbound, updates).await {
+                    SendResult::Sent => awaiting_pong = Some(Instant::now()),
+                    SendResult::Stopped => {
+                        close_quietly(&mut socket).await;
+                        return AttemptEnd::Stopped;
+                    }
+                    SendResult::Failed => return AttemptEnd::Lost { online_since },
                 }
-                awaiting_pong = Some(Instant::now());
             }
             incoming = socket.next() => match incoming {
                 Some(Ok(Frame::Text(text))) => {
-                    last_received = Instant::now();
                     let Ok(frame) = serde_json::from_str::<ServerFrame>(&text) else {
                         tracing::warn!("gateway received an unreadable frame");
+                        close_quietly(&mut socket).await;
                         return AttemptEnd::Lost { online_since };
                     };
                     match frame {
@@ -285,13 +315,13 @@ async fn run_once(
                             if online_since.is_none() {
                                 online_since = Some(Instant::now());
                             }
-                            if updates.send(Update::Online { active }).await.is_err() {
+                            if !deliver(updates, outbound, Update::Online { active }).await {
                                 close_quietly(&mut socket).await;
                                 return AttemptEnd::Stopped;
                             }
                         }
                         ServerFrame::Event { seq, event } => {
-                            if updates.send(Update::Event { seq, event }).await.is_err() {
+                            if !deliver(updates, outbound, Update::Event { seq, event }).await {
                                 close_quietly(&mut socket).await;
                                 return AttemptEnd::Stopped;
                             }
@@ -300,7 +330,7 @@ async fn run_once(
                             }
                         }
                         ServerFrame::Signal { signal } => {
-                            if updates.send(Update::Signal(signal)).await.is_err() {
+                            if !deliver(updates, outbound, Update::Signal(signal)).await {
                                 close_quietly(&mut socket).await;
                                 return AttemptEnd::Stopped;
                             }
@@ -311,6 +341,7 @@ async fn run_once(
                         }
                         ServerFrame::Pong => {
                             awaiting_pong = None;
+                            next_ping = Instant::now() + timings.ping_interval;
                         }
                         ServerFrame::Closing { error } => {
                             close_quietly(&mut socket).await;
@@ -322,16 +353,21 @@ async fn run_once(
                     }
                 }
                 Some(Ok(Frame::Ping(payload))) => {
-                    last_received = Instant::now();
-                    let _ = time::timeout(timings.handshake_timeout, socket.send(Frame::Pong(payload))).await;
+                    match send_or_stop(&mut socket, Frame::Pong(payload), timings.send_timeout, outbound, updates).await {
+                        SendResult::Sent => {}
+                        SendResult::Stopped => {
+                            close_quietly(&mut socket).await;
+                            return AttemptEnd::Stopped;
+                        }
+                        SendResult::Failed => return AttemptEnd::Lost { online_since },
+                    }
                 }
-                Some(Ok(Frame::Pong(_))) => {
-                    last_received = Instant::now();
-                }
+                Some(Ok(Frame::Pong(_))) => {}
                 Some(Ok(Frame::Close(_))) | None => {
                     return AttemptEnd::Lost { online_since };
                 }
                 Some(Ok(Frame::Binary(_) | Frame::Frame(_))) => {
+                    close_quietly(&mut socket).await;
                     return AttemptEnd::Lost { online_since };
                 }
                 Some(Err(error)) => {
@@ -340,6 +376,45 @@ async fn run_once(
                 }
             }
         }
+    }
+}
+
+/// Outcome of writing a single WebSocket frame while watching for shutdown.
+enum SendResult {
+    Sent,
+    Stopped,
+    Failed,
+}
+
+async fn send_or_stop<S>(
+    socket: &mut tokio_tungstenite::WebSocketStream<S>,
+    frame: Frame,
+    timeout: Duration,
+    outbound: &mut mpsc::Receiver<ClientFrame>,
+    updates: &mpsc::Sender<Update>,
+) -> SendResult
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::select! {
+        res = time::timeout(timeout, socket.send(frame)) => match res {
+            Ok(Ok(())) => SendResult::Sent,
+            Ok(Err(_)) | Err(_) => SendResult::Failed,
+        },
+        () = updates.closed() => SendResult::Stopped,
+        () = wait_outbound_closed(outbound) => SendResult::Stopped,
+    }
+}
+
+/// Sends `update`, stopping immediately if the update receiver closes or the handle is dropped.
+async fn deliver(updates: &mpsc::Sender<Update>, outbound: &mut mpsc::Receiver<ClientFrame>, update: Update) -> bool {
+    match updates.try_send(update) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Err(mpsc::error::TrySendError::Full(update)) => tokio::select! {
+            res = updates.send(update) => res.is_ok(),
+            () = wait_outbound_closed(outbound) => false,
+        },
     }
 }
 
@@ -488,6 +563,7 @@ mod tests {
             ping_interval: Duration::from_millis(50),
             pong_timeout: Duration::from_millis(60),
             handshake_timeout: Duration::from_secs(2),
+            send_timeout: Duration::from_secs(2),
         };
         let (handle, mut updates) = connect_with_timings(api, EventSeq(3), timings);
 
@@ -531,6 +607,115 @@ mod tests {
             Some(Update::SignedOut(err)) if err.code == ErrorCode::Forbidden
         ));
         assert_eq!(time::timeout(Duration::from_secs(2), updates.recv()).await.unwrap(), None);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pings_are_not_postponed_by_incoming_events() {
+        use rivet_core::WorkspaceId;
+        use rivet_core::account::Secret;
+        use tokio::net::TcpListener;
+        use url::Url;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            ws.send(Frame::text(serde_json::to_string(&ServerFrame::Ready { seq: EventSeq(1), active: vec![] }).unwrap())).await.unwrap();
+
+            // Send an event every 15 ms while ping_interval is 60 ms; client must still ping.
+            let mut ticker = time::interval(Duration::from_millis(15));
+            let mut seq = 2;
+            let got_ping = time::timeout(Duration::from_millis(350), async {
+                loop {
+                    tokio::select! {
+                        _ = ticker.tick() => {
+                            let ev = ServerFrame::Event { seq: EventSeq(seq), event: Event::Unknown };
+                            seq += 1;
+                            ws.send(Frame::text(serde_json::to_string(&ev).unwrap())).await.unwrap();
+                        }
+                        frame = ws.next() => {
+                            if let Some(Ok(Frame::Text(text))) = frame
+                                && serde_json::from_str::<ClientFrame>(&text).unwrap() == ClientFrame::Ping
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false);
+            assert!(got_ping, "client must ping on schedule even while events keep arriving");
+        });
+
+        let api = Api::new(Url::parse(&format!("http://{addr}")).unwrap())
+            .unwrap()
+            .with_token(Secret::new("tok"))
+            .with_workspace(WorkspaceId::new());
+        let timings = Timings {
+            initial_backoff: Duration::from_millis(40),
+            max_backoff: Duration::from_millis(200),
+            stable_after: Duration::from_millis(100),
+            ping_interval: Duration::from_millis(60),
+            pong_timeout: Duration::from_millis(200),
+            handshake_timeout: Duration::from_secs(2),
+            send_timeout: Duration::from_secs(2),
+        };
+        let (handle, mut updates) = connect_with_timings(api, EventSeq(1), timings);
+        let drain = tokio::spawn(async move { while updates.recv().await.is_some() {} });
+        server.await.unwrap();
+        drop(handle);
+        drain.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_handle_unblocks_full_updates_channel() {
+        use rivet_core::WorkspaceId;
+        use rivet_core::account::Secret;
+        use tokio::net::TcpListener;
+        use url::Url;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (flooded_tx, flooded_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            ws.send(Frame::text(serde_json::to_string(&ServerFrame::Ready { seq: EventSeq(1), active: vec![] }).unwrap())).await.unwrap();
+            for seq in 2..(UPDATE_BUFFER as i64 + 20) {
+                let ev = ServerFrame::Event { seq: EventSeq(seq), event: Event::Unknown };
+                let _ = ws.send(Frame::text(serde_json::to_string(&ev).unwrap())).await;
+            }
+            let _ = flooded_tx.send(());
+            // Once the client drops its handle, the gateway task must close the socket promptly.
+            let closed = time::timeout(Duration::from_secs(1), async {
+                loop {
+                    match ws.next().await {
+                        Some(Ok(Frame::Close(_))) | None | Some(Err(_)) => return true,
+                        Some(Ok(_)) => {}
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false);
+            assert!(closed, "dropping handle must stop a task blocked on a full updates channel");
+        });
+
+        let api = Api::new(Url::parse(&format!("http://{addr}")).unwrap())
+            .unwrap()
+            .with_token(Secret::new("tok"))
+            .with_workspace(WorkspaceId::new());
+        // Keep `_updates` alive without reading from it so its buffer fills completely.
+        let (handle, _updates) = connect(api, EventSeq(1));
+        flooded_rx.await.unwrap();
+        time::sleep(Duration::from_millis(50)).await;
+        drop(handle);
         server.await.unwrap();
     }
 }
