@@ -33,7 +33,7 @@ use tokio::net::TcpListener;
 use url::Url;
 use uuid::Uuid;
 
-use crate::harness::{PASSWORD, Person, SECRET_KEY};
+use crate::harness::{PASSWORD, Person, SECRET_KEY, server_pool};
 
 /// Loopback redirect URI used by the simulated native desktop app in tests.
 const APP_REDIRECT: &str = "http://127.0.0.1:49152/callback";
@@ -358,6 +358,7 @@ async fn serve_sso_app(db: PgPool, clock: Clock, mut sso: SsoOptions) -> (String
         sso,
         ..AppOptions::default()
     };
+    let db = server_pool(&db);
     let shutdown_db = db.clone();
     let app = App::with_options(db, Bus::local(), options);
     let app_for_serve = app.clone();
