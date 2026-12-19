@@ -8,6 +8,7 @@
 //! or the emoji is removed), callers receive `None` and show `:name:` text instead.
 
 use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use rivet_client::store::{Item, Store};
@@ -16,11 +17,14 @@ use rivet_core::emoji::{MAX_IMAGE_BYTES, MAX_IMAGE_SIDE};
 use rivet_core::markup::{self, Block, Inline};
 use rivet_core::member::Member;
 use rivet_core::message::Message;
+use rivet_core::scheduled::ScheduledStatus;
 use rune::{AnimationControl, ImageCache, ImageLimits, Pixels};
 
-use crate::app::{App, Home};
+use crate::app::{App, Home, Place};
+use crate::compose;
 use crate::find::SearchTab;
 use crate::image_cache::BoundedImageCache;
+use crate::later::{self, LaterTab};
 use crate::pages::details;
 
 /// Maximum decoded custom emoji entries retained in memory per workspace.
@@ -401,6 +405,34 @@ fn priority_indices(len: usize, focus: Option<usize>, newest_first: bool) -> Vec
     if newest_first { (0..len).rev().collect() } else { (0..len).collect() }
 }
 
+/// Yields indices into a slice of length `len` covering `visible` first, then fanning outward
+/// symmetrically from the visible window.
+fn visible_window_indices(len: usize, visible: Range<usize>) -> Vec<usize> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let start = visible.start.min(len);
+    let end = visible.end.min(len);
+    let (start, end) = if start < end { (start, end) } else { (0, len.min(12)) };
+    let mut order = Vec::with_capacity(len);
+    for idx in start..end {
+        order.push(idx);
+    }
+    let mut step = 0usize;
+    while order.len() < len {
+        if let Some(after) = end.checked_add(step)
+            && after < len
+        {
+            order.push(after);
+        }
+        if let Some(before) = start.checked_sub(step + 1) {
+            order.push(before);
+        }
+        step += 1;
+    }
+    order
+}
+
 /// Scans `app` and `home` for at most [`MAX_PREFETCH_EMOJI`] distinct custom emoji IDs currently
 /// visible or open in the UI so they can be fetched off the UI thread without thrashing the cache.
 fn collect_needed_ids(app: &App, home: &Home) -> Vec<EmojiId> {
@@ -409,20 +441,28 @@ fn collect_needed_ids(app: &App, home: &Home) -> Vec<EmojiId> {
     }
     let mut set = WorkingSet::new(&home.store);
 
-    // 1. Open emoji picker: prioritize custom entries around the current selection.
+    // 1. Open emoji picker: prioritize custom entries in the visible scrolled rows first, then
+    // fan outward so mouse scrolling loads pictures beyond `MAX_PREFETCH_EMOJI`.
     if let Some(picker) = &home.emoji_picker {
+        let rows = &picker.layout.rows;
         let entries = &picker.layout.entries;
-        for idx in priority_indices(entries.len(), Some(picker.selected), false) {
-            if matches!(entries[idx].kind, crate::emoji_picker::EntryKind::Custom { .. }) && !set.push_name(&entries[idx].shortcode) {
-                return set.ids;
+        for row_idx in visible_window_indices(rows.len(), picker.visible_rows.clone()) {
+            if let crate::emoji_picker::PickerRow::Grid { start, len, .. } = rows[row_idx] {
+                for entry in &entries[start..start + len] {
+                    if matches!(entry.kind, crate::emoji_picker::EntryKind::Custom { .. }) && !set.push_name(&entry.shortcode) {
+                        return set.ids;
+                    }
+                }
             }
         }
     }
 
-    // 2. Open custom emoji management dialog: prioritize visible filtered rows.
+    // 2. Open custom emoji management dialog: prioritize visible scrolled filtered rows first,
+    // then fan outward so scrolling past `MAX_PREFETCH_EMOJI` loads later rows.
     if home.emoji_manager.is_open() {
-        for entry in home.emoji_manager.filtered(&home.store) {
-            if !set.push_name(&entry.name) {
+        let filtered = home.emoji_manager.filtered(&home.store);
+        for idx in visible_window_indices(filtered.len(), home.emoji_manager.visible_rows.clone()) {
+            if !set.push_name(&filtered[idx].name) {
                 return set.ids;
             }
         }
@@ -493,7 +533,67 @@ fn collect_needed_ids(app: &App, home: &Home) -> Vec<EmojiId> {
         }
     }
 
-    // 6. Open people directory or group card / group members editor.
+    // 6. Open Later page: scan the active tab (saved messages, reminders, scheduled messages, or
+    // drafts) so custom emoji used only in Later still load.
+    if home.later.open {
+        match home.later.tab {
+            LaterTab::Saved => {
+                for record in home.store.saved_items(home.later.saved_filter) {
+                    if let Some(message) = &record.message {
+                        if !set.push_message(message) {
+                            return set.ids;
+                        }
+                        if let Some(author) = home.store.member(message.author)
+                            && !set.push_member_status(author, app.now)
+                        {
+                            return set.ids;
+                        }
+                    }
+                }
+            }
+            LaterTab::Reminders => {
+                let show_completed = home.later.show_completed_reminders;
+                for reminder in home.store.reminders().into_iter().filter(|r| show_completed || r.completed_at.is_none()) {
+                    if !set.push_markup(&reminder.text) {
+                        return set.ids;
+                    }
+                    if let (Some(ch), Some(msg_id)) = (reminder.channel, reminder.message)
+                        && let Some(msg) = home.store.find_message(ch, None, msg_id)
+                        && !set.push_message(msg)
+                    {
+                        return set.ids;
+                    }
+                }
+            }
+            LaterTab::Scheduled => {
+                for msg in home.store.scheduled_messages().into_iter().filter(|m| m.status != ScheduledStatus::Sent) {
+                    if !set.push_markup(&msg.text) {
+                        return set.ids;
+                    }
+                }
+            }
+            LaterTab::Drafts => {
+                let mut rows: Vec<(Option<jiff::Timestamp>, Place, String)> = later::active_draft_places(home)
+                    .into_iter()
+                    .map(|place| {
+                        let local_text = home.drafts.get(&place).map(compose::to_markup).filter(|t| !t.trim().is_empty());
+                        let synced = home.store.draft(place.channel, place.thread);
+                        let text = local_text.or_else(|| synced.map(|d| d.text.clone())).unwrap_or_default();
+                        let updated_at = synced.map(|d| d.updated_at);
+                        (updated_at, place, text)
+                    })
+                    .collect();
+                rows.sort_by(|a, b| (b.0, a.1.channel, a.1.thread).cmp(&(a.0, b.1.channel, b.1.thread)));
+                for (_, _, text) in rows {
+                    if !set.push_markup(&text) {
+                        return set.ids;
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Open people directory or group card / group members editor.
     if app.directory.open || home.groups.manager.is_some() {
         for member in home.store.members() {
             if !set.push_member_status(member, app.now) {

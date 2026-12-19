@@ -726,6 +726,7 @@ impl App {
         self.load_if_empty();
         self.mark_read();
         self.request_preview_images();
+        self.sync_open_emoji_picker();
         self.pump_emoji_images();
         self.sync_notifications_shell();
     }
@@ -1097,7 +1098,9 @@ impl App {
         let Some(home) = &mut self.home else { return };
         if applied.emoji {
             home.emoji_images.prune_removed(&home.store);
+            self.sync_open_emoji_picker();
         }
+        let Some(home) = &mut self.home else { return };
         if let Some(member) = applied.member
             && home.store.member(member).is_none()
         {
