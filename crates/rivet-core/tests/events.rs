@@ -3,8 +3,9 @@
 use std::collections::BTreeSet;
 use std::fs;
 
+use jiff::Timestamp;
 use rivet_core::Event;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Keep the required samples and the exhaustive match in step as variants are added.
 macro_rules! stored_events {
@@ -82,6 +83,7 @@ fn stored_events_survive_replay() {
 }
 
 /// Objects may gain fields, but even an explicit null must survive. Arrays keep their order and length.
+/// Strings may differ only if both parse as timestamps for the same instant.
 fn assert_preserved(path: &str, stored: &Value, written: &Value) {
     match (stored, written) {
         (Value::Object(before), Value::Object(after)) => {
@@ -97,6 +99,33 @@ fn assert_preserved(path: &str, stored: &Value, written: &Value) {
                 assert_preserved(&format!("{path}[{index}]"), old, new);
             }
         }
+        (Value::String(before), Value::String(after)) if before != after => {
+            let same_instant = matches!(
+                (before.parse::<Timestamp>(), after.parse::<Timestamp>()),
+                (Ok(old), Ok(new)) if old == new
+            );
+            assert!(same_instant, "{path} changed value");
+        }
         _ => assert!(stored == written, "{path} changed value"),
     }
+}
+
+/// Writing a timestamp can drop trailing zeros from the fraction.
+#[test]
+fn replay_accepts_the_same_instant_written_two_ways() {
+    assert_preserved("created_at", &json!("2026-12-19T09:30:00.250Z"), &json!("2026-12-19T09:30:00.25Z"));
+}
+
+/// Even a one-millisecond change must fail.
+#[test]
+#[should_panic(expected = "created_at changed value")]
+fn replay_rejects_a_different_instant() {
+    assert_preserved("created_at", &json!("2026-12-19T09:30:00.250Z"), &json!("2026-12-19T09:30:00.251Z"));
+}
+
+/// Strings that both fail to parse as timestamps still have to match.
+#[test]
+#[should_panic(expected = "kind changed value")]
+fn replay_rejects_a_changed_string() {
+    assert_preserved("kind", &json!("text"), &json!("notice"));
 }
