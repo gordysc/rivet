@@ -18,8 +18,8 @@ pub use api::{Api, ClientError};
 pub use gateway::{GatewayHandle, Update};
 pub use sections::SectionStore;
 pub use store::{
-    Applied, ChannelPatch, Item, MemberPatch, Notify, NotifyCheck, PendingId, ReminderNotice, ResolvedEmoji, SavedRecord, Store, Timeline,
-    Unread,
+    Applied, ChannelPatch, Item, MemberPatch, Notify, NotifyCheck, PendingId, PendingSendRecord, ReminderNotice, ResolvedEmoji,
+    SavedRecord, Store, Timeline, Unread,
 };
 pub use upload::{UploadEvent, UploadHandle, UploadProgress, UploadSource};
 pub use url::Url;

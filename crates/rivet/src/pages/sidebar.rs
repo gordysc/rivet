@@ -1262,6 +1262,7 @@ fn connection(home: &Home, ui: &mut Ui<'_>) -> El {
     let label = match home.connection {
         Connection::Online => return el().key("connection"),
         Connection::Connecting => "Connecting…",
+        Connection::Offline if home.synced_at.is_some() => "Trying again…",
         Connection::Offline => "You're offline. Trying again…",
     };
     row().key("connection").w_full().min_h(k.text_size(32.0)).px(8.0).center_y().child(widgets::busy(k, label))
