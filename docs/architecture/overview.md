@@ -1,0 +1,66 @@
+# How Rivet is built
+
+Rivet is meant for a company of thousands, running on machines the company owns. That asks for two
+things that pull against each other: it has to grow, and one person has to be able to run it. So there
+is one kind of server, it holds nothing that matters, and Postgres holds everything that does.
+
+## The API
+
+Each method is one type in `rivet-core`, which is also its request: `channels.create` is
+`channel::Create`. The server implements it, the client calls it, and the compiler checks that they
+agree. Clients send `POST /api/channels.create` with JSON. Slack's API has the same shape, which makes
+it familiar to people writing integrations.
+
+## The log
+
+Every lasting change in a workspace is an event in its log, with a position: 1, 2, 3, and so on. The
+app loads a workspace once with `workspaces.boot`, which also says how far the log had got. From then
+on it follows the log over a WebSocket, the gateway, and applies each event to its own copy.
+
+That makes the hard cases ordinary. After a lost connection the app says where it got to and is sent
+the rest. A second device sees the same events in the same order. Nothing is polled.
+
+A message's place in its channel is the position of the event that posted it. Sorting, paging and "read
+up to here" are all comparisons of one number, and don't depend on any server's clock.
+
+### How positions stay in order
+
+A transaction that changes a workspace first locks that workspace's row (`change.rs`). Changes to one
+workspace therefore happen one at a time, and positions are in commit order. Without that, a client
+could be sent event 8, then have event 7 appear behind it and never know.
+
+The cost is a limit on how fast one workspace can change: one over the length of a transaction, which is
+a few milliseconds, so hundreds of changes a second. A company of five thousand sends a few messages a
+second at its busiest. Workspaces don't wait for each other, so the number of them isn't limited by
+this.
+
+### How events reach people
+
+Each server with someone connected to a workspace runs one task that reads that workspace's log, and
+hands each event to its connections. Every connection knows which channels its member is in and passes
+on only what they may see. An event is read and turned into JSON once on each server, however many
+people get it.
+
+## Several servers
+
+Servers tell each other that a log has grown through Redis, and the message says only that: the events
+are read from Postgres. So a notice that's lost or late can't lose or reorder anything. Each server also
+looks every few seconds without being told. Typing and presence go through Redis whole, as missing one
+doesn't matter.
+
+With a single server Redis isn't needed. Any server can answer any request, so a load balancer needs no
+stickiness, and servers can be replaced one at a time: clients reconnect to another and catch up.
+
+## Who may see what
+
+- An **account** is a person's login. An **organisation** owns **workspaces**. A **member** is an
+  account in one workspace, and it's what messages, mentions and channels refer to. Nothing in one
+  workspace refers to anything in another.
+- Every event has an audience: the workspace, everyone but guests, a channel, or one member. The
+  gateway checks it for events as they happen and when catching up.
+- Every method for a workspace starts from an `Actor`, which exists only for an active member of it.
+
+## What a message says
+
+Message text is Slack's `mrkdwn`, read by `rivet-core`'s `markup` module. Tools that post to Slack
+already write it, and a Slack export can be imported without converting anything.

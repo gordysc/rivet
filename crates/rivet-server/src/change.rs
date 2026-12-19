@@ -1,0 +1,161 @@
+//! Changes a workspace: rows and the log of events, in one transaction.
+//!
+//! Every write to a workspace's data goes through a [`Change`], which holds the workspace's row
+//! locked until it commits. That makes changes to one workspace happen one at a time, so:
+//!
+//! - events get their positions in the order they're committed. Someone reading the log never sees
+//!   position 8 and later finds a 7 that wasn't there before;
+//! - what a change checks, such as whether a channel is archived, stays true while it runs;
+//! - two changes can't deadlock.
+//!
+//! The price is that nothing slow may happen between [`Change::begin`] and [`Change::commit`]: no
+//! network, no hashing. Do that first.
+//!
+//! Use [`Change::db`] for every query in between, never `app.db`. Taking a second connection while
+//! holding one can leave every request waiting for a connection that only another could give back.
+
+use anyhow::Context as _;
+use rivet_core::{ApiError, ChannelId, Event, EventSeq, MemberId, WorkspaceId};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgConnection, Postgres, Transaction};
+use uuid::Uuid;
+
+use crate::bus::{Bus, Notice};
+use crate::{App, Result};
+
+/// Who may know about an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum Audience {
+    /// Everyone in the workspace.
+    Workspace,
+    /// Everyone but guests, who don't get to know about public channels.
+    Regulars,
+    /// Those in the channel when it's sent.
+    Channel(ChannelId),
+    /// One member, on all their devices.
+    Member(MemberId),
+}
+
+impl Audience {
+    /// The two columns it's stored in.
+    fn columns(self) -> (&'static str, Option<Uuid>) {
+        match self {
+            Self::Workspace => ("workspace", None),
+            Self::Regulars => ("regulars", None),
+            Self::Channel(id) => ("channel", Some(id.0)),
+            Self::Member(id) => ("member", Some(id.0)),
+        }
+    }
+
+    /// Reads what [`columns`](Self::columns) wrote.
+    pub(crate) fn from_columns(kind: &str, id: Option<Uuid>) -> Option<Self> {
+        match (kind, id) {
+            ("workspace", None) => Some(Self::Workspace),
+            ("regulars", None) => Some(Self::Regulars),
+            ("channel", Some(id)) => Some(Self::Channel(ChannelId(id))),
+            ("member", Some(id)) => Some(Self::Member(MemberId(id))),
+            _ => None,
+        }
+    }
+}
+
+/// A transaction that changes one workspace. Dropping it without [`commit`](Self::commit) undoes
+/// everything.
+#[derive(Debug)]
+pub struct Change {
+    tx: Transaction<'static, Postgres>,
+    bus: Bus,
+    workspace: WorkspaceId,
+    seq: EventSeq,
+}
+
+impl Change {
+    /// Starts changing a workspace, once any change already under way has finished.
+    ///
+    /// # Errors
+    ///
+    /// When there's no such workspace.
+    pub async fn begin(app: &App, workspace: WorkspaceId) -> Result<Self> {
+        Self::within(app, app.db.begin().await?, workspace).await
+    }
+
+    /// Goes on from a transaction that has done something else first, such as adding the workspace.
+    /// Everything in it commits together.
+    ///
+    /// # Errors
+    ///
+    /// When there's no such workspace.
+    pub async fn within(app: &App, mut tx: Transaction<'static, Postgres>, workspace: WorkspaceId) -> Result<Self> {
+        // `no key update` lets rows that refer to the workspace be added meanwhile.
+        let seq = sqlx::query_scalar("select event_seq from workspaces where id = $1 for no key update")
+            .bind(workspace)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| ApiError::not_found("That workspace doesn't exist."))?;
+        Ok(Self { tx, bus: app.bus.clone(), workspace, seq })
+    }
+
+    /// The transaction, to read and write rows with.
+    pub fn db(&mut self) -> &mut PgConnection {
+        &mut self.tx
+    }
+
+    /// The position of the newest event, those of this change included.
+    #[must_use]
+    pub fn position(&self) -> EventSeq {
+        self.seq
+    }
+
+    /// Takes the next position, for a row that must hold the position of its own event. Log that
+    /// event with [`log_at`](Self::log_at).
+    pub fn reserve(&mut self) -> EventSeq {
+        self.seq = EventSeq(self.seq.0 + 1);
+        self.seq
+    }
+
+    /// Logs an event at the next position.
+    ///
+    /// # Errors
+    ///
+    /// When the database does.
+    pub async fn log(&mut self, audience: Audience, event: &Event) -> Result<()> {
+        let seq = self.reserve();
+        self.log_at(seq, audience, event).await
+    }
+
+    /// Logs an event at a position taken with [`reserve`](Self::reserve).
+    ///
+    /// # Errors
+    ///
+    /// When the database does.
+    pub async fn log_at(&mut self, seq: EventSeq, audience: Audience, event: &Event) -> Result<()> {
+        let payload = serde_json::to_string(event).context("couldn't write an event as JSON")?;
+        let (kind, id) = audience.columns();
+        sqlx::query("insert into events (workspace_id, seq, audience, audience_id, payload) values ($1, $2, $3, $4, $5::json)")
+            .bind(self.workspace)
+            .bind(seq)
+            .bind(kind)
+            .bind(id)
+            .bind(payload)
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    /// Makes the changes real, and has every server send the new events.
+    ///
+    /// # Errors
+    ///
+    /// When the database does, in which case nothing changed.
+    pub async fn commit(mut self) -> Result<()> {
+        sqlx::query("update workspaces set event_seq = $2 where id = $1")
+            .bind(self.workspace)
+            .bind(self.seq)
+            .execute(&mut *self.tx)
+            .await?;
+        self.tx.commit().await?;
+        self.bus.publish(Notice::Grew { workspace: self.workspace }).await;
+        Ok(())
+    }
+}

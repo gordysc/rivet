@@ -1,0 +1,6 @@
+{
+  "strictness": 2,
+  "commentTypes": ["logic", "syntax"],
+  "excludeAuthors": ["dependabot[bot]"],
+  "ignorePatterns": "Cargo.lock\nassets/**\n**/*.ttf"
+}

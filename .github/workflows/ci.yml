@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # Optimised dependencies are for using the app. Here they only make a cold build slower.
+  FAST_BUILD: --config profile.dev.package."*".opt-level=0
+
+# Linux only: macOS and Windows runners cost too much for now.
+jobs:
+  # Skips the Rust jobs, not the workflow: branch protection waits forever for a workflow that
+  # never ran.
+  changes:
+    name: Find what changed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.diff.outputs.rust }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          # A pull request checks out its merge into the base, so the first parent is the base.
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event.before }}
+        run: |
+          # A branch's first push has nothing before it, so everything is new.
+          if ! files=$(git diff --name-only --no-renames "$BASE" HEAD); then files=everything; fi
+          echo "$files"
+          rust=false
+          if grep -qvE '^docs/|\.md$' <<< "$files"; then rust=true; fi
+          echo "rust=$rust" | tee -a "$GITHUB_OUTPUT"
+
+  lint:
+    name: Format, lint and docs
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      # Only main saves, and every branch reads what it saved. Copies for each PR would push it out.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo doc --workspace --no-deps --document-private-items --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  test:
+    name: Test (Linux)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # The same ports as compose.yaml, which is what .cargo/config.toml points at.
+    services:
+      postgres:
+        image: postgres:18.7-alpine
+        env:
+          POSTGRES_USER: rivet
+          POSTGRES_PASSWORD: rivet
+          POSTGRES_DB: rivet
+        ports: ["54329:5432"]
+        options: --health-cmd "pg_isready -U rivet" --health-interval 1s --health-retries 30
+      redis:
+        image: redis:7-alpine
+        ports: ["63799:6379"]
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      # Only main saves, and every branch reads what it saved. Copies for each PR would push it out.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # FAST_BUILD's dependencies differ from the default profile's. Change this with it.
+          key: fast-build
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test $FAST_BUILD --workspace --locked
+
+  # One name for branch protection to require, however the jobs change.
+  ci:
+    name: CI
+    needs: [changes, lint, test]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          PASSED: >-
+            ${{ needs.changes.result == 'success' && (needs.changes.outputs.rust == 'false' ||
+            (needs.lint.result == 'success' && needs.test.result == 'success')) }}
+        run: test "$PASSED" = true

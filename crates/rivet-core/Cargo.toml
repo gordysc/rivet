@@ -1,0 +1,27 @@
+# The types the server and the client share: IDs, the API's methods, and the gateway's events. No IO.
+[package]
+name = "rivet-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Types and the API contract shared by Rivet's server and client."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+jiff.workspace = true
+serde.workspace = true
+# Lets IDs and enums be read from and written to Postgres. Only the server turns it on.
+sqlx = { workspace = true, optional = true }
+thiserror.workspace = true
+uuid.workspace = true
+
+[features]
+sqlx = ["dep:sqlx"]
+
+[dev-dependencies]
+serde_json.workspace = true

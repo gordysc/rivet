@@ -1,0 +1,23 @@
+//! What Rivet's server and client agree on. This crate does no IO.
+//!
+//! - Each feature has one module holding its types and its API [`Method`]s.
+//! - [`event`] holds what the gateway pushes to clients.
+//! - [`markup`] reads the text of a message.
+//!
+//! The server implements each method, the client calls it, and the demo fakes it, all from the one
+//! definition here.
+
+pub mod account;
+pub mod channel;
+pub mod error;
+pub mod event;
+pub mod id;
+pub mod markup;
+pub mod message;
+pub mod method;
+pub mod workspace;
+
+pub use error::{ApiError, ErrorCode};
+pub use event::Event;
+pub use id::{AccountId, ChannelId, EventSeq, InviteId, MemberId, MessageId, OrgId, WorkspaceId};
+pub use method::{Empty, Method};

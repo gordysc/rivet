@@ -1,0 +1,169 @@
+//! Messages, threads and reactions.
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{ChannelId, Empty, EventSeq, MemberId, MessageId, method};
+
+/// The longest message, in characters. Anything longer belongs in a file.
+pub const MAX_TEXT: usize = 12_000;
+
+/// Something said in a channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    /// Its ID.
+    pub id: MessageId,
+    /// Where it was posted.
+    pub channel: ChannelId,
+    /// Its place in the channel: later messages have larger ones.
+    pub seq: EventSeq,
+    /// Who posted it.
+    pub author: MemberId,
+    /// What it says, in the form [`markup`](crate::markup) reads. Empty once deleted.
+    pub text: String,
+    /// Whether it was written or records something that happened.
+    pub kind: MessageKind,
+    /// The message that began the thread this is a reply in.
+    pub thread: Option<MessageId>,
+    /// A reply that also shows in the channel.
+    pub broadcast: bool,
+    /// Replies to this message. `None` when there are none.
+    pub replies: Option<ThreadSummary>,
+    /// Emoji people added, in the order each was first used.
+    pub reactions: Vec<Reaction>,
+    /// When it was posted.
+    pub created_at: Timestamp,
+    /// When it was last edited, if it was.
+    pub edited_at: Option<Timestamp>,
+    /// It was deleted, and remains only to hold its thread together.
+    pub deleted: bool,
+}
+
+/// Why a message is there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
+pub enum MessageKind {
+    /// Someone wrote it.
+    #[default]
+    Text,
+    /// The author joined the channel.
+    Joined,
+    /// The author left the channel.
+    Left,
+    /// The author did something to the channel, which the text describes.
+    Notice,
+}
+
+/// What a thread's first message shows about its replies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSummary {
+    /// How many replies there are, leaving out deleted ones.
+    pub count: i64,
+    /// The newest reply's position.
+    pub last_seq: EventSeq,
+    /// When the newest reply was posted.
+    pub last_at: Timestamp,
+    /// A few of the people who replied, the latest first.
+    pub members: Vec<MemberId>,
+}
+
+/// One emoji on a message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reaction {
+    /// The emoji's short name, such as `thumbs_up`, without colons.
+    pub emoji: String,
+    /// Who reacted, in the order they did.
+    pub members: Vec<MemberId>,
+}
+
+/// Posts a message, as the caller.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Post {
+    /// Where to post it. The caller must be in it.
+    pub channel: ChannelId,
+    /// What to say, in [`markup`](crate::markup). Up to [`MAX_TEXT`] characters.
+    pub text: String,
+    /// The message to reply to, in its thread.
+    pub thread: Option<MessageId>,
+    /// Show a reply in the channel as well as its thread.
+    pub broadcast: bool,
+    /// Made by the client for each message it sends. Sending the same one again, after a lost
+    /// answer, returns the message that was already posted.
+    pub nonce: Uuid,
+}
+method!(Post, "messages.post" => Message);
+
+/// Changes what one of the caller's messages says.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Edit {
+    /// The message to change.
+    pub message: MessageId,
+    /// What it should say instead.
+    pub text: String,
+}
+method!(Edit, "messages.edit" => Message);
+
+/// Deletes a message: the caller's own, or anyone's for an admin.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Delete {
+    /// The message to delete.
+    pub message: MessageId,
+}
+method!(Delete, "messages.delete" => Empty);
+
+/// Adds the caller's reaction, or takes it back.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct React {
+    /// The message to react to.
+    pub message: MessageId,
+    /// The emoji's short name, without colons.
+    pub emoji: String,
+    /// Whether the reaction should be there afterwards.
+    pub on: bool,
+}
+method!(React, "messages.react" => Empty);
+
+/// A page of a channel's messages, or of a thread's replies, oldest first.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct History {
+    /// The channel to read.
+    pub channel: ChannelId,
+    /// Read this thread, its first message included, instead of the channel.
+    pub thread: Option<MessageId>,
+    /// Where the page starts.
+    pub from: Anchor,
+    /// Up to [`MAX_PAGE`].
+    pub limit: u16,
+}
+method!(History, "messages.history" => HistoryOutput);
+
+/// The most messages one page holds.
+pub const MAX_PAGE: u16 = 200;
+
+/// Where a page of history starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Anchor {
+    /// The newest messages.
+    #[default]
+    Latest,
+    /// Messages before this one.
+    Before(EventSeq),
+    /// Messages after this one.
+    After(EventSeq),
+    /// Messages on both sides of this one, and it too: for a link to a message.
+    Around(EventSeq),
+}
+
+/// A page of messages.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistoryOutput {
+    /// The messages, oldest first.
+    pub messages: Vec<Message>,
+    /// There are older ones than these.
+    pub more_before: bool,
+    /// There are newer ones than these.
+    pub more_after: bool,
+}

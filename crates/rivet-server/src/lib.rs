@@ -1,0 +1,26 @@
+//! Rivet's server.
+//!
+//! - [`rpc`] turns the methods in `rivet-core` into HTTP routes. Each feature has a module with one
+//!   function for each of its methods, and lists them in its `routes`.
+//! - [`change`] is how anything is written: it changes rows and logs events in one transaction.
+//! - [`gateway`] sends that log to clients as it grows.
+//! - [`bus`] tells the other servers when it has grown.
+//!
+//! Servers hold nothing that matters, so any number of them can share one database.
+
+pub mod accounts;
+pub mod app;
+pub mod auth;
+pub mod bus;
+pub mod change;
+pub mod channels;
+pub mod config;
+pub mod error;
+pub mod gateway;
+pub mod invites;
+pub mod messages;
+pub mod rpc;
+pub mod workspaces;
+
+pub use app::App;
+pub use error::{Error, Result};

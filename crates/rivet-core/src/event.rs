@@ -1,0 +1,203 @@
+//! The gateway: the WebSocket that tells a client what changed.
+//!
+//! A client calls `workspaces.boot`, then opens `/gateway` and says [`ClientFrame::Hello`] with the
+//! position it got. The server sends every event after it that the member may see, then new ones as
+//! they happen. After a lost connection the client says hello again from the last position it
+//! handled, so it misses nothing and needs to reload nothing.
+
+use serde::{Deserialize, Serialize};
+
+use crate::channel::{Channel, ChannelEntry, Membership};
+use crate::message::Message;
+use crate::workspace::{Member, Workspace};
+use crate::{ApiError, ChannelId, EventSeq, MemberId, MessageId};
+
+/// Something that changed for good. It's in the workspace's log, at one position.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Event {
+    /// The workspace's name or settings changed.
+    WorkspaceUpdated {
+        /// The workspace as it is now.
+        workspace: Workspace,
+    },
+    /// A new member, or a change to one.
+    MemberUpdated {
+        /// The member as they are now.
+        member: Member,
+    },
+    /// A new channel, or a change to one. Sent to everyone who may see it.
+    ChannelUpdated {
+        /// The channel as it is now.
+        channel: Channel,
+    },
+    /// The member receiving this is now in a channel, whoever added them.
+    ChannelJoined {
+        /// The channel, and their side of it.
+        entry: ChannelEntry,
+    },
+    /// The member receiving this is no longer in a channel.
+    ChannelLeft {
+        /// The channel to forget.
+        channel: ChannelId,
+    },
+    /// The member receiving this read or muted something, perhaps on another device.
+    MembershipUpdated {
+        /// The channel it's about.
+        channel: ChannelId,
+        /// Their side of it now.
+        membership: Membership,
+    },
+    /// A new message. Its position is this event's.
+    MessagePosted {
+        /// The message.
+        message: Message,
+        /// Whom it calls for.
+        mentions: Mentions,
+    },
+    /// An edit, a deletion, or a change to a thread's summary.
+    MessageUpdated {
+        /// The message as it is now.
+        message: Message,
+    },
+    /// Someone added a reaction or took one back.
+    ReactionUpdated {
+        /// The channel the message is in.
+        channel: ChannelId,
+        /// The message reacted to.
+        message: MessageId,
+        /// The emoji's short name.
+        emoji: String,
+        /// Who reacted.
+        member: MemberId,
+        /// Whether their reaction is there now.
+        on: bool,
+    },
+    /// From a newer server. The position still counts.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Whom a message calls for.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mentions {
+    /// The people mentioned by name, each once.
+    pub members: Vec<MemberId>,
+    /// `@channel`, `@here` or `@everyone`.
+    pub everyone: bool,
+}
+
+impl Mentions {
+    /// Whether it calls for this member.
+    #[must_use]
+    pub fn includes(&self, member: MemberId) -> bool {
+        self.everyone || self.members.contains(&member)
+    }
+}
+
+/// Something that matters only now. It isn't in the log, and a client that misses it loses nothing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Signal {
+    /// Someone is writing. It holds for a few seconds unless it's repeated.
+    Typing {
+        /// Where they're writing.
+        channel: ChannelId,
+        /// The thread they're replying in, if they are.
+        thread: Option<MessageId>,
+        /// Who's writing.
+        member: MemberId,
+    },
+    /// Someone came or went.
+    Presence {
+        /// Who.
+        member: MemberId,
+        /// Whether they're here now.
+        presence: Presence,
+    },
+    /// From a newer server.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Whether someone is at their computer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Presence {
+    /// At least one of their devices is in use.
+    Active,
+    /// None is, or they chose to appear away.
+    #[default]
+    Away,
+}
+
+/// What a client says to the gateway.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientFrame {
+    /// The first frame: send everything after this position.
+    Hello {
+        /// The last position the client has handled.
+        seq: EventSeq,
+    },
+    /// The person is writing. Send it every few seconds while they are.
+    Typing {
+        /// Where they're writing.
+        channel: ChannelId,
+        /// The thread they're replying in, if they are.
+        thread: Option<MessageId>,
+    },
+    /// The person came back to this device or left it.
+    Presence {
+        /// Whether they're using it now.
+        presence: Presence,
+    },
+    /// Keeps the connection open, and checks that it is.
+    Ping,
+}
+
+/// What the gateway says to a client.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[expect(clippy::large_enum_variant, reason = "nearly every frame is an event")]
+pub enum ServerFrame {
+    /// Everything missed has been sent.
+    Ready {
+        /// The position the client is now at.
+        seq: EventSeq,
+        /// Who's here now.
+        active: Vec<MemberId>,
+    },
+    /// Something changed.
+    Event {
+        /// Where it is in the log. Remember the last one handled.
+        seq: EventSeq,
+        /// What changed.
+        event: Event,
+    },
+    /// Something is happening right now.
+    Signal {
+        /// What.
+        signal: Signal,
+    },
+    /// Too much was missed to send one by one. Call `workspaces.boot` and start over.
+    Reload,
+    /// The answer to [`ClientFrame::Ping`].
+    Pong,
+    /// The gateway is about to close the connection.
+    Closing {
+        /// Why.
+        error: ApiError,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_from_a_newer_server_are_skipped_without_losing_their_place() {
+        let frame: ServerFrame = serde_json::from_str(r#"{"type":"event","seq":7,"event":{"type":"hologram","x":1}}"#).unwrap();
+        assert_eq!(frame, ServerFrame::Event { seq: EventSeq(7), event: Event::Unknown });
+    }
+}

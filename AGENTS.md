@@ -1,0 +1,69 @@
+# Working on Rivet
+
+Rivet is team chat a company can run itself: a server and a native desktop app, both in Rust. The app
+is drawn with [Rune](https://github.com/anomalyco/rune). This guide is for anyone changing it, human
+or not.
+
+## Layout
+
+| Crate | Holds | Depends on |
+| --- | --- | --- |
+| `rivet-core` | What the server and client agree on: types, API methods, gateway events. No IO. | nothing of ours |
+| `rivet-server` | The API, the gateway and the database | core |
+
+A feature has the same name everywhere. Channels are `channel.rs` in core and `channels.rs` in the
+server, so to add a feature, add a module to each and one line where the others are listed.
+
+[docs/architecture](docs/architecture/overview.md) says why it's built this way. Read it before
+changing how the parts fit.
+
+## The server
+
+- **A method of the API** is a request type in core with `method!(Create, "channels.create" => Output)`,
+  an `async fn create(app: App, actor: Actor, req: Create) -> Result<Output>` in the server, and
+  `.on(create)` in that module's `routes`. The caller is `Anyone`, `SignedIn` or `Actor`.
+- **Every write** to a workspace goes through a `Change`: `begin`, change rows with `change.db()`, `log`
+  an event for whoever should know, `commit`. Inside one, never use `app.db` and never do anything
+  slow. `change.rs` says why.
+- **Every read and write is limited** to `actor.workspace`, and to channels that `channels::access` or
+  `channels::writable` allows. Answer "not found" for what the caller may not know exists.
+- **Schema changes** are a new file in `migrations/`, named with the date and time, such as
+  `20270105093000_pins.sql`. Never edit one that's been merged.
+- **Queries** use `sqlx::query_as` with `bind`. Never build SQL from text.
+
+## Documentation
+
+Good documentation is part of the change, and CI fails without it (`missing_docs`, `cargo doc`).
+
+- `///` on every public item, field and variant, and `//!` at the top of every module. The first
+  sentence stands alone and says what the thing is or does.
+- Say what the name and type can't: units, limits, who may call it, what happens at the edges, why.
+  "Its ID." is fine for an ID; `/// Sets the name.` on `set_name` is noise.
+- `# Errors` on every public function returning a `Result`, and `# Panics` where one can panic.
+- Comments inside functions say why, when the code can't. Delete code instead of commenting it out.
+- Plain words and short sentences, in present tense. Document how it is, not how it came to be.
+
+## Tests
+
+- Server behaviour is tested from outside, in `crates/rivet-server/tests/api/`, as a client would see
+  it. `Person` signs up, joins and calls methods; `Gateway` listens. Each test has its own database.
+- Test what people can see happen, including what must be refused: another workspace, a private
+  channel, a guest.
+- A bug fix starts with a test that fails.
+
+## Rules
+
+- Tokens, passwords and message text never reach a log, an error or a fixture. Wrap secrets in `Secret`.
+- No `unwrap` or `expect` outside tests, unless the message says why it can't happen.
+- Errors are sentences for people: what went wrong and what to do about it.
+- UI text is sentence case, plain and short. Buttons name what they do.
+- Rivet must run on Linux, macOS and Windows. CI checks Linux only, so put anything that differs
+  behind `cfg` and say which systems you couldn't try.
+
+## Before you push
+
+`make check/all`, which runs the formatter, clippy, the docs and the tests as CI does.
+
+Commits and PR titles are Conventional Commits, such as `feat(channels): add topics`. Keep a pull
+request to one issue. Greptile reviews each one once, when it's opened, so open it when it's ready,
+then fix or answer every comment. Don't ask it to review your changes again.
