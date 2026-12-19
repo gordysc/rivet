@@ -6,7 +6,7 @@ use jiff::tz::{AmbiguousOffset, TimeZone};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::workspace::Role;
-use crate::{MemberId, method};
+use crate::{Empty, EventSeq, MemberId, ScheduledStatusId, method};
 
 /// The longest display name, in characters.
 pub const MAX_DISPLAY_NAME: usize = 80;
@@ -20,6 +20,10 @@ pub const MAX_PRONOUNS: usize = 40;
 pub const MAX_PHONE: usize = 40;
 /// The longest status note, in characters.
 pub const MAX_STATUS_TEXT: usize = 100;
+/// The most pending scheduled statuses one member may have at once.
+pub const MAX_SCHEDULED_STATUSES: usize = 50;
+/// How many days ahead a scheduled status may start, and the longest duration it may last.
+pub const MAX_SCHEDULED_STATUS_AHEAD_DAYS: i64 = 365;
 
 /// Someone in a workspace.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,9 +88,14 @@ impl Member {
     }
 
     /// Whether notifications for this member are paused at `at`.
+    ///
+    /// Returns `true` when the member has an active status with
+    /// [`Status::pause_notifications`] enabled, when [`paused_until`](Self::paused_until) is in the
+    /// future, or when `at` falls inside [`dnd_schedule`](Self::dnd_schedule) in their time zone.
     #[must_use]
     pub fn is_paused(&self, at: Timestamp) -> bool {
-        is_paused(at, self.paused_until, self.dnd_schedule.as_ref(), self.time_zone.as_deref())
+        self.active_status(at).is_some_and(|status| status.pause_notifications)
+            || is_paused(at, self.paused_until, self.dnd_schedule.as_ref(), self.time_zone.as_deref())
     }
 }
 
@@ -94,7 +103,7 @@ impl Member {
 ///
 /// A status with [`until`](Self::until) expires at that instant: every reader must treat it as
 /// cleared once `at >= until`, even before the server removes it from the database.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     /// An emoji's short name, such as `palm_tree`, without colons.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -105,6 +114,10 @@ pub struct Status {
     /// When this status clears itself. `None` keeps it until the member changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<Timestamp>,
+    /// Pause notifications while this status is active, without changing the member's own pause or
+    /// schedule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pause_notifications: bool,
 }
 
 impl Status {
@@ -344,6 +357,119 @@ pub struct ListOutput {
     /// Ask with this as [`List::after`] for more. `None` at the end.
     pub next: Option<String>,
 }
+
+/// A status scheduled by a member to start at a future time.
+///
+/// Only the owner can see a scheduled status before [`starts_at`](Self::starts_at). When it starts,
+/// it replaces the member's current status and broadcasts
+/// [`Event::MemberUpdated`](crate::Event::MemberUpdated) to everyone who may see them. If
+/// [`ends_at`](Self::ends_at) is set, the earlier status returns when it ends unless that earlier
+/// status has already expired.
+///
+/// When two scheduled statuses overlap, the one that started later is shown; if an earlier timed
+/// status still has time left when the later one ends, the earlier one returns before any
+/// pre-schedule status. Setting or clearing a status by hand ends any active scheduled statuses
+/// without affecting upcoming ones.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledStatus {
+    /// Its ID.
+    pub id: ScheduledStatusId,
+    /// An emoji's short name, such as `palm_tree`, without colons.
+    #[serde(default)]
+    pub emoji: String,
+    /// A short note, such as "On holiday". Up to [`MAX_STATUS_TEXT`] characters.
+    #[serde(default)]
+    pub text: String,
+    /// When this status starts.
+    pub starts_at: Timestamp,
+    /// When this status ends, or `None` to leave it until the member changes it.
+    #[serde(default)]
+    pub ends_at: Option<Timestamp>,
+    /// Pause notifications while this status lasts, without altering manual DND settings.
+    #[serde(default)]
+    pub pause_notifications: bool,
+    /// When this scheduled status was created.
+    pub created_at: Timestamp,
+    /// When this scheduled status last changed.
+    pub updated_at: Timestamp,
+}
+
+/// Schedules a status to start at a future time for the caller.
+///
+/// At least one of [`emoji`](Self::emoji) or [`text`](Self::text) must be non-empty.
+/// [`starts_at`](Self::starts_at) must be in the future and no more than
+/// [`MAX_SCHEDULED_STATUS_AHEAD_DAYS`] days ahead. When [`ends_at`](Self::ends_at) is set, it
+/// must be after [`starts_at`](Self::starts_at) and within [`MAX_SCHEDULED_STATUS_AHEAD_DAYS`]
+/// days of it. Each member may have up to [`MAX_SCHEDULED_STATUSES`] pending scheduled statuses.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScheduleStatus {
+    /// An emoji's short name, such as `palm_tree`, without colons.
+    #[serde(default)]
+    pub emoji: String,
+    /// A short note, such as "On holiday". Up to [`MAX_STATUS_TEXT`] characters.
+    #[serde(default)]
+    pub text: String,
+    /// When this status should start. Must be in the future.
+    pub starts_at: Timestamp,
+    /// When this status should end, or `None` to leave it until changed by hand.
+    #[serde(default)]
+    pub ends_at: Option<Timestamp>,
+    /// Pause notifications while this status lasts. Off by default.
+    #[serde(default)]
+    pub pause_notifications: bool,
+}
+method!(ScheduleStatus, "members.scheduleStatus" => ScheduledStatus);
+
+/// Lists the caller's pending scheduled statuses, soonest first.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ListScheduledStatuses {}
+method!(ListScheduledStatuses, "members.listScheduledStatuses" => ScheduledStatusesOutput);
+
+/// The caller's pending scheduled statuses at one workspace event position.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledStatusesOutput {
+    /// Pending scheduled statuses, ordered by [`ScheduledStatus::starts_at`] then [`ScheduledStatus::id`].
+    pub statuses: Vec<ScheduledStatus>,
+    /// The workspace event log position this snapshot reflects.
+    pub seq: EventSeq,
+}
+
+/// Edits one of the caller's pending scheduled statuses. Omitted fields stay as they are.
+///
+/// Only pending scheduled statuses can be edited; editing one that has already started fails with
+/// [`ErrorCode::Conflict`](crate::ErrorCode::Conflict).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EditScheduledStatus {
+    /// The scheduled status to edit.
+    pub scheduled: ScheduledStatusId,
+    /// Replacement emoji short name, or an empty string to clear it.
+    #[serde(default)]
+    pub emoji: Option<String>,
+    /// Replacement status note, or an empty string to clear it.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Replacement start time. Must be in the future.
+    #[serde(default)]
+    pub starts_at: Option<Timestamp>,
+    /// Replacement end time. Omit to leave as it is; `null` removes the end time.
+    #[serde(default, skip_serializing_if = "Update::is_keep")]
+    pub ends_at: Update<Timestamp>,
+    /// Replacement setting for pausing notifications while this status lasts.
+    #[serde(default)]
+    pub pause_notifications: Option<bool>,
+}
+method!(EditScheduledStatus, "members.editScheduledStatus" => ScheduledStatus);
+
+/// Cancels one of the caller's pending scheduled statuses.
+///
+/// Cancelling one that has already started fails with
+/// [`ErrorCode::Conflict`](crate::ErrorCode::Conflict).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CancelScheduledStatus {
+    /// The scheduled status to cancel.
+    pub scheduled: ScheduledStatusId,
+}
+method!(CancelScheduledStatus, "members.cancelScheduledStatus" => Empty);
 
 #[cfg(test)]
 mod tests {
@@ -625,17 +751,87 @@ mod tests {
         }
     }
 
-    /// Verifies `Status::is_active` treats `at >= until` as expired.
+    /// Verifies `Status::is_active` treats `at >= until` as expired and `Member::is_paused` honors
+    /// `Status::pause_notifications` only while the status is active.
     #[test]
     fn status_expiry_is_checked_at_the_instant() {
         let until = ts("2026-06-15T12:00:00Z");
-        let timed = Status { emoji: "coffee".into(), text: "Break".into(), until: Some(until) };
+        let timed = Status { emoji: "coffee".into(), text: "Break".into(), until: Some(until), pause_notifications: true };
         assert!(timed.is_active(ts("2026-06-15T11:59:59Z")));
         assert!(!timed.is_active(until));
         assert!(!timed.is_active(ts("2026-06-15T12:00:01Z")));
 
-        let endless = Status { emoji: "house".into(), text: "Remote".into(), until: None };
+        let endless = Status { emoji: "house".into(), text: "Remote".into(), until: None, pause_notifications: false };
         assert!(endless.is_active(ts("2030-01-01T00:00:00Z")));
+
+        let mut member = Member {
+            id: MemberId::new(),
+            display_name: "Ada".into(),
+            full_name: "Ada Lovelace".into(),
+            title: String::new(),
+            pronouns: String::new(),
+            phone: String::new(),
+            time_zone: None,
+            status: Some(timed),
+            paused_until: None,
+            dnd_schedule: None,
+            role: Role::Member,
+            deactivated: false,
+            guest_expires_at: None,
+            bot: false,
+            joined_at: Timestamp::UNIX_EPOCH,
+        };
+        assert!(member.is_paused(ts("2026-06-15T11:59:59Z")));
+        assert!(!member.is_paused(until));
+
+        member.status = Some(Status { emoji: "palm_tree".into(), text: "Holiday".into(), until: None, pause_notifications: true });
+        assert!(member.is_paused(ts("2030-01-01T00:00:00Z")));
+        member.status = Some(endless);
+        assert!(!member.is_paused(ts("2026-06-15T11:59:59Z")));
+    }
+
+    /// Verifies `EditScheduledStatus` distinguishes omitted, `null`, and set `ends_at` values.
+    #[test]
+    fn edit_scheduled_status_update_distinguishes_keep_clear_and_set() {
+        let id = ScheduledStatusId::new();
+        let ends = ts("2026-12-22T17:00:00Z");
+
+        let keep = EditScheduledStatus {
+            scheduled: id,
+            emoji: None,
+            text: Some("Updated".into()),
+            starts_at: None,
+            ends_at: Update::Keep,
+            pause_notifications: None,
+        };
+        let keep_json = serde_json::to_string(&keep).unwrap();
+        assert!(!keep_json.contains("ends_at"));
+        let decoded_keep: EditScheduledStatus = serde_json::from_str(&keep_json).unwrap();
+        assert_eq!(decoded_keep.ends_at, Update::Keep);
+
+        let clear = EditScheduledStatus {
+            scheduled: id,
+            emoji: None,
+            text: None,
+            starts_at: None,
+            ends_at: Update::Clear,
+            pause_notifications: Some(true),
+        };
+        let clear_json = serde_json::to_string(&clear).unwrap();
+        assert!(clear_json.contains(r#""ends_at":null"#));
+        let decoded_clear: EditScheduledStatus = serde_json::from_str(&clear_json).unwrap();
+        assert_eq!(decoded_clear.ends_at, Update::Clear);
+
+        let set = EditScheduledStatus {
+            scheduled: id,
+            emoji: None,
+            text: None,
+            starts_at: None,
+            ends_at: Update::Set(ends),
+            pause_notifications: None,
+        };
+        let decoded_set: EditScheduledStatus = serde_json::from_str(&serde_json::to_string(&set).unwrap()).unwrap();
+        assert_eq!(decoded_set.ends_at, Update::Set(ends));
     }
 
     /// Verifies older JSON without new profile fields parses and empty new fields stay omitted.

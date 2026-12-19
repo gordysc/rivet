@@ -22,4 +22,6 @@
 /crates/rivet/tests
 /crates/rivet-client/src
 /crates/rivet-client/tests
+/crates/rivet-diagnostics/src
+/crates/rivet-diagnostics/tests
 /crates/rivet-server/tests

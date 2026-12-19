@@ -175,7 +175,14 @@ pub fn run() {
         // Anthropic's SDK can log whole requests, which hold the text of a draft. The longest matching
         // name wins, so this stays off also with `RIVET_LOG=trace`.
         .add_directive("anthropic::http::body=off".parse().expect("the directive is fixed and valid"));
-    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    let logging = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr);
+    let diagnostics = saved::diagnostics_port();
+    if diagnostics.is_some() {
+        logging.json().init();
+        tracing::info!("opening window");
+    } else {
+        logging.init();
+    }
 
     let chrome = Chrome { full_size_content: true, traffic_lights: Some((16.0, 25.0)), drag_regions: true };
     // Snapshots show the demo, so they look the same on every computer.
@@ -193,7 +200,8 @@ pub fn run() {
         }
     };
 
-    let folder = saved::folder();
+    // A diagnostic session starts signed out and never replaces the developer's saved workspace.
+    let folder = if diagnostics.is_some() { None } else { saved::folder() };
     let path = folder.as_ref().map(|dir| dir.join("state.json"));
     let prefs_path = folder.map(|dir| dir.join("preferences.json"));
     // Read the small preferences file once before the window opens so the native window chrome and
@@ -212,6 +220,9 @@ pub fn run() {
         .with_init(move || {
             let mut app = App::new(backend, SavedState::new(), Timestamp::now(), TimeZone::system());
             app.preferences = preferences;
+            if let Some(port) = diagnostics {
+                app.sign_in.server = rune::TextEdit::new(format!("127.0.0.1:{port}"));
+            }
             if let Some(path) = path {
                 app.configure_saved(path);
             }
@@ -243,7 +254,9 @@ pub fn run() {
     });
 
     // A draft must not stay in Antigravity's history because Rivet quit too early the last time.
-    runtime.spawn(providers::clean_up());
+    if diagnostics.is_none() {
+        runtime.spawn(providers::clean_up());
+    }
 
     app.chrome(chrome).run();
     // Calls may be on their way; nothing they're doing is worth waiting for.

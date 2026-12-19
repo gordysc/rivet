@@ -13,7 +13,7 @@ use tokio::time::{self, MissedTickBehavior};
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::rpc::Rpc;
-use crate::{App, Error, Result, members, messages, scheduled};
+use crate::{App, Error, Result, members, messages, scheduled, scheduled_statuses};
 
 /// How often the background worker checks for due reminders, saved items and scheduled messages.
 const DUE_INTERVAL: Duration = Duration::from_millis(200);
@@ -84,6 +84,8 @@ struct DueBackoffs {
     saved: WorkspaceBackoff,
     /// Failing workspaces for scheduled messages.
     scheduled: WorkspaceBackoff,
+    /// Failing workspaces for scheduled member statuses.
+    scheduled_statuses: WorkspaceBackoff,
 }
 
 /// Expands at compile time to the column list matching [`ReminderRow`], optionally prefixed with
@@ -355,13 +357,14 @@ pub async fn run_due_work(app: App) {
     }
 }
 
-/// Runs one batched pass across reminders, saved items and scheduled messages, returning `true`
-/// when more backlog likely remains to drain immediately.
+/// Runs one batched pass across reminders, saved items, scheduled messages, and scheduled
+/// statuses, returning `true` when more backlog likely remains to drain immediately.
 async fn run_due_pass(app: &App, backoffs: &mut DueBackoffs) -> Result<bool> {
     let more_reminders = fire_due_reminders_pass(app, &mut backoffs.reminders).await?;
     let more_saved = fire_due_saved_pass(app, &mut backoffs.saved).await?;
     let more_scheduled = scheduled::deliver_due_pass(app, &mut backoffs.scheduled).await?;
-    Ok(more_reminders || more_saved || more_scheduled)
+    let more_statuses = scheduled_statuses::process_due_pass(app, &mut backoffs.scheduled_statuses).await?;
+    Ok(more_reminders || more_saved || more_scheduled || more_statuses)
 }
 
 /// One due reminder row together with its owner and active status.

@@ -1587,7 +1587,7 @@ mod tests {
             full_name: format!("{name} Example"),
             title: title.into(),
             time_zone: tz.map(str::to_owned),
-            status: status.map(|text| Status { emoji: "wrench".into(), text: text.into(), until: None }),
+            status: status.map(|text| Status { emoji: "wrench".into(), text: text.into(), until: None, pause_notifications: false }),
             role,
             deactivated,
             joined_at: now,
