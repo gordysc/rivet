@@ -44,7 +44,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::harness::{MailBox, PATIENCE, Person, SECRET_KEY, serve, serve_with};
+use crate::harness::{MailBox, PATIENCE, Person, SECRET_KEY, serve, serve_with, server_pool};
 
 /// One HTTP request captured by [`LocalReceiver`].
 #[derive(Clone, Debug)]
@@ -293,6 +293,7 @@ fn verify_hmac(secret: &Secret, timestamp: &str, body: &[u8], signature_header: 
 async fn serve_app(db: PgPool, bus: Bus, options: AppOptions) -> (String, App) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap().to_string();
+    let db = server_pool(&db);
     let shutdown_db = db.clone();
     let app = App::with_options(db, bus, options);
     let router_app = app.clone();
