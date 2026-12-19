@@ -412,9 +412,13 @@ async fn refresh_heals_missing_connection_rows(db: PgPool) {
     let _adas = ada.listen().await;
     assert_eq!(bobs.next().await, presence_frame(ada.member(), Presence::Active));
 
-    // Simulate another server sweeping Ada's row (marking her away) while her socket stays open.
-    sqlx::query("delete from connections where member_id = $1").bind(ada.member()).execute(&db).await.unwrap();
-    sqlx::query("update member_presence set active = false where member_id = $1").bind(ada.member()).execute(&db).await.unwrap();
+    // Simulate another server sweeping Ada's row (marking her away) while her socket stays open. One
+    // transaction makes both changes appear at once. Otherwise a refresh between them restores the row
+    // while she still counts as active, and no later refresh has a missing row to heal.
+    let mut swept = db.begin().await.unwrap();
+    sqlx::query("delete from connections where member_id = $1").bind(ada.member()).execute(&mut *swept).await.unwrap();
+    sqlx::query("update member_presence set active = false where member_id = $1").bind(ada.member()).execute(&mut *swept).await.unwrap();
+    swept.commit().await.unwrap();
 
     // The next refresh upserts Ada's missing row and reconciles her back to Active.
     assert_eq!(bobs.next().await, presence_frame(ada.member(), Presence::Active));
@@ -425,9 +429,11 @@ async fn refresh_heals_missing_connection_rows(db: PgPool) {
     carols.close().await;
     assert_eq!(bobs.next().await, presence_frame(carol.member(), Presence::Away));
 
-    // Simulate a database crash that empties both unlogged tables under open sockets.
-    sqlx::query("delete from connections").execute(&db).await.unwrap();
-    sqlx::query("delete from member_presence").execute(&db).await.unwrap();
+    // Simulate a database crash that empties both unlogged tables under open sockets, again at once.
+    let mut crashed = db.begin().await.unwrap();
+    sqlx::query("delete from connections").execute(&mut *crashed).await.unwrap();
+    sqlx::query("delete from member_presence").execute(&mut *crashed).await.unwrap();
+    crashed.commit().await.unwrap();
 
     // Both Ada and Bob are healed back into `connections` and announced active again.
     let mut healed = HashSet::new();
