@@ -22,19 +22,39 @@ use rivet_core::{ApiError, ChannelId, ErrorCode, EventSeq, InviteId, MessageId, 
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 use url::Url;
 
-/// Checks that every registered demo scene renders a `"page"` element at both sizes and themes.
+/// Checks the dark theme at the usual window size.
 #[test]
-fn every_scene_draws_at_every_size_in_both_themes() {
+fn every_scene_draws_at_default_size_in_dark_mode() {
+    draw_every_scene(DEFAULT_SIZE, true);
+}
+
+/// Checks the light theme at the usual window size.
+#[test]
+fn every_scene_draws_at_default_size_in_light_mode() {
+    draw_every_scene(DEFAULT_SIZE, false);
+}
+
+/// Checks the dark theme at the smallest window size.
+#[test]
+fn every_scene_draws_at_minimum_size_in_dark_mode() {
+    draw_every_scene(MIN_SIZE, true);
+}
+
+/// Checks the light theme at the smallest window size.
+#[test]
+fn every_scene_draws_at_minimum_size_in_light_mode() {
+    draw_every_scene(MIN_SIZE, false);
+}
+
+/// Checks that every registered demo scene draws a `"page"` element.
+/// Each size and theme has its own test so the test runner can draw them in parallel.
+fn draw_every_scene(size: (f32, f32), dark: bool) {
     for (name, scene) in SCENES {
-        for size in [DEFAULT_SIZE, MIN_SIZE] {
-            for dark in [true, false] {
-                let mut runtime = App::new(spec()).headless_runtime(size, Env::new(dark, 1.0));
-                runtime.update(|s, _| scene(s));
-                runtime.frame(0.0);
-                runtime.frame(1.0);
-                assert!(runtime.find("page").is_some(), "{name} at {size:?} has no page");
-            }
-        }
+        let mut runtime = App::new(spec()).headless_runtime(size, Env::new(dark, 1.0));
+        runtime.update(|s, _| scene(s));
+        runtime.frame(0.0);
+        runtime.frame(1.0);
+        assert!(runtime.find("page").is_some(), "{name} at {size:?} has no page");
     }
 }
 
