@@ -16,7 +16,7 @@ use rivet_core::channel::{Browse, BrowseEntry, BrowseOutput, Channel, ChannelKin
 use rivet_core::event::{Event, Mentions};
 use rivet_core::message::{Edit, History, HistoryOutput, Message, MessageKind, Post};
 use rivet_core::workspace::{Boot, BootOutput, CreateInvite, Invite};
-use rivet_core::{ApiError, ChannelId, ErrorCode, EventSeq, InviteId, MessageId, Method, WorkspaceId};
+use rivet_core::{ApiError, ChannelId, ErrorCode, EventSeq, InviteId, MessageId, Method, WorkspaceId, samples};
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 use url::Url;
 
@@ -236,16 +236,15 @@ fn boot_output_from(app: &rivet::app::App, workspace_id: WorkspaceId, seq: Event
     let mut workspace = home.store.workspace().clone();
     workspace.id = workspace_id;
     BootOutput {
-        away: false,
         workspace,
         me: home.store.me().id,
         members: home.store.members().cloned().collect(),
         channels: home.store.channels().cloned().collect(),
         groups: home.store.groups().cloned().collect(),
         unread_threads: 0,
-        followed_threads: Vec::new(),
         sections: home.store.sections().snapshot(),
         seq,
+        ..samples::boot()
     }
 }
 
@@ -256,15 +255,9 @@ fn browse_entry(name: &str, now: jiff::Timestamp) -> BrowseEntry {
             id: ChannelId::new(),
             kind: ChannelKind::Public,
             name: name.into(),
-            topic: String::new(),
-            purpose: String::new(),
-            created_by: None,
             created_at: now,
-            archived: false,
-            is_default: false,
             member_count: 3,
-            dm_members: Vec::new(),
-            last_seq: EventSeq(1),
+            ..samples::channel()
         },
         joined: false,
     }
@@ -397,15 +390,10 @@ fn reloading_same_workspace_carries_pending_and_failed_messages() {
         channel: place.channel,
         seq: EventSeq(1_006),
         author: app.home.as_ref().unwrap().store.me().id,
-        text: "In flight across reload".into(),
         kind: MessageKind::Text,
         thread: None,
-        broadcast: false,
-        replies: None,
-        reactions: Vec::new(),
         created_at: app.now,
-        edited_at: None,
-        deleted: false,
+        ..samples::message("In flight across reload")
     };
     inflight_call.deliver(&mut app, Ok(confirmed));
     let items = app.home.as_ref().unwrap().store.timeline(place.channel).unwrap().items();

@@ -1,0 +1,116 @@
+//! Sample values for tests. Each call uses the same IDs and time.
+//!
+//! Set a different `id` when a test needs more than one member, channel or message.
+
+use jiff::Timestamp;
+use uuid::Uuid;
+
+use crate::channel::{Channel, ChannelEntry, ChannelKind, Membership};
+use crate::member::Member;
+use crate::message::{Message, MessageKind};
+use crate::workspace::{BootOutput, Role, Workspace, WorkspaceSettings};
+use crate::{ChannelId, EventSeq, MemberId, MessageId, OrgId, WorkspaceId};
+
+/// The caller in the sample workspace and the author of the sample message.
+const MEMBER: MemberId = MemberId(Uuid::from_u128(1));
+/// The channel that holds the sample message.
+const CHANNEL: ChannelId = ChannelId(Uuid::from_u128(2));
+
+/// An active member with no special permissions.
+#[must_use]
+pub fn member() -> Member {
+    Member {
+        id: MEMBER,
+        display_name: "Ada".into(),
+        full_name: "Ada User".into(),
+        title: String::new(),
+        pronouns: String::new(),
+        phone: String::new(),
+        time_zone: None,
+        status: None,
+        paused_until: None,
+        dnd_schedule: None,
+        role: Role::Member,
+        deactivated: false,
+        guest_expires_at: None,
+        joined_at: Timestamp::UNIX_EPOCH,
+    }
+}
+
+/// A workspace with the default permissions.
+#[must_use]
+pub fn workspace() -> Workspace {
+    Workspace {
+        id: WorkspaceId(Uuid::from_u128(3)),
+        org_id: OrgId(Uuid::from_u128(4)),
+        name: "Acme".into(),
+        slug: "acme".into(),
+        icon_file: None,
+        settings: WorkspaceSettings::default(),
+        created_at: Timestamp::UNIX_EPOCH,
+    }
+}
+
+/// A public channel with one member and one message.
+#[must_use]
+pub fn channel() -> Channel {
+    Channel {
+        id: CHANNEL,
+        kind: ChannelKind::Public,
+        name: "general".into(),
+        topic: String::new(),
+        purpose: String::new(),
+        created_by: None,
+        created_at: Timestamp::UNIX_EPOCH,
+        archived: false,
+        is_default: false,
+        member_count: 1,
+        dm_members: Vec::new(),
+        last_seq: EventSeq(1),
+    }
+}
+
+/// A channel that the caller has read up to its latest message.
+#[must_use]
+pub fn channel_entry(channel: Channel) -> ChannelEntry {
+    ChannelEntry { membership: Membership { last_read: channel.last_seq, mentions: 0, muted: false, starred: false }, channel }
+}
+
+/// A top-level text message from the sample member in the sample channel.
+#[must_use]
+pub fn message(text: &str) -> Message {
+    Message {
+        id: MessageId(Uuid::from_u128(5)),
+        channel: CHANNEL,
+        seq: EventSeq(1),
+        author: MEMBER,
+        text: text.into(),
+        kind: MessageKind::Text,
+        thread: None,
+        broadcast: false,
+        replies: None,
+        reactions: Vec::new(),
+        files: Vec::new(),
+        previews: Vec::new(),
+        created_at: Timestamp::UNIX_EPOCH,
+        edited_at: None,
+        deleted: false,
+    }
+}
+
+/// A workspace as seen by its only member, with one channel and no unread threads.
+#[must_use]
+pub fn boot() -> BootOutput {
+    BootOutput {
+        workspace: workspace(),
+        me: MEMBER,
+        away: false,
+        members: vec![member()],
+        channels: vec![channel_entry(channel())],
+        groups: Vec::new(),
+        unread_threads: 0,
+        followed_threads: Vec::new(),
+        sections: Default::default(),
+        seq: EventSeq(1),
+    }
+}

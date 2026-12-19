@@ -605,76 +605,28 @@ mod tests {
     //! Unit tests for [`SectionStore`] boot loading, event replay, channel removal, out-of-order
     //! reply protection, and sequence-guarded rollback.
 
-    use jiff::Timestamp;
-    use rivet_core::channel::{Channel, ChannelEntry, ChannelKind, Membership};
-    use rivet_core::member::Member;
+    use rivet_core::channel::{Channel, ChannelEntry, ChannelKind};
     use rivet_core::sections::{BuiltInGroup, BuiltInSection, Section, SectionMeta, SectionSort, SidebarSections};
-    use rivet_core::workspace::{BootOutput, Role, Workspace};
-    use rivet_core::{ChannelId, Event, EventSeq, MemberId, OrgId, SectionId, WorkspaceId};
+    use rivet_core::workspace::BootOutput;
+    use rivet_core::{ChannelId, Event, EventSeq, SectionId, samples};
 
     use crate::Store;
 
     /// Builds a test [`Store`] containing `channels` and initial `sections` at sequence 10.
     fn make_store(channels: Vec<ChannelEntry>, sections: SidebarSections) -> Store {
-        let now = Timestamp::from_second(1_700_000_000).expect("valid timestamp");
-        let me = Member {
-            guest_expires_at: None,
-            id: MemberId::new(),
-            display_name: "Ada".into(),
-            full_name: "Ada Lovelace".into(),
-            title: String::new(),
-            pronouns: String::new(),
-            phone: String::new(),
-            time_zone: None,
-            status: None,
-            paused_until: None,
-            dnd_schedule: None,
-            role: Role::Member,
-            deactivated: false,
-            joined_at: now,
-        };
-        let boot = BootOutput {
-            unread_threads: 0,
-            followed_threads: Vec::new(),
-            workspace: Workspace {
-                icon_file: None,
-                settings: Default::default(),
-                id: WorkspaceId::new(),
-                org_id: OrgId::new(),
-                name: "Acme".into(),
-                slug: "acme".into(),
-                created_at: now,
-            },
-            me: me.id,
-            away: false,
-            members: vec![me],
-            channels,
-            sections,
-            groups: Vec::new(),
-            seq: EventSeq(10),
-        };
+        let boot = BootOutput { channels, sections, seq: EventSeq(10), ..samples::boot() };
         Store::new(boot).expect("valid boot")
     }
 
     /// Builds a public channel entry for testing.
     fn public_channel(name: &str) -> ChannelEntry {
-        ChannelEntry {
-            channel: Channel {
-                id: ChannelId::new(),
-                kind: ChannelKind::Public,
-                name: name.into(),
-                topic: String::new(),
-                purpose: String::new(),
-                created_by: None,
-                created_at: Timestamp::from_second(1_700_000_000).expect("valid timestamp"),
-                archived: false,
-                is_default: false,
-                member_count: 2,
-                dm_members: Vec::new(),
-                last_seq: EventSeq(10),
-            },
-            membership: Membership { last_read: EventSeq(10), mentions: 0, muted: false, starred: false },
-        }
+        samples::channel_entry(Channel {
+            id: ChannelId::new(),
+            kind: ChannelKind::Public,
+            name: name.into(),
+            last_seq: EventSeq(10),
+            ..samples::channel()
+        })
     }
 
     /// Checks that `Store::new` drops unjoined channels from booted sections and respects built-in

@@ -3754,8 +3754,8 @@ mod tests {
 
     use rivet_core::channel::{Channel, ChannelKind, Membership};
     use rivet_core::message::ThreadSummary;
+    use rivet_core::samples;
     use rivet_core::workspace::Role;
-    use rivet_core::{OrgId, WorkspaceId};
 
     use super::*;
 
@@ -3770,39 +3770,26 @@ mod tests {
             id: MemberId::new(),
             display_name: name.into(),
             full_name: format!("{name} User"),
-            title: String::new(),
-            pronouns: String::new(),
-            phone: String::new(),
-            time_zone: None,
-            status: None,
-            paused_until: None,
-            dnd_schedule: None,
             role: Role::Member,
             deactivated: false,
             guest_expires_at: None,
             joined_at: ts(0),
+            ..samples::member()
         }
     }
 
     /// Builds a test [`ChannelEntry`] with the given read cursor, mention count, and mute flag.
     fn channel_entry(kind: ChannelKind, name: &str, last_seq: i64, last_read: i64, mentions: i64, muted: bool) -> ChannelEntry {
-        ChannelEntry {
-            channel: Channel {
-                id: ChannelId::new(),
-                kind,
-                name: name.into(),
-                topic: String::new(),
-                purpose: String::new(),
-                created_by: None,
-                created_at: ts(0),
-                archived: false,
-                is_default: false,
-                member_count: 2,
-                dm_members: Vec::new(),
-                last_seq: EventSeq(last_seq),
-            },
-            membership: Membership { last_read: EventSeq(last_read), mentions, muted, starred: false },
-        }
+        let mut entry = samples::channel_entry(Channel {
+            id: ChannelId::new(),
+            kind,
+            name: name.into(),
+            member_count: 2,
+            last_seq: EventSeq(last_seq),
+            ..samples::channel()
+        });
+        entry.membership = Membership { last_read: EventSeq(last_read), mentions, muted, starred: false };
+        entry
     }
 
     /// Builds a plain top-level text [`Message`] at `seq`.
@@ -3812,17 +3799,15 @@ mod tests {
             channel,
             seq: EventSeq(seq),
             author,
-            text: text.into(),
             kind: MessageKind::Text,
             thread: None,
             broadcast: false,
-            replies: None,
             reactions: Vec::new(),
             files: Vec::new(),
             previews: Vec::new(),
             created_at: ts(seq),
-            edited_at: None,
             deleted: false,
+            ..samples::message(text)
         }
     }
 
@@ -3834,24 +3819,15 @@ mod tests {
         let dm = channel_entry(ChannelKind::Dm, "", 5, 5, 0, false);
         let (general_id, dm_id) = (general.channel.id, dm.channel.id);
         let boot = BootOutput {
-            workspace: Workspace {
-                id: WorkspaceId::new(),
-                org_id: OrgId::new(),
-                name: "Acme".into(),
-                slug: "acme".into(),
-                icon_file: None,
-                settings: WorkspaceSettings::default(),
-                created_at: ts(0),
-            },
+            workspace: Workspace { settings: WorkspaceSettings::default(), ..samples::workspace() },
             me: me.id,
             away: false,
             members: vec![me.clone(), bob.clone()],
             channels: vec![general, dm],
             groups: Vec::new(),
             unread_threads: 0,
-            followed_threads: Vec::new(),
-            sections: Default::default(),
             seq: EventSeq(5),
+            ..samples::boot()
         };
         (Store::new(boot).unwrap(), me, bob, general_id, dm_id)
     }
@@ -4312,24 +4288,14 @@ mod tests {
         let target_channel = channels[1_999].channel.id;
 
         let boot = BootOutput {
-            workspace: Workspace {
-                id: WorkspaceId::new(),
-                org_id: OrgId::new(),
-                name: "BigCo".into(),
-                slug: "bigco".into(),
-                icon_file: None,
-                settings: WorkspaceSettings::default(),
-                created_at: ts(0),
-            },
+            workspace: Workspace { name: "BigCo".into(), slug: "bigco".into(), ..samples::workspace() },
             me: me.id,
-            away: false,
             members,
             channels,
             groups: Vec::new(),
             unread_threads: 0,
-            followed_threads: Vec::new(),
-            sections: Default::default(),
             seq: EventSeq(10),
+            ..samples::boot()
         };
         let mut store = Store::new(boot).unwrap();
         assert_eq!(store.members().len(), 10_000);
@@ -4541,24 +4507,13 @@ mod tests {
     fn store_new_errors_when_me_is_missing() {
         let bob = member("Bob");
         let boot = BootOutput {
-            workspace: Workspace {
-                id: WorkspaceId::new(),
-                org_id: OrgId::new(),
-                name: "Acme".into(),
-                slug: "acme".into(),
-                icon_file: None,
-                settings: WorkspaceSettings::default(),
-                created_at: ts(0),
-            },
             me: MemberId::new(),
-            away: false,
             members: vec![bob],
             channels: Vec::new(),
             groups: Vec::new(),
             unread_threads: 0,
-            followed_threads: Vec::new(),
-            sections: Default::default(),
             seq: EventSeq(1),
+            ..samples::boot()
         };
         let err = Store::new(boot).unwrap_err();
         assert_eq!(err.code, ErrorCode::Unreachable);
@@ -5355,14 +5310,12 @@ mod tests {
         let boot = BootOutput {
             workspace: ws,
             me: me.id,
-            away: false,
             members,
             channels: kept_channels,
             groups: Vec::new(),
             unread_threads: 0,
-            followed_threads: Vec::new(),
-            sections: Default::default(),
             seq: EventSeq(10),
+            ..samples::boot()
         };
         let mut reloaded = Store::new(boot).unwrap();
         reloaded.carry_pending_from(&old);

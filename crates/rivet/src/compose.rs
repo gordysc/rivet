@@ -1976,12 +1976,11 @@ mod tests {
 
     use std::collections::HashMap;
 
-    use jiff::Timestamp;
-    use rivet_core::channel::{Channel, ChannelEntry, ChannelKind, Membership};
+    use rivet_core::channel::{Channel, ChannelKind};
     use rivet_core::markup::{Block, Inline, Style, parse};
     use rivet_core::member::Member;
-    use rivet_core::workspace::{BootOutput, Role, Workspace};
-    use rivet_core::{EventSeq, OrgId, WorkspaceId};
+    use rivet_core::workspace::BootOutput;
+    use rivet_core::{EventSeq, samples};
     use rune::{Key, Mods};
 
     use super::*;
@@ -2010,7 +2009,6 @@ mod tests {
 
     /// Builds a minimal [`Store`] with members and channels for suggestion ranking tests.
     fn sample_store() -> (Store, MemberId, MemberId, MemberId, ChannelId, ChannelId) {
-        let now = Timestamp::UNIX_EPOCH;
         let maya = MemberId::new();
         let tomas = MemberId::new();
         let yuki = MemberId::new();
@@ -2018,50 +2016,27 @@ mod tests {
         let launch = ChannelId::new();
         let dm = ChannelId::new();
         let member = |id, display: &str, full: &str, title: &str| Member {
-            guest_expires_at: None,
             id,
             display_name: display.into(),
             full_name: full.into(),
             title: title.into(),
-            pronouns: String::new(),
-            phone: String::new(),
-            time_zone: None,
-            status: None,
-            paused_until: None,
-            dnd_schedule: None,
-            role: Role::Member,
             deactivated: false,
-            joined_at: now,
+            ..samples::member()
         };
-        let chan = |id, kind, name: &str| ChannelEntry {
-            channel: Channel {
+        let chan = |id, kind, name: &str| {
+            samples::channel_entry(Channel {
                 id,
                 kind,
                 name: name.into(),
-                topic: String::new(),
-                purpose: String::new(),
                 created_by: Some(maya),
-                created_at: now,
                 archived: false,
                 is_default: id == general,
                 member_count: 3,
-                dm_members: Vec::new(),
-                last_seq: EventSeq(1),
-            },
-            membership: Membership { last_read: EventSeq(1), mentions: 0, muted: false, starred: false },
+                ..samples::channel()
+            })
         };
         let boot = BootOutput {
-            workspace: Workspace {
-                icon_file: None,
-                settings: Default::default(),
-                id: WorkspaceId::new(),
-                org_id: OrgId::new(),
-                name: "Test".into(),
-                slug: "test".into(),
-                created_at: now,
-            },
             me: maya,
-            away: false,
             members: vec![
                 member(maya, "Maya", "Maya Okafor", "Product"),
                 member(tomas, "Tomás", "Tomás Rivera", "Hardware"),
@@ -2074,9 +2049,8 @@ mod tests {
             ],
             groups: Vec::new(),
             unread_threads: 0,
-            followed_threads: Vec::new(),
-            sections: Default::default(),
             seq: EventSeq(1),
+            ..samples::boot()
         };
         let store = Store::new(boot).expect("valid boot");
         (store, maya, tomas, yuki, general, launch)

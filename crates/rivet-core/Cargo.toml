@@ -25,4 +25,6 @@ url.workspace = true
 uuid.workspace = true
 
 [features]
+# Shared data for tests in the client and desktop app.
+samples = []
 sqlx = ["dep:sqlx"]
