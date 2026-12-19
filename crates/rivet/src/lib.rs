@@ -10,6 +10,7 @@ pub mod backend;
 pub mod cache;
 pub mod compose;
 pub mod demo;
+pub mod find;
 pub mod icons;
 pub mod launch;
 pub mod link;

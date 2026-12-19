@@ -369,7 +369,8 @@ impl App {
             account.last_workspace = Some(workspace);
         }
         self.save();
-        self.browser.close();
+        self.close_invite();
+        self.close_workspace_pages();
         self.show_cached(store, saved_at, loaded.writer);
         self.backend.follow(seq);
         true

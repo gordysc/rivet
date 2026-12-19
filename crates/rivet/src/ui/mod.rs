@@ -16,7 +16,7 @@ use rune_kit::Kit;
 use rune_kit::shell::{self, SidebarToggle, SplitView, Toolbar};
 
 use crate::app::{App, Home};
-use crate::pages::{browse, channel, message_actions, preferences, sidebar, sign_in};
+use crate::pages::{browse, channel, details, directory, message_actions, preferences, profile, quick_switcher, search, sidebar, sign_in};
 use crate::preferences::{Preferences, Section};
 use crate::shortcuts::{self, Handler, ShortcutId};
 use crate::theme;
@@ -59,8 +59,12 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         Some(home) => workspace(app, home, &mut ui, cx),
         None => sign_in::view(app, &ui),
     };
+    profile::hover_card(app, &mut ui);
+    details::view(app, &mut ui);
+    quick_switcher::view(app, &mut ui);
     browse::view(app, &mut ui);
     preferences::view(app, &mut ui, cx);
+    profile::dialogs(app, &mut ui);
     dialogs::invite(app, &mut ui);
     dialogs::confirm(app, &mut ui);
     toasts::view(app, &mut ui);
@@ -71,20 +75,44 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     })
 }
 
-/// Builds the main workspace split view with sidebar, toolbar, conversation, and optional thread.
+/// Builds the main workspace split view with sidebar, toolbar, page, and optional right pane.
 fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
-    // `fold` threads each trailing action through `Toolbar::trailing` without a mutable binding.
-    let toolbar = channel::actions(home, ui).into_iter().fold(Toolbar::new().leading(channel::title(home, ui)), Toolbar::trailing);
-    // Beside a thread, the conversation may be left too narrow to read. The thread then takes its place.
-    let (page, beside) = if app.thread_hides_channel(cx.window_size().0) {
-        let thread = channel::thread(app, home, ui).unwrap_or_else(|| channel::view(app, home, ui));
-        (col().w_full().h_full().min_h(0.0).child(thread), None)
+    let window_width = cx.window_size().0;
+    let (toolbar, base_page) = if app.search.is_page() {
+        (search::toolbar(app, ui), search::page(app, home, ui))
+    } else if app.browser.is_page() {
+        (browse::toolbar(app, home, ui), browse::page(app, home, ui))
+    } else if app.directory.open {
+        (directory::toolbar(app, home, ui), directory::view(app, home, ui))
     } else {
-        let page = channel::view(app, home, ui);
-        let thread = channel::thread(app, home, ui);
-        (page, thread)
+        // `fold` threads each trailing action through `Toolbar::trailing` without a mutable binding.
+        let toolbar = channel::actions(app, home, ui).into_iter().fold(Toolbar::new().leading(channel::title(home, ui)), Toolbar::trailing);
+        (toolbar, channel::view(app, home, ui))
     };
-    let page = page.key("page");
+
+    // Beside a thread or profile, the main view may be left too narrow to read. The pane then takes
+    // its place, except when a utility page (search, channel browser, people directory) was opened
+    // more recently than the pane (`!app.inspector_visible()`).
+    let (page, beside, inspector_label) = if app.thread_hides_channel(window_width) {
+        let pane = channel::thread(app, home, ui).or_else(|| profile::pane(app, home, ui)).unwrap_or(base_page);
+        let label = if app.profile.open.is_some() { "Profile" } else { "Thread" };
+        (pane, None, label)
+    } else if app.inspector_visible()
+        && let Some(thread) = channel::thread(app, home, ui)
+    {
+        (base_page, Some(thread), "Thread")
+    } else if app.inspector_visible()
+        && let Some(pane) = profile::pane(app, home, ui)
+    {
+        (base_page, Some(pane), "Profile")
+    } else if !app.showing_utility_page() && app.docked_search_fits_beside(window_width) {
+        (base_page, Some(search::docked(app, home, ui)), "Search results")
+    } else {
+        (base_page, None, "Thread")
+    };
+    // Wrap `page` rather than replacing its key so inner pages (`people-directory`, `search-page`,
+    // `channel-browser`, `channel`, `profile-pane`, `thread-pane`) keep their own keys inside `"page"`.
+    let page = col().key("page").w_full().h_full().min_h(0.0).child(page);
     let sidebar = sidebar::view(app, home, ui);
     let mut split = SplitView::new(page)
         .sidebar(&app.sidebar, |s: &mut App| &mut s.sidebar, sidebar)
@@ -94,10 +122,10 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
         .toolbar_in_panel()
         .sidebar_padding(12.0, 10.0)
         .sidebar_toggle(SidebarToggle::new().edge(16.0).past_lights(12.0))
-        .region_labels("Channels", "Thread")
+        .region_labels("Channels", inspector_label)
         .reduced_motion(cx.is_reduced_motion());
-    if let Some(thread) = beside {
-        split = split.inspector(&app.pane, |s: &mut App| &mut s.pane, thread);
+    if let Some(pane) = beside {
+        split = split.inspector(&app.pane, |s: &mut App| &mut s.pane, pane);
     }
     message_actions::overlay(home, ui);
     // `on_key_preview` runs before focused text fields consume Alt+Arrow or global chords, while
@@ -162,9 +190,38 @@ fn dispatch(app: &mut App, id: ShortcutId, handler: Handler, tx: &mut Tx) -> boo
             app.reset_text_size();
             true
         }
-        ShortcutId::FindChannel => {
-            app.browser.find(tx);
-            app.search_channels();
+        ShortcutId::QuickSwitcher => {
+            if app.quick_switcher.open {
+                app.close_quick_switcher(tx);
+            } else {
+                app.open_quick_switcher(None, tx);
+            }
+            true
+        }
+        ShortcutId::SearchConversation => {
+            app.open_search_in_current_conversation(tx);
+            true
+        }
+        ShortcutId::ChannelBrowser => {
+            app.open_channel_browser(tx);
+            true
+        }
+        ShortcutId::PeopleDirectory => {
+            app.open_directory(tx);
+            true
+        }
+        ShortcutId::ChannelDetails => {
+            if app.details.is_open() {
+                app.details.close_with_focus(tx);
+            } else {
+                app.open_channel_details(details::Tab::About);
+            }
+            true
+        }
+        ShortcutId::SetStatus => {
+            if app.profile.status_dialog.is_none() {
+                app.open_status_dialog(tx);
+            }
             true
         }
         ShortcutId::ToggleSidebar => {

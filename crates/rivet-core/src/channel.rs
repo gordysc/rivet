@@ -188,20 +188,47 @@ pub struct Create {
 }
 method!(Create, "channels.create" => ChannelEntry);
 
+/// Which subset of visible channels [`Browse`] returns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowseFilter {
+    /// Active public channels and active private channels the caller is in (or all visible
+    /// channels including archived ones when [`Browse::include_archived`] is `true`).
+    #[default]
+    All,
+    /// Active channels the caller is in.
+    Mine,
+    /// Active public channels the caller has not joined.
+    NotJoined,
+    /// Active private channels the caller is in.
+    Private,
+    /// Archived public channels and archived private channels the caller is in.
+    Archived,
+}
+
 /// The public channels, and the private ones the caller is in, by name.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Browse {
     /// Part of a name or purpose. Empty finds every channel.
+    #[serde(default)]
     pub query: String,
     /// Where the last page stopped.
+    #[serde(default)]
     pub after: Option<String>,
+    /// Whether to include archived channels alongside active ones when [`filter`](Self::filter) is
+    /// [`BrowseFilter::All`].
+    #[serde(default)]
+    pub include_archived: bool,
+    /// Which subset of visible channels to return.
+    #[serde(default)]
+    pub filter: BrowseFilter,
 }
 method!(Browse, "channels.browse", bot: ChannelsRead => BrowseOutput);
 
 /// A page of channels.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrowseOutput {
-    /// Channels by name, leaving out archived ones.
+    /// Channels by name. Archived ones appear only when [`Browse::include_archived`] is `true`.
     pub channels: Vec<BrowseEntry>,
     /// Ask with this as [`Browse::after`] for more. `None` at the end.
     pub next: Option<String>,

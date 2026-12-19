@@ -9,6 +9,7 @@ use rivet::demo;
 use rivet::launch::{DEFAULT_SIZE, SCENES, spec};
 use rivet::link::MessageLink;
 use rivet::pages::message_actions::{ActionContext, ActionId, MESSAGE_ACTIONS, MenuAnchor, available_actions, format_reaction_tooltip};
+use rivet::pages::{details, profile};
 use rivet::preferences::Section;
 use rivet::shortcuts::{self, Group, ShortcutId};
 use rivet_client::gateway::Update;
@@ -652,12 +653,14 @@ fn stale_edit_response_does_not_overwrite_newer_gateway_update() {
     assert_eq!(shown.text, "Newer edit from another device", "stale HTTP edit must not replace newer gateway edit");
 }
 
-/// Checks the single Escape order from topmost down: confirm -> preferences -> reaction picker /
-/// message menu -> composer link bar -> inline edit -> thread.
+/// Checks the single Escape order from topmost down: confirm -> status emoji picker -> status
+/// dialog -> preferences -> details inner editor -> details -> self menu -> reaction picker ->
+/// message menu -> hover card -> composer link bar -> inline edit -> thread -> profile pane.
 #[test]
 fn escape_closes_all_layers_in_single_topmost_order() {
     let mut runtime = window("thread");
     let place = runtime.state.home.as_ref().and_then(|home| home.transcript.place()).expect("channel open");
+    let me = runtime.state.home.as_ref().unwrap().store.me().id;
     // The order of the layers doesn't depend on who wrote the message.
     let message = messages_in(&runtime.state, place).into_iter().find(|m| m.kind == MessageKind::Text).expect("a text message");
 
@@ -666,7 +669,14 @@ fn escape_closes_all_layers_in_single_topmost_order() {
     runtime.update(|s, tx| {
         s.start_editing(place, &message);
         s.open_reaction_picker(place, message.id, "message-react".to_owned(), tx);
+        s.details.show_demo(place.channel, details::Tab::About);
+        s.details.show_demo_edit(details::AboutField::Topic, "Updated");
         s.open_preferences(Section::Appearance);
+        s.open_status_dialog(tx);
+        if let Some(dialog) = &mut s.profile.status_dialog {
+            dialog.emoji_picker = true;
+        }
+        s.profile.self_menu = true;
         s.ask_to_delete(message.id);
     });
     settle(&mut runtime);
@@ -674,39 +684,78 @@ fn escape_closes_all_layers_in_single_topmost_order() {
     // 1. Confirm dialog closes first.
     key(&mut runtime, Key::Escape);
     assert!(runtime.state.confirm.is_none());
+    assert!(runtime.state.profile.status_dialog.as_ref().is_some_and(|d| d.emoji_picker));
+
+    // 2. Status dialog's expanded emoji picker closes before the status dialog itself.
+    key(&mut runtime, Key::Escape);
+    assert!(runtime.state.profile.status_dialog.as_ref().is_some_and(|d| !d.emoji_picker));
+
+    // 3. Status dialog closes next.
+    key(&mut runtime, Key::Escape);
+    assert!(runtime.state.profile.status_dialog.is_none());
     assert!(runtime.state.preferences_open.is_some());
 
-    // 2. Preferences modal closes next.
+    // 4. Preferences modal closes next.
     key(&mut runtime, Key::Escape);
     assert!(runtime.state.preferences_open.is_none());
+    assert!(runtime.state.details.editing.is_some());
+
+    // 5. Channel details inner editor closes before the details dialog itself.
+    key(&mut runtime, Key::Escape);
+    assert!(runtime.state.details.editing.is_none());
+    assert!(runtime.state.details.is_open());
+
+    // 6. Channel details dialog closes next.
+    key(&mut runtime, Key::Escape);
+    assert!(!runtime.state.details.is_open());
+    assert!(runtime.state.profile.self_menu);
+
+    // 7. Self menu closes next.
+    key(&mut runtime, Key::Escape);
+    assert!(!runtime.state.profile.self_menu);
     assert!(runtime.state.home.as_ref().unwrap().reaction_picker.is_some());
 
-    // 3. Reaction picker closes next.
+    // 8. Reaction picker closes next.
     key(&mut runtime, Key::Escape);
     assert!(runtime.state.home.as_ref().unwrap().reaction_picker.is_none());
     assert!(runtime.find("reply-link-bar").is_some());
 
-    // 4. Message context menu closes before composer overlays, inline edit, and thread.
-    runtime.update(|s, _| s.open_message_menu(place, message.id, MenuAnchor::Point(200.0, 200.0)));
+    // 9. Message context menu closes before hover card, composer overlays, inline edit, and thread.
+    runtime.update(|s, _| {
+        s.open_message_menu(place, message.id, MenuAnchor::Point(200.0, 200.0));
+        s.profile.show_hover_card(me, profile::HoverAnchor::Rect([120.0, 120.0, 60.0, 20.0]));
+    });
     settle(&mut runtime);
     assert!(runtime.state.home.as_ref().unwrap().message_menu.is_some());
     key(&mut runtime, Key::Escape);
     assert!(runtime.state.home.as_ref().unwrap().message_menu.is_none());
+    assert!(runtime.state.profile.has_hover_card());
+
+    // 10. Hover card closes before composer overlays.
+    key(&mut runtime, Key::Escape);
+    assert!(!runtime.state.profile.has_hover_card());
     assert!(runtime.find("reply-link-bar").is_some());
 
-    // 5. Composer link bar closes before inline edit.
+    // 11. Composer link bar closes before inline edit.
     key(&mut runtime, Key::Escape);
     assert!(runtime.find("reply-link-bar").is_none());
     assert!(runtime.state.home.as_ref().unwrap().editing.is_some());
 
-    // 6. Inline edit closes before thread.
+    // 12. Inline edit closes before thread.
     key(&mut runtime, Key::Escape);
     assert!(runtime.state.home.as_ref().unwrap().editing.is_none());
     assert!(runtime.state.home.as_ref().unwrap().thread.is_some());
 
-    // 7. Thread closes last.
+    // 13. Thread closes next.
     key(&mut runtime, Key::Escape);
     assert!(runtime.state.home.as_ref().unwrap().thread.is_none());
+
+    // 14. Profile pane closes on Escape when open in the right-hand inspector.
+    runtime.update(|s, _| s.open_profile(me));
+    settle(&mut runtime);
+    assert_eq!(runtime.state.profile.open, Some(me));
+    key(&mut runtime, Key::Escape);
+    assert!(runtime.state.profile.open.is_none());
 }
 
 /// Checks that every message action shortcut is sourced from `shortcuts::SHORTCUTS` under the
