@@ -38,6 +38,7 @@ pub mod reminders;
 pub mod rpc;
 pub mod saved;
 pub mod scheduled;
+pub mod scheduled_statuses;
 pub mod search;
 pub mod sections;
 pub mod storage;
