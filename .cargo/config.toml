@@ -3,6 +3,6 @@
 # What `make dev/up` starts.
 DATABASE_URL = "postgres://rivet:rivet@127.0.0.1:54329/rivet"
 REDIS_URL = "redis://127.0.0.1:63799"
-# Each database test may open 5 connections, and sqlx allows 20 between them all. With many more
-# tests than this at once, some wait so long for a connection that they fail.
-RUST_TEST_THREADS = "8"
+# Each database test may open 5 connections, and sqlx allows 20 between them all. More than 4 tests
+# at once can use them up, and then a test that waits 30 seconds for a connection fails.
+RUST_TEST_THREADS = "4"
