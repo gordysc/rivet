@@ -383,12 +383,26 @@ async fn messages_inner(app: App, actor: Actor, req: Messages) -> Result<Message
         let (Some(message), Some(channel)) = (msg_map.remove(&row.id), chan_map.get(&row.channel_id).cloned()) else {
             continue;
         };
-        let plain = markup::plain(
+        let mut plain = markup::plain(
             &message.text,
             |id| names.members.get(&id).cloned().unwrap_or_else(|| "someone".into()),
             |id| names.channels.get(&id).cloned().unwrap_or_else(|| "channel".into()),
             |id| names.groups.get(&id).cloned().unwrap_or_else(|| "group".into()),
         );
+        if let Some(forwarded) = &message.forwarded {
+            let fwd_plain = markup::plain(
+                &forwarded.text,
+                |id| names.members.get(&id).cloned().unwrap_or_else(|| "someone".into()),
+                |id| names.channels.get(&id).cloned().unwrap_or_else(|| "channel".into()),
+                |id| names.groups.get(&id).cloned().unwrap_or_else(|| "group".into()),
+            );
+            if !fwd_plain.is_empty() {
+                if !plain.is_empty() {
+                    plain.push(' ');
+                }
+                plain.push_str(&fwd_plain);
+            }
+        }
         let excerpt = build_excerpt(&plain, &prepared.query.words, &prepared.query.phrases);
         hits.push(MessageHit { message, channel, excerpt });
     }
@@ -459,9 +473,10 @@ async fn files_inner(app: App, actor: Actor, req: Files) -> Result<FilesOutput> 
 
     let mut hits = Vec::with_capacity(matches.len());
     for row in matches {
-        let (Some(file), Some(channel)) = (file_map.remove(&row.id), chan_map.get(&row.channel_id).cloned()) else {
+        let (Some(mut file), Some(channel)) = (file_map.remove(&row.id), chan_map.get(&row.channel_id).cloned()) else {
             continue;
         };
+        file.name = row.name;
         let excerpt = build_excerpt(&file.name, &prepared.query.words, &prepared.query.phrases);
         hits.push(FileHit { file, channel, message: row.message_id, excerpt });
     }
@@ -617,10 +632,12 @@ async fn find_message_ids(db: &mut PgConnection, actor: &Actor, filter: &Message
 struct FileMatchRow {
     /// File ID (UUIDv7, unique and ordered by upload time).
     id: FileId,
-    /// Channel where the file was shared.
+    /// Channel where the file was shared or forwarded.
     channel_id: ChannelId,
-    /// Non-deleted message carrying the file.
+    /// Non-deleted message carrying the file (original or forwarded).
     message_id: MessageId,
+    /// File name at that place (live name for direct shares, snapshotted name for forwards).
+    name: String,
     /// Exact `ts_rank_cd` score (`0.0` when sorting by newest or with no text terms).
     rank: f32,
 }
@@ -643,50 +660,40 @@ struct FileFilter<'a> {
     limit: usize,
 }
 
-/// Runs the ranked or chronological shared-file search query with channel and message deletion
-/// checks enforced in SQL. Unshared uploads (`channel_id is null`) and files of deleted messages
-/// are excluded unconditionally.
-async fn find_file_ids(db: &mut PgConnection, actor: &Actor, filter: &FileFilter<'_>) -> Result<Vec<FileMatchRow>> {
+/// Appends the shared file-search `where` predicates for either the direct `files` branch
+/// (`tsv_col = "f.name_tsv"`, `channel_col = "f.channel_id"`) or the `forwarded_files` branch
+/// (`tsv_col = "ff.name_tsv"`, `channel_col = "ff.channel_id"`).
+fn push_file_branch_filters(
+    qb: &mut QueryBuilder<Postgres>,
+    actor: &Actor,
+    filter: &FileFilter<'_>,
+    tsv_col: &str,
+    channel_col: &str,
+    has_positive: bool,
+) {
     let query = filter.query;
-    let has_positive = !query.words.is_empty() || !query.phrases.is_empty();
-    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("select f.id, f.channel_id, f.message_id, ");
-    if has_positive && filter.sort == Sort::Relevance {
-        qb.push("ts_rank_cd(f.name_tsv, search_build_file_query(")
-            .push_bind(query.words.clone())
-            .push(", ")
-            .push_bind(query.phrases.clone())
-            .push("))::real as rank");
-    } else {
-        qb.push("0::real as rank");
-    }
-    qb.push(
-        " from files f \
-          join messages m on m.id = f.message_id \
-          join channels c on c.id = f.channel_id \
-         where f.workspace_id = ",
-    )
-    .push_bind(actor.workspace)
-    .push(
-        " and f.channel_id is not null and f.message_id is not null and m.deleted_at is null \
-          and not exists (select 1 from workspaces w where w.id = f.workspace_id and w.icon_file_id = f.id) and ",
-    );
-    push_readable_channel(&mut qb, actor, "c");
-
+    push_readable_channel(qb, actor, "c");
     if has_positive {
-        qb.push(" and f.name_tsv @@ search_build_file_query(")
+        qb.push(" and ")
+            .push(tsv_col)
+            .push(" @@ search_build_file_query(")
             .push_bind(query.words.clone())
             .push(", ")
             .push_bind(query.phrases.clone())
             .push(")");
     }
     if !query.excluded.is_empty() {
-        qb.push(" and not coalesce(f.name_tsv @@ search_build_file_excluded(").push_bind(query.excluded.clone()).push("), false)");
+        qb.push(" and not coalesce(")
+            .push(tsv_col)
+            .push(" @@ search_build_file_excluded(")
+            .push_bind(query.excluded.clone())
+            .push("), false)");
     }
     if let Some(authors) = filter.authors {
         qb.push(" and f.uploaded_by = any(").push_bind(authors.to_vec()).push(")");
     }
     if let Some(channels) = filter.channels {
-        qb.push(" and f.channel_id = any(").push_bind(channels.to_vec()).push(")");
+        qb.push(" and ").push(channel_col).push(" = any(").push_bind(channels.to_vec()).push(")");
     }
     if let Some(since) = filter.window.since {
         qb.push(" and f.created_at >= ").push_bind(jiff_sqlx::Timestamp::from(since));
@@ -694,45 +701,132 @@ async fn find_file_ids(db: &mut PgConnection, actor: &Actor, filter: &FileFilter
     if let Some(until) = filter.window.until {
         qb.push(" and f.created_at < ").push_bind(jiff_sqlx::Timestamp::from(until));
     }
-    push_message_property_filters(&mut qb, query, false);
+    push_message_property_filters(qb, query, false);
+}
 
-    match (filter.sort, filter.cursor) {
-        (Sort::Relevance, Some(FileCursor::Relevance { rank, id })) => {
-            if has_positive {
-                qb.push(" and (ts_rank_cd(f.name_tsv, search_build_file_query(")
-                    .push_bind(query.words.clone())
-                    .push(", ")
-                    .push_bind(query.phrases.clone())
-                    .push("))::real, f.id) < (")
-                    .push_bind(rank)
-                    .push(", ")
-                    .push_bind(id)
-                    .push(")");
-            } else {
-                qb.push(" and (0::real, f.id) < (").push_bind(rank).push(", ").push_bind(id).push(")");
-            }
+/// Runs the ranked or chronological shared-file search query across direct shares and forwarded
+/// file snapshots with channel and message deletion checks enforced in SQL. Each file appears at
+/// most once even when the caller can read both the original channel and a forwarded copy.
+async fn find_file_ids(db: &mut PgConnection, actor: &Actor, filter: &FileFilter<'_>) -> Result<Vec<FileMatchRow>> {
+    let query = filter.query;
+    let has_positive = !query.words.is_empty() || !query.phrases.is_empty();
+    let fetch = i64::try_from(filter.limit + 1).unwrap_or(i64::from(MAX_PAGE) + 1);
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("with matched as ((");
+
+    if has_positive && filter.sort == Sort::Relevance {
+        // Ranked text search: both branches hit their GIN indexes on `name_tsv`, then `deduped`
+        // keeps the highest-ranked match per file before applying the `(rank, id)` cursor so a
+        // file returned on an earlier page can never reappear on a later page.
+        qb.push("select f.id, f.channel_id, f.message_id, f.name, ts_rank_cd(f.name_tsv, search_build_file_query(")
+            .push_bind(query.words.clone())
+            .push(", ")
+            .push_bind(query.phrases.clone())
+            .push(
+                "))::real as rank, 0::smallint as source_rank \
+                   from files f \
+                   join messages m on m.id = f.message_id \
+                   join channels c on c.id = f.channel_id \
+                  where f.workspace_id = ",
+            )
+            .push_bind(actor.workspace)
+            .push(
+                " and f.channel_id is not null and f.message_id is not null and m.deleted_at is null \
+                  and not exists (select 1 from workspaces w where w.id = f.workspace_id and w.icon_file_id = f.id) and ",
+            );
+        push_file_branch_filters(&mut qb, actor, filter, "f.name_tsv", "f.channel_id", true);
+        qb.push(
+            ") union all (select ff.file_id as id, ff.channel_id, ff.message_id, ff.name, \
+                ts_rank_cd(ff.name_tsv, search_build_file_query(",
+        )
+        .push_bind(query.words.clone())
+        .push(", ")
+        .push_bind(query.phrases.clone())
+        .push(
+            "))::real as rank, 1::smallint as source_rank \
+               from forwarded_files ff \
+               join files f on f.id = ff.file_id \
+               join messages m on m.id = ff.message_id \
+               join channels c on c.id = ff.channel_id \
+              where ff.workspace_id = ",
+        )
+        .push_bind(actor.workspace)
+        .push(
+            " and m.deleted_at is null \
+              and not exists (select 1 from workspaces w where w.id = f.workspace_id and w.icon_file_id = f.id) and ",
+        );
+        push_file_branch_filters(&mut qb, actor, filter, "ff.name_tsv", "ff.channel_id", true);
+        qb.push(
+            ")), deduped as ( \
+                 select distinct on (id) id, channel_id, message_id, name, rank \
+                   from matched \
+                  order by id, rank desc, source_rank asc, message_id desc \
+             ) select id, channel_id, message_id, name, rank from deduped",
+        );
+        if let Some(FileCursor::Relevance { rank, id }) = filter.cursor {
+            qb.push(" where (rank, id) < (").push_bind(rank).push(", ").push_bind(id).push(")");
         }
-        (Sort::Newest, Some(FileCursor::Newest { id })) => {
+        qb.push(" order by rank desc, id desc limit ").push_bind(fetch);
+    } else {
+        // Chronological search (or relevance with no text terms, where rank is always 0): push
+        // `id < cursor` and `limit` into each indexed branch so large workspaces stay bounded.
+        let cursor_id = match filter.cursor {
+            Some(FileCursor::Newest { id } | FileCursor::Relevance { id, .. }) => Some(id),
+            None => None,
+        };
+        qb.push(
+            "select f.id, f.channel_id, f.message_id, f.name, 0::real as rank, 0::smallint as source_rank \
+               from files f \
+               join messages m on m.id = f.message_id \
+               join channels c on c.id = f.channel_id \
+              where f.workspace_id = ",
+        )
+        .push_bind(actor.workspace)
+        .push(
+            " and f.channel_id is not null and f.message_id is not null and m.deleted_at is null \
+              and not exists (select 1 from workspaces w where w.id = f.workspace_id and w.icon_file_id = f.id) and ",
+        );
+        push_file_branch_filters(&mut qb, actor, filter, "f.name_tsv", "f.channel_id", has_positive);
+        if let Some(id) = cursor_id {
             qb.push(" and f.id < ").push_bind(id);
         }
-        _ => {}
-    }
+        qb.push(" order by f.id desc limit ").push_bind(fetch);
 
-    match filter.sort {
-        Sort::Relevance => qb.push(" order by rank desc, f.id desc"),
-        Sort::Newest => qb.push(" order by f.id desc"),
-    };
-    let fetch = i64::try_from(filter.limit + 1).unwrap_or(i64::from(MAX_PAGE) + 1);
-    qb.push(" limit ").push_bind(fetch);
+        qb.push(
+            ") union all (select distinct on (ff.file_id) \
+                ff.file_id as id, ff.channel_id, ff.message_id, ff.name, 0::real as rank, 1::smallint as source_rank \
+               from forwarded_files ff \
+               join files f on f.id = ff.file_id \
+               join messages m on m.id = ff.message_id \
+               join channels c on c.id = ff.channel_id \
+              where ff.workspace_id = ",
+        )
+        .push_bind(actor.workspace)
+        .push(
+            " and m.deleted_at is null \
+              and not exists (select 1 from workspaces w where w.id = f.workspace_id and w.icon_file_id = f.id) and ",
+        );
+        push_file_branch_filters(&mut qb, actor, filter, "ff.name_tsv", "ff.channel_id", has_positive);
+        if let Some(id) = cursor_id {
+            qb.push(" and ff.file_id < ").push_bind(id);
+        }
+        qb.push(" order by ff.file_id desc, ff.message_id desc limit ").push_bind(fetch);
+
+        qb.push(
+            ")) select distinct on (id) id, channel_id, message_id, name, rank \
+                 from matched \
+                order by id desc, source_rank asc, message_id desc \
+                limit ",
+        )
+        .push_bind(fetch);
+    }
 
     Ok(qb.build_query_as::<FileMatchRow>().fetch_all(db).await?)
 }
 
 /// Appends `has:` and `is:` predicates against the joined `messages` table `m`.
 ///
-/// When `check_has_file` is true (`search.messages`), `has:file` checks `files` via `files_message`
-/// (`message_id` and `channel_id is not null`); when false (`search.files`), every candidate row is
-/// already a shared file.
+/// When `check_has_file` is true (`search.messages`), `has:file` checks both direct `files` and
+/// `forwarded_files`; when false (`search.files`), every candidate row is already a shared file.
 fn push_message_property_filters(qb: &mut QueryBuilder<Postgres>, query: &Query, check_has_file: bool) {
     for has in &query.has {
         match has {
@@ -743,7 +837,10 @@ fn push_message_property_filters(qb: &mut QueryBuilder<Postgres>, query: &Query,
                 qb.push(" and exists (select 1 from reactions r where r.message_id = m.id)");
             }
             Has::File if check_has_file => {
-                qb.push(" and exists (select 1 from files f where f.message_id = m.id and f.channel_id is not null)");
+                qb.push(
+                    " and (exists (select 1 from files f where f.message_id = m.id and f.channel_id is not null) \
+                           or exists (select 1 from forwarded_files ff where ff.message_id = m.id))",
+                );
             }
             Has::File => {}
             Has::Emoji(emoji) => {
@@ -876,6 +973,11 @@ async fn load_mention_names<'a>(db: &mut PgConnection, actor: &Actor, messages: 
     for message in messages {
         for block in markup::parse(&message.text) {
             collect_mentions(&block, &mut member_ids, &mut channel_ids, &mut group_ids);
+        }
+        if let Some(forwarded) = &message.forwarded {
+            for block in markup::parse(&forwarded.text) {
+                collect_mentions(&block, &mut member_ids, &mut channel_ids, &mut group_ids);
+            }
         }
     }
     let mut names = MentionNames::default();

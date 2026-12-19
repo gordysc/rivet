@@ -14,6 +14,8 @@ rivet-client = { path = "crates/rivet-client" }
 rivet-core = { path = "crates/rivet-core" }
 rivet-server = { path = "crates/rivet-server" }
 
+# Anthropic's official SDK. Its default features are off because the app only sends messages.
+anthropic = { version = "0.3", default-features = false, features = ["reqwest", "rt-tokio", "rustls"] }
 anyhow = "1"
 argon2 = "0.6"
 axum = { version = "0.8", features = ["ws"] }

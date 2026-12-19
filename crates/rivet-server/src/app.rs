@@ -26,8 +26,8 @@ use crate::rpc::Rpc;
 use crate::storage::Storage;
 use crate::totp::SecretKey;
 use crate::{
-    accounts, admin, bookmarks, channels, files, groups, invites, links, members, messages, pins, presence, saved, search, sections,
-    threads, workspaces,
+    accounts, admin, bookmarks, channels, drafts, files, groups, invites, links, members, messages, pins, presence, reminders, saved,
+    scheduled, search, sections, threads, workspaces,
 };
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
@@ -283,6 +283,7 @@ impl App {
         // Clone the cheap shared handles into the spawned tasks so each future is `Send + 'static`.
         tokio::spawn(members::expire_statuses(app.clone()));
         tokio::spawn(links::run_worker(app.clone()));
+        tokio::spawn(reminders::run_due_work(app.clone()));
         app
     }
 
@@ -320,6 +321,9 @@ impl App {
         let rpc = bookmarks::routes(rpc);
         let rpc = saved::routes(rpc);
         let rpc = sections::routes(rpc);
+        let rpc = reminders::routes(rpc);
+        let rpc = scheduled::routes(rpc);
+        let rpc = drafts::routes(rpc);
         let rpc = files::routes(rpc);
         let rpc = links::routes(rpc);
         let rpc = threads::routes(rpc);

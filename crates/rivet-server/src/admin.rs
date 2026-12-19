@@ -512,16 +512,20 @@ async fn check_icon_file(db: &mut PgConnection, actor: &Actor, file_id: FileId, 
     if current == Some(file_id) {
         return Ok(());
     }
-    let row: Option<(FileKind, MemberId, Option<rivet_core::MessageId>)> =
-        sqlx::query_as("select kind, uploaded_by, message_id from files where id = $1 and workspace_id = $2")
-            .bind(file_id)
-            .bind(actor.workspace)
-            .fetch_optional(db)
-            .await?;
-    let Some((kind, uploaded_by, message_id)) = row else {
+    let row: Option<(FileKind, MemberId, Option<rivet_core::MessageId>, bool, bool)> = sqlx::query_as(
+        "select f.kind, f.uploaded_by, f.message_id,
+                exists(select from scheduled_message_files smf where smf.file_id = f.id),
+                exists(select from forwarded_files ff where ff.file_id = f.id)
+           from files f where f.id = $1 and f.workspace_id = $2",
+    )
+    .bind(file_id)
+    .bind(actor.workspace)
+    .fetch_optional(db)
+    .await?;
+    let Some((kind, uploaded_by, message_id, scheduled, forwarded)) = row else {
         return Err(ApiError::not_found("That file doesn't exist.").into());
     };
-    if uploaded_by != actor.member || message_id.is_some() {
+    if uploaded_by != actor.member || message_id.is_some() || scheduled || forwarded {
         return Err(ApiError::invalid("Upload a fresh image file to use as the workspace icon.").into());
     }
     if kind != FileKind::Image {

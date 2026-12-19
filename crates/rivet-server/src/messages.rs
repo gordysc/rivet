@@ -8,10 +8,11 @@ use rivet_core::event::Mentions;
 use rivet_core::file::{File, MAX_PER_MESSAGE};
 use rivet_core::links::LinkPreview;
 use rivet_core::message::{
-    Anchor, Delete, Edit, History, HistoryOutput, MAX_PAGE, MAX_TEXT, Message, MessageKind, Post, React, Reaction, ThreadSummary,
+    Anchor, Delete, Edit, Forward, Forwarded, History, HistoryOutput, MAX_PAGE, MAX_TEXT, Message, MessageKind, Post, React, Reaction,
+    ThreadSummary,
 };
 use rivet_core::workspace::{EditWindow, Role};
-use rivet_core::{ApiError, ChannelId, Empty, Event, EventSeq, FileId, GroupId, MemberId, MessageId, markup};
+use rivet_core::{ApiError, ChannelId, Empty, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, markup};
 use sqlx::PgConnection;
 use sqlx::types::Json;
 use uuid::Uuid;
@@ -28,7 +29,7 @@ const MAX_REACTIONS: i64 = 50;
 /// The methods of [`rivet_core::message`].
 #[must_use]
 pub fn routes(rpc: Rpc) -> Rpc {
-    rpc.on(post).on(edit).on(delete).on(react).on(history)
+    rpc.on(post).on(forward).on(edit).on(delete).on(react).on(history)
 }
 
 /// A row of `message_view`.
@@ -64,6 +65,8 @@ pub(crate) struct MessageRow {
     files: Json<Vec<File>>,
     /// External link previews attached to this message, ordered by position.
     previews: Json<Vec<LinkPreview>>,
+    /// Forwarded message snapshot, if this message forwards another.
+    forwarded: Option<Json<Forwarded>>,
     /// When the message was posted.
     created_at: jiff_sqlx::Timestamp,
     /// When the message was last edited, if ever.
@@ -93,6 +96,7 @@ impl From<MessageRow> for Message {
             reactions: row.reactions.0,
             files: row.files.0,
             previews: row.previews.0,
+            forwarded: row.forwarded.map(|f| Box::new(f.0)),
             created_at: row.created_at.to_jiff(),
             edited_at: row.edited_at.map(|t| t.to_jiff()),
             deleted: row.deleted,
@@ -140,8 +144,8 @@ pub async fn find(db: &mut PgConnection, actor: &Actor, id: MessageId) -> Result
     Ok(message)
 }
 
-/// Trims `text` and rejects overlong bodies. Only a message with files may be empty.
-fn check_text(text: &str, allow_empty: bool) -> Result<&str> {
+/// Trims `text` and rejects overlong bodies. Only a message with files or a forwarded snapshot may be empty.
+pub(crate) fn check_text(text: &str, allow_empty: bool) -> Result<&str> {
     let text = text.trim();
     if text.is_empty() && !allow_empty {
         return Err(ApiError::invalid("Write something first.").into());
@@ -150,6 +154,30 @@ fn check_text(text: &str, allow_empty: bool) -> Result<&str> {
         return Err(ApiError::invalid("That's too long for a message. Send it as a file instead.").into());
     }
     Ok(text)
+}
+
+/// Verifies `root` is a valid thread root in `channel` that can still accept replies.
+///
+/// Matches history's visibility rule: a deleted root with no replies is gone and cannot start a
+/// new thread, while one with existing replies keeps its tombstone.
+///
+/// # Errors
+///
+/// Returns `NotFound` when no matching thread root exists.
+pub(crate) async fn check_thread_root(db: &mut PgConnection, channel: ChannelId, root: MessageId) -> Result<()> {
+    let begins: bool = sqlx::query_scalar(
+        "select exists(select from messages
+          where id = $1 and channel_id = $2 and thread_id is null
+            and (deleted_at is null or reply_count > 0))",
+    )
+    .bind(root)
+    .bind(channel)
+    .fetch_one(db)
+    .await?;
+    if !begins {
+        return Err(ApiError::not_found("The message you're replying to doesn't exist any more.").into());
+    }
+    Ok(())
 }
 
 /// Handles `messages.post`, deduplicating retries by `(author, nonce)`.
@@ -183,20 +211,7 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
         return Err(ApiError::forbidden("You aren't allowed to notify everyone in a channel.").into());
     }
     if let Some(root) = req.thread {
-        // Match history's visibility rule (and Slack's): a deleted root with no replies is gone
-        // and can't start a new thread, while one with existing replies keeps its tombstone.
-        let begins: bool = sqlx::query_scalar(
-            "select exists(select from messages
-              where id = $1 and channel_id = $2 and thread_id is null
-                and (deleted_at is null or reply_count > 0))",
-        )
-        .bind(root)
-        .bind(req.channel)
-        .fetch_one(change.db())
-        .await?;
-        if !begins {
-            return Err(ApiError::not_found("The message you're replying to doesn't exist any more.").into());
-        }
+        check_thread_root(change.db(), req.channel, root).await?;
     }
     check_files(change.db(), &actor, &req.files).await?;
     let new = New {
@@ -207,6 +222,7 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
         nonce: req.nonce,
         client_nonce: Some(req.nonce),
         files: &req.files,
+        forwarded: None,
     };
     let message = insert(&mut change, &actor, req.channel, &new, &mut mentions, now).await?;
     let wake_links = links::sync_on_post(&mut change, message.id, text, settings.link_previews, now).await?;
@@ -217,28 +233,153 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
     Ok(message)
 }
 
-/// Verifies every file is in this workspace, uploaded by `actor`, and not yet shared or used as the
-/// workspace icon.
+/// Handles `messages.forward`, copying a snapshot of a readable message (or its innermost original)
+/// into another channel, DM or thread, deduplicating retries by `(author, nonce)`.
+async fn forward(app: App, actor: Actor, req: Forward) -> Result<Message> {
+    let text = check_text(&req.text, true)?;
+    // Mentions inside the forwarded text notify nobody; only the caller's own text is scanned.
+    let mut mentions = markup::mentions(text);
+
+    let (mut change, actor) = Change::begin(&app, actor).await?;
+    let now = app.now();
+    let already: Option<MessageId> = sqlx::query_scalar("select id from messages where author_id = $1 and nonce = $2")
+        .bind(actor.member)
+        .bind(req.nonce)
+        .fetch_optional(change.db())
+        .await?;
+    if let Some(id) = already {
+        let message = fetch(change.db(), id).await?;
+        access(change.db(), &actor, message.channel).await?;
+        return Ok(message);
+    }
+
+    let gone = || ApiError::not_found("That message doesn't exist any more.");
+    let row: Option<MessageRow> = sqlx::query_as("select * from message_view where id = $1 and workspace_id = $2")
+        .bind(req.message)
+        .bind(actor.workspace)
+        .fetch_optional(change.db())
+        .await?;
+    let original: Message = row.ok_or_else(gone)?.into();
+    // Check read access before revealing whether the message was deleted or is a notice.
+    match access(change.db(), &actor, original.channel).await {
+        Ok(_) => {}
+        Err(crate::Error::Api(api)) if api.code == ErrorCode::NotFound => return Err(gone().into()),
+        Err(error) => return Err(error),
+    }
+    if original.deleted {
+        return Err(ApiError::invalid("Deleted messages can't be forwarded.").into());
+    }
+    if original.kind != MessageKind::Text {
+        return Err(ApiError::invalid("Only regular messages can be forwarded.").into());
+    }
+
+    writable(change.db(), &actor, req.channel).await?;
+    let settings = workspaces::fetch_settings(change.db(), actor.workspace).await?;
+    if mentions.everyone && !settings.mention_everyone.allows(actor.role) {
+        return Err(ApiError::forbidden("You aren't allowed to notify everyone in a channel.").into());
+    }
+    if let Some(root) = req.thread {
+        check_thread_root(change.db(), req.channel, root).await?;
+    }
+
+    // Forwarding a forwarded message carries the innermost original forward with the new note.
+    let source = original.forwarded.map_or(
+        Forwarded {
+            message: original.id,
+            channel: original.channel,
+            author: original.author,
+            created_at: original.created_at,
+            text: original.text,
+            files: original.files,
+        },
+        |inner| *inner,
+    );
+    let files: Vec<(FileId, &str)> = source.files.iter().map(|file| (file.id, file.name.as_str())).collect();
+    let forwarded = ForwardedInsert {
+        message: source.message,
+        channel: source.channel,
+        author: source.author,
+        created_at: source.created_at,
+        text: &source.text,
+        files: &files,
+    };
+    let new = New {
+        kind: MessageKind::Text,
+        text,
+        thread: req.thread,
+        broadcast: req.thread.is_some() && req.broadcast,
+        nonce: req.nonce,
+        client_nonce: Some(req.nonce),
+        files: &[],
+        forwarded: Some(&forwarded),
+    };
+    let message = insert(&mut change, &actor, req.channel, &new, &mut mentions, now).await?;
+    let wake_links = links::sync_on_post(&mut change, message.id, text, settings.link_previews, now).await?;
+    change.commit().await?;
+    if wake_links {
+        app.links.wake();
+    }
+    Ok(message)
+}
+
+/// Enforces the workspace's `mention_everyone` setting whenever `mentions.everyone` is set.
+///
+/// # Errors
+///
+/// Returns `Forbidden` when `actor.role` is not permitted to notify everyone in a channel.
+pub(crate) async fn check_mention_everyone(db: &mut PgConnection, actor: &Actor, mentions: &Mentions) -> Result<()> {
+    if !mentions.everyone {
+        return Ok(());
+    }
+    let settings = workspaces::fetch_settings(db, actor.workspace).await?;
+    if !settings.mention_everyone.allows(actor.role) {
+        return Err(ApiError::forbidden("You aren't allowed to notify everyone in a channel.").into());
+    }
+    Ok(())
+}
+
+/// Verifies every file is in this workspace, uploaded by `actor`, and neither shared, used as the
+/// workspace icon, reserved by a pending scheduled message, nor still shown by a forwarded message.
 async fn check_files(db: &mut PgConnection, actor: &Actor, files: &[FileId]) -> Result<()> {
     if files.is_empty() {
         return Ok(());
     }
-    let rows: Vec<(FileId, MemberId, Option<MessageId>, bool)> = sqlx::query_as(
+    let rows: Vec<(FileId, MemberId, Option<MessageId>, bool, bool, bool)> = sqlx::query_as(
         "select f.id, f.uploaded_by, f.message_id,
-                exists(select from workspaces w where w.id = $2 and w.icon_file_id = f.id)
-           from files f where f.id = any($1) and f.workspace_id = $2 for update",
+                exists(select from workspaces w where w.id = $2 and w.icon_file_id = f.id),
+                exists(select from scheduled_message_files smf where smf.file_id = f.id),
+                exists(select from forwarded_files ff where ff.file_id = f.id)
+           from files f
+          where f.id = any($1) and f.workspace_id = $2
+            for update of f",
     )
     .bind(files)
     .bind(actor.workspace)
     .fetch_all(db)
     .await?;
-    if rows.len() != files.len() || rows.iter().any(|(_, uploader, _, _)| *uploader != actor.member) {
+    if rows.len() != files.len() || rows.iter().any(|(_, uploader, _, _, _, _)| *uploader != actor.member) {
         return Err(ApiError::not_found("One of those files doesn't exist, or isn't yours.").into());
     }
-    if rows.iter().any(|(_, _, message, is_icon)| message.is_some() || *is_icon) {
+    if rows.iter().any(|(_, _, message, is_icon, scheduled, forwarded)| message.is_some() || *is_icon || *scheduled || *forwarded) {
         return Err(ApiError::conflict("One of those files has already been shared.").into());
     }
     Ok(())
+}
+
+/// Snapshot fields and file snapshots `(id, name)` to store when inserting a forwarded message.
+struct ForwardedInsert<'a> {
+    /// Original message's ID.
+    message: MessageId,
+    /// Original message's channel ID.
+    channel: ChannelId,
+    /// Original message's author ID.
+    author: MemberId,
+    /// Original message's creation timestamp.
+    created_at: Timestamp,
+    /// Snapshot of the original message's text.
+    text: &'a str,
+    /// Ordered `(file_id, name)` pairs captured at forward time to store in `forwarded_files`.
+    files: &'a [(FileId, &'a str)],
 }
 
 /// A message to insert.
@@ -257,6 +398,55 @@ struct New<'a> {
     client_nonce: Option<Uuid>,
     /// Files to attach to the new message, already checked with `check_files`.
     files: &'a [FileId],
+    /// Forwarded message snapshot, when created by `messages.forward`.
+    forwarded: Option<&'a ForwardedInsert<'a>>,
+}
+
+/// Posts a scheduled message inside an existing workspace [`Change`] using the same access,
+/// workspace-setting, thread-root, mention, unread, thread-follow, link-preview and event checks
+/// as `messages.post`.
+///
+/// Returns the posted [`Message`] and whether link-preview jobs were queued so the caller can wake
+/// [`App::links`](crate::App::links) after committing.
+///
+/// # Errors
+///
+/// When the channel is not writable, `mention_everyone` forbids the caller, the thread root is
+/// gone, or the database fails.
+#[expect(clippy::too_many_arguments, reason = "mirrors every field of a scheduled post")]
+pub(crate) async fn post_scheduled(
+    change: &mut Change,
+    actor: &Actor,
+    channel: ChannelId,
+    text: &str,
+    thread: Option<MessageId>,
+    broadcast: bool,
+    nonce: Uuid,
+    files: &[FileId],
+    now: Timestamp,
+) -> Result<(Message, bool)> {
+    writable(change.db(), actor, channel).await?;
+    let settings = workspaces::fetch_settings(change.db(), actor.workspace).await?;
+    let mut mentions = markup::mentions(text);
+    if mentions.everyone && !settings.mention_everyone.allows(actor.role) {
+        return Err(ApiError::forbidden("You aren't allowed to notify everyone in a channel.").into());
+    }
+    if let Some(root) = thread {
+        check_thread_root(change.db(), channel, root).await?;
+    }
+    let new = New {
+        kind: MessageKind::Text,
+        text,
+        thread,
+        broadcast: thread.is_some() && broadcast,
+        nonce,
+        client_nonce: None,
+        files,
+        forwarded: None,
+    };
+    let message = insert(change, actor, channel, &new, &mut mentions, now).await?;
+    let wake_links = links::sync_on_post(change, message.id, text, settings.link_previews, now).await?;
+    Ok((message, wake_links))
 }
 
 /// Records something that happened in a channel, as a message from whoever did it.
@@ -265,7 +455,7 @@ struct New<'a> {
 ///
 /// When the database does.
 pub async fn record(change: &mut Change, actor: &Actor, channel: ChannelId, kind: MessageKind, text: &str) -> Result<Message> {
-    let new = New { kind, text, thread: None, broadcast: false, nonce: Uuid::now_v7(), client_nonce: None, files: &[] };
+    let new = New { kind, text, thread: None, broadcast: false, nonce: Uuid::now_v7(), client_nonce: None, files: &[], forwarded: None };
     insert(change, actor, channel, &new, &mut Mentions::default(), Timestamp::now()).await
 }
 
@@ -300,10 +490,14 @@ async fn insert(
         .execute(change.db())
         .await?;
     }
-    let has_link = new.kind == MessageKind::Text && markup::has_link(new.text);
+    let has_link =
+        new.kind == MessageKind::Text && (markup::has_link(new.text) || new.forwarded.is_some_and(|fwd| markup::has_link(fwd.text)));
     sqlx::query(
-        "insert into messages (id, workspace_id, channel_id, seq, author_id, kind, text, thread_id, broadcast, mentions_everyone, has_link, nonce, created_at)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+        "insert into messages (
+             id, workspace_id, channel_id, seq, author_id, kind, text, thread_id, broadcast, mentions_everyone, has_link, nonce, created_at,
+             forwarded_message_id, forwarded_channel_id, forwarded_author_id, forwarded_created_at, forwarded_text
+         )
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
     )
     .bind(id)
     .bind(actor.workspace)
@@ -318,6 +512,11 @@ async fn insert(
     .bind(has_link)
     .bind(new.nonce)
     .bind(jiff_sqlx::Timestamp::from(now))
+    .bind(new.forwarded.map(|f| f.message))
+    .bind(new.forwarded.map(|f| f.channel))
+    .bind(new.forwarded.map(|f| f.author))
+    .bind(new.forwarded.map(|f| jiff_sqlx::Timestamp::from(f.created_at)))
+    .bind(new.forwarded.map(|f| f.text))
     .execute(change.db())
     .await?;
     for (position, file_id) in new.files.iter().enumerate() {
@@ -329,6 +528,23 @@ async fn insert(
             .bind(position)
             .execute(change.db())
             .await?;
+    }
+    if let Some(fwd) = new.forwarded {
+        for (position, &(file_id, file_name)) in fwd.files.iter().enumerate() {
+            let position = i16::try_from(position).unwrap_or(i16::MAX);
+            sqlx::query(
+                "insert into forwarded_files (workspace_id, message_id, channel_id, file_id, position, name)
+                 values ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(actor.workspace)
+            .bind(id)
+            .bind(channel)
+            .bind(file_id)
+            .bind(position)
+            .bind(file_name)
+            .execute(change.db())
+            .await?;
+        }
     }
     if !mentions.members.is_empty() || !mentions.groups.is_empty() {
         let resolved = insert_mentions(change.db(), actor, channel, seq, id, new.thread, &mentions.members, &mentions.groups, now).await?;
@@ -554,7 +770,7 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
     let (mut change, actor) = Change::begin(&app, actor).await?;
     let now = app.now();
     let before = find(change.db(), &actor, req.message).await?;
-    let text = check_text(&req.text, !before.files.is_empty())?;
+    let text = check_text(&req.text, !before.files.is_empty() || before.forwarded.is_some())?;
     let mentions = markup::mentions(text);
     if before.author != actor.member || before.kind != MessageKind::Text {
         return Err(ApiError::forbidden("You can only edit your own messages.").into());
@@ -579,7 +795,7 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
     let old_mentions: Vec<MemberId> =
         sqlx::query_scalar("select member_id from mentions where message_id = $1").bind(before.id).fetch_all(change.db()).await?;
 
-    let has_link = markup::has_link(text);
+    let has_link = markup::has_link(text) || before.forwarded.as_deref().is_some_and(|fwd| markup::has_link(&fwd.text));
     sqlx::query("update messages set text = $2, edited_at = $4, mentions_everyone = $3, has_link = $5 where id = $1")
         .bind(before.id)
         .bind(text)
@@ -663,11 +879,40 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     let old_mentions: Vec<MemberId> =
         sqlx::query_scalar("select member_id from mentions where message_id = $1").bind(before.id).fetch_all(change.db()).await?;
 
-    let removed_files: Vec<(String, Option<String>)> =
-        sqlx::query_as("delete from files where message_id = $1 returning storage_key, thumbnail_key")
-            .bind(before.id)
-            .fetch_all(change.db())
-            .await?;
+    // Delete files attached only to this message; detach files still shown by forwarded messages so
+    // readers of those forwards keep access and the sweep never removes them.
+    let mut removed_files: Vec<(String, Option<String>)> = sqlx::query_as(
+        "delete from files f
+          where f.message_id = $1
+            and not exists (select from forwarded_files ff where ff.file_id = f.id)
+         returning storage_key, thumbnail_key",
+    )
+    .bind(before.id)
+    .fetch_all(change.db())
+    .await?;
+    sqlx::query("update files set message_id = null, channel_id = null, position = null where message_id = $1")
+        .bind(before.id)
+        .execute(change.db())
+        .await?;
+    let released_forwards: Vec<FileId> = sqlx::query_scalar("delete from forwarded_files where message_id = $1 returning file_id")
+        .bind(before.id)
+        .fetch_all(change.db())
+        .await?;
+    if !released_forwards.is_empty() {
+        let orphaned: Vec<(String, Option<String>)> = sqlx::query_as(
+            "delete from files f
+              where f.id = any($1)
+                and f.message_id is null
+                and not exists (select from forwarded_files ff where ff.file_id = f.id)
+                and not exists (select from scheduled_message_files smf where smf.file_id = f.id)
+                and not exists (select from workspaces w where w.icon_file_id = f.id)
+             returning storage_key, thumbnail_key",
+        )
+        .bind(&released_forwards)
+        .fetch_all(change.db())
+        .await?;
+        removed_files.extend(orphaned);
+    }
     let mut keys = Vec::with_capacity(removed_files.len() * 2);
     for (storage_key, thumb_key) in removed_files {
         keys.push(storage_key);
@@ -676,10 +921,22 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
         }
     }
     // The row stays, emptied, because a thread may hang from it.
-    sqlx::query("update messages set text = '', mentions_everyone = false, has_link = false, deleted_at = now() where id = $1")
-        .bind(before.id)
-        .execute(change.db())
-        .await?;
+    sqlx::query(
+        "update messages
+            set text = '',
+                forwarded_message_id = null,
+                forwarded_channel_id = null,
+                forwarded_author_id = null,
+                forwarded_created_at = null,
+                forwarded_text = null,
+                mentions_everyone = false,
+                has_link = false,
+                deleted_at = now()
+          where id = $1",
+    )
+    .bind(before.id)
+    .execute(change.db())
+    .await?;
     sqlx::query("delete from mentions where message_id = $1").bind(before.id).execute(change.db()).await?;
     sqlx::query("delete from reactions where message_id = $1").bind(before.id).execute(change.db()).await?;
     links::clear_on_delete(&mut change, before.id).await?;

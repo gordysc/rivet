@@ -11,6 +11,7 @@ pub mod account;
 pub mod admin;
 pub mod bookmarks;
 pub mod channel;
+pub mod drafts;
 pub mod error;
 pub mod event;
 pub mod file;
@@ -23,7 +24,11 @@ pub mod message;
 pub mod method;
 pub mod pins;
 pub mod presence;
+pub mod reminders;
+#[cfg(feature = "samples")]
+pub mod samples;
 pub mod saved;
+pub mod scheduled;
 pub mod search;
 pub mod sections;
 pub mod thread;
@@ -33,6 +38,6 @@ pub use error::{ApiError, ErrorCode};
 pub use event::Event;
 pub use id::{
     AccountId, AuditLogId, BookmarkId, ChannelId, EventSeq, FileId, GroupId, InviteId, MemberId, MessageId, OrgId, PreviewImageId,
-    SectionId, SessionId, WorkspaceId,
+    ReminderId, ScheduledMessageId, SectionId, SessionId, WorkspaceId,
 };
 pub use method::{Empty, Method};

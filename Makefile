@@ -46,6 +46,7 @@ help:
 	$(call print_targets,server/)
 	$(call section,35,🌳 WORKTREE)
 	$(call print_targets,worktree/)
+	$(call print_targets,branch/)
 	$(call section,34,💬 APP)
 	$(call print_targets,app/)
 	$(call section,33,📦 PACKAGE)
@@ -131,6 +132,11 @@ worktree/env:
 worktree/clean:
 	@grep -qs '^COMPOSE_PROJECT_NAME=rivet-[0-9]' .env || { echo 'This checkout has no database of its own.' >&2; exit 1; }
 	docker compose down --volumes
+
+## branch/rebase: rebase onto origin/main (FROM=old-parent-tip after a squash merge)
+.PHONY: branch/rebase
+branch/rebase:
+	@scripts/rebase.py
 
 # ==================================================================================== #
 # APP

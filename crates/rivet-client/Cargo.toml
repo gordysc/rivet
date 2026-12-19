@@ -45,6 +45,8 @@ uuid.workspace = true
 
 # Crates compiled only for tests and examples, never linked into the library.
 [dev-dependencies]
+# Shared sample values for tests that build workspace data.
+rivet-core = { workspace = true, features = ["samples"] }
 # Serves the in-process test server router (`ws` for WebSocket upgrades).
 axum.workspace = true
 # Real server implementation exercised end-to-end in `tests/sync.rs`.

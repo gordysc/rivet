@@ -17,7 +17,7 @@ use rivet_core::method::{Scope, WORKSPACE_HEADER};
 use rivet_core::workspace::Role;
 use rivet_core::{AccountId, ApiError, ErrorCode, MemberId, SessionId, WorkspaceId};
 use sha2::{Digest as _, Sha256};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, QueryBuilder};
 use tokio::sync::Semaphore;
 use tokio::{task, time};
 
@@ -168,6 +168,30 @@ impl Actor {
         .await?;
         let role = found.ok_or_else(|| ApiError::forbidden("You aren't a member of that workspace."))?;
         Ok(Self { role, ..self })
+    }
+
+    /// Loads an active member of `workspace` at `now` (neither deactivated nor an expired guest)
+    /// as an [`Actor`] for background work such as scheduled message delivery.
+    ///
+    /// # Errors
+    ///
+    /// When the database fails.
+    pub(crate) async fn find_active_member(
+        db: &mut PgConnection,
+        workspace: WorkspaceId,
+        member: MemberId,
+        now: Timestamp,
+    ) -> Result<Option<Self>> {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("select m.role, m.account_id from members m where m.workspace_id = ");
+        qb.push_bind(workspace).push(" and m.id = ").push_bind(member).push(" and ");
+        crate::members::push_active_filter(&mut qb, "m", now);
+        let found: Option<(Role, AccountId)> = qb.build_query_as().fetch_optional(db).await?;
+        Ok(found.map(|(role, account)| Self {
+            workspace,
+            member,
+            role,
+            signed_in: SignedIn { session: SessionId(uuid::Uuid::nil()), account },
+        }))
     }
 
     /// Checks that the caller has at least this role.

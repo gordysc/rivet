@@ -92,6 +92,7 @@ that line.
 
 ## Tests
 
+- In client and app tests, build core types from `rivet_core::samples` and set the fields each test needs.
 - Server behaviour is tested from outside, in `crates/rivet-server/tests/api/`, as a client would see
   it. `Person` signs up, joins and calls methods; `Gateway` listens. Each test has its own database.
 - Test what people can see happen, including what must be refused: another workspace, a private
@@ -115,6 +116,9 @@ that line.
   before anyone branches for work that needs them. Otherwise every branch has to be rebased.
 - **Give each worktree its own database**: `make worktree/env ISSUE=42`, then use `make` as usual. Run
   `make worktree/clean` when you finish.
+- Optionally run `make branch/rebase` to rebase onto `origin/main` with Python 3. The script uses
+  `rustfmt` to join braced imports. After a squash merge, use `make branch/rebase FROM=<old-parent-tip>`
+  to replay only the child commits.
 
 ## Before you push
 

@@ -205,4 +205,9 @@ impl Change {
         self.bus.publish(Notice::Grew { workspace: self.workspace }).await;
         Ok(())
     }
+
+    /// Undoes everything done in this change and releases the workspace lock immediately.
+    pub async fn rollback(self) {
+        let _ = self.tx.rollback().await;
+    }
 }

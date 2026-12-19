@@ -1054,7 +1054,7 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row_da
 
     let mut body = col().w_full().min_w(0.0).gap(if compact { 3.0 } else { 6.0 });
     if let Some(editing) = home.editing.as_ref().filter(|editing| editing.message == id) {
-        body = body.child(ui_composer::edit_view(k, home.toolbar_visible, editing, window_height, compact));
+        body = body.child(ui_composer::edit_view(k, home.toolbar_visible, editing, window_height, &app.preferences));
     } else if message.deleted {
         body = body.child(text("This message was deleted.").font(k.ty.body).color(k.c.text_faint));
     } else {
