@@ -15,6 +15,8 @@ workspace = true
 # Crates required to build the desktop app. Each `.workspace = true` entry
 # inherits its version and feature flags from the root `Cargo.toml`.
 [dependencies]
+# Encrypted on-disk SQLite workspace cache for instant startup, offline reading, and offline sends.
+rivet-cache.workspace = true
 # Typed HTTP API calls, live WebSocket gateway, and in-memory workspace store.
 rivet-client.workspace = true
 # Shared API types, IDs, events, and message `mrkdwn` parser.
@@ -29,6 +31,9 @@ emojis.workspace = true
 jiff.workspace = true
 # Native windowing, layout, and rendering toolkit (`native-file-dialog` for OS pickers).
 rune.workspace = true
+# Native desktop notifications: freedesktop D-Bus and XDG portal on Linux, UNUserNotificationCenter
+# on macOS, and toast notifications on Windows (same Rune revision as `rune`).
+rune-notify.workspace = true
 # Shared UI widgets and shell layout (disables default features; enables `syntax`,
 # `markdown`, `chart`, `extra-widgets`, `menu`, `shell-layout`, `table`,
 # `media-viewer`, and `sortable`).

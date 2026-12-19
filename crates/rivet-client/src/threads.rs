@@ -161,6 +161,25 @@ impl ThreadStore {
         self.unread_threads
     }
 
+    /// Exports lightweight followed-thread states for saving a workspace boot snapshot.
+    #[must_use]
+    pub(crate) fn snapshot(&self) -> Vec<FollowedThread> {
+        let mut out: Vec<FollowedThread> = self
+            .threads
+            .iter()
+            .filter(|(_, tracked)| tracked.state.following)
+            .map(|(&thread, tracked)| FollowedThread {
+                channel: tracked.channel,
+                thread,
+                last_read: tracked.state.last_read,
+                unread: tracked.state.unread,
+                has_mention: tracked.state.has_mention,
+            })
+            .collect();
+        out.sort_by_key(|item| (item.channel, item.thread));
+        out
+    }
+
     /// Known subscription and read state for `thread`, if tracked.
     #[must_use]
     pub(crate) fn thread_state(&self, thread: MessageId) -> Option<ThreadState> {

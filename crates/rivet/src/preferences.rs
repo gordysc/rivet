@@ -189,6 +189,8 @@ pub enum Section {
     /// Colour mode, theme, and message layout.
     #[default]
     Appearance,
+    /// Desktop notifications, keywords, sound, and Do Not Disturb.
+    Notifications,
     /// Text size, reduced motion, and underlined links.
     Accessibility,
     /// Complete table of keyboard shortcuts.
@@ -199,13 +201,14 @@ pub enum Section {
 
 impl Section {
     /// Every section in navigation order.
-    pub const ALL: [Self; 4] = [Self::Appearance, Self::Accessibility, Self::Shortcuts, Self::Writing];
+    pub const ALL: [Self; 5] = [Self::Appearance, Self::Notifications, Self::Accessibility, Self::Shortcuts, Self::Writing];
 
     /// Plain label shown in the Preferences sidebar and tabs.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
+            Self::Notifications => "Notifications",
             Self::Accessibility => "Accessibility",
             Self::Shortcuts => "Keyboard shortcuts",
             Self::Writing => "Writing help",
@@ -217,6 +220,7 @@ impl Section {
     pub const fn slug(self) -> &'static str {
         match self {
             Self::Appearance => "appearance",
+            Self::Notifications => "notifications",
             Self::Accessibility => "accessibility",
             Self::Shortcuts => "shortcuts",
             Self::Writing => "writing",
