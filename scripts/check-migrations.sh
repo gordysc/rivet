@@ -32,17 +32,24 @@ while read -r _ _ blob path; do
   fi
 done < <(git ls-tree -r "$start" -- "$dir/")
 
-# Names start with a time, so the last one in byte order is the newest.
+# sqlx knows a migration by the number before the first `_`, so two files can't share one. `10#` reads
+# a number as decimal: the shell takes a leading zero for octal.
 newest=$(git ls-tree -r --name-only "$base" -- "$dir/" | LC_ALL=C sort | tail -n 1)
 newest=${newest##*/}
+latest=${newest%%_*}
 for path in "$dir"/*.sql; do
   name=${path##*/}
   if git cat-file -e "$base:$path" 2>/dev/null; then continue; fi
   if ! [[ $name =~ ^[0-9]{14}_[a-z0-9_]+\.sql$ ]]; then
     problem "$name needs a name like 20270105093000_pins.sql. Make it with \`make server/migration NAME=pins\`."
-  elif [ "$(printf '%s\n%s\n' "$name" "$newest" | LC_ALL=C sort | tail -n 1)" = "$newest" ]; then
+  elif ((10#${name%%_*} <= 10#${latest:-0})); then
     problem "$name must sort after $newest. Give it a later time."
   fi
+done
+
+# Two new files in one branch can clash too.
+for version in $(for path in "$dir"/*.sql; do name=${path##*/}; echo "${name%%_*}"; done | sort | uniq -d); do
+  problem "Two migrations have the number $version. Give one of them a later time."
 done
 
 exit "$failed"
