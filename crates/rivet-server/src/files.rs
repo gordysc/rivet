@@ -44,9 +44,9 @@ use crate::{App, Error, Result, compliance, messages, reminders, scheduled};
 /// Files returned on one page of `files.list`.
 const PAGE: usize = 50;
 /// Leading bytes inspected to sniff a file's type.
-const SNIFF_BYTES: usize = 8 * 1024;
+pub(crate) const SNIFF_BYTES: usize = 8 * 1024;
 /// Largest image (in encoded bytes) we read into memory to build a thumbnail.
-const MAX_THUMBNAIL_INPUT: u64 = 50 * 1024 * 1024;
+pub(crate) const MAX_THUMBNAIL_INPUT: u64 = 50 * 1024 * 1024;
 /// Maximum decoded image side in pixels, to block decompression bombs.
 const MAX_IMAGE_SIDE: u32 = 16_384;
 /// Maximum decoded pixel allocation in bytes (200 MiB), covering 48 MP phone photos while
@@ -440,20 +440,20 @@ async fn notify_file_messages(change: &mut Change, primary: Option<MessageId>, f
 }
 
 /// Output of [`make_thumbnail`].
-struct Thumbnail {
+pub(crate) struct Thumbnail {
     /// Original image width after EXIF rotation, in pixels.
-    width: i32,
+    pub(crate) width: i32,
     /// Original image height after EXIF rotation, in pixels.
-    height: i32,
+    pub(crate) height: i32,
     /// Encoded thumbnail bytes.
-    bytes: Bytes,
+    pub(crate) bytes: Bytes,
     /// MIME type of `bytes` (`image/jpeg` or `image/png`).
-    media_type: &'static str,
+    pub(crate) media_type: &'static str,
 }
 
 /// Decodes a raster image with strict size and memory limits, applies EXIF orientation, and scales
 /// it to fit within [`THUMBNAIL_MAX_SIDE`] pixels on its longer side.
-fn make_thumbnail(bytes: &[u8]) -> Option<Thumbnail> {
+pub(crate) fn make_thumbnail(bytes: &[u8]) -> Option<Thumbnail> {
     let mut limits = Limits::no_limits();
     limits.max_image_width = Some(MAX_IMAGE_SIDE);
     limits.max_image_height = Some(MAX_IMAGE_SIDE);
@@ -962,6 +962,10 @@ async fn sweep_once_inner(
                          select 1 from workspace_exports we
                           where we.storage_key = sd.storage_key
                      )
+                     and not exists (
+                         select 1 from workspace_imports wi
+                          where wi.storage_key = sd.storage_key
+                     )
                    order by sd.created_at
                    limit $1
                    for update skip locked
@@ -1020,7 +1024,7 @@ pub(crate) async fn run_sweep(db: PgPool, storage: Storage, metrics: Arc<Metrics
 }
 
 /// Infers a file's MIME type and [`FileKind`] from its leading bytes alone.
-fn sniff(head: &[u8]) -> (&'static str, FileKind) {
+pub(crate) fn sniff(head: &[u8]) -> (&'static str, FileKind) {
     if let Some(kind) = infer::get(head) {
         let mime = kind.mime_type();
         return (mime, classify_mime(mime));
@@ -1069,7 +1073,7 @@ pub(crate) fn is_inline_safe(media_type: &str) -> bool {
 }
 
 /// Whether the `image` crate features enabled here can decode and thumbnail this type.
-fn is_thumbnailable(media_type: &str) -> bool {
+pub(crate) fn is_thumbnailable(media_type: &str) -> bool {
     matches!(media_type, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
 }
 

@@ -521,6 +521,24 @@ async fn accept(app: App, caller: SignedIn, req: AcceptInvite) -> Result<Workspa
             // An owner (or any departed member) never comes back as an owner through a link invite.
             return Err(ApiError::forbidden("Ask an owner to grant ownership instead of rejoining through a link invite.").into());
         }
+    } else {
+        // Imported unclaimed members may only claim their imported identity through an admin or
+        // owner invite (or via single sign-on).
+        let has_unclaimed: bool = sqlx::query_scalar(
+            "select exists(
+                 select from members
+                  where workspace_id = $1
+                    and imported_unclaimed
+                    and import_email = $2::citext
+             )",
+        )
+        .bind(workspace)
+        .bind(&account_email)
+        .fetch_one(change.db())
+        .await?;
+        if has_unclaimed && maker_role < Role::Admin {
+            return Err(ApiError::forbidden("An admin must invite you to claim your imported account in this workspace.").into());
+        }
     }
 
     sqlx::query("update invites set uses = uses + 1 where id = $1").bind(invite.id).execute(change.db()).await?;
@@ -647,6 +665,24 @@ async fn join_by_domain(app: App, caller: SignedIn, req: JoinByDomain) -> Result
         }
         if existing.access_ended_at(now).is_some() {
             return Err(access_ended_error().into());
+        }
+    } else {
+        let has_unclaimed: bool = sqlx::query_scalar(
+            "select exists(
+                 select from members
+                  where workspace_id = $1
+                    and imported_unclaimed
+                    and import_email = $2::citext
+             )",
+        )
+        .bind(req.workspace)
+        .bind(&email)
+        .fetch_one(change.db())
+        .await?;
+        if has_unclaimed {
+            return Err(
+                ApiError::forbidden("Ask an admin to invite you, or sign in with single sign-on, to claim your imported account.").into()
+            );
         }
     }
 

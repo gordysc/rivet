@@ -273,31 +273,72 @@ pub(crate) async fn add_member_with_guest(
     let first_name = account.name.split_whitespace().next().unwrap_or(&account.name);
     let expires_sql = (role == Role::Guest).then_some(guest_expires_at).flatten().map(jiff_sqlx::Timestamp::from);
     let now_sql = jiff_sqlx::Timestamp::from(now);
-    let added: sqlx::Result<Option<MemberRow>> = sqlx::query_as(concat!(
-        "insert into members (id, workspace_id, account_id, role, display_name, full_name, guest_expires_at)
-         values ($1, $2, $3, $4, $5, $6, $7)
-         on conflict (workspace_id, account_id) do update
-            set deactivated_at = null,
-                deactivated_by = null,
-                left_voluntarily = false,
-                role = excluded.role,
-                guest_expires_at = excluded.guest_expires_at
-          where members.deactivated_at is not null
-             or (members.role = 'guest' and members.guest_expires_at is not null and members.guest_expires_at <= $8)
-         returning ",
-        member_columns!()
-    ))
-    .bind(MemberId::new())
-    .bind(workspace)
-    .bind(account.id)
-    .bind(role)
-    .bind(first_name)
-    .bind(&account.name)
-    .bind(expires_sql)
-    .bind(now_sql)
-    .fetch_optional(change.db())
-    .await;
-    let member = added?.ok_or_else(|| ApiError::conflict("You're already in that workspace."))?.into_member(now);
+
+    // If a Slack import created an unclaimed member record for this email, claim that row in place
+    // so the person inherits their imported history, channels, and profile instead of duplicating.
+    let existing_for_account: bool = sqlx::query_scalar("select exists(select from members where workspace_id = $1 and account_id = $2)")
+        .bind(workspace)
+        .bind(account.id)
+        .fetch_one(change.db())
+        .await?;
+    let claimed: Option<MemberRow> = if existing_for_account {
+        None
+    } else {
+        sqlx::query_as(concat!(
+            "update members
+                set account_id = $3,
+                    imported_unclaimed = false,
+                    import_email = null,
+                    deactivated_at = null,
+                    deactivated_by = null,
+                    left_voluntarily = false,
+                    role = $4,
+                    guest_expires_at = $5
+              where workspace_id = $1
+                and imported_unclaimed
+                and import_email = $2::citext
+             returning ",
+            member_columns!()
+        ))
+        .bind(workspace)
+        .bind(&account.email)
+        .bind(account.id)
+        .bind(role)
+        .bind(expires_sql)
+        .fetch_optional(change.db())
+        .await?
+    };
+
+    let member = match claimed {
+        Some(row) => row.into_member(now),
+        None => {
+            let added: sqlx::Result<Option<MemberRow>> = sqlx::query_as(concat!(
+                "insert into members (id, workspace_id, account_id, role, display_name, full_name, guest_expires_at)
+                 values ($1, $2, $3, $4, $5, $6, $7)
+                 on conflict (workspace_id, account_id) do update
+                    set deactivated_at = null,
+                        deactivated_by = null,
+                        left_voluntarily = false,
+                        role = excluded.role,
+                        guest_expires_at = excluded.guest_expires_at
+                  where members.deactivated_at is not null
+                     or (members.role = 'guest' and members.guest_expires_at is not null and members.guest_expires_at <= $8)
+                 returning ",
+                member_columns!()
+            ))
+            .bind(MemberId::new())
+            .bind(workspace)
+            .bind(account.id)
+            .bind(role)
+            .bind(first_name)
+            .bind(&account.name)
+            .bind(expires_sql)
+            .bind(now_sql)
+            .fetch_optional(change.db())
+            .await;
+            added?.ok_or_else(|| ApiError::conflict("You're already in that workspace."))?.into_member(now)
+        }
+    };
     let id = member.id;
     members::announce_tagged(change, member, Some("member.joined_workspace")).await?;
 

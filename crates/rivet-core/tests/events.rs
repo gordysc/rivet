@@ -70,6 +70,7 @@ stored_events!(
     EmojiUpdated,
     EmojiRemoved,
     MessagesPurged,
+    WorkspaceImported,
     Redacted,
 );
 

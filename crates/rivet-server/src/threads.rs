@@ -270,8 +270,12 @@ pub async fn on_reply(
         change.log(Audience::Member(actor.member), &event).await?;
     }
 
+    // Clamp negative imported `root_seq` to zero so reviving an imported thread never marks old
+    // Slack replies unread for auto-followed participants.
+    let follow_floor = EventSeq(root_seq.0.max(0));
+
     // 2. Direct member mentions in this reply follow the thread even after an explicit unfollow.
-    notified.extend(follow_from_mentions(change, actor.workspace, channel, root, root_seq, mentioned, now).await?);
+    notified.extend(follow_from_mentions(change, actor.workspace, channel, root, follow_floor, mentioned, now).await?);
 
     // 3. Root author follows automatically unless they already have a row (such as an explicit unfollow).
     if root_author != actor.member {
@@ -284,7 +288,7 @@ pub async fn on_reply(
         .bind(root)
         .bind(root_author)
         .bind(channel)
-        .bind(root_seq)
+        .bind(follow_floor)
         .fetch_optional(change.db())
         .await?;
         if inserted.is_some() {
@@ -308,7 +312,7 @@ pub async fn on_reply(
             .fetch_optional(change.db())
             .await?;
             if let Some(role) = readable_role {
-                log_state_change(change, actor.workspace, channel, root, root_author, role, root_seq).await?;
+                log_state_change(change, actor.workspace, channel, root, root_author, role, follow_floor).await?;
                 notified.insert(root_author);
             }
         }
@@ -344,7 +348,7 @@ pub async fn on_reply(
     .bind(root)
     .bind(channel)
     .bind(actor.member)
-    .bind(root_seq)
+    .bind(follow_floor)
     .bind(jiff_sqlx::Timestamp::from(now))
     .fetch_all(change.db())
     .await?;
@@ -413,7 +417,9 @@ pub async fn on_message_edited(change: &mut Change, edited: &EditedMessage<'_>) 
     if !added.is_empty() {
         let root_seq: EventSeq =
             sqlx::query_scalar("select seq from messages where id = $1").bind(edited.root).fetch_one(change.db()).await?;
-        notified.extend(follow_from_mentions(change, edited.workspace, edited.channel, edited.root, root_seq, &added, edited.now).await?);
+        let follow_floor = EventSeq(root_seq.0.max(0));
+        notified
+            .extend(follow_from_mentions(change, edited.workspace, edited.channel, edited.root, follow_floor, &added, edited.now).await?);
     }
 
     if edited.is_reply {

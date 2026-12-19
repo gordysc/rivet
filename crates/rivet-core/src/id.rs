@@ -100,6 +100,8 @@ ids! {
     ScimTokenId,
     /// A workspace data export job.
     ExportId,
+    /// A workspace Slack import job.
+    ImportId,
 }
 
 /// A position in a workspace's event log.

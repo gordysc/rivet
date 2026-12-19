@@ -2698,7 +2698,7 @@ impl Store {
                 }
                 self.apply_messages_purged(seq, channel, &messages, last_seq, &mut applied);
             }
-            Event::Redacted => {}
+            Event::WorkspaceImported | Event::Redacted => {}
             Event::Unknown => {
                 // We couldn't decode this event, so buffered history before it may be incomplete.
                 self.recent_floor = self.recent_floor.max(seq);

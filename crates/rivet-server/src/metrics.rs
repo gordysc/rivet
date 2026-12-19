@@ -123,11 +123,13 @@ pub enum Worker {
     WorkspaceExports = 16,
     /// Expires finished workspace exports and prunes expired download links.
     ExportsSweep = 17,
+    /// Imports uploaded Slack export archives into workspaces in resumable batches.
+    WorkspaceImports = 18,
 }
 
 impl Worker {
     /// Every background worker in fixed display order.
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::FilesSweep,
         Self::Thumbnails,
         Self::StatusExpiry,
@@ -146,6 +148,7 @@ impl Worker {
         Self::AppEvents,
         Self::WorkspaceExports,
         Self::ExportsSweep,
+        Self::WorkspaceImports,
     ];
 
     /// Stable lowercase Prometheus label value for this worker.
@@ -170,6 +173,7 @@ impl Worker {
             Self::AppEvents => "app_events",
             Self::WorkspaceExports => "workspace_exports",
             Self::ExportsSweep => "exports_sweep",
+            Self::WorkspaceImports => "workspace_imports",
         }
     }
 
@@ -189,6 +193,7 @@ impl Worker {
                 | Self::AppEvents
                 | Self::WorkspaceExports
                 | Self::ExportsSweep
+                | Self::WorkspaceImports
         )
     }
 }
