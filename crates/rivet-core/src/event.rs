@@ -13,6 +13,7 @@ use crate::channel::{Channel, ChannelEntry, Membership};
 use crate::message::Message;
 use crate::pins::Pin;
 use crate::saved::SavedEntry;
+use crate::thread::ThreadState;
 use crate::workspace::{Member, Workspace};
 use crate::{ApiError, BookmarkId, ChannelId, EventSeq, MemberId, MessageId};
 
@@ -142,6 +143,17 @@ pub enum Event {
     SavedItemRemoved {
         /// The message that is no longer saved.
         message: MessageId,
+    },
+    /// The member receiving this changed their state for a thread.
+    ThreadUpdated {
+        /// The channel the thread is in.
+        channel: ChannelId,
+        /// The thread's root message.
+        thread: MessageId,
+        /// Their subscription and read state now.
+        state: ThreadState,
+        /// Total followed threads with unread replies across readable channels now.
+        unread_threads: i64,
     },
     /// From a newer server. The position still counts.
     #[serde(other)]

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::account::Secret;
 use crate::channel::ChannelEntry;
 pub use crate::member::Member;
+use crate::thread::FollowedThread;
 use crate::{EventSeq, InviteId, MemberId, OrgId, WorkspaceId, method};
 
 /// A place people work together. Everything but accounts belongs to exactly one.
@@ -80,6 +81,12 @@ pub struct BootOutput {
     pub members: Vec<Member>,
     /// The channels the caller is in.
     pub channels: Vec<ChannelEntry>,
+    /// Followed threads with unread replies in channels the caller may read.
+    #[serde(default)]
+    pub unread_threads: i64,
+    /// Followed threads with replies in channels the caller may read.
+    #[serde(default)]
+    pub followed_threads: Vec<FollowedThread>,
     /// Where the log stood when this was read. The gateway resumes from here, so nothing is missed.
     pub seq: EventSeq,
 }

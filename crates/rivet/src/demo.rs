@@ -312,7 +312,16 @@ fn store() -> Option<Store> {
         slug: "northwind".into(),
         created_at: ago(60 * 24 * 90),
     };
-    let boot = BootOutput { workspace, me: member_id(MAYA), away: false, members: members(), channels: channels(), seq: EventSeq(1_000) };
+    let boot = BootOutput {
+        workspace,
+        me: member_id(MAYA),
+        away: false,
+        members: members(),
+        channels: channels(),
+        unread_threads: 0,
+        followed_threads: Vec::new(),
+        seq: EventSeq(1_000),
+    };
     let mut store = Store::new(boot).ok()?;
     let pages = [
         (LAUNCH, None, launch_messages()),

@@ -9,6 +9,7 @@ pub mod api;
 pub mod gateway;
 pub mod session;
 pub mod store;
+mod threads;
 
 pub use api::{Api, ClientError};
 pub use gateway::{GatewayHandle, Update};

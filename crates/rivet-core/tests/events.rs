@@ -44,6 +44,7 @@ stored_events!(
     BookmarksReordered,
     SavedItemUpdated,
     SavedItemRemoved,
+    ThreadUpdated,
 );
 
 /// Each stored event still decodes and keeps every value the server wrote.

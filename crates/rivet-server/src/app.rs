@@ -24,7 +24,7 @@ use crate::presence::{Presence, PresenceTimings};
 use crate::rpc::Rpc;
 use crate::storage::Storage;
 use crate::totp::SecretKey;
-use crate::{accounts, bookmarks, channels, files, invites, members, messages, pins, presence, saved, workspaces};
+use crate::{accounts, bookmarks, channels, files, invites, members, messages, pins, presence, saved, threads, workspaces};
 
 /// The server's clock. Production uses wall time; tests can advance it without sleeping.
 #[derive(Clone, Debug, Default)]
@@ -258,6 +258,7 @@ impl App {
         let rpc = bookmarks::routes(rpc);
         let rpc = saved::routes(rpc);
         let rpc = files::routes(rpc);
+        let rpc = threads::routes(rpc);
         Router::new()
             .route("/health", get(health))
             .route("/gateway", get(gateway::connect))
