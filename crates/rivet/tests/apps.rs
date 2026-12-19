@@ -192,6 +192,7 @@ fn tokens_reveal_once_clear_from_memory_and_revoke_with_confirmation() {
     let me = runtime.state.home.as_ref().unwrap().store.me().id;
 
     press(&mut runtime, &format!("app-manage-{app_id}"));
+    let _ = runtime.state.backend.take_call("apps.list");
     let list_tokens = runtime.state.backend.take_call("apps.listTokens").expect("apps.listTokens sent");
     let _ = runtime.state.backend.take_call("apps.listWebhooks");
     runtime.update(|s, _| list_tokens.deliver(s, Ok(TokenList { tokens: Vec::new() })));
@@ -276,6 +277,7 @@ fn webhooks_channel_picker_pagination_rotate_revoke_and_secret_clearing() {
     let me = runtime.state.home.as_ref().unwrap().store.me().id;
 
     press(&mut runtime, &format!("app-manage-{app_id}"));
+    let _ = runtime.state.backend.take_call("apps.list");
     let _ = runtime.state.backend.take_call("apps.listTokens");
     let list_hooks = runtime.state.backend.take_call("apps.listWebhooks").expect("apps.listWebhooks sent");
     runtime.update(|s, _| list_hooks.deliver(s, Ok(WebhookList { webhooks: Vec::new() })));
@@ -414,11 +416,13 @@ fn stale_answers_and_live_bot_events_do_not_clobber_active_editors() {
 
     // 1. Abandoned edit form error and success must not touch another app's open form.
     press(&mut runtime, &format!("app-edit-{app_a}"));
+    let _ = runtime.state.backend.take_call("apps.list");
     press(&mut runtime, "app-form-submit");
     let stale_err = runtime.state.backend.take_call("apps.update").expect("first apps.update");
 
     press(&mut runtime, "app-form-cancel");
     press(&mut runtime, &format!("app-edit-{app_b}"));
+    let _ = runtime.state.backend.take_call("apps.list");
     runtime.update(|s, _| {
         if let Some(AppsMode::Form(form)) = s.home.as_mut().and_then(|h| h.apps.manager.as_mut()).map(|m| &mut m.mode) {
             form.name = TextEdit::new("Release Helper Draft");
@@ -562,4 +566,284 @@ fn bots_display_app_badge_and_app_profile_without_human_dm_controls() {
         let rt = window(scene);
         assert!(rt.find("page").is_some(), "scene {scene} must render page");
     }
+}
+
+/// Verifies webhook rotation allows only one rotation at a time per webhook, never lets an older
+/// rotation overwrite a newer revealed URL, and drops secret reveals once the Webhooks tab is left.
+#[test]
+fn webhook_rotation_blocks_overlap_and_drops_reply_after_leaving_tab() {
+    let mut runtime = window("apps-list");
+    let app_id = runtime.state.home.as_ref().unwrap().apps.apps[0].id;
+    let me = runtime.state.home.as_ref().unwrap().store.me().id;
+    let channel = runtime.state.home.as_ref().unwrap().store.channels().find(|e| e.channel.name == "design").unwrap().channel.id;
+
+    let hook_a =
+        WebhookInfo { id: WebhookId::new(), app: app_id, channel, name: "Hook A".into(), created_by: me, ..samples::webhook_info() };
+    let hook_b =
+        WebhookInfo { id: WebhookId::new(), app: app_id, channel, name: "Hook B".into(), created_by: me, ..samples::webhook_info() };
+
+    press(&mut runtime, &format!("app-manage-{app_id}"));
+    let _ = runtime.state.backend.take_call("apps.list");
+    let _ = runtime.state.backend.take_call("apps.listTokens");
+    let list_hooks = runtime.state.backend.take_call("apps.listWebhooks").expect("apps.listWebhooks sent");
+    runtime.update(|s, _| list_hooks.deliver(s, Ok(WebhookList { webhooks: vec![hook_a.clone(), hook_b.clone()] })));
+    settle(&mut runtime);
+
+    press(&mut runtime, "app-tab-webhooks");
+
+    // 1. Start rotating Hook A; a second rotate request on Hook A must be blocked while in flight.
+    press(&mut runtime, &format!("app-webhook-rotate-{}", hook_a.id));
+    press(&mut runtime, "confirm-yes");
+    let rotate_a = runtime.state.backend.take_call("apps.rotateWebhook").expect("rotate A sent");
+
+    runtime.update(|s, _| s.ask_rotate_webhook(hook_a.id, "Hook A".into()));
+    settle(&mut runtime);
+    assert!(runtime.state.confirm.is_none(), "cannot start a second overlapping rotation on the same webhook");
+    assert!(runtime.state.backend.take_call("apps.rotateWebhook").is_none());
+
+    // 2. Start rotating Hook B; Hook B finishes first, then older Hook A finishes -> Hook B's newer
+    // revealed URL must remain shown rather than being replaced by the older rotation.
+    press(&mut runtime, &format!("app-webhook-rotate-{}", hook_b.id));
+    press(&mut runtime, "confirm-yes");
+    let rotate_b = runtime.state.backend.take_call("apps.rotateWebhook").expect("rotate B sent");
+
+    runtime.update(|s, _| {
+        rotate_b.deliver(s, Ok(CreatedWebhook { info: hook_b.clone(), secret: Secret::new("rvw_newer_b") }));
+    });
+    settle(&mut runtime);
+    runtime.update(|s, _| {
+        rotate_a.deliver(s, Ok(CreatedWebhook { info: hook_a.clone(), secret: Secret::new("rvw_older_a") }));
+    });
+    settle(&mut runtime);
+    let revealed_id = match runtime.state.home.as_ref().and_then(|h| h.apps.manager.as_ref()).map(|m| &m.mode) {
+        Some(AppsMode::Detail(detail)) => detail.revealed_webhook.as_ref().map(|r| r.info.id),
+        _ => None,
+    };
+    assert_eq!(revealed_id, Some(hook_b.id), "older rotation must not overwrite newer revealed webhook URL");
+
+    // 3. Dismiss revealed URL, start a new rotation on Hook A, leave the Webhooks tab (and even
+    // return to it), then deliver the reply -> secret must stay dropped.
+    press(&mut runtime, "app-webhook-dismiss");
+    press(&mut runtime, &format!("app-webhook-rotate-{}", hook_a.id));
+    press(&mut runtime, "confirm-yes");
+    let rotate_left_tab = runtime.state.backend.take_call("apps.rotateWebhook").expect("second rotate A sent");
+
+    press(&mut runtime, "app-tab-tokens");
+    press(&mut runtime, "app-tab-webhooks");
+    runtime.update(|s, _| {
+        rotate_left_tab.deliver(s, Ok(CreatedWebhook { info: hook_a.clone(), secret: Secret::new("rvw_dropped_after_tab_leave") }));
+    });
+    settle(&mut runtime);
+    assert!(runtime.find("app-webhook-revealed").is_none(), "reply after leaving Webhooks tab must not restore secret");
+    assert!(!runtime.state.home.as_ref().unwrap().apps.has_revealed_secret());
+
+    // After the dropped reply settles, Hook A can be rotated again.
+    press(&mut runtime, &format!("app-webhook-rotate-{}", hook_a.id));
+    assert!(runtime.find("confirm-yes").is_some(), "webhook can rotate again once prior in-flight rotation completes");
+}
+
+/// Verifies creating, rotating, or revoking a token or webhook while `apps.listTokens` or
+/// `apps.listWebhooks` is still in flight invalidates the older list answer so it never erases or
+/// reverts the mutation.
+#[test]
+fn pending_token_and_webhook_lists_do_not_erase_mutations() {
+    let mut runtime = window("apps-list");
+    let app_id = runtime.state.home.as_ref().unwrap().apps.apps[0].id;
+    let me = runtime.state.home.as_ref().unwrap().store.me().id;
+    let design_id = runtime.state.home.as_ref().unwrap().store.channels().find(|e| e.channel.name == "design").unwrap().channel.id;
+
+    // Open detail and hold back BOTH initial list calls.
+    press(&mut runtime, &format!("app-manage-{app_id}"));
+    let _ = runtime.state.backend.take_call("apps.list");
+    let old_tokens_list = runtime.state.backend.take_call("apps.listTokens").expect("initial listTokens");
+    let old_webhooks_list = runtime.state.backend.take_call("apps.listWebhooks").expect("initial listWebhooks");
+
+    // 1. Create a token while `old_tokens_list` is pending -> older empty list must not wipe it.
+    press(&mut runtime, "app-tokens-new");
+    runtime.update(|s, _| {
+        if let Some(AppsMode::Detail(d)) = s.home.as_mut().and_then(|h| h.apps.manager.as_mut()).map(|m| &mut m.mode)
+            && let Some(form) = &mut d.creating_token
+        {
+            form.name = TextEdit::new("Early token");
+        }
+    });
+    settle(&mut runtime);
+    press(&mut runtime, "app-token-submit");
+    let create_tok = runtime.state.backend.take_call("apps.createToken").expect("createToken sent");
+    let tok_new =
+        BotTokenInfo { id: BotTokenId::new(), app: app_id, name: "Early token".into(), created_by: me, ..samples::bot_token_info() };
+    runtime.update(|s, _| create_tok.deliver(s, Ok(CreatedBotToken { info: tok_new.clone(), token: Secret::new("rvb_early") })));
+    settle(&mut runtime);
+
+    let fresh_tokens_list = runtime.state.backend.take_call("apps.listTokens").expect("replacement listTokens queued");
+    // Deliver the stale empty list -> newly created token must remain.
+    runtime.update(|s, _| old_tokens_list.deliver(s, Ok(TokenList { tokens: Vec::new() })));
+    settle(&mut runtime);
+    assert!(runtime.find(&format!("app-token-row-{}", tok_new.id)).is_some(), "stale listTokens must not remove new token");
+
+    // 2. Revoke the token while `fresh_tokens_list` is pending -> stale list containing it must not bring it back.
+    press(&mut runtime, "app-token-dismiss");
+    press(&mut runtime, &format!("app-token-revoke-{}", tok_new.id));
+    press(&mut runtime, "confirm-yes");
+    let revoke_tok = runtime.state.backend.take_call("apps.revokeToken").expect("revokeToken sent");
+    runtime.update(|s, _| revoke_tok.deliver(s, Ok(rivet_core::Empty {})));
+    settle(&mut runtime);
+    let _ = runtime.state.backend.take_call("apps.listTokens").expect("post-revoke listTokens queued");
+    runtime.update(|s, _| fresh_tokens_list.deliver(s, Ok(TokenList { tokens: vec![tok_new.clone()] })));
+    settle(&mut runtime);
+    assert!(runtime.find(&format!("app-token-row-{}", tok_new.id)).is_none(), "stale listTokens must not restore revoked token");
+
+    // 3. Switch to Webhooks tab (where `old_webhooks_list` is still pending) and create a webhook.
+    press(&mut runtime, "app-tab-webhooks");
+    press(&mut runtime, "app-webhooks-new");
+    let _ = runtime.state.backend.take_call("channels.browse");
+    press(&mut runtime, &format!("app-webhook-channel-{design_id}"));
+    runtime.update(|s, _| {
+        if let Some(AppsMode::Detail(d)) = s.home.as_mut().and_then(|h| h.apps.manager.as_mut()).map(|m| &mut m.mode)
+            && let Some(form) = &mut d.creating_webhook
+        {
+            form.name = TextEdit::new("Early hook");
+        }
+    });
+    settle(&mut runtime);
+    press(&mut runtime, "app-webhook-submit");
+    let create_hook = runtime.state.backend.take_call("apps.createWebhook").expect("createWebhook sent");
+    let hook_new = WebhookInfo {
+        id: WebhookId::new(),
+        app: app_id,
+        channel: design_id,
+        name: "Early hook".into(),
+        created_by: me,
+        ..samples::webhook_info()
+    };
+    runtime.update(|s, _| create_hook.deliver(s, Ok(CreatedWebhook { info: hook_new.clone(), secret: Secret::new("rvw_early") })));
+    settle(&mut runtime);
+
+    let after_create_hooks = runtime.state.backend.take_call("apps.listWebhooks").expect("replacement listWebhooks queued");
+    // Deliver stale empty list -> newly created webhook must remain.
+    runtime.update(|s, _| old_webhooks_list.deliver(s, Ok(WebhookList { webhooks: Vec::new() })));
+    settle(&mut runtime);
+    assert!(runtime.find(&format!("app-webhook-row-{}", hook_new.id)).is_some(), "stale listWebhooks must not remove new webhook");
+
+    // 4. Rotate while `after_create_hooks` is pending -> stale unrotated metadata must not overwrite `rotated_at`.
+    press(&mut runtime, "app-webhook-dismiss");
+    press(&mut runtime, &format!("app-webhook-rotate-{}", hook_new.id));
+    press(&mut runtime, "confirm-yes");
+    let rotate_hook = runtime.state.backend.take_call("apps.rotateWebhook").expect("rotateWebhook sent");
+    let rotated_at = runtime.state.now;
+    let rotated_info = WebhookInfo { rotated_at: Some(rotated_at), ..hook_new.clone() };
+    runtime.update(|s, _| rotate_hook.deliver(s, Ok(CreatedWebhook { info: rotated_info.clone(), secret: Secret::new("rvw_rotated") })));
+    settle(&mut runtime);
+    let after_rotate_hooks = runtime.state.backend.take_call("apps.listWebhooks").expect("post-rotate listWebhooks queued");
+    runtime.update(|s, _| after_create_hooks.deliver(s, Ok(WebhookList { webhooks: vec![hook_new.clone()] })));
+    settle(&mut runtime);
+    let stored_rotated = match runtime.state.home.as_ref().and_then(|h| h.apps.manager.as_ref()).map(|m| &m.mode) {
+        Some(AppsMode::Detail(d)) => d.webhooks.iter().find(|w| w.id == hook_new.id).and_then(|w| w.rotated_at),
+        _ => None,
+    };
+    assert_eq!(stored_rotated, Some(rotated_at), "stale listWebhooks must not revert rotated_at");
+
+    // 5. Revoke while `after_rotate_hooks` is pending -> stale list must not restore revoked webhook.
+    press(&mut runtime, "app-webhook-dismiss");
+    press(&mut runtime, &format!("app-webhook-revoke-{}", hook_new.id));
+    press(&mut runtime, "confirm-yes");
+    let revoke_hook = runtime.state.backend.take_call("apps.revokeWebhook").expect("revokeWebhook sent");
+    runtime.update(|s, _| revoke_hook.deliver(s, Ok(rivet_core::Empty {})));
+    settle(&mut runtime);
+    let _ = runtime.state.backend.take_call("apps.listWebhooks").expect("post-revoke listWebhooks queued");
+    runtime.update(|s, _| after_rotate_hooks.deliver(s, Ok(WebhookList { webhooks: vec![rotated_info] })));
+    settle(&mut runtime);
+    assert!(runtime.find(&format!("app-webhook-row-{}", hook_new.id)).is_none(), "stale listWebhooks must not restore revoked webhook");
+}
+
+/// Verifies bot profiles read live `Member::title` rather than stale cached app descriptions,
+/// including when a bot's description is cleared via `Event::MemberUpdated`.
+#[test]
+fn bot_profile_prefers_live_member_title_including_when_cleared() {
+    let mut runtime = window("bot-profile");
+    let bot_id = runtime.state.profile.open.expect("bot profile open");
+
+    // Seed a stale cached `BotApp` description that differs from live `Member::title`.
+    runtime.update(|s, _| {
+        let home = s.home.as_mut().unwrap();
+        home.apps.apps.push(BotApp {
+            id: BotAppId::new(),
+            name: "Build Bot".into(),
+            description: "Stale cached description".into(),
+            bot_member: bot_id,
+            ..samples::bot_app()
+        });
+    });
+    settle(&mut runtime);
+    assert!(runtime.find("profile-bot-description").is_some());
+
+    // Clearing `Member::title` via `Event::MemberUpdated` must clear the profile description even
+    // though `home.apps.apps` still holds the old cached string.
+    runtime.update(|s, _| {
+        let home = s.home.as_mut().unwrap();
+        let mut cleared = home.store.member(bot_id).unwrap().clone();
+        cleared.title.clear();
+        home.store.apply(EventSeq(1_020), Event::MemberUpdated { member: cleared });
+    });
+    settle(&mut runtime);
+    assert!(
+        runtime.find("profile-bot-description").is_none(),
+        "cleared Member::title must hide description instead of showing stale cached app text"
+    );
+}
+
+/// Verifies editing an app sends only changed fields in `apps.update` (so editing a description
+/// never restores scopes another admin removed) and opening the editor reloads fresh scopes from
+/// the server without clobbering fields the person already edited.
+#[test]
+fn edit_app_sends_only_changed_fields_and_reloads_scopes_on_open() {
+    let mut runtime = window("apps-list");
+    let app_a = runtime.state.home.as_ref().unwrap().apps.apps[0].clone();
+
+    // 1. Open edit form -> fires `apps.list` to refresh scopes from the server.
+    press(&mut runtime, &format!("app-edit-{}", app_a.id));
+    let reload = runtime.state.backend.take_call("apps.list").expect("opening editor reloads apps.list");
+
+    // Edit ONLY the description before the reload finishes.
+    runtime.update(|s, _| {
+        if let Some(AppsMode::Form(form)) = s.home.as_mut().and_then(|h| h.apps.manager.as_mut()).map(|m| &mut m.mode) {
+            form.description = TextEdit::new("Updated description only");
+        }
+    });
+    settle(&mut runtime);
+
+    // Another admin removed `MessagesWrite` and `ReactionsWrite`; delivering the reload updates
+    // the untouched scope checkboxes while keeping the person's edited description intact.
+    let mut narrowed = app_a.clone();
+    narrowed.scopes = vec![BotScope::ChannelsRead, BotScope::MessagesRead];
+    runtime.update(|s, _| reload.deliver(s, Ok(ListOutput { apps: vec![narrowed.clone()] })));
+    settle(&mut runtime);
+    {
+        let Some(AppsMode::Form(form)) = runtime.state.home.as_ref().and_then(|h| h.apps.manager.as_ref()).map(|m| &m.mode) else {
+            panic!("edit form must stay open");
+        };
+        assert_eq!(form.scopes, vec![BotScope::ChannelsRead, BotScope::MessagesRead], "untouched scopes must refresh from server");
+        assert_eq!(form.description.text, "Updated description only", "locally edited description must be preserved");
+    }
+
+    // Submitting sends ONLY `description` (`name` and `scopes` are null/omitted).
+    press(&mut runtime, "app-form-submit");
+    let update_desc = runtime.state.backend.take_call("apps.update").expect("apps.update sent");
+    assert!(update_desc.request["name"].is_null(), "unchanged name must not be sent");
+    assert!(update_desc.request["scopes"].is_null(), "unchanged scopes must not be sent");
+    assert_eq!(update_desc.request["description"], "Updated description only");
+    narrowed.description = "Updated description only".into();
+    runtime.update(|s, _| update_desc.deliver(s, Ok(narrowed.clone())));
+    settle(&mut runtime);
+
+    // 2. Reopen edit form, toggle only `MessagesRead` off (visible near the top of the form), and
+    // submit -> sends ONLY `scopes` (`name` and `description` are null).
+    press(&mut runtime, &format!("app-edit-{}", app_a.id));
+    let _ = runtime.state.backend.take_call("apps.list");
+    press(&mut runtime, scope_key(BotScope::MessagesRead));
+    press(&mut runtime, "app-form-submit");
+    let update_scopes = runtime.state.backend.take_call("apps.update").expect("second apps.update sent");
+    assert!(update_scopes.request["name"].is_null(), "unchanged name must not be sent");
+    assert!(update_scopes.request["description"].is_null(), "unchanged description must not be sent");
+    assert_eq!(update_scopes.request["scopes"], serde_json::json!(["channels:read"]));
 }

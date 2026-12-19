@@ -7,6 +7,7 @@
 pub mod app;
 pub mod attach;
 pub mod backend;
+pub mod cache;
 pub mod compose;
 pub mod demo;
 pub mod demo_files;
