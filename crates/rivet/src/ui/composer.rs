@@ -621,9 +621,14 @@ impl App {
         }
     }
 
-    /// Called after `target`'s text changes: syncs suggestions, marks drafts dirty, and sends
-    /// typing signals for channel and thread composers.
+    /// Called after `target`'s text changes: closes any stale link form, syncs suggestions, marks
+    /// drafts dirty, and sends typing signals for channel and thread composers.
     pub(crate) fn composer_changed(&mut self, target: ComposerTarget) {
+        if let Some(state) = self.composer_state_mut(target) {
+            // Any edit to the underlying text invalidates the byte range saved when the link form
+            // opened.
+            state.link = None;
+        }
         self.composer_sync_suggestions(target);
         match target {
             ComposerTarget::Place(place) => {
@@ -763,8 +768,10 @@ impl App {
                 self.composer_changed(target);
                 return;
             }
-            let (a, b) = self.composer_edit_mut(target).range();
-            let selected = self.composer_edit_mut(target).text[a..b].to_owned();
+            let edit = self.composer_edit_mut(target);
+            let (a, b) = edit.range();
+            let snapshot = edit.text.clone();
+            let selected = edit.text[a..b].to_owned();
             let (label_text, url_text) =
                 if selected.starts_with("https://") || selected.starts_with("http://") || selected.starts_with("mailto:") {
                     (String::new(), selected)
@@ -774,7 +781,7 @@ impl App {
             let mut url = TextEdit::new(url_text);
             url.focused = true;
             if let Some(state) = self.composer_state_mut(target) {
-                state.link = Some(LinkEditor { range: a..b, label: TextEdit::new(label_text), url, error: None });
+                state.link = Some(LinkEditor { range: a..b, snapshot, label: TextEdit::new(label_text), url, error: None });
             }
             tx.focus_when_shown(keys_for(target).link_url, false);
             return;
@@ -786,6 +793,11 @@ impl App {
     /// Validates and inserts the inline link form's URL and label into `target`.
     pub(crate) fn composer_apply_link(&mut self, target: ComposerTarget, tx: &mut Tx) {
         let Some(link) = self.composer_state_mut(target).and_then(|s| s.link.as_ref()).cloned() else { return };
+        // Close the form without modifying text if the composer changed since the link form opened.
+        if self.composer_edit(target).is_none_or(|edit| edit.text != link.snapshot) {
+            self.composer_close_link(target, tx);
+            return;
+        }
         let url = match compose::normalize_link_url(&link.url.text) {
             Ok(url) => url,
             Err(message) => {

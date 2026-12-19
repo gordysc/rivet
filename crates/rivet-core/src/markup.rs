@@ -223,6 +223,43 @@ pub fn is_emoji_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 100 && name.chars().all(named)
 }
 
+/// Byte length of the inline code span starting at index 0 of `src`, including both backticks.
+///
+/// Returns `None` when `src` does not start with a non-empty `` `...` `` span closed on the same
+/// line, matching how [`parse`] treats unmatched backticks as plain text.
+#[must_use]
+pub fn inline_code_len(src: &str) -> Option<usize> {
+    let after_open = src.strip_prefix('`')?;
+    let end = after_open.find(['`', '\n'])?;
+    (end > 0 && after_open[end..].starts_with('`')).then_some(end + 2)
+}
+
+/// Updates fenced code block state for `line` and reports whether `line` belongs to a fence.
+///
+/// Uses the same opening, single-line, and closing rules as [`parse`] so callers that scan
+/// `mrkdwn` line by line agree on which lines hold literal code.
+pub fn advance_fence(line: &str, in_fence: &mut bool) -> bool {
+    if *in_fence {
+        if line.trim_end().ends_with("```") {
+            *in_fence = false;
+        }
+        return true;
+    }
+    if let Some(opening) = line.trim_start().strip_prefix("```") {
+        if !is_single_line_fence(opening) {
+            *in_fence = true;
+        }
+        return true;
+    }
+    false
+}
+
+/// Whether `opening` (the text after a leading ` ``` `) closes on the same line with non-empty
+/// content.
+fn is_single_line_fence(opening: &str) -> bool {
+    opening.strip_suffix("```").is_some_and(|text| !text.is_empty())
+}
+
 /// Everything inline in a block, in order.
 fn inlines(block: &Block) -> impl Iterator<Item = &Inline> {
     let (lines, items): (&[Inline], &[ListItem]) = match block {
@@ -248,7 +285,9 @@ fn flush_lines(lines: &mut Vec<&str>, block: fn(Vec<Inline>) -> Block, blocks: &
 /// the end of the message.
 fn code_block<'a>(opening: &str, lines: &mut impl Iterator<Item = &'a str>) -> Block {
     // ```all on one line```
-    if let Some(text) = opening.strip_suffix("```").filter(|t| !t.is_empty()) {
+    if is_single_line_fence(opening)
+        && let Some(text) = opening.strip_suffix("```")
+    {
         return Block::Code { language: None, text: unescape(text) };
     }
     let opening = opening.trim();
@@ -301,13 +340,10 @@ fn read_inline(src: &str, style: Style, out: &mut Vec<Inline>) {
 
         let found: Option<(usize, Found)> = match c {
             '<' => entity(rest, style).map(|(len, inline)| (len, Found::One(inline))),
-            '`' if !unclosed.contains('`') => match rest[1..].find(['`', '\n']) {
-                Some(end) if end > 0 && rest[1 + end..].starts_with('`') => {
-                    let text = unescape(&rest[1..=end]);
-                    Some((end + 2, Found::One(Inline::Text { text, style: Style { code: true, ..style } })))
-                }
-                _ => None,
-            },
+            '`' => inline_code_len(rest).map(|len| {
+                let text = unescape(&rest[1..len - 1]);
+                (len, Found::One(Inline::Text { text, style: Style { code: true, ..style } }))
+            }),
             '*' | '_' | '~' if boundary && !unclosed.contains(c) => {
                 let inner = match c {
                     '*' if !style.bold => Some(Style { bold: true, ..style }),
@@ -366,21 +402,28 @@ fn push_text(text: &str, style: Style, out: &mut Vec<Inline>) {
 /// other than a letter or digit, and on the same line.
 fn closing(src: &str, marker: char) -> Option<usize> {
     let mut previous = marker;
-    let mut in_code = false;
-    for (i, c) in src.char_indices().skip(1) {
+    let mut i = marker.len_utf8();
+    while i < src.len() {
+        let rest = &src[i..];
+        let Some(c) = rest.chars().next() else { break };
         if c == '\n' {
             return None;
         }
-        if c == '`' {
-            in_code = !in_code;
+        if c == '`'
+            && let Some(len) = inline_code_len(rest)
+        {
+            previous = '`';
+            i += len;
+            continue;
         }
-        if c == marker && !in_code && i > 1 && !previous.is_whitespace() {
+        if c == marker && i > 1 && !previous.is_whitespace() {
             let after = src[i + c.len_utf8()..].chars().next();
             if after.is_none_or(|a| !a.is_alphanumeric()) {
                 return Some(i);
             }
         }
         previous = c;
+        i += c.len_utf8();
     }
     None
 }
@@ -549,6 +592,7 @@ mod tests {
     fn mentions_skip_code_and_escaped_text() {
         let (a, b) = (MemberId::new(), MemberId::new());
         assert_eq!(mentions(&format!("<@{a}> `<@{b}>` <@{a}>")), Mentions { members: vec![a], everyone: false });
+        assert_eq!(mentions(&format!("unmatched ` before <@{a}>")), Mentions { members: vec![a], everyone: false });
         assert!(mentions("- ask <!channel>").everyone);
         assert_eq!(mentions(&escape(&format!("<@{a}> <!here>"))), Mentions::default());
     }

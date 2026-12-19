@@ -309,6 +309,8 @@ pub struct App {
     switch_id: u64,
     /// Active workspace-switch attempt ID while `open_workspace` is booting a target workspace.
     switching: Option<u64>,
+    /// Monotonic counter assigning a unique session ID to each inline message edit.
+    next_edit_session: u64,
 }
 
 impl App {
@@ -340,6 +342,7 @@ impl App {
             next_id: 0,
             switch_id: 0,
             switching: None,
+            next_edit_session: 0,
         }
     }
 
@@ -904,6 +907,8 @@ impl App {
 
     /// Starts editing a message in place, restoring its mention pills and unescaped text.
     pub fn start_editing(&mut self, place: Place, message: &Message) {
+        self.next_edit_session += 1;
+        let session = self.next_edit_session;
         let Some(home) = &mut self.home else { return };
         let mut edit = compose::from_markup(&message.text, home);
         let original_markup = compose::to_markup(&edit).trim().to_owned();
@@ -911,8 +916,17 @@ impl App {
         for draft in home.drafts.values_mut() {
             draft.focused = false;
         }
-        home.editing =
-            Some(Editing { message: message.id, place, edit, original_markup, saving: false, error: None, ui: ComposerState::default() });
+        home.editing = Some(Editing {
+            session,
+            message: message.id,
+            place,
+            edit,
+            original_markup,
+            submitted: None,
+            saving: false,
+            error: None,
+            ui: ComposerState::default(),
+        });
     }
 
     /// Starts editing the reader's most recent non-deleted message in `place`. Returns `true` if
@@ -953,8 +967,10 @@ impl App {
         if editing.saving {
             return;
         }
+        let session = editing.session;
         let message = editing.message;
-        let text = compose::to_markup(&editing.edit).trim().to_owned();
+        let submitted_raw = compose::to_markup(&editing.edit);
+        let text = submitted_raw.trim().to_owned();
         if text.is_empty() {
             self.ask_to_delete(message);
             return;
@@ -966,27 +982,43 @@ impl App {
             return;
         }
         editing.saving = true;
+        editing.submitted = Some(submitted_raw.clone());
         editing.error = None;
-        self.backend.call(Edit { message, text }, move |app, answer| app.edit_finished(message, answer));
+        let submitted_trimmed = text.clone();
+        self.backend.call(Edit { message, text }, move |app, answer| {
+            app.edit_finished(session, submitted_raw, submitted_trimmed, answer);
+        });
     }
 
-    /// Handles the server's answer to an inline edit, closing the editor on success or keeping the
-    /// text and showing the error on failure.
-    pub fn edit_finished(&mut self, message: MessageId, answer: Result<Message, ApiError>) {
+    /// Handles the server's answer to an inline edit, closing the editor only when the reply
+    /// belongs to the open edit session and the text has not changed since Save was pressed.
+    pub fn edit_finished(&mut self, session: u64, submitted_raw: String, submitted_trimmed: String, answer: Result<Message, ApiError>) {
         let Some(home) = &mut self.home else { return };
+        let matches_session = home.editing.as_ref().is_some_and(|e| e.session == session);
         match answer {
             Ok(_) => {
-                if home.editing.as_ref().is_some_and(|e| e.message == message)
-                    && let Some(editing) = home.editing.take()
-                {
-                    home.focus(editing.place);
+                if !matches_session {
+                    return;
+                }
+                let unchanged_since_save = home.editing.as_ref().is_some_and(|e| compose::to_markup(&e.edit) == submitted_raw);
+                if unchanged_since_save {
+                    if let Some(editing) = home.editing.take() {
+                        home.focus(editing.place);
+                    }
+                } else if let Some(editing) = home.editing.as_mut() {
+                    // The reader kept editing while Save ran; keep the newer text open and advance
+                    // the saved baseline to what the server now stores.
+                    editing.saving = false;
+                    editing.submitted = None;
+                    editing.original_markup = submitted_trimmed;
                 }
             }
             Err(error) => {
-                if let Some(editing) = home.editing.as_mut().filter(|e| e.message == message) {
+                if let Some(editing) = home.editing.as_mut().filter(|e| e.session == session) {
                     editing.saving = false;
+                    editing.submitted = None;
                     editing.error = Some(error.message);
-                } else {
+                } else if home.editing.is_none() {
                     self.toast_error(error.message);
                 }
             }

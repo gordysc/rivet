@@ -202,6 +202,8 @@ pub enum ComposerTarget {
 pub struct LinkEditor {
     /// Byte range in the composer's text to replace when the link is applied.
     pub range: Range<usize>,
+    /// Composer text when the link form opened, used to detect stale ranges before applying.
+    pub snapshot: String,
     /// Optional display label for the link.
     pub label: TextEdit,
     /// Target URL (`https://`, `http://`, or `mailto:`).
@@ -280,14 +282,18 @@ pub struct ComposerState {
 /// State of a message being edited in place.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Editing {
+    /// Monotonic identifier for this edit session, distinguishing it from earlier saves.
+    pub session: u64,
     /// The message being edited.
     pub message: MessageId,
     /// The channel or thread where the message lives, so focus returns there on finish or cancel.
     pub place: Place,
     /// The editable text and mention pills.
     pub edit: TextEdit,
-    /// Canonical trimmed `mrkdwn` produced when editing began, so an unchanged save sends nothing.
+    /// Canonical trimmed `mrkdwn` currently saved on the server, so an unchanged save sends nothing.
     pub original_markup: String,
+    /// Raw `mrkdwn` snapshot submitted by the in-flight `messages.edit` call, if one is running.
+    pub submitted: Option<String>,
     /// Whether a `messages.edit` request is currently in flight.
     pub saving: bool,
     /// Why the last save attempt failed, displayed while keeping the edited text.
@@ -423,7 +429,7 @@ fn selected_line_ranges(s: &str, a: usize, b: usize) -> Vec<(usize, usize)> {
 /// `range` shift cleanly and undo history stays consistent.
 fn splice(edit: &mut TextEdit, range: Range<usize>, replacement: &str) {
     let a = clamp_boundary(&edit.text, range.start);
-    let b = clamp_boundary(&edit.text, range.end);
+    let b = clamp_boundary(&edit.text, range.end).max(a);
     edit.set_selection(a, b);
     edit.insert(replacement);
 }
@@ -436,7 +442,7 @@ enum LinePrefix {
         /// Leading spaces before text.
         indent: usize,
     },
-    /// `- ` or `• ` bullet list prefix.
+    /// `- `, `* `, or `• ` bullet list prefix.
     Bullet {
         /// Leading spaces before the bullet.
         indent: usize,
@@ -488,7 +494,7 @@ fn parse_line_prefix(line: &str) -> LinePrefix {
         let marker_len = if after_gt.starts_with(' ') { 2 } else { 1 };
         return LinePrefix::Quote { indent, marker_len };
     }
-    if rest.starts_with("- ") {
+    if rest.starts_with("- ") || rest.starts_with("* ") {
         return LinePrefix::Bullet { indent, marker_len: 2 };
     }
     if rest.starts_with("• ") {
@@ -505,36 +511,31 @@ fn parse_line_prefix(line: &str) -> LinePrefix {
     LinePrefix::None { indent }
 }
 
-/// Returns whether `byte` falls strictly inside a fenced code block (between an opening ` ``` `
-/// line and its closing ` ``` ` line or the end of the text).
+/// Returns whether `byte` falls inside a fenced code block (between an opening ` ``` ` line and
+/// its closing ` ``` ` line or the end of the text), using the parser's own fence rule.
 fn fenced_block_at(text: &str, byte: usize) -> Option<(usize, usize)> {
     let at = clamp_boundary(text, byte);
     let mut open_start: Option<usize> = None;
+    let mut in_fence = false;
     let mut pos = 0;
     loop {
         let end = text[pos..].find('\n').map_or(text.len(), |nl| pos + nl);
         let line = &text[pos..end];
-        let trimmed = line.trim_start();
-        let is_fence = trimmed.starts_with("```");
-        if is_fence {
-            if let Some(start) = open_start {
-                if at >= start && at <= end {
-                    return Some((start, end));
-                }
-                open_start = None;
-            } else {
-                // Single-line fence ```code``` counts as a self-contained code block on that line.
-                if let Some(rest) = trimmed.strip_prefix("```")
-                    && rest.trim_end().ends_with("```")
-                    && rest.trim().len() >= 3
-                {
-                    if at >= pos && at <= end {
-                        return Some((pos, end));
-                    }
-                } else {
-                    open_start = Some(pos);
-                }
+        let was_in = in_fence;
+        let is_fenced = rivet_core::markup::advance_fence(line, &mut in_fence);
+        if !was_in && is_fenced {
+            if in_fence {
+                open_start = Some(pos);
+            } else if at >= pos && at <= end {
+                return Some((pos, end));
             }
+        } else if was_in
+            && !in_fence
+            && let Some(start) = open_start.take()
+            && at >= start
+            && at <= end
+        {
+            return Some((start, end));
         }
         if end >= text.len() {
             break;
@@ -553,35 +554,48 @@ fn enclosing_inline(text: &str, pos: usize, marker: char) -> Option<(usize, usiz
     let rel = pos - line_start;
     let m_len = marker.len_utf8();
 
-    // Scan left-to-right for matched pairs of `marker` so nested or repeated spans pair accurately.
-    let mut open: Option<usize> = None;
+    if marker == '`' {
+        let mut i = 0;
+        while i < line.len() {
+            if let Some(len) = rivet_core::markup::inline_code_len(&line[i..]) {
+                let close = i + len - 1;
+                if rel >= i && rel <= i + len {
+                    return Some((line_start + i, line_start + close));
+                }
+                i += len;
+                continue;
+            }
+            let Some(c) = line[i..].chars().next() else { break };
+            i += c.len_utf8();
+        }
+        return None;
+    }
+
+    // Scan left-to-right for matched pairs of `marker`, skipping real inline-code spans so
+    // delimiters inside `` `...` `` never pair with outer text.
     let mut i = 0;
     while i < line.len() {
-        let Some(c) = line[i..].chars().next() else { break };
+        let rest = &line[i..];
+        let Some(c) = rest.chars().next() else { break };
+        if c == '`'
+            && let Some(len) = rivet_core::markup::inline_code_len(rest)
+        {
+            i += len;
+            continue;
+        }
         if c == marker {
-            if let Some(start) = open {
-                // A closing marker must follow non-whitespace (or be immediately adjacent for `**`).
-                let prev = line[start + m_len..i].chars().next_back();
-                let after = line[i + m_len..].chars().next();
-                let closes = if i == start + m_len {
-                    true
-                } else {
-                    prev.is_some_and(|p| !p.is_whitespace()) && (marker == '`' || after.is_none_or(|a| !a.is_alphanumeric()))
-                };
-                if closes {
-                    if rel >= start && rel <= i + m_len {
-                        return Some((line_start + start, line_start + i));
-                    }
-                    open = None;
+            let before = line[..i].chars().next_back();
+            let opens = rest[m_len..].chars().next().is_some_and(|n| !n.is_whitespace() && n != marker);
+            if before.is_none_or(|b| !b.is_alphanumeric())
+                && opens
+                && let Some(close_rel) = find_inline_close(rest, marker)
+            {
+                let close = i + close_rel;
+                if rel >= i && rel <= close + m_len {
+                    return Some((line_start + i, line_start + close));
                 }
-            } else {
-                let before = line[..i].chars().next_back();
-                let next = line[i + m_len..].chars().next();
-                let boundary = marker == '`' || before.is_none_or(|b| !b.is_alphanumeric());
-                let opens = next.is_some_and(|n| n == marker || !n.is_whitespace());
-                if boundary && opens {
-                    open = Some(i);
-                }
+                i = close + m_len;
+                continue;
             }
         }
         i += c.len_utf8();
@@ -589,12 +603,122 @@ fn enclosing_inline(text: &str, pos: usize, marker: char) -> Option<(usize, usiz
     None
 }
 
+/// Expands `start..end` within `limit_start..line_end` to word boundaries required by
+/// `rivet_core::markup` for `*`, `_`, and `~`, without crossing any pill boundary.
+fn expand_word_bounds(
+    text: &str,
+    limit_start: usize,
+    line_end: usize,
+    mut start: usize,
+    mut end: usize,
+    marker: char,
+    pills: &[Range<usize>],
+) -> (usize, usize) {
+    if marker == '`' {
+        return (start, end);
+    }
+    while start > limit_start && !pills.iter().any(|p| p.end == start) {
+        let Some(prev) = text[limit_start..start].chars().next_back() else { break };
+        let prev_start = start - prev.len_utf8();
+        let same_marker_in_word = prev == marker && text[limit_start..prev_start].chars().next_back().is_some_and(char::is_alphanumeric);
+        if prev.is_alphanumeric() || same_marker_in_word {
+            start = prev_start;
+        } else {
+            break;
+        }
+    }
+    while end < line_end && !pills.iter().any(|p| p.start == end) {
+        let Some(next) = text[end..line_end].chars().next() else { break };
+        let next_end = end + next.len_utf8();
+        let same_marker_in_word = next == marker && text[next_end..line_end].chars().next().is_some_and(char::is_alphanumeric);
+        if next.is_alphanumeric() || same_marker_in_word {
+            end = next_end;
+        } else {
+            break;
+        }
+    }
+    (start, end)
+}
+
+/// Returns byte offsets of matched `marker` delimiters inside `start..end` (outside pills and
+/// inline code) so wrapping `start..end` with `marker` does not leave broken nested markers.
+fn inner_marker_offsets(text: &str, start: usize, end: usize, marker: char, pills: &[Range<usize>]) -> Vec<usize> {
+    if marker == '`' || start >= end {
+        return Vec::new();
+    }
+    let slice = &text[start..end];
+    let m_len = marker.len_utf8();
+    let in_pill = |pos: usize| pills.iter().any(|p| p.start <= pos && pos < p.end);
+    let mut offsets = Vec::new();
+    let mut i = 0;
+    while i < slice.len() {
+        let rest = &slice[i..];
+        let Some(c) = rest.chars().next() else { break };
+        if c == '`'
+            && let Some(len) = rivet_core::markup::inline_code_len(rest)
+        {
+            i += len;
+            continue;
+        }
+        if c == marker {
+            let before = slice[..i].chars().next_back();
+            let opens = rest[m_len..].chars().next().is_some_and(|n| !n.is_whitespace() && n != marker);
+            if before.is_none_or(|b| !b.is_alphanumeric())
+                && opens
+                && let Some(close_rel) = find_inline_close(rest, marker)
+            {
+                let open_abs = start + i;
+                let close_abs = start + i + close_rel;
+                if !in_pill(open_abs) && !in_pill(close_abs) {
+                    offsets.push(open_abs);
+                    offsets.push(close_abs);
+                }
+                i += close_rel + m_len;
+                continue;
+            }
+        }
+        i += c.len_utf8();
+    }
+    offsets
+}
+
+/// Returns whether `start..end` is one complete `marker...marker` span (including its delimiters).
+fn is_wrapped_inside(text: &str, start: usize, end: usize, marker: char) -> bool {
+    let m_len = marker.len_utf8();
+    end >= start + 2 * m_len
+        && text[start..end].starts_with(marker)
+        && text[start..end].ends_with(marker)
+        && enclosing_inline(text, start, marker) == Some((start, end - m_len))
+}
+
+/// Returns whether `start..end` sits strictly inside one valid `marker...marker` span immediately
+/// outside its endpoints.
+fn is_wrapped_outside(text: &str, start: usize, end: usize, marker: char) -> bool {
+    let m_len = marker.len_utf8();
+    start >= m_len
+        && text[..start].ends_with(marker)
+        && text[end..].starts_with(marker)
+        && enclosing_inline(text, start, marker) == Some((start - m_len, end))
+}
+
+/// Shifts a tracked byte offset after removing `len` bytes starting at `at`.
+const fn shift_after_remove(pos: usize, at: usize, len: usize) -> usize {
+    if pos >= at + len {
+        pos - len
+    } else if pos > at {
+        at
+    } else {
+        pos
+    }
+}
+
 /// Toggles an inline `mrkdwn` delimiter (`*`, `_`, `~`, or `` ` ``) around the current selection or
-/// caret.
+/// caret, expanding partial words to word boundaries when `rivet_core::markup` requires them.
 fn toggle_inline(edit: &mut TextEdit, marker: char) {
     let m_str = marker.to_string();
     let m_len = m_str.len();
     let (a, b) = edit.range();
+    let pills: Vec<Range<usize>> = edit.pills().map(|(r, _)| r).collect();
 
     if a == b {
         // Caret between empty delimiters like `*|*`: remove both.
@@ -621,6 +745,22 @@ fn toggle_inline(edit: &mut TextEdit, marker: char) {
             });
             return;
         }
+        // Caret touching a word for `*`, `_`, or `~`: format that whole word instead of inserting
+        // unparseable mid-word markers.
+        if marker != '`' {
+            let (line_start, line_end) = line_bounds(&edit.text, a);
+            let prefix_end = line_start + parse_line_prefix(&edit.text[line_start..line_end]).total_len();
+            let limit_start = if a >= prefix_end { prefix_end } else { line_start };
+            let (word_a, word_b) = expand_word_bounds(&edit.text, limit_start, line_end, a, a, marker, &pills);
+            if word_a < word_b {
+                edit.undo_group(|e| {
+                    splice(e, word_b..word_b, &m_str);
+                    splice(e, word_a..word_a, &m_str);
+                    e.set_caret(a + m_len);
+                });
+                return;
+            }
+        }
         // Otherwise insert a pair of delimiters and place the caret between them.
         edit.undo_group(|e| {
             let pair = format!("{marker}{marker}");
@@ -636,14 +776,19 @@ fn toggle_inline(edit: &mut TextEdit, marker: char) {
         return;
     }
 
+    // Keep list and quote prefixes outside inline markers when the selection covers line start.
+    let (line_start, line_end) = line_bounds(&edit.text, a);
+    let prefix_end = line_start + parse_line_prefix(&edit.text[line_start..line_end]).total_len();
+    let sel_a = if a < prefix_end && b > prefix_end { prefix_end } else { a };
+
     // Trim surrounding whitespace so markers hug visible text as `rivet_core::markup` requires.
-    let slice = &edit.text[a..b];
+    let slice = &edit.text[sel_a..b];
     let lead_ws = slice.len() - slice.trim_start().len();
     let trail_ws = slice.len() - slice.trim_end().len();
-    let inner_a = a + lead_ws;
-    let inner_b = b.saturating_sub(trail_ws);
+    let trimmed_a = sel_a + lead_ws;
+    let trimmed_b = b.saturating_sub(trail_ws);
 
-    if inner_a >= inner_b {
+    if trimmed_a >= trimmed_b {
         edit.undo_group(|e| {
             let pair = format!("{marker}{marker}");
             splice(e, a..b, &pair);
@@ -652,28 +797,43 @@ fn toggle_inline(edit: &mut TextEdit, marker: char) {
         return;
     }
 
-    let selected = &edit.text[inner_a..inner_b];
-    let wrapped_inside = selected.len() >= 2 * m_len && selected.starts_with(marker) && selected.ends_with(marker);
-    let wrapped_outside = inner_a >= m_len && edit.text[..inner_a].ends_with(marker) && edit.text[inner_b..].starts_with(marker);
+    let limit_start = if trimmed_a >= prefix_end { prefix_end } else { line_start };
+    let (inner_a, inner_b) = expand_word_bounds(&edit.text, limit_start, line_end, trimmed_a, trimmed_b, marker, &pills);
 
-    if wrapped_inside {
+    if is_wrapped_inside(&edit.text, inner_a, inner_b, marker) {
         edit.undo_group(|e| {
             splice(e, inner_b - m_len..inner_b, "");
             splice(e, inner_a..inner_a + m_len, "");
             e.set_selection(inner_a, inner_b - 2 * m_len);
         });
-    } else if wrapped_outside {
+    } else if is_wrapped_outside(&edit.text, inner_a, inner_b, marker) {
         edit.undo_group(|e| {
             splice(e, inner_b..inner_b + m_len, "");
             splice(e, inner_a - m_len..inner_a, "");
             e.set_selection(inner_a - m_len, inner_b - m_len);
         });
     } else {
+        let selected = &edit.text[inner_a..inner_b];
+        if marker != '`' && selected.chars().all(|c| c == marker) {
+            return;
+        }
+        let inner_markers = inner_marker_offsets(&edit.text, inner_a, inner_b, marker, &pills);
+        let removed_len = inner_markers.len() * m_len;
+        let need_open = marker == '`' || !selected.starts_with(marker) || inner_markers.contains(&inner_a);
+        let need_close = marker == '`' || !selected.ends_with(marker) || inner_markers.contains(&(inner_b - m_len));
         edit.undo_group(|e| {
-            // Insert the closing marker first so `inner_a` stays valid.
-            splice(e, inner_b..inner_b, &m_str);
-            splice(e, inner_a..inner_a, &m_str);
-            e.set_selection(inner_a + m_len, inner_b + m_len);
+            // Apply edits from right to left so earlier byte offsets remain valid.
+            if need_close {
+                splice(e, inner_b..inner_b, &m_str);
+            }
+            for &pos in inner_markers.iter().rev() {
+                splice(e, pos..pos + m_len, "");
+            }
+            if need_open {
+                splice(e, inner_a..inner_a, &m_str);
+            }
+            let open_shift = usize::from(need_open) * m_len;
+            e.set_selection(inner_a + open_shift, inner_b - removed_len + open_shift);
         });
     }
 }
@@ -682,50 +842,83 @@ fn toggle_inline(edit: &mut TextEdit, marker: char) {
 fn toggle_inline_multiline(edit: &mut TextEdit, a: usize, b: usize, marker: char) {
     let m_str = marker.to_string();
     let m_len = m_str.len();
+    let pills: Vec<Range<usize>> = edit.pills().map(|(r, _)| r).collect();
     let mut segments: Vec<(usize, usize)> = Vec::new();
     let mut cursor = a;
     for part in edit.text[a..b].split('\n') {
-        let seg_start = cursor;
-        let seg_end = cursor + part.len();
-        let trimmed = part.trim();
-        if !trimmed.is_empty() {
-            let lead = part.len() - part.trim_start().len();
-            let trail = part.len() - part.trim_end().len();
-            segments.push((seg_start + lead, seg_end - trail));
+        let raw_start = cursor;
+        let raw_end = cursor + part.len();
+        let (line_start, line_end) = line_bounds(&edit.text, raw_start);
+        let prefix_end = line_start + parse_line_prefix(&edit.text[line_start..line_end]).total_len();
+        let seg_start = if raw_start < prefix_end && raw_end > prefix_end { prefix_end } else { raw_start };
+        let seg = &edit.text[seg_start..raw_end];
+        if !seg.trim().is_empty() {
+            let lead = seg.len() - seg.trim_start().len();
+            let trail = seg.len() - seg.trim_end().len();
+            let trimmed_s = seg_start + lead;
+            let trimmed_e = raw_end.saturating_sub(trail);
+            let limit_start = if trimmed_s >= prefix_end { prefix_end } else { line_start };
+            let (s, e) = expand_word_bounds(&edit.text, limit_start, line_end, trimmed_s, trimmed_e, marker, &pills);
+            if s < e && (marker == '`' || !edit.text[s..e].chars().all(|c| c == marker)) {
+                segments.push((s, e));
+            }
         }
-        cursor = seg_end + 1;
+        cursor = raw_end + 1;
     }
     if segments.is_empty() {
         return;
     }
-    let all_wrapped = segments.iter().all(|&(s, e)| {
-        let slice = &edit.text[s..e];
-        (slice.len() >= 2 * m_len && slice.starts_with(marker) && slice.ends_with(marker))
-            || (s >= m_len && edit.text[..s].ends_with(marker) && edit.text[e..].starts_with(marker))
-    });
-    let mut new_a = a;
-    let mut new_b = b;
+    let all_wrapped =
+        segments.iter().all(|&(s, e)| is_wrapped_inside(&edit.text, s, e, marker) || is_wrapped_outside(&edit.text, s, e, marker));
+    let mut new_a = a.min(segments[0].0);
+    let mut new_b = b.max(segments.last().map_or(b, |&(_, e)| e));
     edit.undo_group(|e| {
         // Edit from bottom to top so earlier byte offsets remain valid.
         for &(s, end) in segments.iter().rev() {
-            let slice = &e.text[s..end];
             if all_wrapped {
-                if slice.len() >= 2 * m_len && slice.starts_with(marker) && slice.ends_with(marker) {
+                if is_wrapped_inside(&e.text, s, end, marker) {
                     splice(e, end - m_len..end, "");
+                    new_a = shift_after_remove(new_a, end - m_len, m_len);
+                    new_b = shift_after_remove(new_b, end - m_len, m_len);
                     splice(e, s..s + m_len, "");
-                    new_b = new_b.saturating_sub(2 * m_len);
-                } else if s >= m_len && e.text[..s].ends_with(marker) && e.text[end..].starts_with(marker) {
+                    new_a = shift_after_remove(new_a, s, m_len);
+                    new_b = shift_after_remove(new_b, s, m_len);
+                } else if is_wrapped_outside(&e.text, s, end, marker) {
                     splice(e, end..end + m_len, "");
+                    new_a = shift_after_remove(new_a, end, m_len);
+                    new_b = shift_after_remove(new_b, end, m_len);
                     splice(e, s - m_len..s, "");
-                    if s <= new_a {
-                        new_a = new_a.saturating_sub(m_len);
-                    }
-                    new_b = new_b.saturating_sub(2 * m_len);
+                    new_a = shift_after_remove(new_a, s - m_len, m_len);
+                    new_b = shift_after_remove(new_b, s - m_len, m_len);
                 }
-            } else if !(slice.len() >= 2 * m_len && slice.starts_with(marker) && slice.ends_with(marker)) {
-                splice(e, end..end, &m_str);
-                splice(e, s..s, &m_str);
-                new_b += 2 * m_len;
+            } else if !is_wrapped_inside(&e.text, s, end, marker) && !is_wrapped_outside(&e.text, s, end, marker) {
+                let inner_markers = inner_marker_offsets(&e.text, s, end, marker, &pills);
+                let slice = &e.text[s..end];
+                let need_open = marker == '`' || !slice.starts_with(marker) || inner_markers.contains(&s);
+                let need_close = marker == '`' || !slice.ends_with(marker) || inner_markers.contains(&(end - m_len));
+                if need_close {
+                    splice(e, end..end, &m_str);
+                    if end < new_a {
+                        new_a += m_len;
+                    }
+                    if end <= new_b {
+                        new_b += m_len;
+                    }
+                }
+                for &pos in inner_markers.iter().rev() {
+                    splice(e, pos..pos + m_len, "");
+                    new_a = shift_after_remove(new_a, pos, m_len);
+                    new_b = shift_after_remove(new_b, pos, m_len);
+                }
+                if need_open {
+                    splice(e, s..s, &m_str);
+                    if s < new_a {
+                        new_a += m_len;
+                    }
+                    if s <= new_b {
+                        new_b += m_len;
+                    }
+                }
             }
         }
         e.set_selection(new_a, new_b);
@@ -907,11 +1100,15 @@ pub fn active_formats(edit: &TextEdit) -> ActiveFormats {
         if a == b {
             enclosing_inline(&edit.text, a, marker).is_some()
         } else {
-            let slice = edit.text[a..b].trim();
+            let slice = &edit.text[a..b];
+            let lead = slice.len() - slice.trim_start().len();
+            let trail = slice.len() - slice.trim_end().len();
+            let inner_a = a + lead;
+            let inner_b = b.saturating_sub(trail);
             let m_len = marker.len_utf8();
-            let inside = slice.len() >= 2 * m_len && slice.starts_with(marker) && slice.ends_with(marker);
-            let outside = a >= m_len && edit.text[..a].ends_with(marker) && edit.text[b..].starts_with(marker);
-            inside || outside || enclosing_inline(&edit.text, a, marker).is_some_and(|(o, c)| b <= c + m_len && a >= o)
+            (inner_a < inner_b
+                && (is_wrapped_inside(&edit.text, inner_a, inner_b, marker) || is_wrapped_outside(&edit.text, inner_a, inner_b, marker)))
+                || enclosing_inline(&edit.text, a, marker).is_some_and(|(o, c)| b <= c + m_len && a >= o)
         }
     };
     ActiveFormats {
@@ -983,7 +1180,7 @@ pub fn link_at(edit: &TextEdit) -> Option<LinkSpan> {
 /// link was removed.
 pub fn remove_link(edit: &mut TextEdit) -> bool {
     let Some(link) = link_at(edit) else { return false };
-    let plain = link.label.unwrap_or(link.url);
+    let plain = rivet_core::markup::unescape(&link.label.unwrap_or(link.url));
     let start = link.range.start;
     edit.undo_group(|e| {
         splice(e, link.range, &plain);
@@ -1026,12 +1223,16 @@ pub fn normalize_link_url(raw: &str) -> Result<String, &'static str> {
 }
 
 /// Replaces `range` in `edit` with a formatted `<url|label>` (or `<url>`) link.
+///
+/// Escapes `<` and `>` inside `label` so the resulting `<url|label>` entity stays intact when
+/// edited or parsed. Out-of-bounds or mid-character ranges are clamped safely to UTF-8 boundaries.
 pub fn apply_link(edit: &mut TextEdit, range: Range<usize>, url: &str, label: &str) {
-    let label = label.trim().replace(['<', '>', '|', '\n', '\r'], " ");
+    let label = label.trim().replace(['|', '\n', '\r'], " ").replace('<', "&lt;").replace('>', "&gt;");
     let formatted = if label.is_empty() || label == url { format!("<{url}>") } else { format!("<{url}|{label}>") };
     let start = clamp_boundary(&edit.text, range.start);
+    let end = clamp_boundary(&edit.text, range.end).max(start);
     edit.undo_group(|e| {
-        splice(e, range, &formatted);
+        splice(e, start..end, &formatted);
         e.set_caret(start + formatted.len());
     });
 }
@@ -1084,7 +1285,10 @@ pub fn continue_on_enter(edit: &mut TextEdit) -> bool {
 
     let indent = &line[..prefix.indent()];
     let next_prefix = match prefix {
-        LinePrefix::Bullet { .. } => format!("\n{indent}- "),
+        LinePrefix::Bullet { indent: ind, marker_len } => {
+            let bullet = &line[ind..ind + marker_len];
+            format!("\n{indent}{bullet}")
+        }
         LinePrefix::Quote { .. } => format!("\n{indent}> "),
         LinePrefix::Ordered { number, .. } => format!("\n{indent}{}. ", number.saturating_add(1).min(999)),
         LinePrefix::None { .. } => return false,
@@ -1315,7 +1519,7 @@ fn emoji_suggestions(query: &str) -> Vec<Suggestion> {
 /// people see display names while [`to_markup`] sends `<@id>`, `<!channel>`, `<!here>`, or `<#id>`.
 pub fn accept_suggestion(edit: &mut TextEdit, trigger: &Trigger, suggestion: &Suggestion) {
     let start = clamp_boundary(&edit.text, trigger.range.start);
-    let end = clamp_boundary(&edit.text, trigger.range.end);
+    let end = clamp_boundary(&edit.text, trigger.range.end).max(start);
     let needs_space = edit.text[end..].chars().next().is_none_or(|c| !c.is_whitespace());
 
     edit.undo_group(|e| match suggestion {
@@ -1377,19 +1581,71 @@ pub fn to_markup(edit: &TextEdit) -> String {
     out
 }
 
+/// Decodes `&amp;` inside a stored link's URL or label while keeping `&lt;`, `&gt;`, and
+/// already-escaped entity sequences intact so editing never splits `<url|label>`.
+fn unescape_link_part(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if let Some(after) = rest.strip_prefix("&amp;") {
+            if after.starts_with("lt;") || after.starts_with("gt;") || after.starts_with("amp;") {
+                out.push_str("&amp;");
+            } else {
+                out.push('&');
+            }
+            i += 5;
+            continue;
+        }
+        let Some(c) = rest.chars().next() else { break };
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// Encodes a link's URL or label back to `mrkdwn` wire format without double-escaping `&lt;`,
+/// `&gt;`, or preserved `&amp;` entity sequences.
+fn escape_link_part(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if rest.starts_with("&lt;") {
+            out.push_str("&lt;");
+            i += 4;
+            continue;
+        }
+        if rest.starts_with("&gt;") {
+            out.push_str("&gt;");
+            i += 4;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("&amp;")
+            && (after.starts_with("lt;") || after.starts_with("gt;") || after.starts_with("amp;"))
+        {
+            out.push_str("&amp;");
+            i += 5;
+            continue;
+        }
+        let Some(c) = rest.chars().next() else { break };
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            other => out.push(other),
+        }
+        i += c.len_utf8();
+    }
+    out
+}
+
 /// Escapes `seg` into `out`, preserving valid `<http(s)://...>` / `<mailto:...>` links outside
-/// inline code and fenced code blocks.
+/// matched inline code and fenced code blocks using the parser's own code rules.
 fn escape_segment(seg: &str, in_fence: &mut bool, out: &mut String) {
     let mut parts = seg.split('\n').peekable();
     while let Some(line) = parts.next() {
-        if line.trim_start().starts_with("```") {
-            let trimmed = line.trim_start();
-            let single_line = trimmed.strip_prefix("```").is_some_and(|rest| rest.trim_end().ends_with("```") && rest.trim().len() >= 3);
-            if !single_line {
-                *in_fence = !*in_fence;
-            }
-            out.push_str(&rivet_core::markup::escape(line));
-        } else if *in_fence {
+        if rivet_core::markup::advance_fence(line, in_fence) {
             out.push_str(&rivet_core::markup::escape(line));
         } else {
             escape_inline_line(line, out);
@@ -1400,28 +1656,28 @@ fn escape_segment(seg: &str, in_fence: &mut bool, out: &mut String) {
     }
 }
 
-/// Escapes one non-fenced line, preserving explicit `<url>` / `<url|label>` links outside backticks.
+/// Escapes one non-fenced line, preserving explicit `<url>` / `<url|label>` links outside matched
+/// inline code spans.
 fn escape_inline_line(line: &str, out: &mut String) {
     let mut i = 0;
-    let mut in_code = false;
     while i < line.len() {
         let rest = &line[i..];
         let Some(c) = rest.chars().next() else { break };
-        if c == '`' {
-            in_code = !in_code;
-            out.push('`');
-            i += 1;
+        if c == '`'
+            && let Some(len) = rivet_core::markup::inline_code_len(rest)
+        {
+            out.push_str(&rivet_core::markup::escape(&rest[..len]));
+            i += len;
             continue;
         }
-        if !in_code
-            && c == '<'
+        if c == '<'
             && let Some((len, url, label)) = parse_link_entity(rest)
         {
             out.push('<');
-            out.push_str(&rivet_core::markup::escape(url));
+            out.push_str(&escape_link_part(url));
             if let Some(label) = label {
                 out.push('|');
-                out.push_str(&rivet_core::markup::escape(label));
+                out.push_str(&escape_link_part(label));
             }
             out.push('>');
             i += len;
@@ -1454,29 +1710,21 @@ pub fn from_markup(source: &str, names: &dyn Names) -> TextEdit {
     };
 
     while let Some(line) = lines.next() {
-        if line.trim_start().starts_with("```") {
-            let trimmed = line.trim_start();
-            let single_line = trimmed.strip_prefix("```").is_some_and(|rest| rest.trim_end().ends_with("```") && rest.trim().len() >= 3);
-            if !single_line {
-                in_fence = !in_fence;
-            }
-            plain.push_str(&rivet_core::markup::unescape(line));
-        } else if in_fence {
+        if rivet_core::markup::advance_fence(line, &mut in_fence) {
             plain.push_str(&rivet_core::markup::unescape(line));
         } else {
             let mut i = 0;
-            let mut in_code = false;
             while i < line.len() {
                 let rest = &line[i..];
                 let Some(c) = rest.chars().next() else { break };
-                if c == '`' {
-                    in_code = !in_code;
-                    plain.push('`');
-                    i += 1;
+                if c == '`'
+                    && let Some(len) = rivet_core::markup::inline_code_len(rest)
+                {
+                    plain.push_str(&rivet_core::markup::unescape(&rest[..len]));
+                    i += len;
                     continue;
                 }
-                if !in_code
-                    && c == '<'
+                if c == '<'
                     && let Some((len, entity)) = parse_wire_entity(rest)
                 {
                     match entity {
@@ -1497,10 +1745,10 @@ pub fn from_markup(source: &str, names: &dyn Names) -> TextEdit {
                         }
                         WireEntity::Link { url, label } => {
                             plain.push('<');
-                            plain.push_str(&rivet_core::markup::unescape(url));
+                            plain.push_str(&unescape_link_part(url));
                             if let Some(label) = label {
                                 plain.push('|');
-                                plain.push_str(&rivet_core::markup::unescape(label));
+                                plain.push_str(&unescape_link_part(label));
                             }
                             plain.push('>');
                         }
@@ -1596,18 +1844,12 @@ pub fn highlight_spans(edit: &TextEdit, colors: HighlightColors) -> Vec<Span> {
     while pos <= text.len() {
         let end = text[pos..].find('\n').map_or(text.len(), |nl| pos + nl);
         let line = &text[pos..end];
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            let single_line = trimmed.strip_prefix("```").is_some_and(|rest| rest.trim_end().ends_with("```") && rest.trim().len() >= 3);
+        let was_in = in_fence;
+        if rivet_core::markup::advance_fence(line, &mut in_fence) {
             if !overlaps_pill(pos, end) && pos < end {
-                spans.push(Span::new(pos, end).mono().color(colors.marker));
-            }
-            if !single_line {
-                in_fence = !in_fence;
-            }
-        } else if in_fence {
-            if !overlaps_pill(pos, end) && pos < end {
-                spans.push(Span::new(pos, end).mono());
+                let is_delimiter = !was_in || !in_fence;
+                let span = if is_delimiter { Span::new(pos, end).mono().color(colors.marker) } else { Span::new(pos, end).mono() };
+                spans.push(span);
             }
         } else {
             let prefix = parse_line_prefix(line);
@@ -1644,10 +1886,10 @@ fn highlight_inline_line(
         let Some(c) = rest.chars().next() else { break };
         let abs = line_start + i;
         if c == '`'
-            && let Some(rel_end) = rest[1..].find('`').filter(|&e| e > 0)
+            && let Some(len) = rivet_core::markup::inline_code_len(rest)
         {
-            let close = abs + 1 + rel_end;
-            if !overlaps_pill(abs, close + 1) {
+            let close = abs + len - 1;
+            if !overlaps_pill(abs, abs + len) {
                 spans.push(Span::new(abs, abs + 1).color(colors.marker).mono());
                 let mut inner = Span::new(abs + 1, close).mono();
                 inner.bg = Some(colors.code_bg);
@@ -1655,7 +1897,7 @@ fn highlight_inline_line(
                 spans.push(inner);
                 spans.push(Span::new(close, close + 1).color(colors.marker).mono());
             }
-            i += rel_end + 2;
+            i += len;
             continue;
         }
         if c == '<'
@@ -1699,18 +1941,28 @@ fn highlight_inline_line(
 /// `rivet_core::markup` rules.
 fn find_inline_close(src: &str, marker: char) -> Option<usize> {
     let mut prev = marker;
-    let mut in_code = false;
-    for (i, c) in src.char_indices().skip(1) {
-        if c == '`' {
-            in_code = !in_code;
+    let mut i = marker.len_utf8();
+    while i < src.len() {
+        let rest = &src[i..];
+        let Some(c) = rest.chars().next() else { break };
+        if c == '\n' {
+            return None;
         }
-        if c == marker && !in_code && i > 1 && !prev.is_whitespace() {
+        if c == '`'
+            && let Some(len) = rivet_core::markup::inline_code_len(rest)
+        {
+            prev = '`';
+            i += len;
+            continue;
+        }
+        if c == marker && i > 1 && !prev.is_whitespace() {
             let after = src[i + c.len_utf8()..].chars().next();
             if after.is_none_or(|a| !a.is_alphanumeric()) {
                 return Some(i);
             }
         }
         prev = c;
+        i += c.len_utf8();
     }
     None
 }
@@ -2067,29 +2319,272 @@ mod tests {
     /// Checks platform keyboard shortcuts match Slack's bindings on Linux, Windows, and macOS.
     #[test]
     fn slack_shortcuts_match_across_platforms() {
-        let ctrl = Mods { cmd: true, ctrl: true, ..Mods::NONE };
-        let ctrl_shift = Mods { cmd: true, ctrl: true, shift: true, ..Mods::NONE };
-        let ctrl_alt_shift = Mods { cmd: true, ctrl: true, alt: true, shift: true, ..Mods::NONE };
-        let cmd = Mods { cmd: true, logo: true, ..Mods::NONE };
+        let ctrl = Mods { ctrl: true, ..Mods::NONE };
+        let ctrl_shift = Mods { ctrl: true, shift: true, ..Mods::NONE };
+        let ctrl_alt_shift = Mods { ctrl: true, alt: true, shift: true, ..Mods::NONE };
+        let cmd = Mods { logo: true, ..Mods::NONE };
+        let cmd_shift = Mods { logo: true, shift: true, ..Mods::NONE };
+        let cmd_alt_shift = Mods { logo: true, alt: true, shift: true, ..Mods::NONE };
 
-        assert_eq!(Format::from_key_event_on(&KeyEvent { key: Key::Command('b'), mods: ctrl }, KeyPlatform::Linux), Some(Format::Bold));
-        assert_eq!(Format::from_key_event_on(&KeyEvent { key: Key::Command('b'), mods: cmd }, KeyPlatform::Mac), Some(Format::Bold));
+        let cases = [
+            ('b', ctrl, cmd, Format::Bold),
+            ('i', ctrl, cmd, Format::Italic),
+            ('x', ctrl_shift, cmd_shift, Format::Strike),
+            ('u', ctrl_shift, cmd_shift, Format::Link),
+            ('7', ctrl_shift, cmd_shift, Format::OrderedList),
+            ('8', ctrl_shift, cmd_shift, Format::BulletedList),
+            ('9', ctrl_shift, cmd_shift, Format::Quote),
+            ('c', ctrl_shift, cmd_shift, Format::Code),
+            ('c', ctrl_alt_shift, cmd_alt_shift, Format::CodeBlock),
+        ];
+
+        for (ch, pc_mods, mac_mods, want) in cases {
+            let pc_ev = KeyEvent { key: Key::Command(ch), mods: pc_mods };
+            let mac_ev = KeyEvent { key: Key::Command(ch), mods: mac_mods };
+            assert_eq!(Format::from_key_event_on(&pc_ev, KeyPlatform::Linux), Some(want), "Linux {want:?}");
+            assert_eq!(Format::from_key_event_on(&pc_ev, KeyPlatform::Windows), Some(want), "Windows {want:?}");
+            assert_eq!(Format::from_key_event_on(&mac_ev, KeyPlatform::Mac), Some(want), "macOS {want:?}");
+
+            // Physical Ctrl must not fire primary shortcuts on macOS, and Super/Logo must not fire
+            // them on Linux or Windows.
+            assert_eq!(Format::from_key_event_on(&pc_ev, KeyPlatform::Mac), None, "Ctrl must not match {want:?} on macOS");
+            assert_eq!(Format::from_key_event_on(&mac_ev, KeyPlatform::Linux), None, "Super must not match {want:?} on Linux");
+            assert_eq!(Format::from_key_event_on(&mac_ev, KeyPlatform::Windows), None, "Win must not match {want:?} on Windows");
+        }
+
+        // Bare `Mods::CMD` matches Primary on every platform, and the host's live modifier pair
+        // matches `KeyPlatform::current()`.
+        let bare_cmd = KeyEvent { key: Key::Command('b'), mods: Mods { cmd: true, ..Mods::NONE } };
+        for platform in [KeyPlatform::Linux, KeyPlatform::Windows, KeyPlatform::Mac] {
+            assert_eq!(Format::from_key_event_on(&bare_cmd, platform), Some(Format::Bold));
+        }
+        let host_primary = if cfg!(target_os = "macos") {
+            Mods { cmd: true, logo: true, ..Mods::NONE }
+        } else {
+            Mods { cmd: true, ctrl: true, ..Mods::NONE }
+        };
         assert_eq!(
-            Format::from_key_event_on(&KeyEvent { key: Key::Command('x'), mods: ctrl_shift }, KeyPlatform::Windows),
-            Some(Format::Strike)
+            Format::from_key_event_on(&KeyEvent { key: Key::Command('b'), mods: host_primary }, KeyPlatform::current()),
+            Some(Format::Bold)
         );
+    }
+
+    /// Checks unmatched backticks leave following mentions and links intact across edits, while
+    /// matched inline code keeps them literal.
+    #[test]
+    fn unmatched_backtick_preserves_mentions_and_links_across_edits() {
+        let member = MemberId::new();
+        let names = TestNames { members: HashMap::from([(member, "Maya".into())]), channels: HashMap::new() };
+        let wire = format!("Check `foo with <@{member}> and <https://example.com|docs>");
+        let mut edit = from_markup(&wire, &names);
+        assert_eq!(edit.text, "Check `foo with @Maya and <https://example.com|docs>");
+        assert_eq!(edit.pills().count(), 1, "mention after unmatched backtick must keep its pill");
+        assert_eq!(to_markup(&edit), wire);
+
+        // An unrelated edit keeps the mention ID and link intact.
+        edit.insert(" soon");
+        assert_eq!(to_markup(&edit), format!("{wire} soon"));
+
+        // Inside matched inline code, mentions stay literal text without creating a pill.
+        let coded = format!("Use `&lt;@{member}&gt;` then ` and <@{member}>");
+        let coded_edit = from_markup(&coded, &names);
+        assert_eq!(coded_edit.pills().count(), 1, "only the mention outside matched inline code becomes a pill");
+        assert_eq!(to_markup(&coded_edit), coded);
+    }
+
+    /// Checks link labels with escaped `<` and `>` survive editing and round-trip without splitting.
+    #[test]
+    fn editing_keeps_escaped_brackets_inside_links() {
+        let names = TestNames { members: HashMap::new(), channels: HashMap::new() };
+        let wire = "See <https://example.com|a &gt; b &lt; c &amp; d>";
+        let mut edit = from_markup(wire, &names);
+        assert_eq!(edit.text, "See <https://example.com|a &gt; b &lt; c & d>");
+        assert_eq!(to_markup(&edit), wire);
+
+        edit.insert("!");
+        let saved = to_markup(&edit);
+        assert_eq!(saved, "See <https://example.com|a &gt; b &lt; c &amp; d>!");
         assert_eq!(
-            Format::from_key_event_on(&KeyEvent { key: Key::Command('7'), mods: ctrl_shift }, KeyPlatform::Linux),
-            Some(Format::OrderedList)
+            parse(&saved),
+            vec![Block::Paragraph(vec![
+                Inline::Text { text: "See ".into(), style: Style::default() },
+                Inline::Link { url: "https://example.com".into(), label: Some("a > b < c & d".into()), style: Style::default() },
+                Inline::Text { text: "!".into(), style: Style::default() },
+            ])]
         );
+
+        // Creating a link whose label contains `<` or `>` via the link bar escapes them cleanly.
+        let mut fresh = TextEdit::new("check label");
+        apply_link(&mut fresh, 6..11, "https://example.com", "a > b");
+        assert_eq!(fresh.text, "check <https://example.com|a &gt; b>");
+        assert_eq!(to_markup(&fresh), "check <https://example.com|a &gt; b>");
+        fresh.set_caret(10);
+        assert!(remove_link(&mut fresh));
+        assert_eq!(fresh.text, "check a > b");
+    }
+
+    /// Checks opening tricky stored messages for editing and saving unchanged produces the exact
+    /// same wire text.
+    #[test]
+    fn tricky_stored_messages_round_trip_unchanged() {
+        let member = MemberId::new();
+        let channel = ChannelId::new();
+        let names =
+            TestNames { members: HashMap::from([(member, "Tomás".into())]), channels: HashMap::from([(channel, "launch-mk2".into())]) };
+        let cases = [
+            format!("Unmatched ` backtick before <@{member}> and <#{channel}>"),
+            format!("Matched `&lt;@{member}&gt;` then unmatched ` before <!here>"),
+            "Link with gt: <https://example.com|a &gt; b>".to_owned(),
+            "Link with lt and amp: <https://example.com/?x=1&amp;y=2|a &lt; b &amp; c>".to_owned(),
+            "Link with literal entity: <https://example.com|a &amp;gt; b &amp;amp; c>".to_owned(),
+            "Wikipedia <https://en.wikipedia.org/wiki/Rivet_(tool)|Rivet (tool)>".to_owned(),
+            format!("```\nlet x = &lt;@{member}&gt; &amp;&amp; a &gt; b;\n```\nafter <@{member}>"),
+            format!("```&lt;@{member}&gt;```\noutside <@{member}>"),
+            format!("&gt; quoted &lt;x&gt; for <@{member}>\n* star item\n- dash item\n1. first"),
+            format!("🎉 café مرحبا <@{member}> :tada: (1 &lt; 2 &amp; 3 &gt; 2)"),
+        ];
+        for stored in cases {
+            let edit = from_markup(&stored, &names);
+            assert_eq!(to_markup(&edit), stored, "round-trip mismatch for {stored:?}");
+        }
+    }
+
+    /// Checks `* ` bulleted lists continue on Enter, end on a second Enter, and toggle cleanly
+    /// without mistaking `*bold*` text for a list.
+    #[test]
+    fn star_lists_continue_and_end_like_dash_lists() {
+        let mut edit = TextEdit::new("* first");
+        assert!(active_formats(&edit).bulleted_list);
+        assert!(continue_on_enter(&mut edit));
+        assert_eq!(edit.text, "* first\n* ");
+        assert!(continue_on_enter(&mut edit));
+        assert_eq!(edit.text, "* first\n");
+        assert!(!continue_on_enter(&mut edit));
+
+        // Indented star items keep their indentation.
+        let mut nested = TextEdit::new("  * child");
+        assert!(continue_on_enter(&mut nested));
+        assert_eq!(nested.text, "  * child\n  * ");
+
+        // Toggling bulleted list removes `* ` just like `- `.
+        let mut toggle = TextEdit::new("* item");
+        toggle_format(&mut toggle, Format::BulletedList);
+        assert_eq!(toggle.text, "item");
+
+        // Bold text starting with `*` is not a bullet list and still submits on Enter.
+        let mut bold = TextEdit::new("*bold*");
+        assert!(!active_formats(&bold).bulleted_list);
+        assert!(!continue_on_enter(&mut bold));
+    }
+
+    /// Checks inline formatting expands partial words, trims surrounding spaces, and handles
+    /// multi-line selections so `rivet_core::markup` always parses styled text instead of literal
+    /// markers.
+    #[test]
+    fn formatting_expands_partial_words_spaces_and_multiline_into_valid_markup() {
+        // Partial word `ell` inside `hello` expands to `*hello*` for `*`, `_`, and `~`.
+        for (format, marker, want_style) in [
+            (Format::Bold, '*', Style { bold: true, ..Style::default() }),
+            (Format::Italic, '_', Style { italic: true, ..Style::default() }),
+            (Format::Strike, '~', Style { strike: true, ..Style::default() }),
+        ] {
+            let mut edit = TextEdit::new("hello");
+            edit.set_selection(1, 4);
+            toggle_format(&mut edit, format);
+            assert_eq!(edit.text, format!("{marker}hello{marker}"));
+            assert_eq!(parse(&to_markup(&edit)), vec![Block::Paragraph(vec![Inline::Text { text: "hello".into(), style: want_style }])]);
+            toggle_format(&mut edit, format);
+            assert_eq!(edit.text, "hello");
+        }
+
+        // Empty caret inside a word formats the whole word rather than inserting `he**llo`.
+        let mut mid = TextEdit::new("hello");
+        mid.set_caret(2);
+        toggle_format(&mut mid, Format::Bold);
+        assert_eq!(mid.text, "*hello*");
+        toggle_format(&mut mid, Format::Bold);
+        assert_eq!(mid.text, "hello");
+
+        // Leading and trailing spaces around a partial word stay outside the markers.
+        let mut spaced = TextEdit::new("  hello  ");
+        spaced.set_selection(0, 5);
+        toggle_format(&mut spaced, Format::Bold);
+        assert_eq!(spaced.text, "  *hello*  ");
         assert_eq!(
-            Format::from_key_event_on(&KeyEvent { key: Key::Command('c'), mods: ctrl_shift }, KeyPlatform::Linux),
-            Some(Format::Code)
+            parse(&to_markup(&spaced)),
+            vec![Block::Paragraph(vec![
+                Inline::Text { text: "  ".into(), style: Style::default() },
+                Inline::Text { text: "hello".into(), style: Style { bold: true, ..Style::default() } },
+                Inline::Text { text: "  ".into(), style: Style::default() },
+            ])]
         );
+
+        // Partial words spanning a space expand both ends cleanly.
+        let mut two_words = TextEdit::new("hello world");
+        two_words.set_selection(3, 8);
+        toggle_format(&mut two_words, Format::Bold);
+        assert_eq!(two_words.text, "*hello world*");
+        toggle_format(&mut two_words, Format::Bold);
+        assert_eq!(two_words.text, "hello world");
+
+        // Underscore words expand past internal underscores for italic instead of leaving `__`.
+        let mut snake = TextEdit::new("snake_case_name");
+        snake.set_selection(6, 10);
+        assert!(!active_formats(&snake).italic);
+        toggle_format(&mut snake, Format::Italic);
+        assert_eq!(snake.text, "_snake_case_name_");
         assert_eq!(
-            Format::from_key_event_on(&KeyEvent { key: Key::Command('c'), mods: ctrl_alt_shift }, KeyPlatform::Linux),
-            Some(Format::CodeBlock)
+            parse(&to_markup(&snake)),
+            vec![Block::Paragraph(vec![Inline::Text {
+                text: "snake_case_name".into(),
+                style: Style { italic: true, ..Style::default() }
+            }])]
         );
+        toggle_format(&mut snake, Format::Italic);
+        assert_eq!(snake.text, "snake_case_name");
+
+        // Multi-line selection with partial words, blank lines, and surrounding spaces.
+        let mut multi = TextEdit::new("hello world\n\n  foo bar  ");
+        multi.set_selection(2, 20);
+        toggle_format(&mut multi, Format::Bold);
+        assert_eq!(multi.text, "*hello world*\n\n  *foo bar*  ");
+        let parsed = parse(&to_markup(&multi));
+        assert_eq!(
+            parsed,
+            vec![Block::Paragraph(vec![
+                Inline::Text { text: "hello world".into(), style: Style { bold: true, ..Style::default() } },
+                Inline::Text { text: "\n\n  ".into(), style: Style::default() },
+                Inline::Text { text: "foo bar".into(), style: Style { bold: true, ..Style::default() } },
+                Inline::Text { text: "  ".into(), style: Style::default() },
+            ])]
+        );
+        toggle_format(&mut multi, Format::Bold);
+        assert_eq!(multi.text, "hello world\n\n  foo bar  ");
+
+        // Multi-line selection over list items keeps bullet prefixes outside bold markers.
+        let mut list = TextEdit::new("- hello\n- world");
+        list.set_selection(0, list.text.len());
+        toggle_format(&mut list, Format::Bold);
+        assert_eq!(list.text, "- *hello*\n- *world*");
+        assert!(matches!(parse(&to_markup(&list)).as_slice(), [Block::List(items)] if items.len() == 2));
+        toggle_format(&mut list, Format::Bold);
+        assert_eq!(list.text, "- hello\n- world");
+    }
+
+    /// Checks stale, out-of-bounds, reversed, or mid-character byte ranges clamp safely on UTF-8
+    /// boundaries without panicking.
+    #[test]
+    fn stale_byte_ranges_clamp_safely_on_utf8_boundaries() {
+        let mut edit = TextEdit::new("🎉 café مرحبا");
+        // Byte 1 is inside the 4-byte emoji; 99 is past the end.
+        apply_link(&mut edit, 1..99, "https://example.com", "docs");
+        assert!(edit.text.contains("<https://example.com|docs>"));
+
+        let mut rev = TextEdit::new("🎉 café");
+        let (stale_start, stale_end) = (6, 2);
+        let trigger = Trigger { kind: TriggerKind::Emoji, range: stale_start..stale_end, query: "tada".into() };
+        accept_suggestion(&mut rev, &trigger, &Suggestion::Emoji { shortcode: "tada".into(), glyph: "🎉" });
+        assert!(rev.text.contains(":tada:"));
     }
 
     /// Checks plain-text paste normalization preserves line breaks across line-ending styles.
