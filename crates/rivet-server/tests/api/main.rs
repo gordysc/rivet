@@ -26,6 +26,7 @@ mod presence;
 mod reminders;
 mod saved;
 mod scheduled;
+mod scheduled_statuses;
 mod search;
 mod sections;
 mod sessions;

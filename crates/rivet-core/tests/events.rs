@@ -61,6 +61,8 @@ stored_events!(
     ReminderRemoved,
     ScheduledMessageUpdated,
     ScheduledMessageRemoved,
+    ScheduledStatusUpdated,
+    ScheduledStatusRemoved,
     DraftUpdated,
     DraftCleared,
     EmojiAdded,

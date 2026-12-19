@@ -40,7 +40,7 @@ use uuid::Uuid;
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::rpc::Rpc;
-use crate::{App, Error, Result};
+use crate::{App, Error, Result, scheduled_statuses};
 
 /// Members returned on one page of `members.list`.
 const PAGE: usize = 50;
@@ -81,6 +81,8 @@ macro_rules! member_columns {
             $p,
             "status_until, ",
             $p,
+            "status_pause_notifications, ",
+            $p,
             "dnd_paused_until, ",
             $p,
             "dnd_schedule, ",
@@ -106,7 +108,7 @@ pub(crate) use member_columns;
 /// The methods of [`rivet_core::member`].
 #[must_use]
 pub fn routes(rpc: Rpc) -> Rpc {
-    rpc.on(list).on(update_profile).on(set_status).on(set_dnd)
+    scheduled_statuses::routes(rpc.on(list).on(update_profile).on(set_status).on(set_dnd))
 }
 
 /// A row read from `members` using [`member_columns!`].
@@ -132,6 +134,8 @@ pub(crate) struct MemberRow {
     status_text: String,
     /// When the status expires, if ever.
     status_until: Option<jiff_sqlx::Timestamp>,
+    /// Whether notifications are paused while the current status is active.
+    status_pause_notifications: bool,
     /// When an ad-hoc do not disturb pause ends, if set.
     dnd_paused_until: Option<jiff_sqlx::Timestamp>,
     /// Daily do not disturb schedule stored as JSONB.
@@ -171,6 +175,11 @@ impl MemberRow {
         }
     }
 
+    /// Returns the raw status columns stored on this row before expiry filtering.
+    pub(crate) fn raw_status(&self) -> (&str, &str, Option<Timestamp>, bool) {
+        (&self.status_emoji, &self.status_text, self.status_until.map(|t| t.to_jiff()), self.status_pause_notifications)
+    }
+
     /// Converts the stored row into a [`Member`], hiding any status or pause already expired at
     /// `now` so readers never observe stale entries while waiting for background cleanup.
     pub(crate) fn into_member(self, now: Timestamp) -> Member {
@@ -179,7 +188,12 @@ impl MemberRow {
         let has_status = !self.status_emoji.is_empty() || !self.status_text.is_empty();
         // `then_some` moves the strings into `Status` eagerly, then `filter` drops an expired one.
         let status = has_status
-            .then_some(Status { emoji: self.status_emoji, text: self.status_text, until: status_until })
+            .then_some(Status {
+                emoji: self.status_emoji,
+                text: self.status_text,
+                until: status_until,
+                pause_notifications: self.status_pause_notifications,
+            })
             .filter(|status| status.is_active(now));
         let paused_until = self.dnd_paused_until.map(|t| t.to_jiff()).filter(|&until| now < until);
         let guest_expires_at = (self.role == Role::Guest).then_some(self.guest_expires_at).flatten().map(|t| t.to_jiff());
@@ -590,7 +604,7 @@ async fn fetch_active(db: &mut PgConnection, workspace: WorkspaceId, id: MemberI
 }
 
 /// Trims and validates a single-line profile or status text field against its character limit.
-fn check_line(value: &str, max: usize, label: &str, required: bool) -> Result<String> {
+pub(crate) fn check_line(value: &str, max: usize, label: &str, required: bool) -> Result<String> {
     let trimmed = value.trim();
     if required && trimmed.is_empty() {
         return Err(ApiError::invalid(format!("Enter a {}.", label.to_lowercase())).into());
@@ -803,8 +817,8 @@ pub(crate) fn pg_timestamp(ts: Timestamp) -> Result<Timestamp> {
 /// Handles `members.setStatus`.
 async fn set_status(app: App, actor: Actor, req: SetStatus) -> Result<Member> {
     let now = app.now();
-    let (emoji, text, until) = match req.status {
-        None => (String::new(), String::new(), None),
+    let (emoji, text, until, pause_notifications) = match req.status {
+        None => (String::new(), String::new(), None, false),
         Some(status) => {
             if !status.emoji.is_empty() && !markup::is_emoji_name(&status.emoji) {
                 return Err(ApiError::invalid("That isn't an emoji's name.").into());
@@ -817,20 +831,46 @@ async fn set_status(app: App, actor: Actor, req: SetStatus) -> Result<Member> {
             if until.is_some_and(|until| until <= now) {
                 return Err(ApiError::invalid("Choose a time in the future.").into());
             }
-            (status.emoji, text, until)
+            (status.emoji, text, until, status.pause_notifications)
         }
     };
 
     let (mut change, actor) = Change::begin(&app, actor).await?;
     let before = fetch_active(change.db(), actor.workspace, actor.member, now).await?;
     let before_until = before.status_until.map(|t| t.to_jiff());
-    if before.status_emoji == emoji && before.status_text == text && before_until == until {
+    let same = before.status_emoji == emoji
+        && before.status_text == text
+        && before_until == until
+        && before.status_pause_notifications == pause_notifications;
+
+    // Setting or clearing a status by hand ends any currently active scheduled statuses and
+    // discards the saved earlier status so a superseded schedule never overwrites the manual choice.
+    // This applies even when the member picks the status that the schedule shows.
+    let now_sql = jiff_sqlx::Timestamp::from(pg_timestamp(now)?);
+    let ended = sqlx::query(
+        "update scheduled_statuses set state = 'ended', updated_at = $3
+          where workspace_id = $1 and member_id = $2 and state = 'active'",
+    )
+    .bind(actor.workspace)
+    .bind(actor.member)
+    .bind(now_sql)
+    .execute(change.db())
+    .await?
+    .rows_affected();
+    if same && ended == 0 {
         return Ok(before.into_member(now));
     }
 
     let updated: MemberRow = sqlx::query_as(concat!(
         "update members
-            set status_emoji = $2, status_text = $3, status_until = $4
+            set status_emoji = $2,
+                status_text = $3,
+                status_until = $4,
+                status_pause_notifications = $5,
+                prev_status_emoji = '',
+                prev_status_text = '',
+                prev_status_until = null,
+                prev_status_pause_notifications = false
           where id = $1
          returning ",
         member_columns!()
@@ -839,11 +879,15 @@ async fn set_status(app: App, actor: Actor, req: SetStatus) -> Result<Member> {
     .bind(emoji)
     .bind(text)
     .bind(until.map(jiff_sqlx::Timestamp::from))
+    .bind(pause_notifications)
     .fetch_one(change.db())
     .await?;
 
     let member = updated.into_member(now);
-    announce(&mut change, member.clone()).await?;
+    // Keeping the status that a schedule shows changes nothing that other people can see.
+    if !same {
+        announce(&mut change, member.clone()).await?;
+    }
     change.commit().await?;
     Ok(member)
 }
@@ -971,6 +1015,10 @@ async fn clear_expired_pass(app: &App) -> Result<Pass> {
         "select workspace_id
            from members
           where status_until <= $1
+            and not exists (
+                select from scheduled_statuses ss
+                 where ss.workspace_id = members.workspace_id and ss.member_id = members.id and ss.state = 'active'
+            )
           group by workspace_id
           order by min(status_until)
           limit $2",
@@ -993,12 +1041,16 @@ async fn clear_expired_pass(app: &App) -> Result<Pass> {
             "with due as (
                  select id from members
                   where workspace_id = $1 and status_until <= $2
+                    and not exists (
+                        select from scheduled_statuses ss
+                         where ss.workspace_id = $1 and ss.member_id = members.id and ss.state = 'active'
+                    )
                   order by status_until, id
                   limit $3
                     for update skip locked
              )
              update members m
-                set status_emoji = '', status_text = '', status_until = null
+                set status_emoji = '', status_text = '', status_until = null, status_pause_notifications = false
                from due
               where m.id = due.id
              returning ",
