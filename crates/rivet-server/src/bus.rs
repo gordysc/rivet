@@ -1,0 +1,122 @@
+//! Carries notices between servers.
+//!
+//! Nothing here has to arrive. A lost [`Notice::Grew`] only delays events until the gateway next
+//! looks at the log by itself, and a lost [`Notice::Signal`] was about a moment that has passed.
+
+use std::time::Duration;
+
+use futures_util::StreamExt as _;
+use redis::AsyncCommands as _;
+use redis::aio::ConnectionManager;
+use rivet_core::event::Signal;
+use rivet_core::{MemberId, WorkspaceId};
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+use crate::change::Audience;
+
+/// The Redis channel every server listens to.
+const CHANNEL: &str = "rivet:notices";
+/// How many notices may wait for a slow listener before it misses some.
+const BACKLOG: usize = 4096;
+/// How long to wait before connecting to Redis again.
+const RETRY: Duration = Duration::from_secs(1);
+
+/// Something for every server to know.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Notice {
+    /// A workspace's log has new events.
+    Grew {
+        /// Which workspace.
+        workspace: WorkspaceId,
+    },
+    /// Something is happening right now, for clients to know.
+    Signal {
+        /// The workspace it's in.
+        workspace: WorkspaceId,
+        /// Who may know.
+        audience: Audience,
+        /// Who caused it. Their own devices aren't told.
+        from: MemberId,
+        /// What it is.
+        signal: Signal,
+    },
+}
+
+/// Reaches every server, this one included. Clones are cheap and share a connection.
+#[derive(Clone, Debug)]
+pub struct Bus {
+    /// What this server has heard.
+    heard: broadcast::Sender<Notice>,
+    /// Where to publish. `None` when this server is the only one.
+    redis: Option<ConnectionManager>,
+}
+
+impl Bus {
+    /// A bus for a server on its own.
+    #[must_use]
+    pub fn local() -> Self {
+        Self { heard: broadcast::Sender::new(BACKLOG), redis: None }
+    }
+
+    /// A bus shared with every server that uses the same Redis.
+    ///
+    /// # Errors
+    ///
+    /// When Redis can't be reached. Once it has been, later failures are retried.
+    pub async fn redis(url: &str) -> redis::RedisResult<Self> {
+        let client = redis::Client::open(url)?;
+        let heard = broadcast::Sender::new(BACKLOG);
+        let redis = ConnectionManager::new(client.clone()).await?;
+        tokio::spawn(hear(client, heard.clone()));
+        Ok(Self { heard, redis: Some(redis) })
+    }
+
+    /// Sends a notice to every server.
+    pub async fn publish(&self, notice: Notice) {
+        if let Some(redis) = &self.redis {
+            let sent = match serde_json::to_string(&notice) {
+                Ok(json) => redis.clone().publish::<_, _, ()>(CHANNEL, json).await.map_err(anyhow::Error::from),
+                Err(error) => Err(error.into()),
+            };
+            match sent {
+                // It comes back to this server as it does to the others.
+                Ok(()) => return,
+                Err(error) => tracing::warn!(%error, "couldn't reach the other servers"),
+            }
+        }
+        // Nobody listening is fine.
+        let _ = self.heard.send(notice);
+    }
+
+    /// Every notice from now on.
+    #[must_use]
+    pub fn listen(&self) -> broadcast::Receiver<Notice> {
+        self.heard.subscribe()
+    }
+}
+
+/// Passes on what Redis says for as long as anyone holds the bus, connecting again when it breaks.
+async fn hear(client: redis::Client, heard: broadcast::Sender<Notice>) {
+    loop {
+        if let Err(error) = hear_until_it_breaks(&client, &heard).await {
+            tracing::warn!(%error, "lost the connection to Redis");
+        }
+        tokio::time::sleep(RETRY).await;
+    }
+}
+
+async fn hear_until_it_breaks(client: &redis::Client, heard: &broadcast::Sender<Notice>) -> redis::RedisResult<()> {
+    let mut pubsub = client.get_async_pubsub().await?;
+    pubsub.subscribe(CHANNEL).await?;
+    let mut messages = pubsub.on_message();
+    while let Some(message) = messages.next().await {
+        match serde_json::from_slice(message.get_payload_bytes()) {
+            Ok(notice) => drop(heard.send(notice)),
+            // A newer server may say things this one doesn't know, while they're being replaced.
+            Err(error) => tracing::debug!(%error, "didn't understand a notice"),
+        }
+    }
+    Ok(())
+}

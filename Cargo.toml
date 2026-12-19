@@ -1,0 +1,69 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/gordysc/rivet"
+
+[workspace.dependencies]
+rivet-core = { path = "crates/rivet-core" }
+
+anyhow = "1"
+argon2 = "0.6"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.23"
+clap = { version = "4", features = ["derive", "env"] }
+futures-util = "0.3"
+jiff = { version = "1.1", features = ["serde"] }
+jiff-sqlx = { version = "1", features = ["postgres"] }
+rand = "0.10"
+redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "macros", "migrate", "json"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs", "io-util"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+tower-http = { version = "0.7", features = ["trace", "limit", "catch-panic", "compression-gzip"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+# CI turns warnings into errors, so every public item has a doc comment.
+missing_docs = "warn"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+bare_urls = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "warn"
+print_stdout = "warn"
+missing_errors_doc = "warn"
+missing_panics_doc = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+# Callback types read better where they're used than behind an alias.
+type_complexity = "allow"
+
+# Optimise what rarely changes, and keep our own crates fast to rebuild.
+[profile.dev]
+debug = "line-tables-only"
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

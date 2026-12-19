@@ -1,0 +1,50 @@
+# The server: the API, the gateway and the database behind them.
+[package]
+name = "rivet-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Rivet's server: the API, the real-time gateway, and the database behind them."
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rivet-core = { workspace = true, features = ["sqlx"] }
+# Errors that end the process, with the story of how they came about. Requests use `error::Error`.
+anyhow.workspace = true
+# Password hashing.
+argon2.workspace = true
+# HTTP and WebSockets.
+axum.workspace = true
+# Tokens as text.
+base64.workspace = true
+# The command line, whose options can also come from the environment.
+clap.workspace = true
+futures-util.workspace = true
+jiff.workspace = true
+# Timestamps in and out of Postgres.
+jiff-sqlx.workspace = true
+# Tokens nobody can guess.
+rand.workspace = true
+# Tells other servers about new events, when there's more than one.
+redis.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Tokens are stored as hashes.
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+# The tests talk to a real server as a client would.
+reqwest.workspace = true
+tokio-tungstenite.workspace = true

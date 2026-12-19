@@ -1,0 +1,1 @@
+{ "files": [{ "path": "AGENTS.md", "description": "Architecture and rules" }, { "path": "docs/architecture/overview.md", "description": "Why the parts fit together as they do" }, { "path": "crates/rivet-core/src/event.rs", "description": "The contract between the gateway and its clients" }] }

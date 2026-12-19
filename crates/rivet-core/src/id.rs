@@ -1,0 +1,78 @@
+//! IDs that can't be mixed up, and the position of an event in a workspace's log.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+macro_rules! ids {
+    ($($(#[$doc:meta])* $name:ident),* $(,)?) => {$(
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(transparent))]
+        pub struct $name(pub Uuid);
+
+        impl $name {
+            /// A new ID. They sort by when they were made, which keeps database indexes compact.
+            #[must_use]
+            #[expect(clippy::new_without_default, reason = "a default ID would be random, which surprises")]
+            pub fn new() -> Self {
+                Self(Uuid::now_v7())
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = uuid::Error;
+
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                s.parse().map(Self)
+            }
+        }
+    )*};
+}
+
+ids! {
+    /// One person's login. It can belong to many workspaces.
+    AccountId,
+    /// A company, which owns workspaces.
+    OrgId,
+    /// A place people work together.
+    WorkspaceId,
+    /// An account inside one workspace: what messages, mentions and channels refer to.
+    MemberId,
+    /// A channel or a direct message.
+    ChannelId,
+    /// A message, or a reply in a thread.
+    MessageId,
+    /// A link that lets people join a workspace.
+    InviteId,
+}
+
+/// A position in a workspace's event log.
+///
+/// Every durable event takes the next number in its workspace, with no gaps and in the order the
+/// changes were committed. Messages keep the number of the event that posted them, so it also
+/// orders a channel's history and marks how far someone has read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+#[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(transparent))]
+pub struct EventSeq(pub i64);
+
+impl EventSeq {
+    /// Before every event.
+    pub const ZERO: Self = Self(0);
+}
+
+impl fmt::Display for EventSeq {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
