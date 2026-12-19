@@ -95,6 +95,8 @@ that line.
 - Test what people can see happen, including what must be refused: another workspace, a private
   channel, a guest.
 - A bug fix starts with a test that fails.
+- When CI fails, `make check/ci-failures PR=56` prints the failed tests and their messages.
+  `make check/ci` shows every open pull request.
 
 ## Rules
 

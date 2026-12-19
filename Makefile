@@ -197,3 +197,13 @@ check/test: dev/up
 check/fix:
 	cargo clippy --workspace --all-targets --fix --allow-dirty --allow-staged
 	cargo fmt --all
+
+## check/ci: show CI on main and every open pull request
+.PHONY: check/ci
+check/ci:
+	@scripts/ci.sh status
+
+## check/ci-failures: show failed tests and other CI errors (PR=56, a run ID or a branch)
+.PHONY: check/ci-failures
+check/ci-failures:
+	@scripts/ci.sh failures "$${PR}"
