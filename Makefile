@@ -163,9 +163,13 @@ app/sheet:
 
 ## check/help: show the help for the check section
 
-## check/all: run every check CI runs on the code, worth doing before you push
+## check/quick: run all checks except the tests before you push
+.PHONY: check/quick
+check/quick: check/format check/migrations check/lint check/docs
+
+## check/all: run check/quick and the tests
 .PHONY: check/all
-check/all: check/format check/migrations check/lint check/docs check/test
+check/all: check/quick check/test
 
 ## check/format: check the formatting
 .PHONY: check/format

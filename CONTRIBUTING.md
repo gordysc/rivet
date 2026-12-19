@@ -17,7 +17,7 @@ it's for people too.
 
 ## Send a pull request
 
-- Run `make check/all`.
+- Run `make check/quick` before you push.
 - Title it as a [Conventional Commit](https://www.conventionalcommits.org), such as
   `fix(messages): keep the scroll position when a reply arrives`. Pull requests are squashed, so the
   title becomes the commit.

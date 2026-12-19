@@ -114,7 +114,9 @@ that line.
 
 ## Before you push
 
-`make check/all`, which runs the formatter, clippy, the docs and the tests as CI does.
+Before you push, run `make check/quick` to check formatting and migrations, run Clippy and build
+the docs. CI runs the tests on every pull request except those that only change documentation.
+`make check/all` runs the tests on your own computer too.
 
 Commits and PR titles are Conventional Commits, such as `feat(channels): add topics`. Keep a pull
 request to one issue. Greptile reviews each one once, when it's opened, so open it when it's ready,
