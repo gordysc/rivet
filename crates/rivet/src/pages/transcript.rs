@@ -354,23 +354,26 @@ fn row_at(app: &App, k: &Kit, place: Place, i: usize) -> El {
 fn top(home: &Home, transcript: &Transcript, k: &Kit, place: Place) -> El {
     let more = transcript.timeline(&home.store).is_some_and(Timeline::more_before);
     if more {
+        // The list gives its own key to the outermost element of each row, so these rows keep theirs
+        // one level down, where a test can find them.
         if let Some(reason) = &transcript.failed {
-            return row()
+            let failed = row()
                 .key("older-failed")
                 .w_full()
                 .px(20.0)
                 .py(12.0)
                 .gap(10.0)
                 .center()
-                .no_scroll_anchor()
                 .role("alert")
                 .child(icon(&icons::ALERT, 15.0).color(k.c.danger.icon))
                 .child(
                     text(format!("Couldn't load older messages. {reason}")).font(k.ty.ui).color(k.c.danger.fg).wrap().shrink().min_w(0.0),
                 )
                 .child(widgets::secondary(k, "Try again", move |s: &mut App| s.load_older(place)).key("retry-older"));
+            return col().w_full().no_scroll_anchor().child(failed);
         }
-        return row().key("older-loading").w_full().h(48.0).center().no_scroll_anchor().child(widgets::busy(k, "Loading older messages…"));
+        let loading = row().key("older-loading").w_full().h(48.0).center().child(widgets::busy(k, "Loading older messages…"));
+        return col().w_full().no_scroll_anchor().child(loading);
     }
     if place.thread.is_some() {
         return el().h(12.0);
