@@ -12,7 +12,7 @@ use rivet_server::bus::Bus;
 use rivet_server::mail::Mailer;
 use sqlx::PgPool;
 
-use crate::harness::{MailBox, PASSWORD, Person, extract_code, serve, serve_with, wait_for_xact_lock_waiter};
+use crate::harness::{MailBox, PASSWORD, PATIENCE, Person, extract_code, serve, serve_with, wait_for_xact_lock_waiter};
 
 /// Signs up, signs in across cases into separate sessions, signs out, and checks credential errors match.
 #[sqlx::test]
@@ -426,7 +426,7 @@ async fn verification_codes_asked_for_at_once_replace_each_other(db: PgPool) {
     let mut holder = db.begin().await.unwrap();
     sqlx::query("select id from accounts where id = $1 for update").bind(account).execute(&mut *holder).await.unwrap();
     let release = async {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + PATIENCE;
         loop {
             let waiting: i64 =
                 sqlx::query_scalar("select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'")
@@ -441,7 +441,14 @@ async fn verification_codes_asked_for_at_once_replace_each_other(db: PgPool) {
         }
         holder.commit().await.unwrap();
     };
-    let (first, second, ()) = tokio::join!(ada.call(RequestEmailVerification {}), ada.call(RequestEmailVerification {}), release);
+    let both = async { tokio::join!(ada.call(RequestEmailVerification {}), ada.call(RequestEmailVerification {})) };
+    // Pinned so that `select!` can poll it by reference, and it can be awaited afterwards.
+    tokio::pin!(both);
+    tokio::select! {
+        answers = &mut both => panic!("both requests must wait for the account, but they answered {answers:?}"),
+        () = release => {}
+    }
+    let (first, second) = both.await;
     first.unwrap();
     second.unwrap();
 
