@@ -754,7 +754,8 @@ impl App {
 
     /// Reports whether a modal dialog or full-page utility view covers the composer and must block
     /// composer drops.
-    fn has_blocking_dialog(&self) -> bool {
+    #[must_use]
+    pub fn has_blocking_dialog(&self) -> bool {
         self.confirm.is_some()
             || self.invite.is_some()
             || self.preferences_open.is_some()

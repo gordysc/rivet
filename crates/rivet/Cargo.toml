@@ -31,6 +31,9 @@ emojis.workspace = true
 jiff.workspace = true
 # Native windowing, layout, and rendering toolkit (`native-file-dialog` for OS pickers).
 rune.workspace = true
+# Native desktop notifications: freedesktop D-Bus and XDG portal on Linux, UNUserNotificationCenter
+# on macOS, and toast notifications on Windows (same Rune revision as `rune`).
+rune-notify.workspace = true
 # Shared UI widgets and shell layout (disables default features; enables `syntax`,
 # `markdown`, `chart`, `extra-widgets`, `menu`, `shell-layout`, `table`,
 # `media-viewer`, and `sortable`).

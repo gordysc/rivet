@@ -2550,6 +2550,7 @@ dependencies = [
  "rivet-core",
  "rune",
  "rune-kit",
+ "rune-notify",
  "rune-update",
  "serde",
  "serde_json",
@@ -3115,6 +3116,19 @@ version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=0e644dd1010392233fd88222abcb7eefeab5882f#0e644dd1010392233fd88222abcb7eefeab5882f"
 dependencies = [
  "rune-alloc",
+]
+
+[[package]]
+name = "rune-notify"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=0e644dd1010392233fd88222abcb7eefeab5882f#0e644dd1010392233fd88222abcb7eefeab5882f"
+dependencies = [
+ "js-sys",
+ "rune-core",
+ "rune-dbus",
+ "rune-objc",
+ "rune-win32",
+ "wasm-bindgen",
 ]
 
 [[package]]

@@ -397,6 +397,8 @@ impl App {
             home.focus(place);
         }
         self.home = Some(home);
+        // A clicked notice can open its conversation from the saved copy, before the server answers.
+        self.on_workspace_shown_notifications();
         self.changed();
     }
 

@@ -146,16 +146,11 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
     render_context_menu(home, ui);
     render_section_dialog(home, ui);
 
-    Sidebar::new()
-        .label("Channels")
-        .inset(0.0)
-        .header_padding(0.0, 8.0)
-        .header(workspace(app, home, ui))
-        .header(find(ui))
-        .header(controls(home, ui))
-        .body(body)
-        .footer(connection(home, ui))
-        .build(k)
+    let mut bar = Sidebar::new().label("Channels").inset(0.0).header_padding(0.0, 8.0).header(workspace(app, home, ui));
+    if let Some(paused) = crate::notifications::sidebar_paused_banner(app, home, k) {
+        bar = bar.header(paused);
+    }
+    bar.header(find(ui)).header(controls(home, ui)).body(body).footer(connection(home, ui)).build(k)
 }
 
 /// Builds the filter bar below "Find a channel": an "Unread only" toggle and a "New section" button.
@@ -789,6 +784,8 @@ fn build_channel_menu(menu: Menu, home: &Home, entry: &ChannelEntry) -> Menu {
     let muted = entry.membership.muted;
     let current_section = if starred { None } else { home.store.sections().section_for(id) };
     let move_sub_open = home.sidebar.menu.as_ref().is_some_and(|m| m.submenu == Some(SidebarSubmenu::MoveTo));
+    let notify_sub_open = home.sidebar.menu.as_ref().is_some_and(|m| m.submenu == Some(SidebarSubmenu::Notifications));
+    let notify_entries = crate::notifications::channel_menu_entries(entry);
 
     let mut move_entries: Vec<MenuEntry> = Vec::new();
     move_entries.push(MenuEntry::item(MenuItem::new("Starred").key("move-to-starred").icon(&icons::STAR).checked(starred).on_select(
@@ -845,6 +842,15 @@ fn build_channel_menu(menu: Menu, home: &Home, entry: &ChannelEntry) -> Menu {
             s.close_sidebar_menu();
             s.set_channel_starred(id, !starred);
         }))
+        .item(
+            MenuItem::new("Notifications").key("ctx-notifications").icon(&icons::BELL).submenu(notify_entries, notify_sub_open).on_submenu(
+                |s: &mut App, open| {
+                    if let Some(m) = s.home.as_mut().and_then(|home| home.sidebar.menu.as_mut()) {
+                        m.submenu = if open { Some(SidebarSubmenu::Notifications) } else { None };
+                    }
+                },
+            ),
+        )
         .item(
             MenuItem::new(if muted { "Unmute" } else { "Mute" })
                 .key("ctx-mute")

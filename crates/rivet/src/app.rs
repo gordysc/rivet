@@ -33,6 +33,7 @@ use crate::cache::{self, CacheStore};
 use crate::compose::{self, ComposerState, Editing};
 use crate::find::{DirectoryState, QuickSwitcherState, SearchState, record_recent_search, remove_recent_search};
 use crate::link_previews::PreviewImageCache;
+use crate::notifications::NotificationsState;
 use crate::pages::browse::Browser;
 use crate::pages::details::DetailsUi;
 use crate::pages::groups::GroupsState;
@@ -503,6 +504,8 @@ pub struct App {
     pub preferences_open: Option<Section>,
     /// Setting up the provider that refines drafts.
     pub writing: WritingHelp,
+    /// Desktop notifications, tray/badge bridge, and Preferences > Notifications state.
+    pub notifications: NotificationsState,
     /// What a field edits when what it belonged to went away with its last key on the way.
     pub(crate) stray: TextEdit,
     /// Fallback sortable state if a sidebar drag handler ever fires after a workspace closes.
@@ -556,6 +559,7 @@ impl App {
             preferences_saver: None,
             preferences_open: None,
             writing: WritingHelp::default(),
+            notifications: NotificationsState::default(),
             stray: TextEdit::default(),
             stray_sort: SortableState::default(),
             next_id: 0,
@@ -660,6 +664,7 @@ impl App {
         self.load_if_empty();
         self.mark_read();
         self.request_preview_images();
+        self.sync_notifications_shell();
     }
 
     /// Moves the clock on, expiring old notices and hover cards, and firing due backoff retries and search debounces.
@@ -697,6 +702,7 @@ impl App {
         if self.home.as_ref().is_some_and(|home| home.drafts_dirty) {
             self.save();
         }
+        self.tick_notifications(now);
     }
 
     // The workspace
@@ -867,6 +873,7 @@ impl App {
             // timelines and prune any lost channels while keeping surviving pending sends.
             self.cache_boot(true);
         }
+        self.on_workspace_shown_notifications();
         self.changed();
     }
 
@@ -898,6 +905,7 @@ impl App {
                 home.store.set_active(active);
                 self.cache_boot(false);
                 self.load_if_empty();
+                self.on_gateway_online();
                 self.flush_outbox();
                 if self.workspaces.is_empty() && self.account.is_some() {
                     self.refresh_account_silently();
@@ -906,6 +914,7 @@ impl App {
             Update::Offline { .. } => home.connection = Connection::Offline,
             Update::Signal(signal) => home.store.signal(signal, now),
             Update::Event { seq, event } => {
+                let during_catch_up = home.connection != Connection::Online;
                 let mut outbox_settled = false;
                 if let rivet_core::Event::MessagePosted { nonce: Some(nonce), .. } = &event {
                     home.attach.finish_pending(*nonce);
@@ -932,6 +941,7 @@ impl App {
                     }
                     _ => None,
                 };
+                let notify_event = event.clone();
                 let applied = home.store.apply(seq, event);
                 if applied.applied {
                     home.synced_at = Some(now);
@@ -939,7 +949,7 @@ impl App {
                 if let Some(event) = cache_copy {
                     self.cache_event(seq, &event, &applied);
                 }
-                self.react_to(applied);
+                self.react_to(applied.clone());
                 if outbox_settled {
                     self.flush_outbox();
                 }
@@ -949,6 +959,7 @@ impl App {
                 if let Some(message) = expand_candidate {
                     self.request_expansions_for(&message);
                 }
+                self.on_gateway_event_notify(&notify_event, &applied, during_catch_up);
             }
             Update::Reload => self.reload_workspace(),
             Update::SignedOut(error) => {
@@ -1013,6 +1024,7 @@ impl App {
         self.home = None;
         self.close_invite();
         self.close_workspace_pages();
+        self.on_workspace_left_notifications();
         self.sign_in.error = None;
     }
 
@@ -1127,6 +1139,7 @@ impl App {
         self.sign_in = SignIn { server, ..SignIn::default() };
         self.close_invite();
         self.close_workspace_pages();
+        self.on_signed_out_notifications();
     }
 
     // What's kept
@@ -2024,6 +2037,11 @@ impl App {
     pub fn open_preferences(&mut self, section: Section) {
         self.workspace_menu = false;
         self.preferences_open = Some(section);
+        if section == Section::Notifications
+            && let Some(home) = &self.home
+        {
+            self.notifications.sync_schedule_editor(home.store.workspace().id, home.store.me().dnd_schedule.as_ref());
+        }
         if section == Section::Writing {
             // The person may have installed a tool or signed in to it since the last time.
             self.check_provider();
@@ -2036,6 +2054,10 @@ impl App {
         // An API key that was typed and not saved doesn't stay in memory.
         self.writing.key = TextEdit::default();
         self.writing.error = None;
+        self.notifications.custom_pause_open = false;
+        self.notifications.keyword_error = None;
+        self.notifications.custom_pause_error = None;
+        self.notifications.schedule_error = None;
     }
 
     /// Queues local preferences to be written off the UI thread when persistence is configured.
@@ -2188,33 +2210,34 @@ impl App {
     /// 2. Workspace invite dialog (`invite`)
     /// 3. Status dialog emoji picker (`profile` inner)
     /// 4. Status or edit-profile dialog (`profile` dialogs)
-    /// 5. Preferences dialog (`preferences_open`)
-    /// 6. Quick switcher (`quick_switcher`)
-    /// 7. Create-channel, add-people, or direct-message dialog (`browser` dialogs)
-    /// 8. Channel details inner editor or add-people picker (`details` inner)
-    /// 9. Channel details dialog (`details`)
-    /// 10. User groups dialog, or a group card opened over it (`home.groups.manager`)
-    /// 11. Workspace menu (`workspace_menu`)
-    /// 12. Own-avatar account menu (`profile.self_menu`)
-    /// 13. Search filter or sort menu (`search.menu`)
-    /// 14. Reaction picker (`home.reaction_picker`)
-    /// 15. Message context menu (`home.message_menu`)
-    /// 16. Sidebar section dialog (`home.sidebar.dialog`)
-    /// 17. Sidebar context menu (`home.sidebar.menu`)
-    /// 18. File-drop highlight (`home.attach.drop_hover`)
-    /// 19. Member hover card (`profile` hover card)
-    /// 20. Standalone user group card (`home.groups.card`)
-    /// 21. Composer suggestions or link form
-    /// 22. Inline attachment rename (`home.attach.renaming`)
-    /// 23. Waiting-to-send attachment bar (`cancel_active_waiting_send`)
-    /// 24. Inline message edit (`home.editing`)
-    /// 25. Thread pane (`home.thread`)
-    /// 26. Profile pane (`profile.open`)
-    /// 27. Full search page (`search.is_page()`)
-    /// 28. Channel browser page (`browser.is_page()`)
-    /// 29. People directory page (`directory.open`)
-    /// 30. Read-only channel preview (`home.is_previewing()`)
-    /// 31. Docked search results pane (`search.is_docked()`)
+    /// 5. Custom notification pause input inside Preferences (`notifications.custom_pause_open`)
+    /// 6. Preferences dialog (`preferences_open`)
+    /// 7. Quick switcher (`quick_switcher`)
+    /// 8. Create-channel, add-people, or direct-message dialog (`browser` dialogs)
+    /// 9. Channel details inner editor or add-people picker (`details` inner)
+    /// 10. Channel details dialog (`details`)
+    /// 11. User groups dialog, or a group card opened over it (`home.groups.manager`)
+    /// 12. Workspace menu (`workspace_menu`)
+    /// 13. Own-avatar account menu (`profile.self_menu`)
+    /// 14. Search filter or sort menu (`search.menu`)
+    /// 15. Reaction picker (`home.reaction_picker`)
+    /// 16. Message context menu (`home.message_menu`)
+    /// 17. Sidebar section dialog (`home.sidebar.dialog`)
+    /// 18. Sidebar context menu (`home.sidebar.menu`)
+    /// 19. File-drop highlight (`home.attach.drop_hover`)
+    /// 20. Member hover card (`profile` hover card)
+    /// 21. Standalone user group card (`home.groups.card`)
+    /// 22. Composer suggestions or link form
+    /// 23. Inline attachment rename (`home.attach.renaming`)
+    /// 24. Waiting-to-send attachment bar (`cancel_active_waiting_send`)
+    /// 25. Inline message edit (`home.editing`)
+    /// 26. Thread pane (`home.thread`)
+    /// 27. Profile pane (`profile.open`)
+    /// 28. Full search page (`search.is_page()`)
+    /// 29. Channel browser page (`browser.is_page()`)
+    /// 30. People directory page (`directory.open`)
+    /// 31. Read-only channel preview (`home.is_previewing()`)
+    /// 32. Docked search results pane (`search.is_docked()`)
     ///
     /// Restores keyboard focus cleanly on close. Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
@@ -2230,6 +2253,12 @@ impl App {
             return true;
         }
         if self.profile.close_dialogs(tx) {
+            return true;
+        }
+        if self.preferences_open == Some(Section::Notifications) && self.notifications.custom_pause_open {
+            self.notifications.custom_pause_open = false;
+            self.notifications.custom_pause_error = None;
+            tx.focus("dnd-pause-custom", false);
             return true;
         }
         if self.preferences_open.is_some() {

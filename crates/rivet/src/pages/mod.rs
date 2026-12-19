@@ -7,6 +7,7 @@ pub mod details;
 pub mod directory;
 pub mod groups;
 pub mod message_actions;
+pub mod notifications;
 pub mod preferences;
 pub mod profile;
 pub mod quick_switcher;

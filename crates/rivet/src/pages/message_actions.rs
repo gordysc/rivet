@@ -959,6 +959,12 @@ impl App {
     /// Also works for an unjoined public channel already entered into read-only preview mode via
     /// [`App::preview_channel`].
     pub fn open_message_link(&mut self, link: MessageLink, tx: &mut Tx) {
+        self.open_message_link_opt(link, Some(tx));
+    }
+
+    /// Shared implementation of [`Self::open_message_link`] that also works without an active Rune
+    /// [`Tx`] (for example when finishing a cross-workspace jump after a notification click).
+    pub(crate) fn open_message_link_opt(&mut self, link: MessageLink, tx: Option<&mut Tx>) {
         let now = self.now;
         let Some(home) = &self.home else { return };
         if link.workspace != home.store.workspace().id {
@@ -998,7 +1004,9 @@ impl App {
                     tr.request_scroll_to(link.message);
                 }
             }
-            tx.scroll_center_in(transcript::list_key(target_place), transcript::row_dom_key(link.message));
+            if let Some(tx) = tx {
+                tx.scroll_center_in(transcript::list_key(target_place), transcript::row_dom_key(link.message));
+            }
             self.changed();
             return;
         }
