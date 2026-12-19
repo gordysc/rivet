@@ -6,6 +6,7 @@ use jiff::Timestamp;
 use rivet_core::channel::{ChannelKind, Membership};
 use rivet_core::event::Mentions;
 use rivet_core::file::{File, MAX_PER_MESSAGE};
+use rivet_core::links::LinkPreview;
 use rivet_core::message::{
     Anchor, Delete, Edit, History, HistoryOutput, MAX_PAGE, MAX_TEXT, Message, MessageKind, Post, React, Reaction, ThreadSummary,
 };
@@ -19,7 +20,7 @@ use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::channels::{access, writable};
 use crate::rpc::Rpc;
-use crate::{App, Result, files, workspaces};
+use crate::{App, Result, files, links, workspaces};
 
 /// The most different emoji one message can have.
 const MAX_REACTIONS: i64 = 50;
@@ -61,6 +62,8 @@ pub(crate) struct MessageRow {
     reactions: Json<Vec<Reaction>>,
     /// Files attached to this message, ordered by position.
     files: Json<Vec<File>>,
+    /// External link previews attached to this message, ordered by position.
+    previews: Json<Vec<LinkPreview>>,
     /// When the message was posted.
     created_at: jiff_sqlx::Timestamp,
     /// When the message was last edited, if ever.
@@ -89,6 +92,7 @@ impl From<MessageRow> for Message {
             replies,
             reactions: row.reactions.0,
             files: row.files.0,
+            previews: row.previews.0,
             created_at: row.created_at.to_jiff(),
             edited_at: row.edited_at.map(|t| t.to_jiff()),
             deleted: row.deleted,
@@ -174,11 +178,9 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
         return Ok(message);
     }
     writable(change.db(), &actor, req.channel).await?;
-    if mentions.everyone {
-        let settings = workspaces::fetch_settings(change.db(), actor.workspace).await?;
-        if !settings.mention_everyone.allows(actor.role) {
-            return Err(ApiError::forbidden("You aren't allowed to notify everyone in a channel.").into());
-        }
+    let settings = workspaces::fetch_settings(change.db(), actor.workspace).await?;
+    if mentions.everyone && !settings.mention_everyone.allows(actor.role) {
+        return Err(ApiError::forbidden("You aren't allowed to notify everyone in a channel.").into());
     }
     if let Some(root) = req.thread {
         // Match history's visibility rule (and Slack's): a deleted root with no replies is gone
@@ -207,7 +209,11 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
         files: &req.files,
     };
     let message = insert(&mut change, &actor, req.channel, &new, &mut mentions, now).await?;
+    let wake_links = links::sync_on_post(&mut change, message.id, text, settings.link_previews, now).await?;
     change.commit().await?;
+    if wake_links {
+        app.links.wake();
+    }
     Ok(message)
 }
 
@@ -590,6 +596,7 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
             .await?
             .members
     };
+    let wake_links = links::sync_on_edit(&mut change, before.id, text, settings.link_previews, now).await?;
     let message = fetch(change.db(), before.id).await?;
     change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message: message.clone() }).await?;
     if let Some(root) = before.thread.or_else(|| before.replies.is_some().then_some(before.id)) {
@@ -633,6 +640,9 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
         }
     }
     change.commit().await?;
+    if wake_links {
+        app.links.wake();
+    }
     Ok(message)
 }
 
@@ -672,6 +682,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
         .await?;
     sqlx::query("delete from mentions where message_id = $1").bind(before.id).execute(change.db()).await?;
     sqlx::query("delete from reactions where message_id = $1").bind(before.id).execute(change.db()).await?;
+    links::clear_on_delete(&mut change, before.id).await?;
     crate::pins::drop_for_message(&mut change, before.channel, before.id).await?;
     let message = fetch(change.db(), before.id).await?;
     change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message }).await?;
@@ -756,9 +767,11 @@ async fn react(app: App, actor: Actor, req: React) -> Result<Empty> {
     Ok(Empty {})
 }
 
-/// Handles `messages.history`, reading the log position and messages in one repeatable-read snapshot.
+/// Handles `messages.history`, reading the log position, messages, and per-reader message link
+/// expansions in one repeatable-read snapshot.
 async fn history(app: App, actor: Actor, req: History) -> Result<HistoryOutput> {
     let mut tx = app.snapshot().await?;
+    let actor = actor.refresh(&mut tx, app.now()).await?;
     let channel = access(&mut tx, &actor, req.channel).await?.channel.id;
     let seq: EventSeq =
         sqlx::query_scalar("select event_seq from workspaces where id = $1").bind(actor.workspace).fetch_one(&mut *tx).await?;
@@ -775,11 +788,12 @@ async fn history(app: App, actor: Actor, req: History) -> Result<HistoryOutput> 
             (source.older(&mut tx, seq, before).await?, source.newer(&mut tx, from, limit - before).await?)
         }
     };
-    tx.commit().await?;
     let mut messages = older.messages;
     messages.reverse();
     messages.extend(newer.messages);
-    Ok(HistoryOutput { messages, more_before: older.more, more_after: newer.more, seq })
+    let expansions = links::expand_for_messages(&mut tx, &actor, &messages).await?;
+    tx.commit().await?;
+    Ok(HistoryOutput { messages, more_before: older.more, more_after: newer.more, seq, expansions })
 }
 
 /// What a page of history is read from: a channel, or one thread in it.

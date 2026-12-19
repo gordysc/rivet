@@ -180,6 +180,22 @@ pub fn has_link(text: &str) -> bool {
     parse(text).iter().flat_map(inlines).any(|inline| matches!(inline, Inline::Link { .. }))
 }
 
+/// Unique `http://` and `https://` links in a message, in the order they appear. Links inside
+/// code blocks or inline code don't count.
+#[must_use]
+pub fn links(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for inline in parse(text).iter().flat_map(inlines) {
+        if let Inline::Link { url, .. } = inline
+            && (url.starts_with("http://") || url.starts_with("https://"))
+            && !found.contains(url)
+        {
+            found.push(url.clone());
+        }
+    }
+    found
+}
+
 /// A message as one line of plain words, for notifications and previews.
 ///
 /// `member`, `channel` and `group` give the names to show.
@@ -271,7 +287,7 @@ fn is_single_line_fence(opening: &str) -> bool {
 }
 
 /// Everything inline in a block, in order.
-fn inlines(block: &Block) -> impl Iterator<Item = &Inline> {
+pub(crate) fn inlines(block: &Block) -> impl Iterator<Item = &Inline> {
     let (lines, items): (&[Inline], &[ListItem]) = match block {
         Block::Paragraph(content) | Block::Quote(content) => (content, &[]),
         Block::List(items) => (&[], items),
@@ -586,6 +602,11 @@ mod tests {
         assert!(!has_link("`https://example.com`"));
         assert!(!has_link("```\nhttps://example.com\n```"));
         assert!(!has_link("<javascript:alert(1)|click>"));
+        assert_eq!(
+            links("see https://a.example and `https://code.example` and <https://b.example|B> and https://a.example <mailto:x@y.z>"),
+            vec!["https://a.example", "https://b.example"]
+        );
+        assert!(links("```\nhttps://fenced.example\n```").is_empty());
     }
 
     /// Lists, quotes, fenced code and paragraphs split cleanly into blocks.

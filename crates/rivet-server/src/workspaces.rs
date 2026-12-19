@@ -47,6 +47,8 @@ struct WorkspaceRow {
     message_edit_window_secs: Option<i32>,
     /// Lowercase email domains allowed to join without an invite.
     allowed_domains: Vec<String>,
+    /// Whether external link previews are fetched in this workspace.
+    link_previews: bool,
     /// Creation time.
     created_at: jiff_sqlx::Timestamp,
 }
@@ -66,6 +68,7 @@ impl From<WorkspaceRow> for Workspace {
                 manage_groups: row.who_can_manage_groups,
                 message_edit_window: EditWindow::from_db_secs(row.message_edit_window_secs),
                 allowed_domains: row.allowed_domains,
+                link_previews: row.link_previews,
             },
             created_at: row.created_at.to_jiff(),
         }
@@ -87,6 +90,8 @@ struct SettingsRow {
     message_edit_window_secs: Option<i32>,
     /// Lowercase email domains allowed to join without an invite.
     allowed_domains: Vec<String>,
+    /// Whether external link previews are fetched in this workspace.
+    link_previews: bool,
 }
 
 /// Reads a workspace's settings on an existing connection or transaction.
@@ -97,7 +102,7 @@ struct SettingsRow {
 pub(crate) async fn fetch_settings(db: &mut PgConnection, id: WorkspaceId) -> Result<WorkspaceSettings> {
     let row: SettingsRow = sqlx::query_as(
         "select who_can_create_channels, who_can_invite, who_can_mention_everyone,
-                who_can_manage_groups, message_edit_window_secs, allowed_domains
+                who_can_manage_groups, message_edit_window_secs, allowed_domains, link_previews
            from workspaces where id = $1",
     )
     .bind(id)
@@ -110,6 +115,7 @@ pub(crate) async fn fetch_settings(db: &mut PgConnection, id: WorkspaceId) -> Re
         manage_groups: row.who_can_manage_groups,
         message_edit_window: EditWindow::from_db_secs(row.message_edit_window_secs),
         allowed_domains: row.allowed_domains,
+        link_previews: row.link_previews,
     })
 }
 
@@ -391,7 +397,7 @@ async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
 pub(crate) async fn fetch_workspace(db: &mut PgConnection, id: WorkspaceId) -> Result<Workspace> {
     let row: WorkspaceRow = sqlx::query_as(
         "select id, org_id, name, slug, icon_file_id, who_can_create_channels, who_can_invite,
-                who_can_mention_everyone, who_can_manage_groups, message_edit_window_secs, allowed_domains, created_at
+                who_can_mention_everyone, who_can_manage_groups, message_edit_window_secs, allowed_domains, link_previews, created_at
            from workspaces where id = $1",
     )
     .bind(id)
@@ -422,7 +428,8 @@ struct EntryRow {
 pub async fn entries(db: &PgPool, account: AccountId, now: Timestamp) -> Result<Vec<WorkspaceEntry>> {
     let rows: Vec<EntryRow> = sqlx::query_as(
         "select w.id, w.org_id, w.name, w.slug, w.icon_file_id, w.who_can_create_channels, w.who_can_invite,
-                w.who_can_mention_everyone, w.who_can_manage_groups, w.message_edit_window_secs, w.allowed_domains, w.created_at,
+                w.who_can_mention_everyone, w.who_can_manage_groups, w.message_edit_window_secs, w.allowed_domains,
+                w.link_previews, w.created_at,
                 o.name as org_name, m.id as member_id, m.role
            from members m join workspaces w on w.id = m.workspace_id join organizations o on o.id = w.org_id
           where m.account_id = $1

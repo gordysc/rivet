@@ -556,6 +556,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     let next_manage_groups = req.manage_groups.unwrap_or(before.settings.manage_groups);
     let next_edit_window = edit_window.unwrap_or(before.settings.message_edit_window);
     let next_domains = allowed_domains.unwrap_or_else(|| before.settings.allowed_domains.clone());
+    let next_link_previews = req.link_previews.unwrap_or(before.settings.link_previews);
 
     // Prevent admins from lowering an owner-only restriction or locking themselves out with one.
     let touches_owner_policy = [
@@ -595,6 +596,9 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     if next_domains != before.settings.allowed_domains {
         details.insert("allowed_domains".into(), json!({ "from": before.settings.allowed_domains, "to": next_domains }));
     }
+    if next_link_previews != before.settings.link_previews {
+        details.insert("link_previews".into(), json!({ "from": before.settings.link_previews, "to": next_link_previews }));
+    }
     if details.is_empty() {
         return Ok(before);
     }
@@ -608,7 +612,8 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
                 who_can_mention_everyone = $6,
                 who_can_manage_groups = $7,
                 message_edit_window_secs = $8,
-                allowed_domains = $9
+                allowed_domains = $9,
+                link_previews = $10
           where id = $1",
     )
     .bind(actor.workspace)
@@ -620,6 +625,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     .bind(next_manage_groups)
     .bind(next_edit_window.to_db_secs())
     .bind(&next_domains)
+    .bind(next_link_previews)
     .execute(change.db())
     .await?;
 

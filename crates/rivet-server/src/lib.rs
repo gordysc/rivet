@@ -24,6 +24,7 @@ pub mod gateway;
 pub mod groups;
 pub mod invites;
 pub mod limits;
+pub mod links;
 pub mod mail;
 pub mod members;
 pub mod messages;

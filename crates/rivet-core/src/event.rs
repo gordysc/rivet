@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::bookmarks::Bookmark;
 use crate::channel::{Channel, ChannelEntry, Membership};
 use crate::group::Group;
+use crate::links::LinkPreview;
 use crate::message::Message;
 use crate::pins::Pin;
 use crate::saved::SavedEntry;
@@ -86,6 +87,18 @@ pub enum Event {
     MessageUpdated {
         /// The message as it is now.
         message: Message,
+    },
+    /// A message's link previews changed: the server fetched one, or someone removed one.
+    LinkPreviewsUpdated {
+        /// The channel the message is in.
+        channel: ChannelId,
+        /// The message whose previews changed.
+        message: MessageId,
+        /// The previews attached to the message now, in the order their URLs appear.
+        previews: Vec<LinkPreview>,
+        /// Links to messages in this message that no longer show the message they point to.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dismissed: Vec<String>,
     },
     /// Someone added a reaction or took one back.
     ReactionUpdated {

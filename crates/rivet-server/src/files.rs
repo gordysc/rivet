@@ -265,7 +265,7 @@ async fn save(app: &App, actor: &Actor, name: &str, key: &str, received: &Receiv
 /// Records that bytes are about to be stored under `key`, before any are. If nothing
 /// [keeps](keep_key) them within [`CLAIM_TTL`], the sweep removes them, even when this server has
 /// stopped meanwhile.
-async fn claim_key(app: &App, key: &str) -> Result<()> {
+pub(crate) async fn claim_key(app: &App, key: &str) -> Result<()> {
     sqlx::query("insert into storage_deletions (storage_key, retry_after) values ($1, now() + make_interval(secs => $2))")
         .bind(key)
         .bind(CLAIM_TTL.as_secs_f64())
@@ -276,7 +276,7 @@ async fn claim_key(app: &App, key: &str) -> Result<()> {
 
 /// Takes back the claim on `key`, in the transaction that adds the row holding it. Returns `false`
 /// when the claim has run out, because the sweep may be removing the bytes at this moment.
-async fn keep_key(db: &mut PgConnection, key: &str) -> Result<bool> {
+pub(crate) async fn keep_key(db: &mut PgConnection, key: &str) -> Result<bool> {
     // The sweep moves `retry_after` when it takes a key, and so does `release_key`. Only a claim
     // that neither has touched still matches.
     let kept = sqlx::query("delete from storage_deletions where storage_key = $1 and retry_after = created_at + make_interval(secs => $2)")
@@ -290,7 +290,7 @@ async fn keep_key(db: &mut PgConnection, key: &str) -> Result<bool> {
 /// Gives a claimed key to the next sweep. The bytes aren't removed here: when a commit fails because
 /// the connection broke, the row may be saved all the same. The claim is then gone, and this does
 /// nothing.
-async fn release_key(app: &App, key: &str) {
+pub(crate) async fn release_key(app: &App, key: &str) {
     if let Err(error) =
         sqlx::query("update storage_deletions set retry_after = now() where storage_key = $1").bind(key).execute(&app.db).await
     {
@@ -530,7 +530,7 @@ async fn refuse_if_archived(db: &mut PgConnection, actor: &Actor, file: &StoredF
 }
 
 /// Streams an object from storage with security headers, private caching, ETag and Range support.
-async fn serve_object(
+pub(crate) async fn serve_object(
     storage: &Storage,
     key: &str,
     size: u64,

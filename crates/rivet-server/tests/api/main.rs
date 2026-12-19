@@ -13,6 +13,7 @@ mod gateway;
 mod groups;
 mod harness;
 mod limits;
+mod links;
 mod members;
 mod messages;
 mod pins;

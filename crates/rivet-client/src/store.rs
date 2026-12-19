@@ -10,6 +10,7 @@ use rivet_core::bookmarks::{self, Bookmark};
 use rivet_core::channel::{ChannelEntry, ChannelKind};
 use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::group::Group;
+use rivet_core::links::{LinkPreview, MessageExpansion, message_links};
 use rivet_core::member::Member;
 use rivet_core::message::{Anchor, History, HistoryOutput, Message, MessageKind, Post, Reaction};
 use rivet_core::pins::{self, Pin};
@@ -325,6 +326,24 @@ impl Timeline {
         changed
     }
 
+    /// Replaces the link previews on `message` observed at `at` if it is in this timeline and
+    /// `at` is strictly newer than its known position.
+    fn update_previews(&mut self, message: MessageId, previews: &[LinkPreview], at: EventSeq) -> bool {
+        if self.known_at.get(&message).is_some_and(|&known| at <= known) {
+            return false;
+        }
+        let Some(Item::Message(msg)) = self.items.iter_mut().find(|item| matches!(item, Item::Message(m) if m.id == message)) else {
+            return false;
+        };
+        self.known_at.insert(message, at);
+        if msg.previews != previews {
+            msg.previews = previews.to_vec();
+            self.bump();
+            return true;
+        }
+        false
+    }
+
     /// Increments `version` with wrapping arithmetic so callers see the timeline changed.
     fn bump(&mut self) {
         self.version = self.version.wrapping_add(1);
@@ -387,6 +406,15 @@ enum RecentEvent {
     },
     /// A member added or removed a reaction on a message.
     Reaction(ReactionChange),
+    /// A message's external link previews changed.
+    LinkPreviewsUpdated {
+        /// Channel holding the message.
+        channel: ChannelId,
+        /// Message whose previews changed.
+        message: MessageId,
+        /// Updated previews list.
+        previews: Vec<LinkPreview>,
+    },
     /// A message was pinned to a channel.
     PinAdded {
         /// The newly added pin.
@@ -492,6 +520,11 @@ pub struct Store {
     /// Highest event position at or before which buffered history may be incomplete (starts at boot
     /// `seq` and advances on buffer eviction or `Event::Unknown`).
     recent_floor: EventSeq,
+    /// Per-reader same-workspace message link expansions, keyed by the referencing message's ID.
+    expansions: HashMap<MessageId, Vec<MessageExpansion>>,
+    /// Links to messages that someone removed the expansion of, for each referencing message. They
+    /// never expand again, so an answer that is older than the removal can't bring one back.
+    dismissed_links: HashMap<MessageId, HashSet<String>>,
     /// Followed threads and the unread-threads badge count.
     followed: ThreadStore,
 }
@@ -550,6 +583,8 @@ impl Store {
             removed_channels: HashMap::new(),
             recent_events: VecDeque::new(),
             recent_floor: boot.seq,
+            expansions: HashMap::new(),
+            dismissed_links: HashMap::new(),
             followed,
         })
     }
@@ -603,6 +638,42 @@ impl Store {
             && message.kind == MessageKind::Text
             && !message.deleted
             && self.workspace.settings.message_edit_window.allows(message.created_at, now)
+    }
+
+    /// Whether external link previews are enabled for this workspace.
+    #[must_use]
+    pub fn link_previews_enabled(&self) -> bool {
+        self.workspace.settings.link_previews
+    }
+
+    /// Expanded same-workspace message links resolved for `message`, if any.
+    #[must_use]
+    pub fn expansions(&self, message: MessageId) -> &[MessageExpansion] {
+        self.expansions.get(&message).map_or(&[], Vec::as_slice)
+    }
+
+    /// Stores expanded same-workspace message links returned by `links.expand`, replacing any
+    /// previous expansions for each source message included in `expansions`.
+    pub fn add_expansions(&mut self, expansions: Vec<MessageExpansion>) {
+        let mut grouped: HashMap<MessageId, Vec<MessageExpansion>> = HashMap::new();
+        for item in expansions {
+            grouped.entry(item.source).or_default().push(item);
+        }
+        for (source, list) in grouped {
+            self.set_expansions(source, list);
+        }
+    }
+
+    /// Replaces the stored same-workspace message expansions for `message`.
+    pub fn set_expansions(&mut self, message: MessageId, mut expansions: Vec<MessageExpansion>) {
+        if let Some(dismissed) = self.dismissed_links.get(&message) {
+            expansions.retain(|expansion| !dismissed.contains(&expansion.url));
+        }
+        if expansions.is_empty() {
+            self.expansions.remove(&message);
+        } else {
+            self.expansions.insert(message, expansions);
+        }
     }
 
     /// The current member.
@@ -805,6 +876,9 @@ impl Store {
                 RecentEvent::Reaction(change) if change.channel == channel => {
                     apply_pin_reaction(&mut pins, change);
                 }
+                RecentEvent::LinkPreviewsUpdated { channel: ev_channel, message, previews } if *ev_channel == channel => {
+                    apply_pin_previews(&mut pins, *message, previews);
+                }
                 _ => {}
             }
         }
@@ -942,6 +1016,9 @@ impl Store {
                             RecentEvent::Reaction(change) if change.message == id => {
                                 apply_reaction(&mut msg.reactions, &change.emoji, change.member, change.on);
                             }
+                            RecentEvent::LinkPreviewsUpdated { message, previews, .. } if *message == id => {
+                                msg.previews = previews.clone();
+                            }
                             _ => {}
                         }
                     }
@@ -1045,6 +1122,10 @@ impl Store {
                         if self.followed.on_became_guest(seq, &self.channels) {
                             applied.threads = true;
                         }
+                        self.expansions.retain(|_, list| {
+                            list.retain(|exp| self.channels.contains_key(&exp.channel));
+                            !list.is_empty()
+                        });
                     }
                 }
                 if member.deactivated {
@@ -1138,6 +1219,20 @@ impl Store {
                     applied.threads = true;
                 }
                 self.apply_message_updated(seq, message, &mut applied);
+            }
+            Event::LinkPreviewsUpdated { channel, message, previews, dismissed } => {
+                self.record_recent(seq, RecentEvent::LinkPreviewsUpdated { channel, message, previews: previews.clone() });
+                if self.followed.on_link_previews_updated(seq, channel, message, &previews) {
+                    applied.threads = true;
+                }
+                self.apply_link_previews_updated(seq, channel, message, &previews, &mut applied);
+                if !dismissed.is_empty() {
+                    self.dismissed_links.entry(message).or_default().extend(dismissed);
+                    if let Some(list) = self.expansions.remove(&message) {
+                        self.set_expansions(message, list);
+                    }
+                    applied.channel = Some(channel);
+                }
             }
             Event::ReactionUpdated { channel, message, emoji, member, on } => {
                 let change = ReactionChange { channel, message, emoji, member, on };
@@ -1299,6 +1394,23 @@ impl Store {
         if !final_tl.more_after {
             self.reconcile_carried_pending(&final_tl, request.channel, request.thread);
             self.attach_pending(&mut final_tl, request.channel, request.thread);
+        }
+
+        // Update cached per-reader message expansions for the messages in this page, filtering out
+        // any URLs removed by newer live edits or messages deleted after `output.seq`.
+        let mut page_expansions: HashMap<MessageId, Vec<MessageExpansion>> = HashMap::new();
+        for exp in output.expansions {
+            page_expansions.entry(exp.source).or_default().push(exp);
+        }
+        for msg in final_tl.confirmed_messages() {
+            if msg.deleted {
+                self.expansions.remove(&msg.id);
+            } else if let Some(mut list) = page_expansions.remove(&msg.id) {
+                retain_linked(&mut list, &msg.text);
+                self.set_expansions(msg.id, list);
+            } else if final_tl.known_at.get(&msg.id).is_some_and(|&known| known <= output.seq) {
+                self.expansions.remove(&msg.id);
+            }
         }
 
         if let Some(existing) = &old {
@@ -1628,6 +1740,10 @@ impl Store {
         }
         if drop_saved {
             self.saved_access_revoked_at.insert(channel, at);
+            self.expansions.retain(|_, list| {
+                list.retain(|exp| exp.channel != channel);
+                !list.is_empty()
+            });
             let dropped: Vec<MessageId> =
                 self.saved.iter().filter(|(_, record)| record.entry.channel == channel).map(|(&id, _)| id).collect();
             if !dropped.is_empty() {
@@ -1757,6 +1873,19 @@ impl Store {
 
     /// Applies an edited, deleted, or summary-updated message to its channel and thread timelines.
     fn apply_message_updated(&mut self, seq: EventSeq, message: Message, applied: &mut Applied) {
+        if message.deleted {
+            self.expansions.remove(&message.id);
+            // Also drop any expansion in another message that pointed to this now-deleted message.
+            self.expansions.retain(|_, list| {
+                list.retain(|exp| exp.message != message.id);
+                !list.is_empty()
+            });
+        } else if let Some(list) = self.expansions.get_mut(&message.id) {
+            retain_linked(list, &message.text);
+            if list.is_empty() {
+                self.expansions.remove(&message.id);
+            }
+        }
         let keep_in_channel = !message.deleted || message.replies.as_ref().is_some_and(|r| r.count > 0);
         let channel = message.channel;
         let thread_target = message.thread.or_else(|| self.threads.contains_key(&message.id).then_some(message.id));
@@ -1843,6 +1972,55 @@ impl Store {
             if tl.update_reaction(change.message, &change.emoji, change.member, change.on, seq) {
                 applied.thread = Some(root);
                 applied.channel.get_or_insert(change.channel);
+            }
+            if !tl.more_after {
+                tl.tail_seq = tl.tail_seq.max(seq);
+            }
+        }
+    }
+
+    /// Replaces link previews on `message` across timelines, pins, saved items, and loaded threads.
+    fn apply_link_previews_updated(
+        &mut self,
+        seq: EventSeq,
+        channel: ChannelId,
+        message: MessageId,
+        previews: &[LinkPreview],
+        applied: &mut Applied,
+    ) {
+        if let Some(tl) = self.timelines.get_mut(&channel) {
+            if tl.update_previews(message, previews, seq) {
+                applied.channel = Some(channel);
+            }
+            if !tl.more_after {
+                tl.tail_seq = tl.tail_seq.max(seq);
+            }
+        }
+        // A list that was loaded after this event already shows it, or something newer.
+        if let Some(list) = self.pins.get_mut(&channel)
+            && self.pins_seq.get(&channel).is_none_or(|&known| known < seq)
+        {
+            if apply_pin_previews(list, message, previews) {
+                applied.channel = Some(channel);
+            }
+            self.pins_seq.insert(channel, seq);
+        }
+        if let Some(record) = self.saved.get_mut(&message)
+            && let Some(msg) = &mut record.message
+            && self.saved_msg_known_at.get(&message).is_none_or(|&known| known < seq)
+            && msg.previews != previews
+        {
+            msg.previews = previews.to_vec();
+            self.saved_msg_known_at.insert(message, seq);
+            applied.saved = true;
+        }
+        let thread_root = self.message_threads.get(&message).copied().or_else(|| self.threads.contains_key(&message).then_some(message));
+        if let Some(root) = thread_root
+            && let Some(tl) = self.threads.get_mut(&root)
+        {
+            if tl.update_previews(message, previews, seq) {
+                applied.thread = Some(root);
+                applied.channel.get_or_insert(channel);
             }
             if !tl.more_after {
                 tl.tail_seq = tl.tail_seq.max(seq);
@@ -2124,6 +2302,14 @@ fn replay_recent(
                     }
                 }
             }
+            RecentEvent::LinkPreviewsUpdated { channel: ev_channel, message, previews } => {
+                if *ev_channel == channel {
+                    timeline.update_previews(*message, previews, seq);
+                    if !timeline.more_after {
+                        timeline.tail_seq = timeline.tail_seq.max(seq);
+                    }
+                }
+            }
             RecentEvent::PinAdded { .. }
             | RecentEvent::PinRemoved { .. }
             | RecentEvent::BookmarkAdded { .. }
@@ -2159,6 +2345,18 @@ fn apply_pin_reaction(list: &mut [Pin], change: &ReactionChange) -> bool {
     list.iter_mut()
         .find(|pin| pin.message.id == change.message)
         .is_some_and(|pin| apply_reaction(&mut pin.message.reactions, &change.emoji, change.member, change.on))
+}
+
+/// Replaces link previews on any matching pinned message in `list`, returning whether it changed.
+fn apply_pin_previews(list: &mut [Pin], message: MessageId, previews: &[LinkPreview]) -> bool {
+    let Some(pin) = list.iter_mut().find(|pin| pin.message.id == message) else {
+        return false;
+    };
+    if pin.message.previews != previews {
+        pin.message.previews = previews.to_vec();
+        return true;
+    }
+    false
 }
 
 /// Adds or replaces `bookmark` in `list` while keeping position order.
@@ -2236,6 +2434,12 @@ impl Timeline {
     }
 }
 
+/// Keeps only the expansions in `list` whose link is still in the message's `text`.
+fn retain_linked(list: &mut Vec<MessageExpansion>, text: &str) {
+    let links = message_links(text);
+    list.retain(|expansion| links.iter().any(|(url, _)| *url == expansion.url));
+}
+
 #[cfg(test)]
 mod tests {
     //! Unit tests for [`Store`] event application, timeline paging, and optimistic sends.
@@ -2307,6 +2511,7 @@ mod tests {
             replies: None,
             reactions: Vec::new(),
             files: Vec::new(),
+            previews: Vec::new(),
             created_at: ts(seq),
             edited_at: None,
             deleted: false,
@@ -2366,7 +2571,7 @@ mod tests {
         let (mut store, _, bob, general, _) = fixture();
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(5) },
+            HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(5), expansions: Vec::new() },
         );
 
         let old = msg(general, bob.id, 5, "already booted");
@@ -2391,7 +2596,7 @@ mod tests {
         let (mut store, me, _, general, _) = fixture();
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(5) },
+            HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(5), expansions: Vec::new() },
         );
 
         // Case 1: post_started -> HTTP post_finished -> gateway Event::MessagePosted.
@@ -2436,7 +2641,7 @@ mod tests {
         let (mut store, _, _, general, _) = fixture();
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(5) },
+            HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(5), expansions: Vec::new() },
         );
 
         let nonce = Uuid::new_v4();
@@ -2463,14 +2668,20 @@ mod tests {
         // Start with [10, 20, 30] at the latest end.
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 3 },
-            HistoryOutput { messages: vec![m(10), m(20), m(30)], more_before: true, more_after: false, seq: EventSeq(30) },
+            HistoryOutput {
+                messages: vec![m(10), m(20), m(30)],
+                more_before: true,
+                more_after: false,
+                seq: EventSeq(30),
+                expansions: Vec::new(),
+            },
         );
         let v1 = store.timeline(general).unwrap().version();
 
         // Adjacent older page joins up with no gap.
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Before(EventSeq(10)), limit: 2 },
-            HistoryOutput { messages: vec![m(5), m(8)], more_before: false, more_after: true, seq: EventSeq(30) },
+            HistoryOutput { messages: vec![m(5), m(8)], more_before: false, more_after: true, seq: EventSeq(30), expansions: Vec::new() },
         );
         let tl = store.timeline(general).unwrap();
         assert_eq!(texts(tl), ["5", "8", "10", "20", "30"]);
@@ -2482,7 +2693,13 @@ mod tests {
         let v2 = tl.version();
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Around(EventSeq(100)), limit: 3 },
-            HistoryOutput { messages: vec![m(90), m(100), m(110)], more_before: true, more_after: true, seq: EventSeq(110) },
+            HistoryOutput {
+                messages: vec![m(90), m(100), m(110)],
+                more_before: true,
+                more_after: true,
+                seq: EventSeq(110),
+                expansions: Vec::new(),
+            },
         );
         let tl = store.timeline(general).unwrap();
         assert_eq!(texts(tl), ["90", "100", "110"]);
@@ -2497,7 +2714,13 @@ mod tests {
         // Adjacent newer page reaches the end, after which live messages append again.
         store.add_page(
             History { channel: general, thread: None, from: Anchor::After(EventSeq(110)), limit: 5 },
-            HistoryOutput { messages: vec![m(115), m(120)], more_before: true, more_after: false, seq: EventSeq(120) },
+            HistoryOutput {
+                messages: vec![m(115), m(120)],
+                more_before: true,
+                more_after: false,
+                seq: EventSeq(120),
+                expansions: Vec::new(),
+            },
         );
         let tl = store.timeline(general).unwrap();
         assert_eq!(texts(tl), ["90", "100", "110", "115", "120"]);
@@ -2510,7 +2733,13 @@ mod tests {
         // Disjoint Latest page (e.g. after a long offline gap) replaces rather than leaving a gap.
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 2 },
-            HistoryOutput { messages: vec![m(200), m(210)], more_before: true, more_after: false, seq: EventSeq(210) },
+            HistoryOutput {
+                messages: vec![m(200), m(210)],
+                more_before: true,
+                more_after: false,
+                seq: EventSeq(210),
+                expansions: Vec::new(),
+            },
         );
         let tl = store.timeline(general).unwrap();
         assert_eq!(texts(tl), ["200", "210"]);
@@ -2525,11 +2754,11 @@ mod tests {
         let root = msg(general, bob.id, 6, "root");
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![root.clone()], more_before: false, more_after: false, seq: EventSeq(6) },
+            HistoryOutput { messages: vec![root.clone()], more_before: false, more_after: false, seq: EventSeq(6), expansions: Vec::new() },
         );
         store.add_page(
             History { channel: general, thread: Some(root.id), from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![root.clone()], more_before: false, more_after: false, seq: EventSeq(6) },
+            HistoryOutput { messages: vec![root.clone()], more_before: false, more_after: false, seq: EventSeq(6), expansions: Vec::new() },
         );
 
         // Plain reply appears only in the thread.
@@ -2728,7 +2957,7 @@ mod tests {
         let (mut store, _, bob, general, _) = fixture();
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(5) },
+            HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(5), expansions: Vec::new() },
         );
 
         // Simulate events arriving in catch-up after a reconnect.
@@ -2811,6 +3040,7 @@ mod tests {
                 more_before: false,
                 more_after: false,
                 seq: EventSeq(10),
+                expansions: Vec::new(),
             },
         );
         assert_eq!(texts(store.timeline(target_channel).unwrap()), ["before", "pending:early"]);
@@ -2867,7 +3097,13 @@ mod tests {
         m3_page.reactions = vec![Reaction { emoji: "tada".into(), members: vec![bob.id] }];
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![m3_page, m4, m5], more_before: false, more_after: false, seq: EventSeq(5) },
+            HistoryOutput {
+                messages: vec![m3_page, m4, m5],
+                more_before: false,
+                more_after: false,
+                seq: EventSeq(5),
+                expansions: Vec::new(),
+            },
         );
 
         let tl = store.timeline(general).unwrap();
@@ -2885,7 +3121,7 @@ mod tests {
         store.apply(EventSeq(12), Event::MessageUpdated { message: m6_edited });
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 2 },
-            HistoryOutput { messages: vec![m6], more_before: true, more_after: false, seq: EventSeq(11) },
+            HistoryOutput { messages: vec![m6], more_before: true, more_after: false, seq: EventSeq(11), expansions: Vec::new() },
         );
         assert_eq!(texts(store.timeline(general).unwrap()), ["older", "edited", "live edited"]);
     }
@@ -2903,7 +3139,7 @@ mod tests {
         let m5 = msg(general, bob.id, 5, "m-5");
         assert!(!store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![m5], more_before: false, more_after: false, seq: EventSeq(5) },
+            HistoryOutput { messages: vec![m5], more_before: false, more_after: false, seq: EventSeq(5), expansions: Vec::new() },
         ));
         assert!(store.timeline(general).is_none());
 
@@ -2913,7 +3149,7 @@ mod tests {
         let m5b = msg(general2, bob2.id, 5, "m-5");
         assert!(!store2.add_page(
             History { channel: general2, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![m5b], more_before: false, more_after: false, seq: EventSeq(5) },
+            HistoryOutput { messages: vec![m5b], more_before: false, more_after: false, seq: EventSeq(5), expansions: Vec::new() },
         ));
         assert!(store2.timeline(general2).is_none());
     }
@@ -2975,7 +3211,13 @@ mod tests {
         r2_in_page.reactions = vec![Reaction { emoji: "eyes".into(), members: vec![bob.id] }];
         store.add_page(
             History { channel: general, thread: Some(root.id), from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![root.clone(), r1, r2_in_page], more_before: false, more_after: false, seq: EventSeq(5) },
+            HistoryOutput {
+                messages: vec![root.clone(), r1, r2_in_page],
+                more_before: false,
+                more_after: false,
+                seq: EventSeq(5),
+                expansions: Vec::new(),
+            },
         );
 
         let thread = store.thread(root.id).unwrap();
@@ -3022,7 +3264,7 @@ mod tests {
         let m5 = msg(general, bob.id, 5, "original");
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![m5.clone()], more_before: false, more_after: false, seq: EventSeq(5) },
+            HistoryOutput { messages: vec![m5.clone()], more_before: false, more_after: false, seq: EventSeq(5), expansions: Vec::new() },
         );
         // Edit m5 at seq 6, then push past RECENT_EVENT_LIMIT so seq 5 falls behind the buffer floor.
         let mut m5_edited = m5.clone();
@@ -3037,7 +3279,7 @@ mod tests {
         // A stale page taken at seq 5 arrives with the old text; it must be refused so the edit is kept.
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![m5], more_before: false, more_after: false, seq: EventSeq(5) },
+            HistoryOutput { messages: vec![m5], more_before: false, more_after: false, seq: EventSeq(5), expansions: Vec::new() },
         );
         let Item::Message(first) = &store.timeline(general).unwrap().items()[0] else { panic!() };
         assert_eq!(first.text, "edited");
@@ -3052,19 +3294,19 @@ mod tests {
         store.apply(EventSeq(6), Event::ChannelLeft { channel: general });
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![root.clone()], more_before: false, more_after: false, seq: EventSeq(5) },
+            HistoryOutput { messages: vec![root.clone()], more_before: false, more_after: false, seq: EventSeq(5), expansions: Vec::new() },
         );
         assert!(store.timeline(general).is_none());
         store.add_page(
             History { channel: general, thread: Some(root.id), from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![root.clone()], more_before: false, more_after: false, seq: EventSeq(5) },
+            HistoryOutput { messages: vec![root.clone()], more_before: false, more_after: false, seq: EventSeq(5), expansions: Vec::new() },
         );
         assert!(store.thread(root.id).is_none());
 
         // A fresh history fetch AFTER leaving (seq 7 > 6) still works so unjoined public channels can be read.
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![root.clone()], more_before: false, more_after: false, seq: EventSeq(7) },
+            HistoryOutput { messages: vec![root.clone()], more_before: false, more_after: false, seq: EventSeq(7), expansions: Vec::new() },
         );
         assert!(store.timeline(general).is_some());
 
@@ -3073,7 +3315,7 @@ mod tests {
         let pub_msg = msg(unjoined, bob.id, 5, "public preview");
         store.add_page(
             History { channel: unjoined, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![pub_msg], more_before: false, more_after: false, seq: EventSeq(5) },
+            HistoryOutput { messages: vec![pub_msg], more_before: false, more_after: false, seq: EventSeq(5), expansions: Vec::new() },
         );
         assert_eq!(texts(store.timeline(unjoined).unwrap()), ["public preview"]);
     }
@@ -3084,7 +3326,7 @@ mod tests {
         let (mut store, me, bob, general, _) = fixture();
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(5) },
+            HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(5), expansions: Vec::new() },
         );
 
         let nonce = Uuid::new_v4();
@@ -3145,14 +3387,26 @@ mod tests {
         // Newer page (seq 12) arrives while workspace cursor is still at seq 5.
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![m4_v2.clone()], more_before: false, more_after: false, seq: EventSeq(12) },
+            HistoryOutput {
+                messages: vec![m4_v2.clone()],
+                more_before: false,
+                more_after: false,
+                seq: EventSeq(12),
+                expansions: Vec::new(),
+            },
         );
         assert_eq!(store.seq(), EventSeq(5), "add_page must not advance the workspace cursor");
 
         // An older page (seq 8) finishes out of order with v1; must NOT roll m4 back to v1.
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![m4_v1.clone()], more_before: false, more_after: false, seq: EventSeq(8) },
+            HistoryOutput {
+                messages: vec![m4_v1.clone()],
+                more_before: false,
+                more_after: false,
+                seq: EventSeq(8),
+                expansions: Vec::new(),
+            },
         );
         assert_eq!(texts(store.timeline(general).unwrap()), ["v2"]);
 
@@ -3240,11 +3494,11 @@ mod tests {
         let root = msg(general, bob.id, 6, "root");
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![root.clone()], more_before: false, more_after: false, seq: EventSeq(6) },
+            HistoryOutput { messages: vec![root.clone()], more_before: false, more_after: false, seq: EventSeq(6), expansions: Vec::new() },
         );
         store.add_page(
             History { channel: general, thread: Some(root.id), from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![root.clone()], more_before: false, more_after: false, seq: EventSeq(6) },
+            HistoryOutput { messages: vec![root.clone()], more_before: false, more_after: false, seq: EventSeq(6), expansions: Vec::new() },
         );
 
         // Live delete of a root with no replies removes it from the channel but keeps it emptied in its thread.
@@ -3267,7 +3521,13 @@ mod tests {
         store2.apply(EventSeq(7), Event::MessageUpdated { message: del2 });
         assert!(store2.add_page(
             History { channel: general2, thread: Some(root2.id), from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![root2.clone()], more_before: false, more_after: false, seq: EventSeq(6) },
+            HistoryOutput {
+                messages: vec![root2.clone()],
+                more_before: false,
+                more_after: false,
+                seq: EventSeq(6),
+                expansions: Vec::new()
+            },
         ));
         let thread2 = store2.thread(root2.id).unwrap();
         assert_eq!(thread2.items().len(), 1);
@@ -3454,7 +3714,13 @@ mod tests {
         let priv_msg = msg(secret_id, bob.id, 5, "top secret");
         store.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![pub_msg.clone()], more_before: false, more_after: false, seq: EventSeq(6) },
+            HistoryOutput {
+                messages: vec![pub_msg.clone()],
+                more_before: false,
+                more_after: false,
+                seq: EventSeq(6),
+                expansions: Vec::new(),
+            },
         );
 
         // SavedItemUpdated picks up an already-loaded message from the channel timeline.
@@ -3798,7 +4064,13 @@ mod tests {
         let bob_msg = msg(general, bob.id, 9, "hi");
         reloaded.add_page(
             History { channel: general, thread: None, from: Anchor::Latest, limit: 50 },
-            HistoryOutput { messages: vec![older_same, landed_msg, bob_msg], more_before: false, more_after: false, seq: EventSeq(10) },
+            HistoryOutput {
+                messages: vec![older_same, landed_msg, bob_msg],
+                more_before: false,
+                more_after: false,
+                seq: EventSeq(10),
+                expansions: Vec::new(),
+            },
         );
 
         // `already landed` was deduplicated; `still failed` and `arrives by event` remain pending.
@@ -3846,6 +4118,7 @@ mod tests {
             manage_groups: WhoCan::Owners,
             message_edit_window: EditWindow::Seconds(60),
             allowed_domains: vec!["acme.example".into()],
+            link_previews: true,
         };
         let applied = store.apply(EventSeq(6), Event::WorkspaceUpdated { workspace: updated_ws });
         assert!(applied.applied && applied.workspace);
@@ -3995,5 +4268,124 @@ mod tests {
         me.role = Role::Owner;
         store.apply(EventSeq(13), Event::MemberUpdated { member: me });
         assert!(store.can_manage_groups());
+    }
+
+    /// Link preview events update loaded timelines, replay onto late history pages, and expansions
+    /// prune cleanly when their link is edited away or target channel access ends.
+    #[test]
+    fn link_previews_and_expansions_stay_in_sync() {
+        let (mut store, me, bob, general, dm) = fixture();
+        assert!(store.link_previews_enabled());
+
+        let linked_url = format!("rivet://workspaces/{}/channels/{dm}/messages/{}", store.workspace().id, MessageId::new());
+        let target_id = MessageId::new();
+        let m6 = msg(general, me.id, 6, &format!("see https://example.com and {linked_url}"));
+        let preview = LinkPreview {
+            url: "https://example.com".into(),
+            site_name: Some("Example".into()),
+            title: Some("Example Domain".into()),
+            description: None,
+            image: None,
+            image_width: None,
+            image_height: None,
+        };
+        let expansion = MessageExpansion {
+            source: m6.id,
+            url: linked_url.clone(),
+            message: target_id,
+            channel: dm,
+            channel_name: String::new(),
+            author: bob.id,
+            created_at: ts(4),
+            text: "secret dm text".into(),
+        };
+
+        // Preview event arrives before a slower history snapshot at seq 6 lands.
+        let applied = store.apply(
+            EventSeq(7),
+            Event::LinkPreviewsUpdated { channel: general, message: m6.id, previews: vec![preview.clone()], dismissed: Vec::new() },
+        );
+        assert!(applied.applied);
+
+        let page = HistoryOutput {
+            messages: vec![m6.clone()],
+            more_before: false,
+            more_after: false,
+            seq: EventSeq(6),
+            expansions: vec![expansion.clone()],
+        };
+        assert!(store.add_page(History { channel: general, thread: None, from: Anchor::Latest, limit: 50 }, page));
+        let loaded = match &store.timeline(general).unwrap().items()[0] {
+            Item::Message(m) => m,
+            Item::Pending { .. } => panic!("expected confirmed message"),
+        };
+        assert_eq!(loaded.previews, vec![preview]);
+        assert_eq!(store.expansions(m6.id), vec![expansion]);
+
+        // Removing the preview clears it on the loaded message.
+        let applied = store.apply(
+            EventSeq(8),
+            Event::LinkPreviewsUpdated { channel: general, message: m6.id, previews: Vec::new(), dismissed: Vec::new() },
+        );
+        assert_eq!(applied.channel, Some(general));
+        let loaded = match &store.timeline(general).unwrap().items()[0] {
+            Item::Message(m) => m,
+            Item::Pending { .. } => panic!("expected confirmed message"),
+        };
+        assert!(loaded.previews.is_empty());
+
+        // A pin list that was loaded at position 20 shows no preview. An older event doesn't add one.
+        let pin = Pin { channel: general, message: m6.clone(), pinned_by: me.id, pinned_at: ts(6) };
+        assert!(store.set_pins(general, pins::ListOutput { pins: vec![pin], seq: EventSeq(20) }));
+        let late = LinkPreview {
+            url: "https://example.com".into(),
+            site_name: None,
+            title: Some("Late".into()),
+            description: None,
+            image: None,
+            image_width: None,
+            image_height: None,
+        };
+        store.apply(
+            EventSeq(15),
+            Event::LinkPreviewsUpdated { channel: general, message: m6.id, previews: vec![late], dismissed: Vec::new() },
+        );
+        assert!(store.pins(general).unwrap()[0].message.previews.is_empty());
+
+        // Removing the link to a message hides it, also when an older answer arrives afterwards.
+        let kept = store.expansions(m6.id).to_vec();
+        assert_eq!(kept.len(), 1);
+        store.apply(
+            EventSeq(16),
+            Event::LinkPreviewsUpdated { channel: general, message: m6.id, previews: Vec::new(), dismissed: vec![linked_url.clone()] },
+        );
+        assert!(store.expansions(m6.id).is_empty());
+        store.add_expansions(kept.clone());
+        assert!(store.expansions(m6.id).is_empty());
+    }
+
+    /// Losing access to the channel that a link points to removes what the link showed.
+    #[test]
+    fn leaving_a_channel_drops_expansions_into_it() {
+        let (mut store, me, bob, general, dm) = fixture();
+        let m6 = msg(general, me.id, 6, "a link");
+        store.set_expansions(
+            m6.id,
+            vec![MessageExpansion {
+                source: m6.id,
+                url: "rivet://a-link".into(),
+                message: MessageId::new(),
+                channel: dm,
+                channel_name: String::new(),
+                author: bob.id,
+                created_at: ts(4),
+                text: "secret dm text".into(),
+            }],
+        );
+        assert_eq!(store.expansions(m6.id).len(), 1);
+
+        // Leaving the target DM drops the cached expansion referencing that channel.
+        store.apply(EventSeq(9), Event::ChannelLeft { channel: dm });
+        assert!(store.expansions(m6.id).is_empty());
     }
 }

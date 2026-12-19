@@ -310,6 +310,9 @@ pub struct UpdateWorkspaceSettings {
     /// Replaces the list of company email domains allowed to join without an invite.
     #[serde(default)]
     pub allowed_domains: Option<Vec<String>>,
+    /// Turns external link preview fetching on or off for the workspace.
+    #[serde(default)]
+    pub link_previews: Option<bool>,
 }
 method!(UpdateWorkspaceSettings, "workspaces.updateSettings" => Workspace);
 
