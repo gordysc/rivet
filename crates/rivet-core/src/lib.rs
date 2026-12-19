@@ -23,6 +23,8 @@ pub mod message;
 pub mod method;
 pub mod pins;
 pub mod presence;
+#[cfg(feature = "samples")]
+pub mod samples;
 pub mod saved;
 pub mod search;
 pub mod sections;

@@ -92,6 +92,7 @@ that line.
 
 ## Tests
 
+- In client and app tests, build core types from `rivet_core::samples` and set the fields each test needs.
 - Server behaviour is tested from outside, in `crates/rivet-server/tests/api/`, as a client would see
   it. `Person` signs up, joins and calls methods; `Gateway` listens. Each test has its own database.
 - Test what people can see happen, including what must be refused: another workspace, a private

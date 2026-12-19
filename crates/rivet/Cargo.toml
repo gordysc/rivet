@@ -53,6 +53,8 @@ rune-update.workspace = true
 
 # Crates compiled only for tests and examples, never linked into the app binary.
 [dev-dependencies]
+# Shared sample values for tests that build workspace data.
+rivet-core = { workspace = true, features = ["samples"] }
 # Temporary directories for testing `saved::load` and `saved::save` on disk.
 tempfile = "3"
 

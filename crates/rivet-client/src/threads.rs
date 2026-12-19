@@ -930,13 +930,13 @@ mod tests {
     //! Unit tests for followed threads and unread counts in [`Store`](crate::Store).
 
     use jiff::Timestamp;
-    use rivet_core::channel::{Channel, ChannelEntry, ChannelKind, Membership};
+    use rivet_core::channel::{Channel, ChannelEntry, ChannelKind};
     use rivet_core::event::Mentions;
     use rivet_core::member::Member;
     use rivet_core::message::{Message, MessageKind, ThreadSummary};
     use rivet_core::thread::{FollowedThread, GetOutput, List, ListOutput, PREVIEW_REPLIES, ThreadEntry, ThreadState};
-    use rivet_core::workspace::{BootOutput, Role, Workspace};
-    use rivet_core::{ChannelId, Event, EventSeq, MemberId, MessageId, OrgId, WorkspaceId};
+    use rivet_core::workspace::{BootOutput, Role};
+    use rivet_core::{ChannelId, Event, EventSeq, MemberId, MessageId, samples};
 
     use crate::Store;
 
@@ -951,39 +951,24 @@ mod tests {
             id: MemberId::new(),
             display_name: name.into(),
             full_name: format!("{name} User"),
-            title: String::new(),
-            pronouns: String::new(),
-            phone: String::new(),
-            time_zone: None,
-            status: None,
-            paused_until: None,
-            dnd_schedule: None,
             role,
             deactivated: false,
             guest_expires_at: None,
             joined_at: ts(0),
+            ..samples::member()
         }
     }
 
     /// Builds a test channel and membership entry.
     fn channel_entry(kind: ChannelKind, name: &str) -> ChannelEntry {
-        ChannelEntry {
-            channel: Channel {
-                id: ChannelId::new(),
-                kind,
-                name: name.into(),
-                topic: String::new(),
-                purpose: String::new(),
-                created_by: None,
-                created_at: ts(0),
-                archived: false,
-                is_default: false,
-                member_count: 2,
-                dm_members: Vec::new(),
-                last_seq: EventSeq(5),
-            },
-            membership: Membership { last_read: EventSeq(5), mentions: 0, muted: false, starred: false },
-        }
+        samples::channel_entry(Channel {
+            id: ChannelId::new(),
+            kind,
+            name: name.into(),
+            member_count: 2,
+            last_seq: EventSeq(5),
+            ..samples::channel()
+        })
     }
 
     /// Builds a test root or reply message at `seq`.
@@ -993,17 +978,14 @@ mod tests {
             channel,
             seq: EventSeq(seq),
             author,
-            text: text.into(),
             kind: MessageKind::Text,
             thread,
             broadcast: false,
-            replies: None,
-            reactions: Vec::new(),
             files: Vec::new(),
             previews: Vec::new(),
             created_at: ts(seq),
-            edited_at: None,
             deleted: false,
+            ..samples::message(text)
         }
     }
 
@@ -1024,24 +1006,14 @@ mod tests {
         let secret = channel_entry(ChannelKind::Private, "secret");
         let (general_ch, secret_ch) = (general.channel.clone(), secret.channel.clone());
         let boot = BootOutput {
-            sections: Default::default(),
-            workspace: Workspace {
-                id: WorkspaceId::new(),
-                org_id: OrgId::new(),
-                name: "Acme".into(),
-                slug: "acme".into(),
-                icon_file: None,
-                settings: rivet_core::workspace::WorkspaceSettings::default(),
-                created_at: ts(0),
-            },
             me: me.id,
-            away: false,
             members: vec![me.clone(), bob.clone()],
             channels: vec![general, secret],
             groups: Vec::new(),
             unread_threads,
             followed_threads,
             seq: EventSeq(5),
+            ..samples::boot()
         };
         (Store::new(boot).unwrap(), me, bob, general_ch, secret_ch)
     }
@@ -1396,10 +1368,8 @@ mod tests {
         let _ = general_placeholder;
         // Rebuild with the actual #general ID in boot.followed_threads.
         let boot = BootOutput {
-            sections: Default::default(),
             workspace: store.workspace().clone(),
             me: store.me().id,
-            away: false,
             members: store.members().cloned().collect(),
             channels: store.channels().cloned().collect(),
             groups: Vec::new(),
@@ -1412,6 +1382,7 @@ mod tests {
                 has_mention: false,
             }],
             seq: EventSeq(5),
+            ..samples::boot()
         };
         store = Store::new(boot).unwrap();
         assert_eq!(store.unread_threads(), 0);
@@ -1436,10 +1407,8 @@ mod tests {
         let (base, me, _, general, secret) = fixture(Role::Member, 0);
         let priv_root = MessageId::new();
         let boot1 = BootOutput {
-            sections: Default::default(),
             workspace: base.workspace().clone(),
             me: me.id,
-            away: false,
             members: base.members().cloned().collect(),
             channels: base.channels().cloned().collect(),
             groups: Vec::new(),
@@ -1452,6 +1421,7 @@ mod tests {
                 has_mention: false,
             }],
             seq: EventSeq(5),
+            ..samples::boot()
         };
         let mut store1 = Store::new(boot1).unwrap();
         assert_eq!(store1.unread_threads(), 1);
