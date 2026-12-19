@@ -808,8 +808,11 @@ async fn saving_the_shown_scheduled_status_by_hand_ends_its_schedule(db: PgPool)
     assert_eq!(saved.status, Some(shown));
     wait_state(&db, scheduled.id, "ended").await;
 
-    // After the old end time the status has run out, and "In office" does not come back.
+    // After the old end time the status runs out, which Bob hears about once. "In office" does not
+    // come back.
     clock.advance(Duration::from_secs(120));
+    let Event::MemberUpdated { member } = bob_ws.event().await.1 else { panic!("expected MemberUpdated") };
+    assert_eq!(member.status, None);
     sleep(Duration::from_millis(350)).await;
     bob_ws.assert_quiet().await;
     assert!(member_from(&bob.boot().await.members, ada.member()).status.is_none());
