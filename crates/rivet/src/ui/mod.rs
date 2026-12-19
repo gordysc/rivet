@@ -5,6 +5,7 @@ pub mod avatar;
 pub mod composer;
 pub mod dialogs;
 pub mod emoji;
+pub mod link_preview;
 pub mod markup;
 pub mod settings;
 pub mod time;

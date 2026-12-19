@@ -127,6 +127,12 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("groups-form-error", demo::groups_form_error_scene),
     ("groups-members", demo::groups_members_scene),
     ("groups-readonly", demo::groups_readonly_scene),
+    ("link-preview", demo::link_preview_scene),
+    ("link-preview-no-image", demo::link_preview_no_image_scene),
+    ("link-previews-stacked", demo::link_previews_stacked_scene),
+    ("link-preview-loading", demo::link_preview_loading_scene),
+    ("link-preview-failed", demo::link_preview_failed_scene),
+    ("link-expansion", demo::link_expansion_scene),
 ];
 
 /// The app with the demo in it, which is what snapshots and tests draw.

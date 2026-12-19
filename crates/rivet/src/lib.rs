@@ -13,6 +13,7 @@ pub mod find;
 pub mod icons;
 pub mod launch;
 pub mod link;
+pub mod link_previews;
 pub mod pages;
 pub mod preferences;
 pub mod providers;

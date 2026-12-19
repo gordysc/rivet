@@ -20,7 +20,7 @@ pub fn view(app: &App, ui: &mut Ui<'_>, cx: &Cx<App>) {
     let Some(section) = app.preferences_open else { return };
     let k = ui.k;
     let width = (ui.width - 32.0).min(DIALOG_WIDTH);
-    let height = (ui.height - 48.0).clamp(360.0, 560.0);
+    let height = (ui.height - 48.0).clamp(360.0, 640.0);
     // At very large text scales (or tight widths), switch section navigation to a top bar so the
     // content column keeps the full dialog width and nothing clips.
     let stacked = k.text_scale() > 1.25 || width < 620.0;
@@ -210,6 +210,21 @@ fn appearance_section(app: &App, k: &Kit, system_dark: bool) -> El {
         })
         .build(k);
 
+    let previews_switch = Switch::new(prefs.show_link_previews)
+        .key("pref-link-previews")
+        .label("Link previews")
+        .hide_label()
+        .on_toggle(|s: &mut App| s.toggle_link_previews())
+        .build(k);
+
+    let images_switch = Switch::new(prefs.show_link_preview_images)
+        .key("pref-link-preview-images")
+        .label("Preview images")
+        .hide_label()
+        .disabled(!prefs.show_link_previews)
+        .on_toggle(|s: &mut App| s.toggle_link_preview_images())
+        .build(k);
+
     col()
         .w_full()
         .padding(20.0)
@@ -224,6 +239,9 @@ fn appearance_section(app: &App, k: &Kit, system_dark: bool) -> El {
             "Comfortable shows avatars and spacing. Compact fits more messages on screen.",
             density,
         ))
+        .child(settings::divider(k))
+        .child(settings::setting_row(k, "Link previews", "Show summaries and message previews under links.", previews_switch))
+        .child(settings::setting_row(k, "Preview images", "Show pictures inside link previews.", images_switch))
 }
 
 /// Draws one selectable theme swatch card with a miniature sidebar-and-conversation preview.

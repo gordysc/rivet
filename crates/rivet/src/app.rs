@@ -30,6 +30,7 @@ use crate::attach::{AttachState, UploadState};
 use crate::backend::Backend;
 use crate::compose::{self, ComposerState, Editing};
 use crate::find::{DirectoryState, QuickSwitcherState, SearchState, record_recent_search, remove_recent_search};
+use crate::link_previews::PreviewImageCache;
 use crate::pages::browse::Browser;
 use crate::pages::details::DetailsUi;
 use crate::pages::groups::GroupsState;
@@ -161,6 +162,8 @@ pub struct Home {
     pub composers: HashMap<Place, ComposerState>,
     /// Staged composer file attachments, drop-hover state, and pending-send files.
     pub attach: AttachState,
+    /// Bounded cache of decoded link-preview images and preview-card focus state.
+    pub link_previews: PreviewImageCache,
     /// Whether the composer formatting toolbar is shown.
     pub toolbar_visible: bool,
     /// Whether any draft changed since the last save to disk.
@@ -221,6 +224,7 @@ impl Home {
             drafts: HashMap::new(),
             composers: HashMap::new(),
             attach: AttachState::default(),
+            link_previews: PreviewImageCache::new(),
             toolbar_visible: true,
             drafts_dirty: false,
             editing: None,
@@ -638,6 +642,7 @@ impl App {
         }
         self.load_if_empty();
         self.mark_read();
+        self.request_preview_images();
     }
 
     /// Moves the clock on, expiring old notices and hover cards, and firing due backoff retries and search debounces.
@@ -846,10 +851,19 @@ impl App {
                     }
                     _ => false,
                 });
+                let expand_candidate = match &event {
+                    rivet_core::Event::MessagePosted { message, .. } | rivet_core::Event::MessageUpdated { message } => {
+                        Some(message.clone())
+                    }
+                    _ => None,
+                };
                 let applied = home.store.apply(seq, event);
                 self.react_to(applied);
                 if let Some(ch) = details_membership_changed {
                     self.on_channel_membership_changed(ch);
+                }
+                if let Some(message) = expand_candidate {
+                    self.request_expansions_for(&message);
                 }
             }
             Update::Reload => self.reload_workspace(),
@@ -1776,21 +1790,23 @@ impl App {
         let matches_session = home.editing.as_ref().is_some_and(|e| e.session == session);
         match answer {
             Ok(updated) => {
-                let _ = home.store.apply_local_message_update(updated, since);
-                if !matches_session {
-                    return;
-                }
-                let unchanged_since_save = home.editing.as_ref().is_some_and(|e| compose::to_markup(&e.edit) == submitted_raw);
-                if unchanged_since_save {
-                    if let Some(editing) = home.editing.take() {
-                        home.focus(editing.place);
+                let applied = home.store.apply_local_message_update(updated.clone(), since);
+                if matches_session {
+                    let unchanged_since_save = home.editing.as_ref().is_some_and(|e| compose::to_markup(&e.edit) == submitted_raw);
+                    if unchanged_since_save {
+                        if let Some(editing) = home.editing.take() {
+                            home.focus(editing.place);
+                        }
+                    } else if let Some(editing) = home.editing.as_mut() {
+                        // The reader kept editing while Save ran; keep the newer text open and advance
+                        // the saved baseline to what the server now stores.
+                        editing.saving = false;
+                        editing.submitted = None;
+                        editing.original_markup = submitted_trimmed;
                     }
-                } else if let Some(editing) = home.editing.as_mut() {
-                    // The reader kept editing while Save ran; keep the newer text open and advance
-                    // the saved baseline to what the server now stores.
-                    editing.saving = false;
-                    editing.submitted = None;
-                    editing.original_markup = submitted_trimmed;
+                }
+                if applied {
+                    self.request_expansions_for(&updated);
                 }
             }
             Err(error) => {
@@ -1973,6 +1989,20 @@ impl App {
     pub fn toggle_underline_links(&mut self) {
         self.preferences.underline_links = !self.preferences.underline_links;
         self.save_preferences();
+    }
+
+    /// Toggles link preview cards and message expansions below messages and saves immediately.
+    pub fn toggle_link_previews(&mut self) {
+        self.preferences.show_link_previews = !self.preferences.show_link_previews;
+        self.save_preferences();
+        self.request_preview_images();
+    }
+
+    /// Toggles pictures inside external link preview cards and saves immediately.
+    pub fn toggle_link_preview_images(&mut self) {
+        self.preferences.show_link_preview_images = !self.preferences.show_link_preview_images;
+        self.save_preferences();
+        self.request_preview_images();
     }
 
     /// Moves to the next (`forward == true`) or previous channel in sidebar order.

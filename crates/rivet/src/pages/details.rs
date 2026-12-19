@@ -11,7 +11,6 @@ use rivet_core::channel::{
     Permissions, Remove, Unarchive, Update, normalize_name,
 };
 use rivet_core::file::{self, File};
-use rivet_core::links::LinkPreview;
 use rivet_core::message::Forwarded;
 use rivet_core::pins::Pin;
 use rivet_core::{ApiError, ChannelId, FileId, MemberId, MessageId, WorkspaceId};
@@ -25,7 +24,7 @@ use crate::link::MessageLink;
 use crate::pages::profile;
 use crate::preferences::Density;
 use crate::ui::dialogs::Confirm;
-use crate::ui::{Ui, attach, avatar, emoji, markup, time, widgets};
+use crate::ui::{Ui, attach, avatar, emoji, link_preview, markup, time, widgets};
 
 /// Element key focused when editing an About field inline.
 const INLINE_EDIT_FIELD: &str = "details-inline-input";
@@ -406,6 +405,7 @@ impl App {
                 if self.home.as_ref().is_some_and(|home| !home.store.pins_loaded(channel)) {
                     self.load_pins(channel);
                 }
+                self.request_preview_images();
             }
             Tab::Files if !self.details.files.loaded && !self.details.files.busy => self.load_channel_files(channel, false),
             Tab::Files => {}
@@ -1682,8 +1682,8 @@ fn pin_card(app: &App, home: &Home, k: &Kit, pin: &Pin, can_unpin: bool, compact
         if let Some(forwarded) = &msg.forwarded {
             card = card.child(pin_forwarded(app, home, k, forwarded, compact));
         }
-        for (idx, preview) in msg.previews.iter().enumerate() {
-            card = card.child(pin_preview(k, preview, idx, compact));
+        if let Some(previews) = link_preview::compact_cards(app, home, k, msg, "details-pin-preview", true) {
+            card = card.child(previews);
         }
     }
 
@@ -1733,30 +1733,6 @@ fn pin_forwarded(app: &App, home: &Home, k: &Kit, forwarded: &Forwarded, compact
         .radius(k.radius.sm)
         .fill(k.c.layer_02)
         .border_sides([0.0, 0.0, 0.0, 3.0], k.c.border_strong)
-        .child(body)
-}
-
-/// Draws a compact external link preview card inside a pinned message card.
-fn pin_preview(k: &Kit, preview: &LinkPreview, index: usize, compact: bool) -> El {
-    let mut body = col().grow(1.0).min_w(0.0).gap(2.0);
-    if let Some(site) = preview.site_name.as_deref().filter(|s| !s.is_empty()) {
-        body = body.child(text(site.to_owned()).font(k.ty.small_medium).color(k.c.text_muted).truncate());
-    }
-    let heading = preview.title.as_deref().filter(|t| !t.is_empty()).unwrap_or(&preview.url);
-    body = body.child(text(heading.to_owned()).font(k.ty.text_small_medium).color(k.c.text_accent).wrap());
-    if let Some(description) = preview.description.as_deref().filter(|d| !d.is_empty()) {
-        body = body.child(text(description.to_owned()).font(k.ty.small).color(k.c.text_muted).wrap());
-    }
-
-    row()
-        .key(format!("details-pin-preview-{index}"))
-        .w_full()
-        .min_w(0.0)
-        .px(if compact { 8.0 } else { 10.0 })
-        .py(if compact { 6.0 } else { 8.0 })
-        .radius(k.radius.sm)
-        .fill(k.c.layer_02)
-        .border_sides([0.0, 0.0, 0.0, 3.0], k.c.border_base)
         .child(body)
 }
 

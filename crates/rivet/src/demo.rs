@@ -12,7 +12,7 @@ use rivet_core::channel::{BrowseEntry, Channel, ChannelEntry, ChannelKind, Membe
 use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::file::{File, FileKind};
 use rivet_core::group::Group;
-use rivet_core::links::LinkPreview;
+use rivet_core::links::{LinkPreview, MessageExpansion, MessageLink};
 use rivet_core::member::{DndSchedule, Member, Status, Weekday};
 use rivet_core::message::{Anchor, Forwarded, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post, Reaction, ThreadSummary};
 use rivet_core::pins::{self, Pin};
@@ -32,6 +32,7 @@ use crate::attach::{Attachment, Renaming, UploadState, demo_preview_pixels};
 use crate::backend::Backend;
 use crate::compose::ComposerTarget;
 use crate::find::{QuickItemId, SearchTab, SearchViewMode};
+use crate::link_previews::{DemoImage, demo_card_image};
 use crate::pages::message_actions::{JUMP_HIGHLIGHT_DURATION, MenuAnchor, ReactionPicker};
 use crate::pages::{details, profile};
 use crate::preferences::{Density, Section as PrefSection, ThemeId};
@@ -1813,4 +1814,171 @@ pub fn groups_readonly_scene(app: &mut App) {
         home.store.apply(EventSeq(1_001), Event::MemberUpdated { member: me });
         home.groups.show_list_demo("");
     }
+}
+
+/// Builds a demo external [`LinkPreview`] with optional server image path and dimensions.
+fn demo_link_preview(
+    url: &str,
+    site_name: Option<&str>,
+    title: Option<&str>,
+    description: Option<&str>,
+    image: Option<&str>,
+) -> LinkPreview {
+    LinkPreview {
+        url: url.into(),
+        site_name: site_name.map(str::to_owned),
+        title: title.map(str::to_owned),
+        description: description.map(str::to_owned),
+        image: image.map(str::to_owned),
+        image_width: image.map(|_| 1200),
+        image_height: image.map(|_| 630),
+    }
+}
+
+/// Page preview with a loaded picture under a message.
+pub fn link_preview_scene(app: &mut App) {
+    let image_path = "/links/images/0197a5f0-0000-7000-8000-000000000901";
+    if let Some(home) = &mut app.home {
+        home.link_previews.seed_ready(image_path, demo_card_image(DemoImage::WarmHorizon));
+        let mut msg =
+            message(90, LAUNCH, MAYA, 2, "The thermal enclosure write-up is live: https://hardware.example.com/mk2/thermal-guide");
+        msg.seq = EventSeq(1_010);
+        msg.previews = vec![demo_link_preview(
+            "https://hardware.example.com/mk2/thermal-guide",
+            Some("Northstar Hardware Journal"),
+            Some("Designing passive heat spreaders for compact sealed enclosures"),
+            Some(
+                "Bench notes from our 40 °C soak tests, pad thickness trade-offs, and how a 1.5 mm copper bridge shaved nine degrees off the regulator.",
+            ),
+            Some(image_path),
+        )];
+        home.store.apply(EventSeq(1_010), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Page preview without a picture under a message.
+pub fn link_preview_no_image_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let mut msg = message(91, LAUNCH, TOMAS, 2, "Full checklist is published here: https://specs.example.com/rev3/fcc-precheck");
+        msg.seq = EventSeq(1_011);
+        msg.previews = vec![demo_link_preview(
+            "https://specs.example.com/rev3/fcc-precheck",
+            Some("Compliance Docs"),
+            Some("Pre-certification EMC and radiated emissions checklist"),
+            Some("Required shielding measurements, cable ferrite placement, and lab sign-off criteria before the final chamber run."),
+            None,
+        )];
+        home.store.apply(EventSeq(1_011), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Several link preview cards stacked under one message, mixing pictured and text-only links.
+pub fn link_previews_stacked_scene(app: &mut App) {
+    let image_two = "/links/images/0197a5f0-0000-7000-8000-000000000903";
+    if let Some(home) = &mut app.home {
+        home.link_previews.seed_ready(image_two, demo_card_image(DemoImage::CoastalChart));
+        let mut msg = message(
+            92,
+            LAUNCH,
+            MAYA,
+            2,
+            "Three references for tomorrow's launch review:\nhttps://specs.example.com/rev3/fcc-precheck\nhttps://notes.example.com/battery-curve\nhttps://hardware.example.com/mk2/bom-freeze",
+        );
+        msg.seq = EventSeq(1_012);
+        msg.previews = vec![
+            demo_link_preview(
+                "https://specs.example.com/rev3/fcc-precheck",
+                Some("Compliance Docs"),
+                Some("Pre-certification EMC checklist"),
+                Some("Required shielding measurements and lab sign-off criteria before chamber testing."),
+                None,
+            ),
+            demo_link_preview(
+                "https://notes.example.com/battery-curve",
+                Some("Field Telemetry"),
+                Some("Cold-weather discharge curves across firmware 2.3 and 2.4"),
+                Some("Comparing cell voltage sag at -10 °C under continuous radio transmission."),
+                Some(image_two),
+            ),
+            demo_link_preview(
+                "https://hardware.example.com/mk2/bom-freeze",
+                Some("Northstar Hardware Journal"),
+                Some("Revision 3 bill of materials sign-off"),
+                Some("Approved second-source regulators and enclosure fasteners for the pilot build."),
+                None,
+            ),
+        ];
+        home.store.apply(EventSeq(1_012), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Page preview whose image is still loading, keeping vertical space reserved.
+pub fn link_preview_loading_scene(app: &mut App) {
+    let image_path = "/links/images/0197a5f0-0000-7000-8000-000000000904";
+    if let Some(home) = &mut app.home {
+        home.link_previews.seed_loading(image_path);
+        let mut msg = message(93, LAUNCH, MAYA, 2, "Fresh photos from the pilot line: https://factory.example.com/runs/pilot-04");
+        msg.seq = EventSeq(1_013);
+        msg.previews = vec![demo_link_preview(
+            "https://factory.example.com/runs/pilot-04",
+            Some("Assembly Log"),
+            Some("Pilot run #4 fixture calibration and optical inspection"),
+            Some("First twenty enclosures passed seam tolerance checks with zero cosmetic rejects."),
+            Some(image_path),
+        )];
+        home.store.apply(EventSeq(1_013), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Page preview whose image failed to load, showing the calm text-only card without an error box.
+pub fn link_preview_failed_scene(app: &mut App) {
+    let image_path = "/links/images/0197a5f0-0000-7000-8000-000000000905";
+    if let Some(home) = &mut app.home {
+        home.link_previews.seed_failed(image_path);
+        let mut msg = message(94, LAUNCH, MAYA, 2, "Release summary is up: https://status.example.com/releases/2-4");
+        msg.seq = EventSeq(1_014);
+        msg.previews = vec![demo_link_preview(
+            "https://status.example.com/releases/2-4",
+            Some("Release Notes"),
+            Some("Firmware 2.4.0-rc2 changelog and rollout schedule"),
+            Some("Includes lower standby draw, faster wake-from-sleep handshake, and updated calibration tables."),
+            Some(image_path),
+        )];
+        home.store.apply(EventSeq(1_014), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Same-workspace message expansion card under a message quoting an earlier message.
+pub fn link_expansion_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let workspace = home.store.workspace().id;
+        let target_channel = channel_id(FIRMWARE);
+        let target_msg = MessageId(id(3, 500));
+        let link = MessageLink { workspace, channel: target_channel, message: target_msg, thread: None, seq: Some(EventSeq(400)) };
+        let url = link.to_url_string();
+        let mut msg = message(95, LAUNCH, MAYA, 2, &format!("Here is the exact firmware sign-off from earlier: {url}"));
+        msg.seq = EventSeq(1_015);
+        let source_id = msg.id;
+        home.store.apply(EventSeq(1_015), Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None });
+        home.store.set_expansions(
+            source_id,
+            vec![MessageExpansion {
+                source: source_id,
+                url,
+                message: target_msg,
+                channel: target_channel,
+                channel_name: "firmware".into(),
+                author: member_id(TOMAS),
+                created_at: ago(48),
+                text: "Cut `2.4.0-rc2` with the corrected regulator table. Four-hour soak stayed below 62 °C across all five test units."
+                    .into(),
+            }],
+        );
+    }
+    app.changed();
 }
