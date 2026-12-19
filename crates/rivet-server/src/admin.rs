@@ -17,13 +17,14 @@ use sqlx::PgConnection;
 use sqlx::types::Json;
 use uuid::Uuid;
 
+use crate::accounts::lock_account;
 use crate::auth::Actor;
 use crate::bus::Notice;
 use crate::change::{Audience, Change};
 use crate::channels::access;
 use crate::members::{MemberRow, member_columns, pg_timestamp};
 use crate::rpc::Rpc;
-use crate::{App, Result, invites, members, workspaces};
+use crate::{App, Result, invites, members, scim, workspaces};
 
 /// The administrative methods of [`rivet_core::admin`] other than invites.
 #[must_use]
@@ -358,8 +359,34 @@ async fn deactivate(app: App, actor: Actor, req: Deactivate) -> Result<Member> {
 async fn reactivate(app: App, actor: Actor, req: Reactivate) -> Result<Member> {
     let now = app.now();
     let guest_expires_at = check_future_expiry(req.guest_expires_at, now)?;
+    actor.require(Role::Admin, "reactivate members")?;
 
-    let (mut change, actor) = Change::begin(&app, actor).await?;
+    // Look up the target member's account before locking so we can follow global lock order:
+    // Tier 3 (`accounts ... for update`) before Tier 5 (`Change` workspace lock).
+    let target_account: Option<(rivet_core::OrgId, Option<rivet_core::AccountId>)> = sqlx::query_as(
+        "select w.org_id, m.account_id
+           from members m
+           join workspaces w on w.id = m.workspace_id
+          where m.workspace_id = $1 and m.id = $2",
+    )
+    .bind(actor.workspace)
+    .bind(req.member)
+    .fetch_optional(&app.db)
+    .await?;
+
+    let (mut change, actor, target_org_and_account) = match target_account {
+        Some((org_id, Some(account_id))) => {
+            let mut tx = app.begin_db().await?;
+            lock_account(&mut tx, account_id).await?;
+            let mut change = Change::within(&app, tx, actor.workspace).await?;
+            let actor = actor.refresh(change.db(), now).await?;
+            (change, actor, Some((org_id, account_id)))
+        }
+        _ => {
+            let (change, actor) = Change::begin(&app, actor).await?;
+            (change, actor, None)
+        }
+    };
     actor.require(Role::Admin, "reactivate members")?;
 
     let before = members::fetch_member(change.db(), actor.workspace, req.member)
@@ -373,6 +400,14 @@ async fn reactivate(app: App, actor: Actor, req: Reactivate) -> Result<Member> {
     }
     if before.role != Role::Guest && guest_expires_at.is_some() {
         return Err(ApiError::invalid("End dates apply only to guests.").into());
+    }
+    if let Some((org_id, account_id)) = target_org_and_account
+        && scim::is_deactivated_in_org(change.db(), org_id, account_id).await?
+    {
+        return Err(ApiError::forbidden(
+            "This member is deactivated by SCIM provisioning. Reactivate them in your identity provider instead.",
+        )
+        .into());
     }
     let (member, changed) =
         reactivate_member_in_change(&mut change, actor.workspace, before, guest_expires_at, Some(actor.member), None, now).await?;
