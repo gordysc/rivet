@@ -17,6 +17,8 @@ pub mod upload;
 pub use api::{Api, ClientError};
 pub use gateway::{GatewayHandle, Update};
 pub use sections::SectionStore;
-pub use store::{Applied, Item, Notify, NotifyCheck, ReminderNotice, ResolvedEmoji, SavedRecord, Store, Timeline, Unread};
+pub use store::{
+    Applied, Item, Notify, NotifyCheck, PendingSendRecord, ReminderNotice, ResolvedEmoji, SavedRecord, Store, Timeline, Unread,
+};
 pub use upload::{UploadEvent, UploadHandle, UploadProgress, UploadSource};
 pub use url::Url;

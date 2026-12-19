@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use rivet_cache::CacheWriter;
 use rivet_client::gateway::Update;
 use rivet_client::session::{SavedAccount, SavedDraft, SavedState};
 use rivet_client::store::{Applied, Item, PendingId, Store};
@@ -20,7 +21,7 @@ use rivet_core::message::{Anchor, Edit, History, HistoryOutput, MAX_PAGE, Messag
 use rivet_core::pins as core_pins;
 use rivet_core::saved as core_saved;
 use rivet_core::workspace::{Boot, CreateInvite, Role, WorkspaceEntry};
-use rivet_core::{ApiError, ChannelId, EventSeq, MemberId, MessageId, WorkspaceId};
+use rivet_core::{ApiError, ChannelId, ErrorCode, EventSeq, MemberId, MessageId, WorkspaceId};
 use rune::{TextEdit, Tx};
 use rune_kit::SortableState;
 use rune_kit::shell::PaneState;
@@ -28,6 +29,7 @@ use uuid::Uuid;
 
 use crate::attach::{AttachState, UploadState};
 use crate::backend::Backend;
+use crate::cache::{self, CacheStore};
 use crate::compose::{self, ComposerState, Editing};
 use crate::pages::browse::Browser;
 use crate::pages::message_actions::{JumpTarget, MessageMenu, ReactionPicker};
@@ -147,6 +149,14 @@ pub struct Home {
     pub store: Store,
     /// Whether what's shown is live.
     pub connection: Connection,
+    /// `true` while showing a workspace loaded from disk before the gateway catches up.
+    pub showing_cached: bool,
+    /// When the server last confirmed what's on screen, shown in the calm offline notice.
+    pub synced_at: Option<Timestamp>,
+    /// Background SQLite cache writer for this workspace, or `None` when caching is disabled.
+    pub(crate) cache: Option<CacheWriter>,
+    /// Client nonce of the single `messages.post` call currently in flight for ordered delivery.
+    pub(crate) outbox_in_flight: Option<Uuid>,
     /// The conversation in the main panel.
     pub transcript: Transcript,
     /// The thread open beside it.
@@ -196,12 +206,16 @@ pub struct Home {
 
 impl Home {
     /// Shows `channel`, or the first one by name when the reader isn't in it any more.
-    fn new(store: Store, channel: Option<ChannelId>) -> Self {
+    pub(crate) fn new(store: Store, channel: Option<ChannelId>) -> Self {
         let first = || store.channels().min_by_key(|entry| (entry.channel.kind != ChannelKind::Public, entry.channel.name.as_str()));
         let channel = channel.and_then(|id| store.channel(id)).or_else(first).map(|entry| (entry.channel.id, entry.membership.last_read));
         Self {
             store,
             connection: Connection::Connecting,
+            showing_cached: false,
+            synced_at: None,
+            cache: None,
+            outbox_in_flight: None,
             transcript: channel
                 .map_or_else(Transcript::nowhere, |(channel, read)| Transcript::new(Place { channel, thread: None }, Some(read))),
             thread: None,
@@ -390,6 +404,8 @@ pub struct App {
     pub saved: SavedState,
     /// Where it's kept. `None` keeps nothing, for snapshots and tests.
     pub saved_path: Option<PathBuf>,
+    /// Encrypted per-workspace disk cache configuration. `None` keeps nothing on disk.
+    pub(crate) cache_store: Option<CacheStore>,
     /// Background thread that writes `saved` in order off the UI thread.
     saver: Option<saved::Saver<SavedState>>,
     /// `false` until startup finishes loading `saved_path` off the UI thread, preventing early saves
@@ -457,6 +473,7 @@ impl App {
             backend,
             saved,
             saved_path: None,
+            cache_store: None,
             saver: None,
             saved_loaded: true,
             now,
@@ -589,7 +606,8 @@ impl App {
 
     // The workspace
 
-    /// Shows a workspace, loading it first without disrupting any open workspace until it succeeds.
+    /// Shows a workspace, drawing from the encrypted disk cache at once if available, or booting
+    /// from the server without disrupting any open workspace until it succeeds.
     pub fn open_workspace(&mut self, id: WorkspaceId) {
         self.switch_id += 1;
         let attempt = self.switch_id;
@@ -598,6 +616,30 @@ impl App {
             self.sign_in.busy = true;
             self.sign_in.error = None;
         }
+        if let (Some(store_cfg), Some((server, account))) = (self.cache_store.clone(), self.cache_identity()) {
+            self.backend.background(
+                move || cache::load_existing_workspace(&store_cfg, &server, account, id),
+                move |app, loaded| {
+                    if app.switching != Some(attempt) {
+                        return;
+                    }
+                    if let Some(loaded) = loaded
+                        && app.open_workspace_from_cache(id, loaded)
+                    {
+                        app.switching = None;
+                        app.sign_in.busy = false;
+                        return;
+                    }
+                    app.boot_workspace(id, attempt);
+                },
+            );
+            return;
+        }
+        self.boot_workspace(id, attempt);
+    }
+
+    /// Calls `workspaces.boot` for `id` when no cached copy was opened for `attempt`.
+    fn boot_workspace(&mut self, id: WorkspaceId, attempt: u64) {
         self.backend.call_in(id, Boot {}, move |app, answer| {
             if app.switching != Some(attempt) {
                 return;
@@ -614,11 +656,20 @@ impl App {
                     app.browser.close();
                     let seq = store.seq();
                     app.show(store);
+                    app.attach_workspace_cache(id);
                     app.backend.follow(seq);
                 }
-                // The notice would be gone before anyone who's signing in had read it.
-                Err(error) if app.home.is_none() => app.sign_in.error = Some(error.message),
-                Err(error) => app.toast_error(error.message),
+                Err(error) => {
+                    if matches!(error.code, ErrorCode::Forbidden | ErrorCode::NotFound) {
+                        app.removed_from_workspace(id, None);
+                    }
+                    // The notice would be gone before anyone who's signing in had read it.
+                    if app.home.is_none() {
+                        app.sign_in.error = Some(error.message);
+                    } else {
+                        app.toast_error(error.message);
+                    }
+                }
             }
         });
     }
@@ -680,7 +731,10 @@ impl App {
             store.carry_pending_from(&old.store);
         }
         let mut home = Home::new(store, last);
+        home.synced_at = Some(self.now);
         if let Some(old) = old {
+            home.cache = old.cache;
+            home.outbox_in_flight = old.outbox_in_flight;
             home.drafts = old.drafts;
             home.composers = old.composers;
             home.attach = old.attach;
@@ -704,7 +758,13 @@ impl App {
         if let Some(place) = home.transcript.place() {
             home.focus(place);
         }
+        let had_cache = home.cache.is_some();
         self.home = Some(home);
+        if had_cache {
+            // A fresh `workspaces.boot` may have jumped over missed events; clear stale cached
+            // timelines and prune any lost channels while keeping surviving pending sends.
+            self.cache_boot(true);
+        }
         self.changed();
     }
 
@@ -716,29 +776,65 @@ impl App {
             Update::Connecting => home.connection = Connection::Connecting,
             Update::Online { active } => {
                 home.connection = Connection::Online;
+                home.showing_cached = false;
+                home.synced_at = Some(now);
                 home.reload = None;
-                // Clear waiting backoff on initial pin/saved fetches so reconnect retries right away
-                // without duplicating any call that is still in flight.
+                // Clear waiting backoff on initial pin/saved fetches and any failed initial page
+                // loads from opening an uncached channel offline so reconnect fetches them right away.
                 home.pins_retry.retain(|_, retry| retry.next_at.is_none());
                 if home.saved_retry.is_some_and(|retry| retry.next_at.is_some()) {
                     home.saved_retry = None;
                 }
+                if home.transcript.has_failed() {
+                    home.transcript.clear_failed();
+                }
+                if let Some(thread) = &mut home.thread
+                    && thread.has_failed()
+                {
+                    thread.clear_failed();
+                }
                 home.store.set_active(active);
+                self.cache_boot(false);
                 self.load_if_empty();
+                self.flush_outbox();
+                if self.workspaces.is_empty() && self.account.is_some() {
+                    self.refresh_account_silently();
+                }
             }
             Update::Offline { .. } => home.connection = Connection::Offline,
             Update::Signal(signal) => home.store.signal(signal, now),
             Update::Event { seq, event } => {
+                let mut outbox_settled = false;
                 if let rivet_core::Event::MessagePosted { nonce: Some(nonce), .. } = &event {
                     home.attach.finish_pending(*nonce);
+                    if home.outbox_in_flight == Some(*nonce) {
+                        home.outbox_in_flight = None;
+                        outbox_settled = true;
+                    }
                 }
+                let cache_copy = home.cache.is_some().then(|| event.clone());
                 let applied = home.store.apply(seq, event);
+                if applied.applied {
+                    home.synced_at = Some(now);
+                }
+                if let Some(event) = cache_copy {
+                    self.cache_event(seq, &event, &applied);
+                }
                 self.react_to(applied);
+                if outbox_settled {
+                    self.flush_outbox();
+                }
             }
             Update::Reload => self.reload_workspace(),
             Update::SignedOut(error) => {
-                self.forget();
-                self.sign_in.error = Some(error.message);
+                if error.code == ErrorCode::Forbidden
+                    && let Some(workspace) = self.home.as_ref().map(|home| home.store.workspace().id)
+                {
+                    self.removed_from_workspace(workspace, Some(error.message));
+                } else {
+                    self.forget();
+                    self.sign_in.error = Some(error.message);
+                }
             }
         }
     }
@@ -804,16 +900,29 @@ impl App {
         self.forget();
     }
 
-    /// Forgets who was signed in, and their token.
-    fn forget(&mut self) {
+    /// Forgets who was signed in, their token, and every encrypted workspace cache and key.
+    pub(crate) fn forget(&mut self) {
         self.switching = None;
-        if let Some((server, account)) = self.backend.api().map(|api| api.server().clone()).zip(self.account.take()) {
+        let active_writer = self.home.as_mut().and_then(|home| home.cache.take());
+        let open_ws = self.home.as_ref().map(|home| home.store.workspace().id);
+        let server = self.backend.api().map(|api| api.server().clone()).or_else(|| self.saved.last_server.clone());
+        if let Some((server, account)) = server.zip(self.account.take()) {
+            let mut known_workspaces: Vec<WorkspaceId> = self.workspaces.iter().map(|entry| entry.workspace.id).collect();
+            if let Some(ws) = open_ws {
+                known_workspaces.push(ws);
+            }
             if let Some(known) = self.saved.servers.iter_mut().find(|known| known.url == server) {
                 known.last_account = None;
                 if let Some(saved_account) = known.accounts.iter_mut().find(|saved| saved.id == account.id) {
+                    if let Some(ws) = saved_account.last_workspace.take() {
+                        known_workspaces.push(ws);
+                    }
+                    known_workspaces.extend(saved_account.last_channels.keys().copied());
+                    saved_account.last_channels.clear();
                     saved_account.drafts.clear();
                 }
             }
+            self.wipe_account_caches(server.clone(), account.id, known_workspaces, active_writer);
             self.backend.background(
                 move || saved::forget_token(&server, account.id),
                 |_, forgotten| {
@@ -822,6 +931,8 @@ impl App {
                     }
                 },
             );
+        } else if let Some(writer) = active_writer {
+            self.backend.background(move || writer.wipe_and_wait(), |_, ()| {});
         }
         self.home = None;
         self.save();
@@ -845,7 +956,7 @@ impl App {
     }
 
     /// Mutable reference to what's kept about whoever is signed in.
-    fn saved_account_mut(&mut self) -> Option<&mut SavedAccount> {
+    pub(crate) fn saved_account_mut(&mut self) -> Option<&mut SavedAccount> {
         let (server, id) = (self.saved.last_server.as_ref()?, self.account.as_ref()?.id);
         self.saved.servers.iter_mut().find(|known| known.url == *server)?.accounts.iter_mut().find(|known| known.id == id)
     }
@@ -886,9 +997,10 @@ impl App {
         }
     }
 
-    /// Queues the current saved state and preferences and waits for both background writers to
-    /// finish, for quitting.
+    /// Queues the current saved state, preferences, and workspace cache and waits for background
+    /// writers to finish, for quitting.
     pub fn flush_save(&mut self) {
+        self.record_waiting_attachment_sends_failed();
         self.save();
         if let Some(saver) = &self.saver {
             saver.flush();
@@ -897,6 +1009,7 @@ impl App {
             saver.save(self.preferences);
             saver.flush();
         }
+        self.flush_cache();
     }
 
     // Channels
@@ -1147,7 +1260,10 @@ impl App {
             self.load(place, request.from);
             return;
         }
-        if !refused {
+        if !refused && !had_error {
+            self.cache_timeline(place);
+            self.complete_jump_if_ready(place, had_error);
+        } else if !refused {
             self.complete_jump_if_ready(place, had_error);
         }
     }
@@ -1233,24 +1349,16 @@ impl App {
         if let Some(transcript) = home.transcript_at(place) {
             transcript.follow();
         }
-        self.post(post);
+        let send_now = home.connection == Connection::Online && home.outbox_in_flight.is_none();
+        if send_now {
+            home.outbox_in_flight = Some(nonce);
+        }
+        self.cache_pending_send(nonce);
+        if send_now {
+            self.dispatch_post(post);
+        }
         self.save();
         self.changed();
-    }
-
-    /// Sends `post` to the server and settles or fails its pending entry on completion.
-    fn post(&mut self, post: Post) {
-        let nonce = post.nonce;
-        self.backend.call(post, move |app, answer| {
-            let Some(home) = &mut app.home else { return };
-            match answer {
-                Ok(message) => {
-                    home.attach.finish_pending(nonce);
-                    home.store.post_finished(nonce, message);
-                }
-                Err(error) => home.store.post_failed(nonce, error),
-            }
-        });
     }
 
     /// Sends a message again after it failed. It can't be posted twice, as its nonce stays the same.
@@ -1259,31 +1367,40 @@ impl App {
     /// under `nonce` so retrying a failed send (including a broadcast thread reply with files from
     /// the main channel) keeps both its thread and its files in original tile order.
     pub fn retry(&mut self, place: Place, nonce: Uuid, text: String) {
-        let Some(home) = &mut self.home else { return };
-        let pending = home.store.pending_send(nonce);
-        let attach_files = home.attach.pending_file_ids(nonce);
-        home.store.post_retried(nonce);
-        let post = match pending {
-            Some(p) => Post {
-                channel: p.channel,
-                text: p.text,
-                thread: p.thread,
-                broadcast: p.broadcast,
-                nonce,
-                files: if p.files.is_empty() { attach_files } else { p.files },
-            },
-            None => Post { channel: place.channel, text, thread: place.thread, broadcast: false, nonce, files: attach_files },
+        if self.home.as_ref().is_some_and(|home| home.store.pending_missing_files(nonce)) {
+            self.toast_error("Attach the missing file again before sending.");
+            return;
+        }
+        let fallback_post = {
+            let Some(home) = &mut self.home else { return };
+            let pending = home.store.pending_send(nonce);
+            let attach_files = home.attach.pending_file_ids(nonce);
+            home.store.post_retried(nonce);
+            match pending {
+                Some(_) => None,
+                None => Some(Post { channel: place.channel, text, thread: place.thread, broadcast: false, nonce, files: attach_files }),
+            }
         };
-        self.post(post);
+        self.cache_pending_send(nonce);
+        if let Some(post) = fallback_post {
+            self.dispatch_post(post);
+        } else {
+            self.flush_outbox();
+        }
         self.changed();
     }
 
     /// Gives up on a message that failed.
     pub fn discard(&mut self, nonce: Uuid) {
         if let Some(home) = &mut self.home {
+            if home.outbox_in_flight == Some(nonce) {
+                home.outbox_in_flight = None;
+            }
             home.attach.finish_pending(nonce);
             home.store.post_discarded(nonce);
         }
+        self.cache_remove_pending(nonce);
+        self.flush_outbox();
         self.changed();
     }
 

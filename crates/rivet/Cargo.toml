@@ -15,6 +15,8 @@ workspace = true
 # Crates required to build the desktop app. Each `.workspace = true` entry
 # inherits its version and feature flags from the root `Cargo.toml`.
 [dependencies]
+# Encrypted on-disk SQLite workspace cache for instant startup, offline reading, and offline sends.
+rivet-cache.workspace = true
 # Typed HTTP API calls, live WebSocket gateway, and in-memory workspace store.
 rivet-client.workspace = true
 # Shared API types, IDs, events, and message `mrkdwn` parser.

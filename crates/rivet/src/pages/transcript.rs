@@ -12,7 +12,7 @@ use rune::{El, GrowthSpec, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, ic
 use rune_kit::{Kit, ScrollBar};
 use uuid::Uuid;
 
-use crate::app::{App, Home, Place};
+use crate::app::{App, Connection, Home, Place};
 use crate::pages::message_actions::{self, ActionContext, MenuAnchor};
 use crate::preferences::Density;
 use crate::shortcuts;
@@ -282,6 +282,13 @@ impl Transcript {
         self.loading = false;
         self.failed = failed;
         self.load_version = self.load_version.wrapping_add(1);
+    }
+
+    /// Clears a previous load failure so the transcript retries automatically when back online.
+    pub fn clear_failed(&mut self) {
+        if self.failed.take().is_some() {
+            self.load_version = self.load_version.wrapping_add(1);
+        }
     }
 
     /// Returns the loaded [`Timeline`] for this transcript from `store`, if any.
@@ -1261,6 +1268,9 @@ struct Pending<'a> {
 fn pending(app: &App, home: &Home, k: &Kit, place: Place, message: &Pending<'_>) -> El {
     let compact = app.preferences.density == Density::Compact;
     let pending_files = home.attach.pending_files(message.nonce);
+    let cached_file_count =
+        if pending_files.is_empty() { home.store.pending_send(message.nonce).map_or(0, |pending| pending.files.len()) } else { 0 };
+    let missing_files = home.store.pending_missing_files(message.nonce);
     let mut body = col().w_full().min_w(0.0).gap(if compact { 3.0 } else { 6.0 });
     let mut content = col().w_full().min_w(0.0).gap(if compact { 3.0 } else { 6.0 });
     if !message.text.is_empty() {
@@ -1268,21 +1278,31 @@ fn pending(app: &App, home: &Home, k: &Kit, place: Place, message: &Pending<'_>)
     }
     if !pending_files.is_empty() {
         content = content.child(attach::message_files(k, pending_files, compact));
+    } else if cached_file_count > 0 {
+        let label = if cached_file_count == 1 { "1 attached file".to_owned() } else { format!("{cached_file_count} attached files") };
+        content = content.child(text(label).font(k.ty.text_small).color(k.c.text_muted));
     }
     match message.failed {
-        None => body = body.child(content.opacity(0.6)),
+        None => {
+            body = body.child(content.opacity(0.6));
+            if home.connection != Connection::Online {
+                body = body.child(text("Waiting to send").font(k.ty.small).color(k.c.text_faint));
+            }
+        }
         Some(reason) => {
             let (nonce, again) = (message.nonce, message.text.to_owned());
-            body = body.child(content).child(
-                row()
-                    .gap(8.0)
-                    .flex_wrap()
-                    .center_y()
-                    .child(icon(&icons::ALERT, k.text_size(14.0)).color(k.c.danger.icon).a11y_hidden())
-                    .child(text(format!("Not sent. {reason}")).font(k.ty.text_small).color(k.c.danger.fg).wrap().shrink().min_w(0.0))
-                    .child(widgets::quiet(k, "Try again", move |s: &mut App| s.retry(place, nonce, again.clone())).focus_group_item(false))
-                    .child(widgets::quiet(k, "Discard", move |s: &mut App| s.discard(nonce)).focus_group_item(false)),
-            );
+            let mut status = row()
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(icon(&icons::ALERT, k.text_size(14.0)).color(k.c.danger.icon).a11y_hidden())
+                .child(text(format!("Not sent. {reason}")).font(k.ty.text_small).color(k.c.danger.fg).wrap().shrink().min_w(0.0));
+            if !missing_files {
+                status = status
+                    .child(widgets::quiet(k, "Try again", move |s: &mut App| s.retry(place, nonce, again.clone())).focus_group_item(false));
+            }
+            status = status.child(widgets::quiet(k, "Discard", move |s: &mut App| s.discard(nonce)).focus_group_item(false));
+            body = body.child(content).child(status);
         }
     }
     frame(app, home, k, MessageFrame { author: home.store.me().id, at: message.at, lead: message.lead, has_marks: false }, body)
