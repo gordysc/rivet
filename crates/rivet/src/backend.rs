@@ -1,11 +1,15 @@
 //! How the app talks to a server without waiting for it.
 
+use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rivet_client::api::Api;
 use rivet_client::gateway::{self, GatewayHandle, Update};
+use rivet_client::upload::{self, UploadEvent, UploadHandle, UploadProgress, UploadSource};
 use rivet_core::event::ClientFrame;
+use rivet_core::file::File;
 use rivet_core::{ApiError, EventSeq, Method, WorkspaceId};
 use rune::AppHandle;
 use serde::Serialize;
@@ -70,10 +74,79 @@ impl PendingCall {
     }
 }
 
+/// Type-erased callback for a held-back [`Backend::Null`] upload progress update.
+type DeliverProgress = Box<dyn Fn(&mut App, UploadProgress) + Send>;
+
+/// Type-erased callback for a held-back [`Backend::Null`] upload completion.
+type DeliverUpload = Box<dyn FnOnce(&mut App, Result<File, ApiError>) + Send>;
+
+/// One streaming file upload held back by [`Backend::Null`] so tests can drive progress,
+/// completion, failure, and cancellation without talking to a server.
+pub struct PendingUpload {
+    /// Local attachment identifier in the composer.
+    pub id: u64,
+    /// Display filename sent to the server.
+    pub name: String,
+    /// Expected byte count of the upload.
+    pub size: u64,
+    /// Workspace targeted by the upload.
+    pub workspace: Option<WorkspaceId>,
+    /// Session generation captured when the upload started.
+    session: u64,
+    /// Shared cancellation flag flipped when the app cancels this upload or switches sessions.
+    cancelled: Arc<AtomicBool>,
+    /// Callback invoked on simulated progress updates.
+    on_progress: DeliverProgress,
+    /// Callback invoked once when the simulated upload finishes or fails.
+    on_done: DeliverUpload,
+}
+
+// Custom `Debug` omits the filename so file names never reach logs.
+impl fmt::Debug for PendingUpload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingUpload")
+            .field("id", &self.id)
+            .field("size", &self.size)
+            .field("workspace", &self.workspace)
+            .field("cancelled", &self.is_cancelled())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingUpload {
+    /// Whether the app cancelled this upload or left the session that started it.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Delivers a progress snapshot to `app` when the upload has not been cancelled and its
+    /// session is still current.
+    pub fn progress(&self, app: &mut App, sent: u64, total: u64) {
+        if self.is_cancelled() || !app.backend.is_session(self.session) {
+            return;
+        }
+        (self.on_progress)(app, UploadProgress { sent, total });
+    }
+
+    /// Delivers the final upload result to `app` when the upload has not been cancelled and its
+    /// session is still current.
+    pub fn finish(self, app: &mut App, answer: Result<File, ApiError>) {
+        if self.is_cancelled() || !app.backend.is_session(self.session) {
+            return;
+        }
+        if let Backend::Null(null) = &mut app.backend {
+            null.upload_cancels.remove(&self.id);
+        }
+        (self.on_done)(app, answer);
+        app.changed();
+    }
+}
+
 /// Offline backend used by snapshots, demos, and tests.
 ///
-/// Records method names, pending API calls, gateway follow state, and background jobs so tests
-/// can inspect requests and deliver answers in any order.
+/// Records method names, pending API calls, gateway follow state, streaming uploads, and
+/// background jobs so tests can inspect requests and deliver answers in any order.
 #[derive(Default)]
 pub struct Null {
     /// What was called, oldest first.
@@ -86,6 +159,10 @@ pub struct Null {
     following: Option<(Option<WorkspaceId>, EventSeq)>,
     /// In-flight calls waiting for a test to inspect or deliver them.
     pending: Vec<PendingCall>,
+    /// In-flight uploads waiting for a test to drive progress or finish them.
+    uploads: Vec<PendingUpload>,
+    /// Active upload cancellation flags indexed by attachment ID.
+    upload_cancels: HashMap<u64, Arc<AtomicBool>>,
     /// Background closures queued by [`Backend::background`] for tests to run on demand.
     background: Vec<BackgroundJob>,
 }
@@ -112,6 +189,8 @@ pub struct Live {
     gateway_generation: u64,
     /// Which account and workspace session is current, so late HTTP answers are ignored.
     session: u64,
+    /// Running file uploads keyed by local attachment ID; dropping a handle stops its transfer.
+    uploads: HashMap<u64, (UploadHandle, Arc<AtomicBool>)>,
 }
 
 impl fmt::Debug for Backend {
@@ -133,14 +212,15 @@ impl Backend {
     /// One that calls a server from `runtime`, and reports back to `window`.
     #[must_use]
     pub fn live(runtime: Handle, window: Window) -> Self {
-        Self::Live(Live { runtime, window, api: None, gateway: None, gateway_generation: 0, session: 0 })
+        Self::Live(Live { runtime, window, api: None, gateway: None, gateway_generation: 0, session: 0, uploads: HashMap::new() })
     }
 
     /// Makes later calls with `api`: a server, an account and a workspace. `None` after signing out.
     ///
-    /// Advances the session generation so any HTTP calls still in flight from the previous
-    /// account or workspace are ignored when they finish.
+    /// Advances the session generation and cancels any running uploads so answers from the
+    /// previous account or workspace are ignored.
     pub fn set_api(&mut self, api: Option<Api>) {
+        self.cancel_all_uploads();
         match self {
             Self::Null(null) => {
                 null.workspace = api.as_ref().and_then(Api::workspace);
@@ -155,9 +235,10 @@ impl Backend {
 
     /// Changes only the targeted workspace on the active session, keeping the server and token.
     ///
-    /// Advances the session generation so any calls still in flight for the old workspace are
-    /// ignored when they finish.
+    /// Advances the session generation and cancels any running uploads so answers from the old
+    /// workspace are ignored.
     pub fn set_workspace(&mut self, workspace: Option<WorkspaceId>) {
+        self.cancel_all_uploads();
         match self {
             Self::Null(null) => {
                 null.workspace = workspace;
@@ -312,6 +393,148 @@ impl Backend {
         }
     }
 
+    /// Starts a streaming file upload identified by `id`, delivering progress snapshots to
+    /// `on_progress` and the final answer to `on_done` on the UI thread.
+    ///
+    /// Starting a new upload with an existing `id` cancels the previous one first. Calling
+    /// [`Self::cancel_upload`] drops the underlying [`UploadHandle`] and suppresses any late
+    /// callbacks.
+    pub fn upload(
+        &mut self,
+        id: u64,
+        name: String,
+        size: u64,
+        source: UploadSource,
+        on_progress: impl Fn(&mut App, UploadProgress) + Send + Sync + 'static,
+        on_done: impl FnOnce(&mut App, Result<File, ApiError>) + Send + 'static,
+    ) {
+        self.cancel_upload(id);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        match self {
+            Self::Null(null) => {
+                null.upload_cancels.insert(id, Arc::clone(&cancelled));
+                null.uploads.push(PendingUpload {
+                    id,
+                    name,
+                    size,
+                    workspace: null.workspace,
+                    session: null.session,
+                    cancelled,
+                    on_progress: Box::new(on_progress),
+                    on_done: Box::new(on_done),
+                });
+            }
+            Self::Live(live) => {
+                let Some(api) = live.api.clone() else { return };
+                let session = live.session;
+                let window = Arc::clone(&live.window);
+                let guard = live.runtime.enter();
+                let (handle, mut events) = upload::upload(api, name, source);
+                drop(guard);
+                live.uploads.insert(id, (handle, Arc::clone(&cancelled)));
+                // Wrap `on_progress` in `Arc` so each progress update shares the closure across
+                // queued UI updates without cloning captured state.
+                let on_progress: Arc<dyn Fn(&mut App, UploadProgress) + Send + Sync> = Arc::new(on_progress);
+                let mut on_done = Some(on_done);
+                live.runtime.spawn(async move {
+                    while let Some(event) = events.recv().await {
+                        if cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match event {
+                            UploadEvent::Progress(progress) => {
+                                let Some(window) = window.get() else { return };
+                                let on_progress = Arc::clone(&on_progress);
+                                let cancelled = Arc::clone(&cancelled);
+                                window.update(move |app, _| {
+                                    if !cancelled.load(Ordering::Acquire) && app.backend.is_session(session) {
+                                        on_progress(app, progress);
+                                    }
+                                });
+                            }
+                            UploadEvent::Finished(answer) => {
+                                let Some(window) = window.get() else { return };
+                                let done = on_done.take();
+                                let cancelled = Arc::clone(&cancelled);
+                                window.update(move |app, _| {
+                                    if let Self::Live(live) = &mut app.backend
+                                        && live.uploads.get(&id).is_some_and(|(_, flag)| Arc::ptr_eq(flag, &cancelled))
+                                    {
+                                        live.uploads.remove(&id);
+                                    }
+                                    if !cancelled.load(Ordering::Acquire)
+                                        && app.backend.is_session(session)
+                                        && let Some(done) = done
+                                    {
+                                        done(app, answer);
+                                        app.changed();
+                                    }
+                                });
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    /// Cancels the running upload for `id`, dropping its handle immediately.
+    pub fn cancel_upload(&mut self, id: u64) {
+        match self {
+            Self::Null(null) => {
+                if let Some(flag) = null.upload_cancels.remove(&id) {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            Self::Live(live) => {
+                if let Some((handle, flag)) = live.uploads.remove(&id) {
+                    flag.store(true, Ordering::Release);
+                    handle.cancel();
+                }
+            }
+        }
+    }
+
+    /// Cancels every running upload on this backend.
+    pub fn cancel_all_uploads(&mut self) {
+        match self {
+            Self::Null(null) => {
+                for (_, flag) in null.upload_cancels.drain() {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            Self::Live(live) => {
+                for (_, (handle, flag)) in live.uploads.drain() {
+                    flag.store(true, Ordering::Release);
+                    handle.cancel();
+                }
+            }
+        }
+    }
+
+    /// Removes and returns the oldest held-back upload on [`Backend::Null`].
+    pub fn take_upload(&mut self) -> Option<PendingUpload> {
+        let Self::Null(null) = self else { return None };
+        if null.uploads.is_empty() { None } else { Some(null.uploads.remove(0)) }
+    }
+
+    /// Removes and returns the held-back upload matching `id` on [`Backend::Null`].
+    pub fn take_upload_by_id(&mut self, id: u64) -> Option<PendingUpload> {
+        let Self::Null(null) = self else { return None };
+        let pos = null.uploads.iter().position(|upload| upload.id == id)?;
+        Some(null.uploads.remove(pos))
+    }
+
+    /// How many held-back uploads are currently waiting on [`Backend::Null`].
+    #[must_use]
+    pub fn upload_count(&self) -> usize {
+        match self {
+            Self::Null(null) => null.uploads.len(),
+            Self::Live(_) => 0,
+        }
+    }
+
     /// Tells the gateway something, if it's connected.
     pub fn tell(&self, frame: ClientFrame) {
         if let Self::Live(Live { gateway: Some(gateway), .. }) = self {
@@ -399,11 +622,13 @@ impl Backend {
         }
     }
 
-    /// Drops all recorded pending calls and method names on [`Backend::Null`].
+    /// Drops all recorded pending calls, uploads, and method names on [`Backend::Null`].
     pub fn clear_pending(&mut self) {
         if let Self::Null(null) = self {
             null.called.clear();
             null.pending.clear();
+            null.uploads.clear();
+            null.upload_cancels.clear();
         }
     }
 

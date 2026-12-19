@@ -245,6 +245,7 @@ fn boot_output_from(app: &rivet::app::App, workspace_id: WorkspaceId, seq: Event
         groups: home.store.groups().cloned().collect(),
         unread_threads: 0,
         sections: home.store.sections().snapshot(),
+        max_file_bytes: home.store.max_file_bytes(),
         seq,
         ..samples::boot()
     }

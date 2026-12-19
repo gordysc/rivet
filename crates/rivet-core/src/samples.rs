@@ -112,6 +112,7 @@ pub fn boot() -> BootOutput {
         unread_threads: 0,
         followed_threads: Vec::new(),
         sections: Default::default(),
+        max_file_bytes: None,
         seq: EventSeq(1),
     }
 }

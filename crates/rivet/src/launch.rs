@@ -83,6 +83,13 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("pinned-saved", demo::pinned_saved_scene),
     ("jump-highlight", demo::jump_highlight_scene),
     ("thread-broadcast", demo::thread_broadcast_scene),
+    ("composer-attachments", demo::composer_attachments_scene),
+    ("composer-attach-rename", demo::composer_attach_rename_scene),
+    ("composer-attach-waiting", demo::composer_attach_waiting_scene),
+    ("composer-drop", demo::composer_drop_scene),
+    ("thread-attachments", demo::thread_attachments_scene),
+    ("composer-attachments-large-text", demo::composer_attachments_large_text_scene),
+    ("composer-attachments-compact", demo::composer_attachments_compact_scene),
 ];
 
 /// The app with the demo in it, which is what snapshots and tests draw.

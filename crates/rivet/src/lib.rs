@@ -5,6 +5,7 @@
 //! snapshots, tests and trying the app without a server.
 
 pub mod app;
+pub mod attach;
 pub mod backend;
 pub mod compose;
 pub mod demo;

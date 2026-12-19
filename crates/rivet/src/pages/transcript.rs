@@ -16,7 +16,7 @@ use crate::app::{App, Home, Place};
 use crate::pages::message_actions::{self, ActionContext, MenuAnchor};
 use crate::preferences::Density;
 use crate::shortcuts;
-use crate::ui::{Ui, avatar, composer as ui_composer, emoji, markup, time, widgets};
+use crate::ui::{Ui, attach, avatar, composer as ui_composer, emoji, markup, time, widgets};
 use crate::{icons, theme};
 
 /// Messages from one person this close together share one face and name.
@@ -961,8 +961,19 @@ fn accessible_message_label(app: &App, home: &Home, message: &Message, pin: Opti
     if message.deleted {
         parts.push(format!("{author} at {clock}: This message was deleted."));
     } else {
+        let plain = home.plain(&message.text);
         let edited = if message.edited_at.is_some() { " (edited)" } else { "" };
-        parts.push(format!("{author} at {clock}: {}{edited}", home.plain(&message.text)));
+        let files = match message.files.as_slice() {
+            [] => String::new(),
+            [one] => format!("1 attachment: {}", one.name),
+            many => format!("{} attachments", many.len()),
+        };
+        match (plain.is_empty(), files.is_empty()) {
+            (false, true) => parts.push(format!("{author} at {clock}: {plain}{edited}")),
+            (true, false) => parts.push(format!("{author} at {clock}: {files}{edited}")),
+            (false, false) => parts.push(format!("{author} at {clock}: {plain} ({files}){edited}")),
+            (true, true) => parts.push(format!("{author} at {clock}:{edited}")),
+        }
     }
     if let Some(pin) = pin {
         parts.push(format!("Pinned by {}", home.member_name(pin.pinned_by)));
@@ -1041,8 +1052,8 @@ fn status_marks(home: &Home, k: &Kit, place: Place, message: &Message, pin: Opti
     Some(marks)
 }
 
-/// Draws one confirmed text message, including its editor, pinned/saved marks, reactions, thread
-/// summary, keyboard focus indicator, right-click menu trigger, and hover action bar.
+/// Draws one confirmed text message, including its editor, files, pinned/saved marks, reactions,
+/// thread summary, keyboard focus indicator, right-click menu trigger, and hover action bar.
 fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row_data: MessageRow<'_>) -> El {
     let MessageRow { place, message, lead, window_height } = row_data;
     let compact = app.preferences.density == Density::Compact;
@@ -1058,7 +1069,12 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row_da
     } else if message.deleted {
         body = body.child(text("This message was deleted.").font(k.ty.body).color(k.c.text_faint));
     } else {
-        body = body.child(markup::view(k, home, &message.text));
+        if !message.text.is_empty() {
+            body = body.child(markup::view(k, home, &message.text));
+        }
+        if !message.files.is_empty() {
+            body = body.child(attach::message_files(k, &message.files, compact));
+        }
         if message.edited_at.is_some() {
             body = body.child(text("Edited").font(k.ty.small).color(k.c.text_faint));
         }
@@ -1244,13 +1260,20 @@ struct Pending<'a> {
 /// Draws a pending or failed optimistic message, with Retry and Discard actions on failure.
 fn pending(app: &App, home: &Home, k: &Kit, place: Place, message: &Pending<'_>) -> El {
     let compact = app.preferences.density == Density::Compact;
-    let words = markup::view(k, home, message.text);
+    let pending_files = home.attach.pending_files(message.nonce);
     let mut body = col().w_full().min_w(0.0).gap(if compact { 3.0 } else { 6.0 });
+    let mut content = col().w_full().min_w(0.0).gap(if compact { 3.0 } else { 6.0 });
+    if !message.text.is_empty() {
+        content = content.child(markup::view(k, home, message.text));
+    }
+    if !pending_files.is_empty() {
+        content = content.child(attach::message_files(k, pending_files, compact));
+    }
     match message.failed {
-        None => body = body.child(words.opacity(0.6)),
+        None => body = body.child(content.opacity(0.6)),
         Some(reason) => {
             let (nonce, again) = (message.nonce, message.text.to_owned());
-            body = body.child(words).child(
+            body = body.child(content).child(
                 row()
                     .gap(8.0)
                     .flex_wrap()

@@ -11,7 +11,8 @@ use crate::compose::{
 use crate::preferences::{Density, Preferences};
 use crate::providers::{self, Provider};
 use crate::refine::Masked;
-use crate::ui::{Ui, avatar, widgets};
+use crate::shortcuts::{self, ShortcutId};
+use crate::ui::{Ui, attach, avatar, widgets};
 use crate::{icons, theme};
 
 /// Maximum rows allowed in `auto_grow` before the explicit `max_height` cap takes over.
@@ -37,6 +38,8 @@ struct Keys {
     toolbar: &'static str,
     /// `Aa` toggle button for showing or hiding the toolbar.
     toggle_toolbar: &'static str,
+    /// Paperclip button that opens the system file dialog.
+    attach: &'static str,
     /// `@` helper button that starts a mention.
     insert_mention: &'static str,
     /// Button that refines the draft, and stops refining while it runs.
@@ -69,6 +72,7 @@ const fn keys_for(target: ComposerTarget) -> Keys {
             field: "message-field",
             toolbar: "format-toolbar",
             toggle_toolbar: "toggle-toolbar",
+            attach: "attach",
             insert_mention: "insert-mention",
             refine: "refine",
             refine_undo: "refine-undo",
@@ -86,6 +90,7 @@ const fn keys_for(target: ComposerTarget) -> Keys {
             field: "reply-field",
             toolbar: "reply-toolbar",
             toggle_toolbar: "reply-toggle-toolbar",
+            attach: "reply-attach",
             insert_mention: "reply-insert-mention",
             refine: "reply-refine",
             refine_undo: "reply-refine-undo",
@@ -103,6 +108,7 @@ const fn keys_for(target: ComposerTarget) -> Keys {
             field: "edit-field",
             toolbar: "edit-toolbar",
             toggle_toolbar: "edit-toggle-toolbar",
+            attach: "edit-attach",
             insert_mention: "edit-insert-mention",
             refine: "edit-refine",
             refine_undo: "edit-refine-undo",
@@ -141,12 +147,13 @@ fn format_icon(format: Format) -> &'static Icon {
 
 /// Computes the editable area's max height so the whole composer grows to roughly one third of the
 /// window height and then scrolls.
-fn field_max_height(k: &Kit, window_height: f32, toolbar_open: bool, link_open: bool, compact: bool) -> f32 {
+fn field_max_height(k: &Kit, window_height: f32, toolbar_open: bool, link_open: bool, has_files: bool, compact: bool) -> f32 {
     let toolbar_h = if toolbar_open { k.text_size(if compact { 30.0 } else { 34.0 }) } else { 0.0 };
     let link_h = if link_open { k.text_size(44.0) } else { 0.0 };
+    let files_h = if has_files { k.text_size(if compact { 58.0 } else { 68.0 }) } else { 0.0 };
     let footer_h = k.text_size(if compact { 32.0 } else { 36.0 });
-    let min_h = k.text_size(if compact { 56.0 } else { MIN_FIELD_HEIGHT }).min(window_height * 0.28);
-    (window_height / 3.0 - (toolbar_h + link_h + footer_h)).clamp(min_h, MAX_FIELD_HEIGHT)
+    let min_h = k.text_size(if compact { 48.0 } else { MIN_FIELD_HEIGHT }).min(window_height * 0.24);
+    (window_height / 3.0 - (toolbar_h + link_h + files_h + footer_h)).clamp(min_h, MAX_FIELD_HEIGHT)
 }
 
 /// Draws a channel or thread composer card and pushes its suggestion popup into `ui.layer` when
@@ -158,8 +165,11 @@ pub fn channel_view(home: &Home, place: Place, placeholder: &str, ui: &mut Ui<'_
     let empty_state = ComposerState::default();
     let edit = home.drafts.get(&place).unwrap_or(&empty_edit);
     let state = home.composers.get(&place).unwrap_or(&empty_state);
-    let max_h = field_max_height(ui.k, ui.height, home.toolbar_visible, state.link.is_some(), compact);
+    let has_files = home.attach.has_files(place);
+    let max_h = field_max_height(ui.k, ui.height, home.toolbar_visible, state.link.is_some(), has_files, compact);
     let active_option = mount_suggestions(home, target, edit, state, ui, compact);
+    let attachments = attach::composer_strip(ui.k, home, place, ui.height, compact);
+    let focused_rename = home.attach.renaming.as_ref().is_some_and(|r| r.place == place && r.edit.focused);
     composer_card(
         ui.k,
         CardSpec {
@@ -175,6 +185,10 @@ pub fn channel_view(home: &Home, place: Place, placeholder: &str, ui: &mut Ui<'_
             saving: false,
             refine_with: ui.prefs.refine_with,
             show_hint: place.thread.is_none() && ui.width >= 960.0 && ui.k.text_scale() <= 1.25,
+            attachments,
+            has_files,
+            waiting_to_send: home.attach.is_waiting(place),
+            focused_extra: focused_rename,
         },
     )
 }
@@ -185,7 +199,7 @@ pub fn channel_view(home: &Home, place: Place, placeholder: &str, ui: &mut Ui<'_
 /// in `ui.layer`.
 pub fn edit_view(k: &Kit, toolbar_visible: bool, editing: &Editing, window_height: f32, prefs: &Preferences) -> El {
     let compact = prefs.density == Density::Compact;
-    let max_h = field_max_height(k, window_height, toolbar_visible, editing.ui.link.is_some(), compact).min(220.0);
+    let max_h = field_max_height(k, window_height, toolbar_visible, editing.ui.link.is_some(), false, compact).min(220.0);
     composer_card(
         k,
         CardSpec {
@@ -201,6 +215,10 @@ pub fn edit_view(k: &Kit, toolbar_visible: bool, editing: &Editing, window_heigh
             saving: editing.saving,
             refine_with: prefs.refine_with,
             show_hint: false,
+            attachments: None,
+            has_files: false,
+            waiting_to_send: false,
+            focused_extra: false,
         },
     )
 }
@@ -242,14 +260,23 @@ struct CardSpec<'a> {
     refine_with: Option<Provider>,
     /// Whether to show the subtle keyboard hint beside the Send button.
     show_hint: bool,
+    /// Optional staged-attachment strip rendered above the footer.
+    attachments: Option<El>,
+    /// Whether this composer currently has staged files.
+    has_files: bool,
+    /// Whether Send is waiting for running uploads to finish.
+    waiting_to_send: bool,
+    /// Whether an auxiliary field inside the card (such as inline file rename) holds focus.
+    focused_extra: bool,
 }
 
 /// Builds the full composer card: optional toolbar, optional link bar, auto-growing text area,
-/// optional inline error, and footer bar.
-fn composer_card(k: &Kit, spec: CardSpec<'_>) -> El {
+/// optional attachments strip, optional inline error, and footer bar.
+fn composer_card(k: &Kit, mut spec: CardSpec<'_>) -> El {
     let target = spec.target;
     let keys = keys_for(target);
-    let focused = spec.edit.focused || spec.state.link.as_ref().is_some_and(|link| link.url.focused || link.label.focused);
+    let focused =
+        spec.edit.focused || spec.focused_extra || spec.state.link.as_ref().is_some_and(|link| link.url.focused || link.label.focused);
     let active = compose::active_formats(spec.edit);
     let colors = HighlightColors { marker: k.c.text_faint, accent: k.c.text_accent, code_bg: k.c.layer_02 };
     let spans = compose::highlight_spans(spec.edit, colors);
@@ -286,7 +313,12 @@ fn composer_card(k: &Kit, spec: CardSpec<'_>) -> El {
     if let Some(reason) = spec.error {
         inner = inner.child(col().key("edit-error").w_full().px(10.0).pb(6.0).child(widgets::problem(k, reason)));
     }
-    inner = inner.child(footer(k, target, keys, &spec));
+    let has_files = spec.has_files;
+    let waiting_to_send = spec.waiting_to_send;
+    if let Some(strip) = spec.attachments.take() {
+        inner = inner.child(strip);
+    }
+    inner = inner.child(footer(k, target, keys, &spec, has_files, waiting_to_send));
 
     // Inset `inner` by 1 pt so the toolbar's fill never paints over the outer 1 pt border, and
     // keep `.clip_rounded` on `inner` so the outer focus ring stays unclipped.
@@ -418,11 +450,11 @@ fn link_bar(k: &Kit, target: ComposerTarget, keys: Keys, link: &LinkEditor) -> E
     bar
 }
 
-/// Draws the bottom strip of the composer card: formatting toggle, mention trigger, optional
-/// keyboard hint, and either the Send button or Save/Cancel buttons.
-fn footer(k: &Kit, target: ComposerTarget, keys: Keys, spec: &CardSpec<'_>) -> El {
+/// Draws the bottom strip of the composer card: formatting toggle, attach button, mention trigger,
+/// optional keyboard hint, and either the Send button or Save/Cancel buttons.
+fn footer(k: &Kit, target: ComposerTarget, keys: Keys, spec: &CardSpec<'_>, has_files: bool, waiting_to_send: bool) -> El {
     let toolbar_visible = spec.toolbar_visible;
-    let ready = !spec.edit.text.trim().is_empty();
+    let ready = (!spec.edit.text.trim().is_empty() || has_files) && !waiting_to_send;
     let btn_h = k.text_size(if spec.compact { 24.0 } else { 26.0 });
     let icon_side = k.text_size(14.0);
     let mut toggle = row()
@@ -465,7 +497,26 @@ fn footer(k: &Kit, target: ComposerTarget, keys: Keys, spec: &CardSpec<'_>) -> E
         .on_press(move |s: &mut App, tx: &mut Tx| s.composer_insert_trigger(target, '@', tx))
         .child(icon(&icons::AT, icon_side).color(k.c.icon_muted).a11y_hidden());
 
-    let mut left = row().gap(2.0).center_y().shrink().min_w(0.0).child(toggle).child(mention).child(refine_button(k, target, keys, spec));
+    let mut left = row().gap(2.0).center_y().shrink().min_w(0.0).child(toggle);
+    if let ComposerTarget::Place(place) = target {
+        let attach_help = format!("Attach files ({})", shortcuts::hint(ShortcutId::AttachFiles));
+        let attach_btn = row()
+            .key(keys.attach)
+            .size(btn_h, btn_h)
+            .radius(k.radius.sm)
+            .center()
+            .preserve_focus_on_press(true)
+            .hover_fill(k.c.hover)
+            .role("button")
+            .label("Attach files")
+            .help(attach_help)
+            .focusable(true)
+            .keyboard_focus_only()
+            .on_press(move |s: &mut App, tx: &mut Tx| s.choose_files(place, tx))
+            .child(icon(&icons::PAPERCLIP, icon_side).color(k.c.icon_muted).a11y_hidden());
+        left = left.child(attach_btn);
+    }
+    left = left.child(mention).child(refine_button(k, target, keys, spec));
     if let Some(note) = refine_note(k, target, keys, spec.state) {
         left = left.child(note);
     }
@@ -889,8 +940,21 @@ impl App {
         }
     }
 
-    /// Handles clipboard paste into `target`, keeping plain text and normalized line breaks.
+    /// Handles clipboard paste into `target`: attaches copied files or clipboard images in a
+    /// channel or thread composer, and keeps plain text with normalized line breaks.
     pub(crate) fn composer_paste(&mut self, target: ComposerTarget, clipboard: &rune::ClipboardContent) -> bool {
+        if let ComposerTarget::Place(place) = target {
+            if !clipboard.files().is_empty() {
+                self.attach_paths(place, clipboard.files());
+                return true;
+            }
+            if let Some(image) = clipboard.image()
+                && clipboard.text().is_empty()
+            {
+                self.attach_pasted_image(place, image);
+                return true;
+            }
+        }
         let raw = clipboard.text();
         if !raw.is_empty() {
             let clean = compose::clean_paste(raw);
@@ -898,7 +962,7 @@ impl App {
             self.composer_changed(target);
             return true;
         }
-        // Let Rune extract plain text if only HTML is on the clipboard; ignore files and images.
+        // Let Rune extract plain text if only HTML is on the clipboard; ignore unsupported rich forms.
         clipboard.html().is_none()
     }
 

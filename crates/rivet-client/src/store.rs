@@ -21,7 +21,7 @@ use rivet_core::scheduled::{self, ScheduledMessage};
 use rivet_core::thread::{GetOutput as ThreadGetOutput, List as ThreadList, ListOutput as ThreadListOutput, ThreadEntry, ThreadState};
 use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceSettings};
 use rivet_core::{
-    ApiError, BookmarkId, ChannelId, ErrorCode, Event, EventSeq, GroupId, MemberId, MessageId, ReminderId, ScheduledMessageId,
+    ApiError, BookmarkId, ChannelId, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, ReminderId, ScheduledMessageId,
 };
 use uuid::Uuid;
 
@@ -126,6 +126,8 @@ pub struct PendingSend {
     pub broadcast: bool,
     /// Raw markup text originally submitted.
     pub text: String,
+    /// Uploaded file IDs attached to this send, in tile order.
+    pub files: Vec<FileId>,
 }
 
 /// Identifies one logical target for pending-change ordering and answer staleness checks.
@@ -580,6 +582,8 @@ struct PendingPost {
     broadcast: bool,
     /// Raw text the person typed.
     text: String,
+    /// Uploaded file IDs attached to this send, in tile order.
+    files: Vec<FileId>,
     /// Local timestamp when sending started.
     created_at: Timestamp,
     /// Error from the last failed attempt, if any.
@@ -680,6 +684,8 @@ enum RecentEvent {
 pub struct Store {
     /// Metadata for the open workspace.
     workspace: Workspace,
+    /// Largest file upload the server accepts, in bytes, when reported in `workspaces.boot`.
+    max_file_bytes: Option<u64>,
     /// The signed-in member's own record.
     me: Member,
     /// Whether the current member chose to appear away on all devices.
@@ -824,6 +830,7 @@ impl Store {
         }
         Ok(Self {
             workspace: boot.workspace,
+            max_file_bytes: boot.max_file_bytes,
             me,
             away: boot.away,
             seq: boot.seq,
@@ -893,6 +900,12 @@ impl Store {
     #[must_use]
     pub fn workspace(&self) -> &Workspace {
         &self.workspace
+    }
+
+    /// Largest file upload the server accepts, in bytes, when reported by `workspaces.boot`.
+    #[must_use]
+    pub fn max_file_bytes(&self) -> Option<u64> {
+        self.max_file_bytes
     }
 
     /// Current workspace-wide policies and allowed sign-up domains.
@@ -1175,8 +1188,9 @@ impl Store {
         tl.confirmed_messages().find(|msg| msg.id == message)
     }
 
-    /// Returns the original channel, thread, broadcast flag, and text of a pending or failed send
-    /// identified by `nonce`, so retries preserve its destination even from another view.
+    /// Returns the original channel, thread, broadcast flag, text, and attached file IDs of a
+    /// pending or failed send identified by `nonce`, so retries preserve its destination and files
+    /// even from another view.
     #[must_use]
     pub fn pending_send(&self, nonce: Uuid) -> Option<PendingSend> {
         self.pending.get(&nonce).map(|post| PendingSend {
@@ -1184,6 +1198,7 @@ impl Store {
             thread: post.thread,
             broadcast: post.broadcast,
             text: post.text.clone(),
+            files: post.files.clone(),
         })
     }
 
@@ -2122,6 +2137,7 @@ impl Store {
                 thread: post.thread,
                 broadcast,
                 text: post.text.clone(),
+                files: post.files.clone(),
                 created_at: now,
                 failed: None,
                 order,
@@ -3639,7 +3655,7 @@ impl Store {
     /// confirmed messages from the current member within `(started_seq, carried_until]` whose
     /// channel, thread, and text match. Live events and HTTP replies still settle by nonce.
     fn reconcile_carried_pending(&mut self, timeline: &Timeline, channel: ChannelId, thread: Option<MessageId>) {
-        let mut candidates: Vec<(u64, Uuid, Option<MessageId>, EventSeq, EventSeq, String)> = self
+        let mut candidates: Vec<(u64, Uuid, Option<MessageId>, EventSeq, EventSeq, String, Vec<FileId>)> = self
             .pending
             .iter()
             .filter_map(|(&nonce, p)| {
@@ -3649,7 +3665,7 @@ impl Store {
                         None => p.thread.is_none() || p.broadcast,
                         Some(root) => p.thread == Some(root),
                     };
-                belongs.then(|| (p.order, nonce, p.thread, p.started_seq, until, p.text.clone()))
+                belongs.then(|| (p.order, nonce, p.thread, p.started_seq, until, p.text.clone(), p.files.clone()))
             })
             .collect();
         if candidates.is_empty() {
@@ -3659,7 +3675,7 @@ impl Store {
         // Track matched message IDs so two identical pending sends cannot both consume one server message.
         let mut matched_ids = HashSet::new();
         let mut resolved = Vec::new();
-        for (_, nonce, post_thread, started_seq, until, text) in candidates {
+        for (_, nonce, post_thread, started_seq, until, text, files) in candidates {
             let found = timeline.confirmed_messages().find(|msg| {
                 !matched_ids.contains(&msg.id)
                     && msg.author == self.me.id
@@ -3669,6 +3685,7 @@ impl Store {
                     && msg.seq > started_seq
                     && msg.seq <= until
                     && msg.text == text
+                    && msg.files.iter().map(|f| f.id).eq(files.iter().copied())
             });
             if let Some(msg) = found {
                 matched_ids.insert(msg.id);
@@ -5764,6 +5781,7 @@ mod tests {
             unread_threads: 0,
             followed_threads: Vec::new(),
             sections: Default::default(),
+            max_file_bytes: None,
             seq: EventSeq(5),
         };
         store = Store::new(boot).unwrap();
@@ -6280,14 +6298,15 @@ mod tests {
         assert!(store.pin_for(general, id).is_none(), "intervening unpin must not be undone");
     }
 
-    /// Checks `pending_send` preserves channel, thread, broadcast, and text for retrying from any view.
+    /// Checks `pending_send` preserves channel, thread, broadcast, text, and files for retrying from any view.
     #[test]
     fn pending_send_preserves_thread_and_broadcast_metadata() {
         let (mut store, _, _, general, _) = fixture();
         let root = MessageId::new();
         let nonce = Uuid::new_v4();
+        let file = FileId::new();
         store.post_started(
-            &Post { channel: general, text: "broadcast reply".into(), thread: Some(root), broadcast: true, nonce, files: Vec::new() },
+            &Post { channel: general, text: "broadcast reply".into(), thread: Some(root), broadcast: true, nonce, files: vec![file] },
             ts(10),
         );
         let info = store.pending_send(nonce).expect("pending send tracked");
@@ -6295,6 +6314,7 @@ mod tests {
         assert_eq!(info.thread, Some(root));
         assert!(info.broadcast);
         assert_eq!(info.text, "broadcast reply");
+        assert_eq!(info.files, vec![file]);
     }
 
     /// Checks `apply_local_message_update` applies an edit immediately when fresh, but skips a

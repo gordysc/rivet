@@ -4,6 +4,7 @@
 //! - [`gateway`] holds the WebSocket open, resumes after a lost connection, and pushes updates.
 //! - [`store`] applies `workspaces.boot` and each event into one in-memory copy of the workspace.
 //! - [`session`] holds the plain data an app saves between runs, without tokens.
+//! - [`upload`] streams files to `/files` with progress updates and cancellation.
 
 pub mod api;
 pub mod gateway;
@@ -11,9 +12,11 @@ pub mod sections;
 pub mod session;
 pub mod store;
 mod threads;
+pub mod upload;
 
 pub use api::{Api, ClientError};
 pub use gateway::{GatewayHandle, Update};
 pub use sections::SectionStore;
 pub use store::{Applied, Item, Notify, ReminderNotice, SavedRecord, Store, Timeline, Unread};
+pub use upload::{UploadEvent, UploadHandle, UploadProgress, UploadSource};
 pub use url::Url;

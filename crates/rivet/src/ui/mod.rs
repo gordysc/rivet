@@ -1,5 +1,6 @@
 //! The window: sidebar, toolbar, page and thread, with dialogs and notices above them.
 
+pub mod attach;
 pub mod avatar;
 pub mod composer;
 pub mod dialogs;
@@ -102,7 +103,10 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
     // `on_key_preview` runs before focused text fields consume Alt+Arrow or global chords, while
     // leaving Escape, plain arrows, Enter, Tab, and formatting chords to open composer popups,
     // link editors, and inline editors. Stops at modal boundaries so dialogs still own their keys.
-    split.build(ui.k).on_key_preview(on_workspace_key_preview)
+    split
+        .build(ui.k)
+        .on_key_preview(on_workspace_key_preview)
+        .on_paste_content(|s: &mut App, clipboard, _| s.paste_into_active_composer(clipboard))
 }
 
 /// Intercepts workspace shortcuts while focus is inside the workspace (including text fields),
@@ -182,6 +186,10 @@ fn dispatch(app: &mut App, id: ShortcutId, handler: Handler, tx: &mut Tx) -> boo
         }
         ShortcutId::NextUnread => {
             app.step_channel(true, true);
+            true
+        }
+        ShortcutId::AttachFiles => {
+            app.choose_files_for_active(tx);
             true
         }
         ShortcutId::CloseTop => app.close_top(tx),

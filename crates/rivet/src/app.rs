@@ -26,6 +26,7 @@ use rune_kit::SortableState;
 use rune_kit::shell::PaneState;
 use uuid::Uuid;
 
+use crate::attach::{AttachState, UploadState};
 use crate::backend::Backend;
 use crate::compose::{self, ComposerState, Editing};
 use crate::pages::browse::Browser;
@@ -154,6 +155,8 @@ pub struct Home {
     pub drafts: HashMap<Place, TextEdit>,
     /// Per-place suggestion popup and inline link form state.
     pub composers: HashMap<Place, ComposerState>,
+    /// Staged composer file attachments, drop-hover state, and pending-send files.
+    pub attach: AttachState,
     /// Whether the composer formatting toolbar is shown.
     pub toolbar_visible: bool,
     /// Whether any draft changed since the last save to disk.
@@ -204,6 +207,7 @@ impl Home {
             thread: None,
             drafts: HashMap::new(),
             composers: HashMap::new(),
+            attach: AttachState::default(),
             toolbar_visible: true,
             drafts_dirty: false,
             editing: None,
@@ -276,10 +280,16 @@ impl Home {
         self.drafts.entry(place).or_default()
     }
 
-    /// Whether `channel` or any thread in it holds unsent draft text.
+    /// Whether `channel` or any thread in it holds unsent draft text or staged files.
     #[must_use]
     pub fn has_draft(&self, channel: ChannelId) -> bool {
-        self.drafts.iter().any(|(place, draft)| place.channel == channel && !draft.text.trim().is_empty())
+        self.drafts.iter().any(|(place, draft)| place.channel == channel && !draft.text.trim().is_empty()) || self.attach.has_draft(channel)
+    }
+
+    /// Whether `place` has text or staged files ready to send (or wait for uploads before sending).
+    #[must_use]
+    pub fn can_send(&self, place: Place) -> bool {
+        self.drafts.get(&place).is_some_and(|edit| !edit.text.trim().is_empty()) || self.attach.has_files(place)
     }
 
     /// Puts the caret in a place's field.
@@ -673,6 +683,7 @@ impl App {
         if let Some(old) = old {
             home.drafts = old.drafts;
             home.composers = old.composers;
+            home.attach = old.attach;
             home.toolbar_visible = old.toolbar_visible;
             home.drafts_dirty = old.drafts_dirty;
             home.editing = old.editing;
@@ -718,6 +729,9 @@ impl App {
             Update::Offline { .. } => home.connection = Connection::Offline,
             Update::Signal(signal) => home.store.signal(signal, now),
             Update::Event { seq, event } => {
+                if let rivet_core::Event::MessagePosted { nonce: Some(nonce), .. } = &event {
+                    home.attach.finish_pending(*nonce);
+                }
                 let applied = home.store.apply(seq, event);
                 self.react_to(applied);
             }
@@ -738,6 +752,15 @@ impl App {
             self.browser.forget_chosen(member);
         }
         let shown = home.transcript.place().map(|place| place.channel);
+        if let Some(channel) = applied.channel
+            && home.store.channel(channel).is_none()
+        {
+            let cancelled_ids = home.attach.drop_channel(channel);
+            for id in cancelled_ids {
+                self.backend.cancel_upload(id);
+            }
+        }
+        let Some(home) = &mut self.home else { return };
         let gone = shown.is_some() && shown == applied.channel && shown.is_some_and(|id| home.store.channel(id).is_none());
         if !gone {
             return;
@@ -827,7 +850,9 @@ impl App {
         self.saved.servers.iter_mut().find(|known| known.url == *server)?.accounts.iter_mut().find(|known| known.id == id)
     }
 
-    /// Copies the open workspace's non-empty unsent drafts into [`Self::saved`].
+    /// Copies the open workspace's non-empty unsent text drafts into [`Self::saved`].
+    ///
+    /// Staged unsent file attachments stay in memory only and are forgotten after an app restart.
     pub fn sync_saved_drafts(&mut self) {
         let Some(home) = &mut self.home else { return };
         let workspace = home.store.workspace().id;
@@ -1145,16 +1170,52 @@ impl App {
         }
     }
 
-    /// Sends what's written in a place.
+    /// Sends what's written and attached in a place.
+    ///
+    /// A message can carry files with no text. If file checks, uploads or renames still run, this marks
+    /// the composer as waiting and sends automatically once they finish. If any upload failed,
+    /// nothing is sent and nothing is lost.
     pub fn send(&mut self, place: Place) {
         let now = self.now;
         let Some(home) = &mut self.home else { return };
-        let draft = home.draft(place);
-        let raw = compose::to_markup(draft);
+        let raw = compose::to_markup(home.draft(place));
         let text = raw.trim().to_owned();
-        if text.is_empty() {
+        let has_files = home.attach.has_files(place);
+        if text.is_empty() && !has_files {
             return;
         }
+        if let Some(draft_files) = home.attach.drafts.get_mut(&place) {
+            if draft_files.has_failed() {
+                draft_files.waiting_to_send = false;
+                self.toast_error("Fix or remove failed uploads before sending.");
+                return;
+            }
+            if draft_files.has_in_flight() {
+                draft_files.waiting_to_send = true;
+                draft_files.announcement = "Waiting for uploads to finish before sending.".to_owned();
+                return;
+            }
+        }
+        let files: Vec<rivet_core::file::File> = home
+            .attach
+            .drafts
+            .remove(&place)
+            .map(|draft| {
+                draft
+                    .items
+                    .into_iter()
+                    .filter_map(|item| match item.state {
+                        UploadState::Ready(file) => Some(file),
+                        UploadState::Uploading { .. } | UploadState::Failed(_) => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if home.attach.renaming.as_ref().is_some_and(|r| r.place == place) {
+            home.attach.renaming = None;
+        }
+        let file_ids: Vec<rivet_core::FileId> = files.iter().map(|file| file.id).collect();
+        let draft = home.draft(place);
         let focused = draft.focused;
         *draft = TextEdit::default();
         draft.focused = focused;
@@ -1165,7 +1226,9 @@ impl App {
         if place.thread.is_none() || broadcast {
             home.manual_unread.remove(&place.channel);
         }
-        let post = Post { channel: place.channel, text, thread: place.thread, broadcast, nonce: Uuid::new_v4(), files: Vec::new() };
+        let nonce = Uuid::new_v4();
+        let post = Post { channel: place.channel, text, thread: place.thread, broadcast, nonce, files: file_ids };
+        home.attach.record_pending(nonce, files);
         home.store.post_started(&post, now);
         if let Some(transcript) = home.transcript_at(place) {
             transcript.follow();
@@ -1181,23 +1244,35 @@ impl App {
         self.backend.call(post, move |app, answer| {
             let Some(home) = &mut app.home else { return };
             match answer {
-                Ok(message) => home.store.post_finished(nonce, message),
+                Ok(message) => {
+                    home.attach.finish_pending(nonce);
+                    home.store.post_finished(nonce, message);
+                }
                 Err(error) => home.store.post_failed(nonce, error),
             }
         });
     }
 
-    /// Sends a message again after it failed. It can't be posted twice, as its nonce is the same.
+    /// Sends a message again after it failed. It can't be posted twice, as its nonce stays the same.
     ///
-    /// Reads channel, thread, broadcast, and text from the pending send tracked under `nonce` so
-    /// retrying a broadcast reply from the main channel still posts it as a reply in its thread.
+    /// Reads channel, thread, broadcast, text, and attached file IDs from the pending send tracked
+    /// under `nonce` so retrying a failed send (including a broadcast thread reply with files from
+    /// the main channel) keeps both its thread and its files in original tile order.
     pub fn retry(&mut self, place: Place, nonce: Uuid, text: String) {
         let Some(home) = &mut self.home else { return };
         let pending = home.store.pending_send(nonce);
+        let attach_files = home.attach.pending_file_ids(nonce);
         home.store.post_retried(nonce);
         let post = match pending {
-            Some(p) => Post { channel: p.channel, text: p.text, thread: p.thread, broadcast: p.broadcast, nonce, files: Vec::new() },
-            None => Post { channel: place.channel, text, thread: place.thread, broadcast: false, nonce, files: Vec::new() },
+            Some(p) => Post {
+                channel: p.channel,
+                text: p.text,
+                thread: p.thread,
+                broadcast: p.broadcast,
+                nonce,
+                files: if p.files.is_empty() { attach_files } else { p.files },
+            },
+            None => Post { channel: place.channel, text, thread: place.thread, broadcast: false, nonce, files: attach_files },
         };
         self.post(post);
         self.changed();
@@ -1206,6 +1281,7 @@ impl App {
     /// Gives up on a message that failed.
     pub fn discard(&mut self, nonce: Uuid) {
         if let Some(home) = &mut self.home {
+            home.attach.finish_pending(nonce);
             home.store.post_discarded(nonce);
         }
         self.changed();
@@ -1232,6 +1308,8 @@ impl App {
         for draft in home.drafts.values_mut() {
             draft.focused = false;
         }
+        home.attach.drop_hover = None;
+        home.attach.renaming = None;
         home.editing = Some(Editing {
             session,
             message: message.id,
@@ -1576,8 +1654,9 @@ impl App {
 
     /// Closes the topmost open overlay in one consistent Escape order: confirmation dialog,
     /// invite dialog, preferences, channel browser, workspace menu, reaction picker, message
-    /// context menu, sidebar section dialog, sidebar context menu, composer suggestions or link
-    /// form, inline editor, then thread pane.
+    /// context menu, sidebar section dialog, sidebar context menu, file-drop highlight, composer
+    /// suggestions or link form, inline attachment rename, waiting-to-send bar, inline editor,
+    /// then thread pane.
     ///
     /// Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
@@ -1615,7 +1694,17 @@ impl App {
             self.close_sidebar_menu();
             return true;
         }
+        if self.home.as_mut().is_some_and(|home| home.attach.drop_hover.take().is_some()) {
+            return true;
+        }
         if self.close_composer_overlays(tx) {
+            return true;
+        }
+        if self.home.as_ref().is_some_and(|home| home.attach.renaming.is_some()) {
+            self.cancel_rename_attachment(tx);
+            return true;
+        }
+        if self.cancel_active_waiting_send() {
             return true;
         }
         if self.home.as_ref().is_some_and(|home| home.editing.is_some()) {
