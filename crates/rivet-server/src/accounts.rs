@@ -18,6 +18,7 @@ use crate::bus::Notice;
 use crate::error::is_duplicate;
 use crate::limits::{self, Bucket};
 use crate::rpc::{Anyone, Rpc};
+use crate::sso::{self, PasswordAction};
 use crate::{App, Result, mail, totp, workspaces};
 
 /// The methods of [`rivet_core::account`].
@@ -165,6 +166,10 @@ async fn sign_up(app: App, caller: Anyone, req: SignUp) -> Result<Session> {
         return Err(ApiError::invalid("Enter your name, in up to 100 characters.").into());
     }
     check_strength(&req.password)?;
+    {
+        let mut conn = app.db.acquire().await?;
+        sso::require_password_allowed(&app, &mut conn, &email, None, PasswordAction::SignUp).await?;
+    }
 
     // Hash before opening a transaction so Argon2 never holds a database connection.
     let hash = hash_password(req.password).await?;
@@ -172,6 +177,9 @@ async fn sign_up(app: App, caller: Anyone, req: SignUp) -> Result<Session> {
     let (verify_code, verify_hash) = totp::new_email_code();
 
     let mut tx = app.db.begin().await?;
+    // Tier 1 before Tier 3/4: serialize against concurrent `sso.setProvider(required = true)`.
+    sso::lock_domain_shared(&mut tx, &email).await?;
+    sso::require_password_allowed(&app, &mut tx, &email, None, PasswordAction::SignUp).await?;
     let added = sqlx::query_as::<_, AccountRow>(
         "insert into accounts (id, email, name, password_hash, created_at) values ($1, $2, $3, $4, $5)
          returning id, email::text as email, name, email_verified_at is not null as email_verified,
@@ -216,6 +224,10 @@ async fn sign_in(app: App, caller: Anyone, req: SignIn) -> Result<SignInOutput> 
         Some((id, hash, has_totp)) => (Some(id), hash, has_totp),
         None => (None, None, false),
     };
+    {
+        let mut conn = app.db.acquire().await?;
+        sso::require_password_allowed(&app, &mut conn, &email, id, PasswordAction::SignIn).await?;
+    }
     // Clone the hash before moving it into the blocking Argon2 task so we can verify it did not
     // change while hashing ran.
     let expected_hash = hash.clone();
@@ -226,10 +238,12 @@ async fn sign_in(app: App, caller: Anyone, req: SignIn) -> Result<SignInOutput> 
         return Err(bad_credentials().into());
     };
 
-    // Lock the account row before writing a session or challenge so a password reset, password
-    // change, or two-factor toggle that committed while Argon2 ran invalidates this sign-in.
+    // Lock the email domain (Tier 1) before the account row (Tier 3) so a concurrent
+    // `sso.setProvider(required = true)` cannot delete sessions before we insert one, and a
+    // password reset, password change, or two-factor toggle during Argon2 invalidates this sign-in.
     let now = app.now();
     let mut tx = app.db.begin().await?;
+    sso::lock_domain_shared(&mut tx, &email).await?;
     let locked: Option<LockedSignInAccount> = sqlx::query_as(
         "select id, email::text as email, name, email_verified_at is not null as email_verified,
                 totp_secret is not null as totp_enabled, created_at, password_hash
@@ -244,6 +258,8 @@ async fn sign_in(app: App, caller: Anyone, req: SignIn) -> Result<SignInOutput> 
     if locked.password_hash.as_deref() != Some(expected_hash.as_str()) || locked.account.totp_enabled != has_totp {
         return Err(bad_credentials().into());
     }
+    // Re-check SSO enforcement inside the transaction in case `required` turned on during Argon2.
+    sso::require_password_allowed(&app, &mut tx, &locked.account.email, Some(id), PasswordAction::SignIn).await?;
 
     if locked.account.totp_enabled {
         let challenge = new_token("rvc");
@@ -345,9 +361,11 @@ async fn request_password_reset(app: App, caller: Anyone, req: RequestPasswordRe
     let (code, hash) = totp::new_email_code();
     let now = app.now();
     let mut tx = app.db.begin().await?;
-    // Lock the account before its codes, as `change_password` does, so the two can't deadlock.
+    // Lock the domain (Tier 1) before the account (Tier 3) and its codes (Tier 4).
+    sso::lock_domain_shared(&mut tx, &email).await?;
     let found: Option<(AccountId, String)> =
         sqlx::query_as("select id, name from accounts where email = $1::citext for update").bind(&email).fetch_optional(&mut *tx).await?;
+    sso::require_password_allowed(&app, &mut tx, &email, found.as_ref().map(|(id, _)| *id), PasswordAction::PasswordReset).await?;
     let outgoing = if let Some((account_id, name)) = found {
         issue_code(&mut tx, account_id, "reset_password", &email, &hash, now, app.timing).await?;
         let minutes = app.timing.code_ttl.as_secs().div_ceil(60).max(1);
@@ -376,8 +394,10 @@ async fn reset_password(app: App, caller: Anyone, req: ResetPassword) -> Result<
     // Check the code in a short transaction first so invalid attempts never trigger Argon2 and
     // failed attempts are counted atomically.
     let mut tx = app.db.begin().await?;
+    sso::lock_domain_shared(&mut tx, &email).await?;
     let account_id: Option<AccountId> =
         sqlx::query_scalar("select id from accounts where email = $1::citext").bind(&email).fetch_optional(&mut *tx).await?;
+    sso::require_password_allowed(&app, &mut tx, &email, account_id, PasswordAction::PasswordReset).await?;
     let matched = match account_id {
         Some(id) => check_email_code(&mut tx, id, "reset_password", &candidate, now).await?.map(|(code_id, _)| (id, code_id)),
         None => None,
@@ -392,7 +412,9 @@ async fn reset_password(app: App, caller: Anyone, req: ResetPassword) -> Result<
     let finish = app.now();
     let finish_sql = jiff_sqlx::Timestamp::from(finish);
     let mut tx = app.db.begin().await?;
+    sso::lock_domain_shared(&mut tx, &email).await?;
     lock_account(&mut tx, account_id).await?;
+    sso::require_password_allowed(&app, &mut tx, &email, Some(account_id), PasswordAction::PasswordReset).await?;
     let consumed: Option<Uuid> = sqlx::query_scalar(
         "update account_codes set used_at = $2
           where id = $1 and used_at is null and expires_at > $2 and attempts < max_attempts
@@ -457,15 +479,16 @@ async fn confirm_two_factor(app: App, caller: SignedIn, req: ConfirmTwoFactor) -
     let key = require_secret_key(&app)?;
     app.limits.check(Bucket::SignInAccount, &caller.account.to_string()).await?;
 
-    let current: (Option<String>, bool) = sqlx::query_as("select password_hash, totp_secret is not null from accounts where id = $1")
-        .bind(caller.account)
-        .fetch_one(&app.db)
-        .await?;
-    if current.1 {
+    let current: (String, Option<String>, bool) =
+        sqlx::query_as("select email::text, password_hash, totp_secret is not null from accounts where id = $1")
+            .bind(caller.account)
+            .fetch_one(&app.db)
+            .await?;
+    if current.2 {
         return Err(ApiError::conflict("Two-factor sign-in is already turned on.").into());
     }
-    let expected_hash = current.0.clone();
-    if !check_password(req.password, current.0).await? {
+    let expected_hash = current.1.clone();
+    if !check_password(req.password, current.1).await? {
         // Signed-in caller: use `Invalid` so clients don't treat this as an ended session.
         return Err(ApiError::invalid("That password isn't right.").into());
     }
@@ -476,6 +499,7 @@ async fn confirm_two_factor(app: App, caller: SignedIn, req: ConfirmTwoFactor) -
     let now = app.now();
     let generated = totp::new_recovery_codes();
     let mut tx = app.db.begin().await?;
+    sso::lock_domain_shared(&mut tx, &current.0).await?;
     let row: PendingTwoFactorRow = sqlx::query_as(
         "select email::text as email, password_hash, totp_secret, totp_pending_secret, totp_pending_expires_at
            from accounts where id = $1 for update",
@@ -483,6 +507,7 @@ async fn confirm_two_factor(app: App, caller: SignedIn, req: ConfirmTwoFactor) -
     .bind(caller.account)
     .fetch_one(&mut *tx)
     .await?;
+    sso::require_password_allowed(&app, &mut tx, &row.email, Some(caller.account), PasswordAction::SignIn).await?;
     if row.password_hash.as_deref() != Some(expected_hash.as_str()) {
         return Err(ApiError::invalid("That password isn't right.").into());
     }
@@ -537,22 +562,24 @@ async fn verify_two_factor(app: App, caller: Anyone, req: VerifyTwoFactor) -> Re
     // Closure captures nothing; keeps the repeated error wording in one place.
     let expired = || ApiError::new(ErrorCode::Unauthenticated, "That sign-in has expired. Sign in again.");
 
-    let looked_up: Option<AccountId> = sqlx::query_scalar(
-        "select account_id from two_factor_challenges
-          where token_hash = $1 and used_at is null and expires_at > $2 and attempts < max_attempts",
+    let looked_up: Option<(AccountId, String)> = sqlx::query_as(
+        "select c.account_id, a.email::text
+           from two_factor_challenges c
+           join accounts a on a.id = c.account_id
+          where c.token_hash = $1 and c.used_at is null and c.expires_at > $2 and c.attempts < c.max_attempts",
     )
     .bind(&hash[..])
     .bind(jiff_sqlx::Timestamp::from(now))
     .fetch_optional(&app.db)
     .await?;
-    let Some(account_id) = looked_up else {
+    let Some((account_id, email)) = looked_up else {
         return Err(expired().into());
     };
     app.limits.check(Bucket::SignInAccount, &account_id.to_string()).await?;
 
     let mut tx = app.db.begin().await?;
-    // Lock the account row before the challenge row to match `disable_two_factor` and prevent
-    // lock-order deadlocks.
+    // Global lock order: domain (Tier 1) -> account (Tier 3) -> challenge (Tier 4).
+    sso::lock_domain_shared(&mut tx, &email).await?;
     let account_row: Option<TwoFactorAccount> =
         sqlx::query_as("select email::text as email, password_hash, totp_secret, totp_last_step from accounts where id = $1 for update")
             .bind(account_id)
@@ -561,6 +588,7 @@ async fn verify_two_factor(app: App, caller: Anyone, req: VerifyTwoFactor) -> Re
     let Some(account_row) = account_row else {
         return Err(expired().into());
     };
+    sso::require_password_allowed(&app, &mut tx, &account_row.email, Some(account_id), PasswordAction::SignIn).await?;
     let challenge: Option<ChallengeRow> = sqlx::query_as(
         "select id, account_id, attempts, max_attempts, expires_at, used_at
            from two_factor_challenges where token_hash = $1 and account_id = $2 for update",
@@ -610,15 +638,16 @@ async fn verify_two_factor(app: App, caller: Anyone, req: VerifyTwoFactor) -> Re
 /// Turns off two-factor sign-in after checking the account's password and a TOTP or recovery code.
 async fn disable_two_factor(app: App, caller: SignedIn, req: DisableTwoFactor) -> Result<Empty> {
     app.limits.check(Bucket::SignInAccount, &caller.account.to_string()).await?;
-    let current: (Option<String>, bool) = sqlx::query_as("select password_hash, totp_secret is not null from accounts where id = $1")
-        .bind(caller.account)
-        .fetch_one(&app.db)
-        .await?;
-    if !current.1 {
+    let current: (String, Option<String>, bool) =
+        sqlx::query_as("select email::text, password_hash, totp_secret is not null from accounts where id = $1")
+            .bind(caller.account)
+            .fetch_one(&app.db)
+            .await?;
+    if !current.2 {
         return Err(ApiError::invalid("Two-factor sign-in isn't turned on.").into());
     }
-    let expected_hash = current.0.clone();
-    if !check_password(req.password, current.0).await? {
+    let expected_hash = current.1.clone();
+    if !check_password(req.password, current.1).await? {
         return Err(ApiError::invalid("That password isn't right.").into());
     }
     let Some(expected_hash) = expected_hash else {
@@ -627,6 +656,7 @@ async fn disable_two_factor(app: App, caller: SignedIn, req: DisableTwoFactor) -
 
     let now = app.now();
     let mut tx = app.db.begin().await?;
+    sso::lock_domain_shared(&mut tx, &current.0).await?;
     let row: TwoFactorAccount =
         sqlx::query_as("select email::text as email, password_hash, totp_secret, totp_last_step from accounts where id = $1 for update")
             .bind(caller.account)
@@ -713,8 +743,8 @@ async fn change_password(app: App, caller: SignedIn, req: ChangePassword) -> Res
     app.limits.check(Bucket::SignInAccount, &caller.account.to_string()).await?;
     check_strength(&req.new_password)?;
 
-    let current_hash: Option<String> =
-        sqlx::query_scalar("select password_hash from accounts where id = $1").bind(caller.account).fetch_one(&app.db).await?;
+    let (current_email, current_hash): (String, Option<String>) =
+        sqlx::query_as("select email::text, password_hash from accounts where id = $1").bind(caller.account).fetch_one(&app.db).await?;
     let expected_hash = current_hash.clone();
     if !check_password(req.current_password, current_hash).await? {
         return Err(ApiError::invalid("Your current password isn't right.").into());
@@ -726,10 +756,15 @@ async fn change_password(app: App, caller: SignedIn, req: ChangePassword) -> Res
     let new_hash = hash_password(req.new_password).await?;
     let now_sql = jiff_sqlx::Timestamp::from(app.now());
     let mut tx = app.db.begin().await?;
+    sso::lock_domain_shared(&mut tx, &current_email).await?;
     // Lock the account row and re-check the hash so a concurrent reset or password change cannot
     // be overwritten using a password that was already replaced.
-    let latest_hash: Option<String> =
-        sqlx::query_scalar("select password_hash from accounts where id = $1 for update").bind(caller.account).fetch_one(&mut *tx).await?;
+    let (latest_email, latest_hash): (String, Option<String>) =
+        sqlx::query_as("select email::text, password_hash from accounts where id = $1 for update")
+            .bind(caller.account)
+            .fetch_one(&mut *tx)
+            .await?;
+    sso::require_password_allowed(&app, &mut tx, &latest_email, Some(caller.account), PasswordAction::ChangePassword).await?;
     if latest_hash.as_deref() != Some(expected_hash.as_str()) {
         return Err(ApiError::invalid("Your current password isn't right.").into());
     }
@@ -772,26 +807,62 @@ pub async fn fetch_account(db: impl PgExecutor<'_>, id: AccountId) -> Result<Acc
 
 /// Signs an account in on a device, which stays signed in for the configured session lifetime.
 ///
+/// Serialises against concurrent `sso.setProvider(required = true)` via the domain advisory lock
+/// so a password session cannot be created for a covered non-owner once SSO is required.
+///
 /// # Errors
 ///
-/// When the database does.
+/// When required SSO forbids password sign-in for this account, or when the database fails.
 pub async fn start_session(app: &App, account: Account, caller: &Anyone) -> Result<Session> {
-    insert_session(&app.db, account, &caller.user_agent, app.now(), app.timing.session_ttl).await
+    let mut tx = app.db.begin().await?;
+    sso::lock_domain_shared(&mut tx, &account.email).await?;
+    sso::require_password_allowed(app, &mut tx, &account.email, Some(account.id), PasswordAction::SignIn).await?;
+    let session = insert_session(&mut *tx, account, &caller.user_agent, app.now(), app.timing.session_ttl).await?;
+    tx.commit().await?;
+    Ok(session)
 }
 
-/// Inserts a new session row with a freshly generated bearer token and returns the [`Session`].
+/// Inserts a new password-authenticated session row with a freshly generated bearer token.
 async fn insert_session(db: impl PgExecutor<'_>, account: Account, user_agent: &str, now: Timestamp, ttl: Duration) -> Result<Session> {
+    insert_session_with_method(db, account, user_agent, now, ttl, "password").await
+}
+
+/// Inserts a new SSO-authenticated session row with a freshly generated bearer token.
+///
+/// # Errors
+///
+/// When Postgres fails.
+pub(crate) async fn insert_sso_session(
+    db: impl PgExecutor<'_>,
+    account: Account,
+    user_agent: &str,
+    now: Timestamp,
+    ttl: Duration,
+) -> Result<Session> {
+    insert_session_with_method(db, account, user_agent, now, ttl, "sso").await
+}
+
+/// Inserts a new session row tagged with `auth_method` (`"password"` or `"sso"`).
+async fn insert_session_with_method(
+    db: impl PgExecutor<'_>,
+    account: Account,
+    user_agent: &str,
+    now: Timestamp,
+    ttl: Duration,
+    auth_method: &str,
+) -> Result<Session> {
     let token = new_token("rvs");
     let now_sql = jiff_sqlx::Timestamp::from(now);
     let expires_sql = jiff_sqlx::Timestamp::from(add_duration(now, ttl));
     sqlx::query(
-        "insert into sessions (id, account_id, token_hash, user_agent, created_at, last_used_at, expires_at)
-         values ($1, $2, $3, $4, $5, $5, $6)",
+        "insert into sessions (id, account_id, token_hash, user_agent, auth_method, created_at, last_used_at, expires_at)
+         values ($1, $2, $3, $4, $5, $6, $6, $7)",
     )
     .bind(SessionId::new())
     .bind(account.id)
     .bind(&token_hash(token.expose())[..])
     .bind(user_agent)
+    .bind(auth_method)
     .bind(now_sql)
     .bind(expires_sql)
     .execute(db)
@@ -801,8 +872,9 @@ async fn insert_session(db: impl PgExecutor<'_>, account: Account, user_agent: &
 
 /// Locks an account until `tx` ends, so that changes to its password and its codes take turns.
 ///
-/// Call it before touching the account's codes or locking a workspace row. Everything that locks
-/// both takes the account first, so two of them can't each hold what the other waits for.
+/// Follows the global lock order documented on [`crate::sso::domain_lock_key`]: acquire any domain
+/// advisory lock first (Tier 1), then the account row (Tier 3), then child tables (Tier 4), then
+/// any workspace row via [`Change`](crate::change::Change) (Tier 5).
 pub(crate) async fn lock_account(tx: &mut PgConnection, account: AccountId) -> Result<()> {
     sqlx::query("select id from accounts where id = $1 for update").bind(account).execute(&mut *tx).await?;
     Ok(())

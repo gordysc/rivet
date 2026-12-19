@@ -86,6 +86,8 @@ ids! {
     WebhookId,
     /// A member status scheduled to start later.
     ScheduledStatusId,
+    /// An organisation's OpenID Connect identity provider.
+    SsoProviderId,
 }
 
 /// A position in a workspace's event log.

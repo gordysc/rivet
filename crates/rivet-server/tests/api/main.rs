@@ -31,6 +31,7 @@ mod scheduled_statuses;
 mod search;
 mod sections;
 mod sessions;
+mod sso;
 mod threads;
 mod two_factor;
 mod workspaces;

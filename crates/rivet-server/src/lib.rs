@@ -43,6 +43,7 @@ pub mod scheduled;
 pub mod scheduled_statuses;
 pub mod search;
 pub mod sections;
+pub mod sso;
 pub mod storage;
 pub mod threads;
 pub mod totp;
