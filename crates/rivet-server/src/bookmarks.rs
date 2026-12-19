@@ -112,7 +112,7 @@ async fn add(app: App, actor: Actor, req: Add) -> Result<Bookmark> {
     let url = check_url(&req.url)?;
     let emoji = req.emoji.as_deref().map(check_emoji).transpose()?.flatten();
 
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     require_manage(change.db(), &actor, req.channel).await?;
 
     let (count, next_pos): (i64, i32) =
@@ -155,7 +155,7 @@ async fn update(app: App, actor: Actor, req: Update) -> Result<Bookmark> {
     // `None` leaves the emoji alone; `Some(None)` clears it; `Some(Some(name))` sets it.
     let emoji = req.emoji.as_deref().map(check_emoji).transpose()?;
 
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let before = find(change.db(), actor.workspace, req.bookmark).await?;
     require_manage(change.db(), &actor, before.channel).await?;
 
@@ -190,7 +190,7 @@ async fn update(app: App, actor: Actor, req: Update) -> Result<Bookmark> {
 
 /// Moves a bookmark to a new zero-based position in its channel.
 async fn move_bookmark(app: App, actor: Actor, req: Move) -> Result<ListOutput> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let before = find(change.db(), actor.workspace, req.bookmark).await?;
     require_manage(change.db(), &actor, before.channel).await?;
 
@@ -245,7 +245,7 @@ async fn move_bookmark(app: App, actor: Actor, req: Move) -> Result<ListOutput> 
 
 /// Removes a bookmark and compacts the positions of those after it.
 async fn remove(app: App, actor: Actor, req: Remove) -> Result<Empty> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let before = find(change.db(), actor.workspace, req.bookmark).await?;
     require_manage(change.db(), &actor, before.channel).await?;
 

@@ -200,7 +200,7 @@ enum Effect {
     Left(ChannelId),
     /// This channel was deleted, or became private without this member.
     Deleted(ChannelId),
-    /// A member's role, or whether they're still here, may have changed.
+    /// A member's role, guest end date, or whether they're still here, may have changed.
     Member {
         /// Which member changed.
         id: MemberId,
@@ -208,6 +208,8 @@ enum Effect {
         role: Role,
         /// Whether they were deactivated.
         deactivated: bool,
+        /// Optional end date when the member is a guest.
+        guest_expires_at: Option<Timestamp>,
     },
 }
 
@@ -435,7 +437,9 @@ fn effect(payload: &str) -> Effect {
         Ok(Event::ChannelJoined { entry }) => Effect::Joined(entry.channel.id),
         Ok(Event::ChannelLeft { channel }) => Effect::Left(channel),
         Ok(Event::ChannelDeleted { channel }) => Effect::Deleted(channel),
-        Ok(Event::MemberUpdated { member }) => Effect::Member { id: member.id, role: member.role, deactivated: member.deactivated },
+        Ok(Event::MemberUpdated { member }) => {
+            Effect::Member { id: member.id, role: member.role, deactivated: member.deactivated, guest_expires_at: member.guest_expires_at }
+        }
         _ => Effect::Nothing,
     }
 }
@@ -461,6 +465,7 @@ pub async fn connect(State(app): State<App>, actor: Actor, upgrade: WebSocketUpg
             id: Uuid::now_v7(),
             socket,
             actor,
+            guest_expires_at: None,
             channels: HashSet::new(),
             known_active: HashSet::new(),
             seq: EventSeq::ZERO,
@@ -526,6 +531,8 @@ struct Connection {
     socket: WebSocket,
     /// Authenticated workspace member and session behind this socket.
     actor: Actor,
+    /// Optional end date when `actor` is a guest; delivery stops the moment `app.clock` passes it.
+    guest_expires_at: Option<Timestamp>,
     /// The channels the member is in, kept in step with the events sent.
     channels: HashSet<ChannelId>,
     /// Active members this guest connection already knows are active, so newly shared channels
@@ -546,6 +553,11 @@ struct Connection {
 }
 
 impl Connection {
+    /// Reports whether this connection belongs to a guest whose access end date has passed at `now`.
+    fn is_expired(&self, now: Timestamp) -> bool {
+        self.actor.role == Role::Guest && self.guest_expires_at.is_some_and(|until| now >= until)
+    }
+
     /// Serves the client until the socket, workspace access, or session ends.
     async fn run(&mut self, app: &App) -> Result<(), Ended> {
         // Watch before checking the database so a notice arriving during the upgrade handshake
@@ -585,16 +597,33 @@ impl Connection {
         if self.actor.role == Role::Guest {
             self.known_active = active.iter().copied().collect();
         }
+        if self.is_expired(app.now()) {
+            return Err(member_ended().into());
+        }
         self.send(&ServerFrame::Ready { seq: self.seq, active }).await?;
 
         let mut check_up = time::interval(CHECK_UP);
         check_up.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut heard_from = Instant::now();
         loop {
+            if self.is_expired(app.now()) {
+                return Err(member_ended().into());
+            }
             // Compute the fixed deadline when a rate-limited presence change is waiting, or stay
             // inert (`pending`) when none is queued so other branches don't reset the timer.
             let flush_at = self.presence_pending.and_then(|_| self.presence_written_at.map(|at| at + app.presence.change_gap()));
+            // Re-read the guest expiry deadline on every iteration so live updates via
+            // `Event::MemberUpdated` shorten, extend, or clear the timer without reconnecting.
+            let expires_at = (self.actor.role == Role::Guest).then_some(self.guest_expires_at).flatten();
             tokio::select! {
+                () = async {
+                    match expires_at {
+                        Some(until) => app.clock.sleep_until(until).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    return Err(member_ended().into());
+                }
                 item = items.recv() => match item {
                     Ok(item) => self.pass_on(app, item).await?,
                     Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -631,8 +660,9 @@ impl Connection {
     async fn catch_up(&mut self, app: &App) -> Result<(), Ended> {
         // One snapshot so position, channels, guest-visible peers, and missed events all agree.
         let mut tx = app.snapshot().await?;
-        let found: Option<(EventSeq, Role, Vec<ChannelId>, Option<EventSeq>)> = sqlx::query_as(
-            "select w.event_seq, m.role, array(select channel_id from channel_members where member_id = m.id),
+        let found: Option<(EventSeq, Role, Option<jiff_sqlx::Timestamp>, Vec<ChannelId>, Option<EventSeq>)> = sqlx::query_as(
+            "select w.event_seq, m.role, m.guest_expires_at,
+                    array(select channel_id from channel_members where member_id = m.id),
                     (select min(seq) from events where workspace_id = w.id)
                from workspaces w join members m on m.workspace_id = w.id
               where w.id = $1 and m.id = $2
@@ -644,10 +674,11 @@ impl Connection {
         .bind(jiff_sqlx::Timestamp::from(app.now()))
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((now, role, channels, oldest)) = found else {
+        let Some((now, role, guest_expires_at, channels, oldest)) = found else {
             return Err(member_ended().into());
         };
         self.actor.role = role;
+        self.guest_expires_at = (role == Role::Guest).then_some(guest_expires_at.map(|t| t.to_jiff())).flatten();
         self.channels = channels.into_iter().collect();
 
         // Old events are deleted in time, and a restored database can be behind its clients.
@@ -687,6 +718,9 @@ impl Connection {
             return Err(Ended::Reload);
         }
         for event in missed {
+            if self.is_expired(app.now()) {
+                return Err(member_ended().into());
+            }
             if let Some(peers) = &visible_peers
                 && is_hidden_member_update(&event, peers)
             {
@@ -700,6 +734,11 @@ impl Connection {
 
     /// Sends an item if the member may see it, and takes note of what it changes.
     async fn pass_on(&mut self, app: &App, item: Item) -> Result<(), Ended> {
+        // Check expiry before delivering any event or signal, even if the deadline timer hasn't
+        // polled yet in the `select!` loop.
+        if self.is_expired(app.now()) {
+            return Err(member_ended().into());
+        }
         let wanted = match item.kind {
             // Already sent while catching up.
             ItemKind::Event(seq, _) if seq <= self.seq => return Ok(()),
@@ -712,6 +751,18 @@ impl Connection {
                 skip_member != Some(self.actor.member) && skip_connection != Some(self.id)
             }
         };
+        // Apply a live guest-deadline update before sending `MemberUpdated` so the new deadline is
+        // active by the time the client sees the frame (and an already-elapsed deadline closes at once).
+        if let ItemKind::Event(_, Effect::Member { id, role, deactivated: false, guest_expires_at }) = item.kind
+            && id == self.actor.member
+            && (role == Role::Guest) == (self.actor.role == Role::Guest)
+        {
+            self.actor.role = role;
+            self.guest_expires_at = (role == Role::Guest).then_some(guest_expires_at).flatten();
+            if self.is_expired(app.now()) {
+                return Err(member_ended().into());
+            }
+        }
         let visible = self.may_see(&item.target) && !self.is_hidden_workspace_member(&item);
         if wanted && visible {
             self.send_text(item.frame).await?;
@@ -743,15 +794,16 @@ impl Connection {
                 self.channels.remove(&channel);
                 self.refresh_known_active(app).await?;
             }
-            Effect::Member { id, role, deactivated } if id == self.actor.member => {
+            Effect::Member { id, role, deactivated, guest_expires_at } if id == self.actor.member => {
                 if deactivated {
-                    return Err(ApiError::forbidden("You're no longer a member of this workspace.").into());
+                    return Err(member_ended().into());
                 }
                 // Becoming a guest, or ceasing to be one, changes which channels exist for them.
                 if (role == Role::Guest) != (self.actor.role == Role::Guest) {
                     return Err(Ended::Reload);
                 }
                 self.actor.role = role;
+                self.guest_expires_at = (role == Role::Guest).then_some(guest_expires_at).flatten();
             }
             _ => {}
         }
@@ -820,6 +872,9 @@ impl Connection {
 
     /// Processes one inbound [`ClientFrame`] from the WebSocket.
     async fn handle(&mut self, app: &App, frame: ClientFrame) -> Result<(), Ended> {
+        if self.is_expired(app.now()) {
+            return Err(member_ended().into());
+        }
         match frame {
             ClientFrame::Hello { .. } => return Err(ApiError::invalid("You've already said hello.").into()),
             ClientFrame::Ping => self.send(&ServerFrame::Pong).await?,
@@ -866,6 +921,9 @@ impl Connection {
 
     /// Writes a connection's `active` change to Postgres and starts the next rate-limit window.
     async fn apply_presence(&mut self, app: &App, active: bool) -> Result<(), Ended> {
+        if self.is_expired(app.now()) {
+            return Err(member_ended().into());
+        }
         app.presence.set_active(self.id, self.actor.workspace, self.actor.member, active).await?;
         self.presence_applied = active;
         self.presence_written_at = Some(Instant::now());
@@ -873,15 +931,20 @@ impl Connection {
         Ok(())
     }
 
-    /// Ends the connection once its session ends or the member loses access to this workspace.
+    /// Ends the connection once its session ends or the member loses access to this workspace, and
+    /// reconciles the cached guest end date from Postgres.
     async fn check_session(&mut self, db: &PgPool, now: Timestamp) -> Result<(), Ended> {
         let now_sql = jiff_sqlx::Timestamp::from(now);
-        let (session_alive, member_alive): (bool, bool) = sqlx::query_as(
+        let (session_alive, role, guest_expires_at): (bool, Option<Role>, Option<jiff_sqlx::Timestamp>) = sqlx::query_as(
             "select exists(select from sessions where id = $1 and expires_at > $4),
-                    exists(select from members
-                            where workspace_id = $2 and id = $3
-                              and deactivated_at is null
-                              and (role <> 'guest' or guest_expires_at is null or guest_expires_at > $4))",
+                    m.role,
+                    m.guest_expires_at
+               from (select 1) as probe
+               left join members m
+                 on m.workspace_id = $2
+                and m.id = $3
+                and m.deactivated_at is null
+                and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $4)",
         )
         .bind(self.actor.signed_in.session)
         .bind(self.actor.workspace)
@@ -892,9 +955,14 @@ impl Connection {
         if !session_alive {
             return Err(session_ended().into());
         }
-        if !member_alive {
+        let Some(role) = role else {
             return Err(member_ended().into());
+        };
+        if self.registered && (role == Role::Guest) != (self.actor.role == Role::Guest) {
+            return Err(Ended::Reload);
         }
+        self.actor.role = role;
+        self.guest_expires_at = (role == Role::Guest).then_some(guest_expires_at.map(|t| t.to_jiff())).flatten();
         Ok(())
     }
 

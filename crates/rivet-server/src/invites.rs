@@ -102,8 +102,7 @@ async fn create(app: App, actor: Actor, req: CreateInvite) -> Result<Invite> {
     let expires_at = now + SignedDuration::from_hours(i64::from(req.expires_in_days) * 24);
     let (id, code) = (InviteId::new(), new_token("rvi"));
 
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), now).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     require_can_invite(&mut change, &actor, req.role).await?;
 
     let stored_expires: jiff_sqlx::Timestamp = sqlx::query_scalar(
@@ -159,8 +158,7 @@ async fn send(app: App, actor: Actor, req: SendInvite) -> Result<InviteInfo> {
     let expires_at = now + SignedDuration::from_hours(i64::from(req.expires_in_days) * 24);
     let (id, code) = (InviteId::new(), new_token("rvi"));
 
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), now).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     require_can_invite(&mut change, &actor, req.role).await?;
     let channels = if req.role == Role::Guest { check_guest_channels(change.db(), &actor, &req.channels).await? } else { Vec::new() };
 
@@ -212,6 +210,9 @@ async fn send(app: App, actor: Actor, req: SendInvite) -> Result<InviteInfo> {
 }
 
 /// Lists workspace invites, newest first. Admins and owners only.
+///
+/// Any private channel in `guest_channels` that the caller cannot access is omitted so listing
+/// invites never reveals hidden private channel IDs.
 async fn list(app: App, actor: Actor, req: ListInvites) -> Result<InviteList> {
     let now = app.now();
     let mut tx = app.snapshot().await?;
@@ -219,13 +220,24 @@ async fn list(app: App, actor: Actor, req: ListInvites) -> Result<InviteList> {
     actor.require(Role::Admin, "list workspace invites")?;
 
     let mut rows: Vec<InviteRow> = sqlx::query_as(
-        "select id, created_by, role, email::text as email, uses, max_uses,
-                guest_channels, guest_expires_at, expires_at, revoked_at, created_at
-           from invites
-          where workspace_id = $1
-            and ($2::uuid is null or id < $2)
-            and ($3 or (revoked_at is null and expires_at > $4 and (max_uses is null or uses < max_uses)))
-          order by id desc
+        "select i.id, i.created_by, i.role, i.email::text as email, i.uses, i.max_uses,
+                array(
+                    select cid
+                      from unnest(i.guest_channels) with ordinality as u(cid, ord)
+                      join channels c on c.id = u.cid and c.workspace_id = i.workspace_id
+                     where c.kind = 'public'
+                        or exists(
+                            select from channel_members cm
+                             where cm.channel_id = c.id and cm.member_id = $6
+                        )
+                     order by u.ord
+                ) as guest_channels,
+                i.guest_expires_at, i.expires_at, i.revoked_at, i.created_at
+           from invites i
+          where i.workspace_id = $1
+            and ($2::uuid is null or i.id < $2)
+            and ($3 or (i.revoked_at is null and i.expires_at > $4 and (i.max_uses is null or i.uses < i.max_uses)))
+          order by i.id desc
           limit $5",
     )
     .bind(actor.workspace)
@@ -233,6 +245,7 @@ async fn list(app: App, actor: Actor, req: ListInvites) -> Result<InviteList> {
     .bind(req.include_inactive)
     .bind(jiff_sqlx::Timestamp::from(now))
     .bind(PAGE as i64 + 1)
+    .bind(actor.member)
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -246,8 +259,7 @@ async fn list(app: App, actor: Actor, req: ListInvites) -> Result<InviteList> {
 /// Revokes a pending invite so it can no longer be used. Admins and owners only.
 async fn revoke(app: App, actor: Actor, req: RevokeInvite) -> Result<rivet_core::Empty> {
     let now = app.now();
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), now).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     actor.require(Role::Admin, "revoke workspace invites")?;
 
     let found: Option<(Role, Option<jiff_sqlx::Timestamp>)> =

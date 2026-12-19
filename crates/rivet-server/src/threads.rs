@@ -983,8 +983,7 @@ async fn get(app: App, actor: Actor, req: Get) -> Result<GetOutput> {
 
 /// Handles `threads.follow`, subscribing the caller to `req.thread` with existing replies marked read.
 async fn follow(app: App, actor: Actor, req: Follow) -> Result<ThreadState> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), app.now()).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     access(change.db(), &actor, req.channel).await?;
     let (root_seq, last_reply_seq) = find_root(change.db(), req.channel, req.thread).await?;
 
@@ -1024,8 +1023,7 @@ async fn follow(app: App, actor: Actor, req: Follow) -> Result<ThreadState> {
 
 /// Handles `threads.unfollow`, recording an explicit unfollow so later replies by others do not re-follow.
 async fn unfollow(app: App, actor: Actor, req: Unfollow) -> Result<ThreadState> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), app.now()).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     access(change.db(), &actor, req.channel).await?;
     let (root_seq, last_reply_seq) = find_root(change.db(), req.channel, req.thread).await?;
 
@@ -1063,8 +1061,7 @@ async fn unfollow(app: App, actor: Actor, req: Unfollow) -> Result<ThreadState> 
 
 /// Handles `threads.markRead`, moving the caller's read position forward without ever moving it back.
 async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<ThreadState> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), app.now()).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     access(change.db(), &actor, req.channel).await?;
     let _ = find_root(change.db(), req.channel, req.thread).await?;
     // Reading ahead of the log would hide replies nobody has written yet.

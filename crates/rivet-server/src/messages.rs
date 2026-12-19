@@ -160,9 +160,8 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
     let text = check_text(&req.text, !req.files.is_empty())?;
     let mut mentions = markup::mentions(text);
 
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let now = app.now();
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), now).await?;
     let already: Option<MessageId> = sqlx::query_scalar("select id from messages where author_id = $1 and nonce = $2")
         .bind(actor.member)
         .bind(req.nonce)
@@ -475,9 +474,8 @@ async fn notify_mention_changes(
 
 /// Handles `messages.edit`, refreshing mention counts for affected unread members.
 async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let now = app.now();
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), now).await?;
     let before = find(change.db(), &actor, req.message).await?;
     let text = check_text(&req.text, !before.files.is_empty())?;
     let mentions = markup::mentions(text);
@@ -567,9 +565,8 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
 
 /// Handles `messages.delete`, soft-deleting the row and refreshing affected members' mention counts.
 async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let now = app.now();
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), now).await?;
     let before = find(change.db(), &actor, req.message).await?;
     let channel = access(change.db(), &actor, before.channel).await?.channel;
     if channel.archived {
@@ -660,7 +657,7 @@ async fn react(app: App, actor: Actor, req: React) -> Result<Empty> {
     if !markup::is_emoji_name(&req.emoji) {
         return Err(ApiError::invalid("That isn't an emoji's name.").into());
     }
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let message = find(change.db(), &actor, req.message).await?;
     writable(change.db(), &actor, message.channel).await?;
     let changed = if req.on {

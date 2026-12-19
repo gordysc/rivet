@@ -8,7 +8,7 @@ use rivet_core::admin::{
     Deactivate, DiscoverWorkspaces, ExportAuditCsv, JoinByDomain, LeaveWorkspace, ListAuditLog, ListInvites, Reactivate, RevokeInvite,
     SendInvite, SetGuestAccess, SetRole, TransferOwnership, UpdateWorkspaceSettings,
 };
-use rivet_core::channel::{Create as CreateChannel, Invite as InviteToChannel};
+use rivet_core::channel::{Create as CreateChannel, Invite as InviteToChannel, Join as JoinChannel, MarkRead};
 use rivet_core::event::ServerFrame;
 use rivet_core::file::Delete as DeleteFile;
 use rivet_core::member::{Update, UpdateProfile};
@@ -24,24 +24,26 @@ use rivet_server::mail::Mailer;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::harness::{MailBox, PASSWORD, PATIENCE, Person, extract_code, serve, serve_with};
+use crate::harness::{MailBox, PASSWORD, PATIENCE, Person, extract_code, serve, serve_with, wait_for_xact_lock_waiter};
 
-/// Waits until two concurrent transactions are both blocked on the uncommitted lock in `xid`.
-async fn wait_for_two_waiters(db: &PgPool, xid: &str) {
+/// Waits until two sessions in this test's database are blocked on a lock.
+///
+/// When two transactions contend on the same locked row, Postgres makes the first wait on the
+/// holder's `transactionid` lock and the second wait on the row's `tuple` lock, so counting all
+/// sessions with `wait_event_type = 'Lock'` observes both waiters.
+async fn wait_for_two_waiters(db: &PgPool) {
     let deadline = tokio::time::Instant::now() + PATIENCE;
     loop {
-        let waiting: i64 = sqlx::query_scalar(
-            "select count(*) from pg_locks where not granted and locktype = 'transactionid' and transactionid::text = $1",
-        )
-        .bind(xid)
-        .fetch_one(db)
-        .await
-        .unwrap();
+        let waiting: i64 =
+            sqlx::query_scalar("select count(*) from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'")
+                .fetch_one(db)
+                .await
+                .unwrap();
         if waiting >= 2 {
             return;
         }
-        assert!(tokio::time::Instant::now() < deadline, "expected two requests to wait on transaction {xid}");
-        tokio::task::yield_now().await;
+        assert!(tokio::time::Instant::now() < deadline, "expected two requests to wait on a lock, but {waiting} did");
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
@@ -159,7 +161,6 @@ async fn concurrent_owners_cannot_leave_workspace_without_owner(db: PgPool) {
         .fetch_one(&mut *tx)
         .await
         .unwrap();
-    let xid: String = sqlx::query_scalar("select txid_current()::text").fetch_one(&mut *tx).await.unwrap();
 
     let ada_clone = ada.clone();
     let bob_clone = bob.clone();
@@ -170,7 +171,7 @@ async fn concurrent_owners_cannot_leave_workspace_without_owner(db: PgPool) {
         bob_clone.call(SetRole { member: bob_clone.member(), role: Role::Admin, channels: vec![], guest_expires_at: None }).await
     });
 
-    wait_for_two_waiters(&db, &xid).await;
+    wait_for_two_waiters(&db).await;
     tx.rollback().await.unwrap();
 
     let (res_a, res_b) = tokio::join!(req_a, req_b);
@@ -201,7 +202,6 @@ async fn concurrent_owners_cannot_leave_workspace_without_owner(db: PgPool) {
         .fetch_one(&mut *tx)
         .await
         .unwrap();
-    let xid: String = sqlx::query_scalar("select txid_current()::text").fetch_one(&mut *tx).await.unwrap();
 
     let ada_clone = ada.clone();
     let bob_clone = bob.clone();
@@ -210,7 +210,7 @@ async fn concurrent_owners_cannot_leave_workspace_without_owner(db: PgPool) {
     let bob_clone2 = bob.clone();
     let deact_b = tokio::spawn(async move { bob_clone2.call(Deactivate { member: ada_id }).await });
 
-    wait_for_two_waiters(&db, &xid).await;
+    wait_for_two_waiters(&db).await;
     tx.rollback().await.unwrap();
 
     let (ra, rb) = tokio::join!(deact_a, deact_b);
@@ -1070,20 +1070,19 @@ async fn reentry_rules_for_deactivated_expired_and_departed_members(db: PgPool) 
 
     // An ordinary member may invite people, but can't undo what an admin decided.
     clock.advance(Duration::from_secs(2));
-    let mut carol = verified_account("Carol", "carol@acme.example").await;
-    carol.workspace = Some(carol.call(JoinByDomain { workspace: ws.id }).await.unwrap());
-    carol
-        .call(SendInvite {
-            email: "bob@acme.example".into(),
-            role: Role::Member,
-            expires_in_days: 7,
-            channels: vec![],
-            guest_expires_at: None,
-        })
-        .await
-        .unwrap();
+    let mut dora = verified_account("Dora", "dora@acme.example").await;
+    dora.workspace = Some(dora.call(JoinByDomain { workspace: ws.id }).await.unwrap());
+    dora.call(SendInvite {
+        email: "bob@acme.example".into(),
+        role: Role::Member,
+        expires_in_days: 7,
+        channels: vec![],
+        guest_expires_at: None,
+    })
+    .await
+    .unwrap();
     let member_code = extract_invite_code(&mailbox.next_email().await);
-    let member_err = bob.call(AcceptInvite { code: member_code }).await.unwrap_err();
+    let member_err = bob.call(AcceptInvite { code: member_code.clone() }).await.unwrap_err();
     assert_eq!((member_err.code, member_err.message.as_str()), (ErrorCode::Forbidden, expected_msg));
 
     // An owner's email invite created after deactivation lets Bob return.
@@ -1195,7 +1194,7 @@ async fn reentry_rules_for_deactivated_expired_and_departed_members(db: PgPool) 
     assert!(!audit.iter().any(|e| e.action == "member.joined" && e.details["invite_id"] == serde_json::json!(pre_deact_email.id)));
 
     let audit_json = serde_json::to_string(&audit).unwrap();
-    for secret in [one_use_link.code.expose(), post_deact_code.expose(), member_link.code.expose()] {
+    for secret in [one_use_link.code.expose(), member_code.expose(), post_deact_code.expose(), member_link.code.expose()] {
         assert!(!audit_json.contains(secret), "invite secret leaked into audit log");
     }
 }
@@ -1296,4 +1295,271 @@ async fn set_guest_access_preserves_hidden_private_channels_while_demotion_remov
     admin.call(SetRole { member: bob.member(), role: Role::Guest, channels: vec![beta], guest_expires_at: None }).await.unwrap();
     let bob_channels: Vec<_> = bob.boot().await.channels.into_iter().map(|c| c.channel.id).collect();
     assert_eq!(bob_channels, [beta]);
+}
+
+/// Verifies an open guest gateway stops delivering the moment `guest_expires_at` passes (without
+/// waiting for the 30-second session check), and picks up extended, cleared, or role-changed
+/// deadlines live across servers through the bus.
+#[sqlx::test]
+async fn guest_gateway_stops_at_expiry_and_updates_deadline_across_servers(db: PgPool) {
+    let mailbox = MailBox::new();
+    let clock = Clock::default();
+    let bus = Bus::local();
+    let options_a = AppOptions { mailer: Mailer::folder(mailbox.path()).unwrap(), clock: clock.clone(), ..AppOptions::default() };
+    let options_b = AppOptions { clock: clock.clone(), ..AppOptions::default() };
+    let server_a = serve_with(db.clone(), bus.clone(), options_a).await;
+    let server_b = serve_with(db, bus, options_b).await;
+
+    let owner = Person::founder(&server_a, "Ada").await;
+    let _ada_mail = mailbox.next_email().await;
+    let alpha = owner.call(CreateChannel { name: "alpha".into(), purpose: String::new(), private: false }).await.unwrap().channel.id;
+
+    let initial_expiry = clock.now() + SignedDuration::from_hours(1);
+    owner
+        .call(SendInvite {
+            email: "gus@partner.example".into(),
+            role: Role::Guest,
+            expires_in_days: 7,
+            channels: vec![alpha],
+            guest_expires_at: Some(initial_expiry),
+        })
+        .await
+        .unwrap();
+    let gus_code = extract_invite_code(&mailbox.next_email().await);
+    let mut gus = Person::stranger(&server_a);
+    let sess = gus.call(SignUp { email: "gus@partner.example".into(), name: "Gus".into(), password: Secret::new(PASSWORD) }).await.unwrap();
+    gus.token = Some(sess.token);
+    let _gus_mail = mailbox.next_email().await;
+    gus.workspace = Some(gus.call(AcceptInvite { code: gus_code }).await.unwrap());
+
+    let mut gus_gw = gus.listen().await;
+    let owner_b = owner.at(&server_b);
+
+    // Extending the deadline on server B updates the open connection on server A without a reload.
+    let extended = clock.now() + SignedDuration::from_hours(3);
+    owner_b.call(SetGuestAccess { member: gus.member(), channels: None, expires_at: Update::Set(extended) }).await.unwrap();
+    loop {
+        if let (_, Event::MemberUpdated { member }) = gus_gw.event().await
+            && member.id == gus.member()
+            && member.guest_expires_at.is_some()
+        {
+            break;
+        }
+    }
+
+    // Passing the old 1-hour deadline keeps the connection alive because the new deadline is 3 hours.
+    clock.advance(Duration::from_secs(2 * 3600));
+    owner_b.post(alpha, "still welcome").await;
+    assert_eq!(gus_gw.message().await.text, "still welcome");
+
+    // Passing the new deadline stops delivery at once and closes the socket (no 30-second wait).
+    clock.advance(Duration::from_secs(2 * 3600));
+    owner_b.post(alpha, "after expiry").await;
+    match gus_gw.next().await {
+        ServerFrame::Closing { error } => assert_eq!(error.code, ErrorCode::Forbidden),
+        other => panic!("expected Closing right after guest expiry, got {other:?}"),
+    }
+
+    // Clearing the deadline on server B keeps the open connection on server A alive past the old time.
+    let second_expiry = clock.now() + SignedDuration::from_hours(1);
+    owner_b.call(Reactivate { member: gus.member(), guest_expires_at: Some(second_expiry) }).await.unwrap();
+    let mut gus_gw = gus.listen().await;
+    owner_b.call(SetGuestAccess { member: gus.member(), channels: None, expires_at: Update::Clear }).await.unwrap();
+    loop {
+        if let (_, Event::MemberUpdated { member }) = gus_gw.event().await
+            && member.id == gus.member()
+            && member.guest_expires_at.is_none()
+        {
+            break;
+        }
+    }
+    clock.advance(Duration::from_secs(2 * 3600));
+    owner_b.post(alpha, "no deadline now").await;
+    assert_eq!(gus_gw.message().await.text, "no deadline now");
+
+    // Changing the role from Guest to Member on server B asks the open gateway on server A to reload.
+    owner_b.call(SetRole { member: gus.member(), role: Role::Member, channels: vec![], guest_expires_at: None }).await.unwrap();
+    loop {
+        match gus_gw.next().await {
+            ServerFrame::Reload => break,
+            ServerFrame::Event { .. } | ServerFrame::Signal { .. } => {}
+            other => panic!("expected Reload after guest promotion, got {other:?}"),
+        }
+    }
+}
+
+/// Verifies a write waiting on the workspace lock re-reads the caller's role and active status
+/// inside `Change::begin` instead of trusting the pre-lock `Actor`.
+#[sqlx::test]
+async fn waiting_write_uses_fresh_role_after_workspace_lock(db: PgPool) {
+    let address = serve(db.clone(), Bus::local()).await;
+    let owner = Person::founder(&address, "Ada").await;
+    let bob = owner.invite("Bob", Role::Member).await;
+    let ws_id = owner.workspace.as_ref().unwrap().workspace.id;
+    let general = owner.channel("general").await;
+    let public_room =
+        owner.call(CreateChannel { name: "public-room".into(), purpose: String::new(), private: false }).await.unwrap().channel.id;
+
+    // 1. Bob starts `channels.join` as a full Member, blocks on the workspace lock, and is
+    //    demoted to Guest before the lock is released; `join` must refuse using the fresh role.
+    let mut tx = db.begin().await.unwrap();
+    let _: i64 = sqlx::query_scalar("select event_seq from workspaces where id = $1 for no key update")
+        .bind(ws_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let xid: String = sqlx::query_scalar("select txid_current()::text").fetch_one(&mut *tx).await.unwrap();
+
+    let join_fut = bob.call(JoinChannel { channel: public_room });
+    tokio::pin!(join_fut);
+    tokio::select! {
+        res = &mut join_fut => panic!("channels.join must wait on the workspace lock, got {res:?}"),
+        () = wait_for_xact_lock_waiter(&db, &xid) => {}
+    }
+
+    sqlx::query("update members set role = 'guest' where id = $1").bind(bob.member()).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let join_err = join_fut.await.unwrap_err();
+    assert_eq!(join_err.code, ErrorCode::NotFound);
+    assert!(!bob.boot().await.channels.iter().any(|c| c.channel.id == public_room));
+
+    // 2. Bob starts `channels.markRead` while active, blocks on the workspace lock, and is
+    //    deactivated before the lock is released; the waiting write must be rejected.
+    let mut tx = db.begin().await.unwrap();
+    let _: i64 = sqlx::query_scalar("select event_seq from workspaces where id = $1 for no key update")
+        .bind(ws_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let xid: String = sqlx::query_scalar("select txid_current()::text").fetch_one(&mut *tx).await.unwrap();
+
+    let mark_fut = bob.call(MarkRead { channel: general, seq: EventSeq::ZERO });
+    tokio::pin!(mark_fut);
+    tokio::select! {
+        res = &mut mark_fut => panic!("channels.markRead must wait on the workspace lock, got {res:?}"),
+        () = wait_for_xact_lock_waiter(&db, &xid) => {}
+    }
+
+    sqlx::query("update members set deactivated_at = now() where id = $1").bind(bob.member()).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+
+    let mark_err = mark_fut.await.unwrap_err();
+    assert_eq!(mark_err.code, ErrorCode::Forbidden);
+}
+
+/// Verifies `invites.list`, `audit.list`, and `audit.exportCsv` omit private channel IDs that the
+/// caller cannot access while keeping visible channels intact.
+#[sqlx::test]
+async fn hidden_private_channel_ids_omitted_from_invites_and_audit_log(db: PgPool) {
+    let mailbox = MailBox::new();
+    let options = AppOptions { mailer: Mailer::folder(mailbox.path()).unwrap(), ..AppOptions::default() };
+    let address = serve_with(db, Bus::local(), options).await;
+
+    let owner = Person::founder(&address, "Ada").await;
+    let _ada_mail = mailbox.next_email().await;
+    let owner2 = owner.invite("Owen", Role::Owner).await;
+    let _owen_mail = mailbox.next_email().await;
+    let admin = owner.invite("Amy", Role::Admin).await;
+    let _amy_mail = mailbox.next_email().await;
+    let bob = owner.invite("Bob", Role::Member).await;
+    let _bob_mail = mailbox.next_email().await;
+    let gus = owner.invite("Gus", Role::Guest).await;
+    let _gus_mail = mailbox.next_email().await;
+
+    let pub_ch = owner.call(CreateChannel { name: "open".into(), purpose: String::new(), private: false }).await.unwrap().channel.id;
+    // Private channel only Ada belongs to; neither Owen (another owner) nor Amy (admin) is in it.
+    let secret_ch = owner.call(CreateChannel { name: "hush".into(), purpose: String::new(), private: true }).await.unwrap().channel.id;
+
+    let sent = owner
+        .call(SendInvite {
+            email: "guest@partner.example".into(),
+            role: Role::Guest,
+            expires_in_days: 7,
+            channels: vec![pub_ch, secret_ch],
+            guest_expires_at: None,
+        })
+        .await
+        .unwrap();
+    let _inv_mail = mailbox.next_email().await;
+    assert_eq!(sent.guest_channels, vec![pub_ch, secret_ch]);
+
+    // Ada sees both channels in `invites.list`; Amy and Owen see only the public channel.
+    let ada_inv = owner.call(ListInvites::default()).await.unwrap().invites.into_iter().find(|i| i.id == sent.id).unwrap();
+    assert_eq!(ada_inv.guest_channels, vec![pub_ch, secret_ch]);
+    let amy_inv = admin.call(ListInvites::default()).await.unwrap().invites.into_iter().find(|i| i.id == sent.id).unwrap();
+    assert_eq!(amy_inv.guest_channels, vec![pub_ch]);
+    let owen_inv = owner2.call(ListInvites::default()).await.unwrap().invites.into_iter().find(|i| i.id == sent.id).unwrap();
+    assert_eq!(owen_inv.guest_channels, vec![pub_ch]);
+
+    // Both `guest.access_updated` and `member.role_changed` write `details.channels`; Owen must
+    // not see `#hush`'s ID in `audit.list` or `audit.exportCsv`, while Ada still sees it.
+    owner.call(SetGuestAccess { member: gus.member(), channels: Some(vec![pub_ch, secret_ch]), expires_at: Update::Keep }).await.unwrap();
+    owner
+        .call(SetRole { member: bob.member(), role: Role::Guest, channels: vec![pub_ch, secret_ch], guest_expires_at: None })
+        .await
+        .unwrap();
+
+    let secret_str = secret_ch.to_string();
+    let pub_str = pub_ch.to_string();
+
+    let owen_audit = owner2.call(ListAuditLog { after: None, limit: Some(50) }).await.unwrap().entries;
+    let owen_json = serde_json::to_string(&owen_audit).unwrap();
+    assert!(!owen_json.contains(&secret_str), "hidden private channel ID leaked into audit.list");
+    for action in ["guest.access_updated", "member.role_changed"] {
+        let entry = owen_audit.iter().find(|e| e.action == action).expect("expected audit entry");
+        assert_eq!(entry.details["channels"], serde_json::json!([pub_ch]));
+    }
+    let owen_csv = owner2.call(ExportAuditCsv::default()).await.unwrap().csv;
+    assert!(!owen_csv.contains(&secret_str), "hidden private channel ID leaked into audit.exportCsv");
+    assert!(owen_csv.contains(&pub_str));
+
+    let ada_audit = owner.call(ListAuditLog { after: None, limit: Some(50) }).await.unwrap().entries;
+    for action in ["guest.access_updated", "member.role_changed"] {
+        let entry = ada_audit.iter().find(|e| e.action == action).expect("expected audit entry");
+        assert_eq!(entry.details["channels"], serde_json::json!([pub_ch, secret_ch]));
+    }
+    let ada_csv = owner.call(ExportAuditCsv::default()).await.unwrap().csv;
+    assert!(ada_csv.contains(&secret_str));
+}
+
+/// Verifies `members.reactivate` clears a guest's previous future end date when `guest_expires_at`
+/// is omitted, matching the method contract.
+#[sqlx::test]
+async fn reactivate_clears_future_guest_end_date_when_omitted(db: PgPool) {
+    let mailbox = MailBox::new();
+    let clock = Clock::default();
+    let options = AppOptions { mailer: Mailer::folder(mailbox.path()).unwrap(), clock: clock.clone(), ..AppOptions::default() };
+    let address = serve_with(db, Bus::local(), options).await;
+
+    let owner = Person::founder(&address, "Ada").await;
+    let _ada_mail = mailbox.next_email().await;
+    let alpha = owner.call(CreateChannel { name: "alpha".into(), purpose: String::new(), private: false }).await.unwrap().channel.id;
+
+    let future_expiry = clock.now() + SignedDuration::from_hours(2);
+    owner
+        .call(SendInvite {
+            email: "gus@partner.example".into(),
+            role: Role::Guest,
+            expires_in_days: 7,
+            channels: vec![alpha],
+            guest_expires_at: Some(future_expiry),
+        })
+        .await
+        .unwrap();
+    let gus_code = extract_invite_code(&mailbox.next_email().await);
+    let mut gus = Person::stranger(&address);
+    let sess = gus.call(SignUp { email: "gus@partner.example".into(), name: "Gus".into(), password: Secret::new(PASSWORD) }).await.unwrap();
+    gus.token = Some(sess.token);
+    let _gus_mail = mailbox.next_email().await;
+    gus.workspace = Some(gus.call(AcceptInvite { code: gus_code }).await.unwrap());
+
+    // Deactivate before the 2-hour end date passes, then reactivate without specifying a new date.
+    owner.call(Deactivate { member: gus.member() }).await.unwrap();
+    let reactivated = owner.call(Reactivate { member: gus.member(), guest_expires_at: None }).await.unwrap();
+    assert_eq!(reactivated.guest_expires_at, None);
+
+    // Advancing past the old 2-hour end date must not expire the reactivated guest.
+    clock.advance(Duration::from_secs(3 * 3600));
+    assert!(gus.call(Boot {}).await.is_ok());
 }

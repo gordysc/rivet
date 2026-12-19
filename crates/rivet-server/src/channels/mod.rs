@@ -299,9 +299,8 @@ async fn create(app: App, actor: Actor, req: Create) -> Result<ChannelEntry> {
     let id = ChannelId::new();
     let kind = if req.private { ChannelKind::Private } else { ChannelKind::Public };
 
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let now = app.now();
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), now).await?;
     let settings = workspaces::fetch_settings(change.db(), actor.workspace).await?;
     if !settings.create_channels.allows(actor.role) {
         let msg = match settings.create_channels {
@@ -380,7 +379,7 @@ async fn open_direct(app: App, actor: Actor, req: OpenDirect) -> Result<ChannelE
     let kind = if members.len() > 2 { ChannelKind::Group } else { ChannelKind::Dm };
     let key = members.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
 
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let existing: Option<ChannelId> = sqlx::query_scalar("select id from channels where workspace_id = $1 and dm_key = $2")
         .bind(actor.workspace)
         .bind(&key)

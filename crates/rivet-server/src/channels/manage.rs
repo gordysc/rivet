@@ -1,7 +1,5 @@
 //! Changing a channel's settings, visibility or life cycle.
 
-#![allow(clippy::missing_docs_in_private_items, reason = "not documented in full yet: #44")]
-
 use rivet_core::channel::{Archive, Channel, ChannelKind, Delete, MAX_TOPIC, MakePrivate, Permissions, Unarchive, Update, normalize_name};
 use rivet_core::message::MessageKind;
 use rivet_core::workspace::Role;
@@ -13,6 +11,7 @@ use crate::channels::{Access, access, announce, check_purpose, fetch};
 use crate::error::is_duplicate;
 use crate::{App, Result, members, messages};
 
+/// Trims and validates a channel topic against [`MAX_TOPIC`].
 fn check_topic(input: &str) -> Result<&str> {
     let topic = input.trim();
     if topic.chars().count() > MAX_TOPIC {
@@ -21,12 +20,13 @@ fn check_topic(input: &str) -> Result<&str> {
     Ok(topic)
 }
 
+/// Handles `channels.update`, changing a channel's name, topic, or purpose.
 pub(super) async fn update(app: App, actor: Actor, req: Update) -> Result<Channel> {
     let name = req.name.as_deref().map(normalize_name).transpose()?;
     let topic = req.topic.as_deref().map(check_topic).transpose()?;
     let purpose = req.purpose.as_deref().map(check_purpose).transpose()?;
 
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
     let perms = Permissions::for_channel(actor.role, actor.member, &channel, joined);
     if name.is_some() && !perms.rename {
@@ -90,6 +90,7 @@ pub(super) async fn update(app: App, actor: Actor, req: Update) -> Result<Channe
     Ok(updated)
 }
 
+/// Builds the forbidden error explaining why `actor` cannot edit `channel`'s details.
 fn edit_denied(actor: &Actor, channel: &Channel) -> ApiError {
     if actor.role == Role::Guest {
         ApiError::forbidden("Guests can't change channel settings.")
@@ -100,8 +101,9 @@ fn edit_denied(actor: &Actor, channel: &Channel) -> ApiError {
     }
 }
 
+/// Handles `channels.archive`, marking a non-default channel read-only.
 pub(super) async fn archive(app: App, actor: Actor, req: Archive) -> Result<Channel> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
     let perms = Permissions::for_channel(actor.role, actor.member, &channel, joined);
     if !perms.archive {
@@ -125,8 +127,9 @@ pub(super) async fn archive(app: App, actor: Actor, req: Archive) -> Result<Chan
     Ok(updated)
 }
 
+/// Handles `channels.unarchive`, reopening an archived channel.
 pub(super) async fn unarchive(app: App, actor: Actor, req: Unarchive) -> Result<Channel> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
     let perms = Permissions::for_channel(actor.role, actor.member, &channel, joined);
     if !perms.unarchive {
@@ -147,8 +150,9 @@ pub(super) async fn unarchive(app: App, actor: Actor, req: Unarchive) -> Result<
     Ok(updated)
 }
 
+/// Handles `channels.makePrivate`, converting a public non-default channel to private.
 pub(super) async fn make_private(app: App, actor: Actor, req: MakePrivate) -> Result<Channel> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
     let perms = Permissions::for_channel(actor.role, actor.member, &channel, joined);
     if !perms.make_private {
@@ -177,8 +181,9 @@ pub(super) async fn make_private(app: App, actor: Actor, req: MakePrivate) -> Re
     Ok(updated)
 }
 
+/// Handles `channels.delete`, permanently removing a non-default channel and its rows.
 pub(super) async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let Access { channel, joined } = access(change.db(), &actor, req.channel).await?;
     let perms = Permissions::for_channel(actor.role, actor.member, &channel, joined);
     if !perms.delete {

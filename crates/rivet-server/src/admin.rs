@@ -132,8 +132,7 @@ async fn set_role(app: App, actor: Actor, req: SetRole) -> Result<Member> {
     }
     let guest_expires_at = check_future_expiry(req.guest_expires_at, now)?;
 
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), now).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     actor.require(Role::Admin, "change member roles")?;
 
     let before = members::fetch_member(change.db(), actor.workspace, req.member)
@@ -205,8 +204,7 @@ async fn set_role(app: App, actor: Actor, req: SetRole) -> Result<Member> {
 /// the same transaction.
 async fn deactivate(app: App, actor: Actor, req: Deactivate) -> Result<Member> {
     let now = app.now();
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), now).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     actor.require(Role::Admin, "deactivate members")?;
 
     let before = members::fetch_member(change.db(), actor.workspace, req.member)
@@ -259,8 +257,7 @@ async fn reactivate(app: App, actor: Actor, req: Reactivate) -> Result<Member> {
     let now = app.now();
     let guest_expires_at = check_future_expiry(req.guest_expires_at, now)?;
 
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), now).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     actor.require(Role::Admin, "reactivate members")?;
 
     let before = members::fetch_member(change.db(), actor.workspace, req.member)
@@ -276,12 +273,9 @@ async fn reactivate(app: App, actor: Actor, req: Reactivate) -> Result<Member> {
         return Ok(before.into_member(now));
     }
 
-    // Clear an already-expired guest end date unless the caller supplied a fresh future date.
-    let next_expires = if before.role == Role::Guest {
-        guest_expires_at.or_else(|| before.guest_expires_at.map(|t| t.to_jiff()).filter(|&t| t > now))
-    } else {
-        None
-    };
+    // Follow `Reactivate`'s contract: use the supplied future date for guests, or clear any old
+    // end date when omitted so reactivated access has no end date.
+    let next_expires = if before.role == Role::Guest { guest_expires_at } else { None };
 
     let updated: MemberRow = sqlx::query_as(concat!(
         "update members set deactivated_at = null, deactivated_by = null, left_voluntarily = false, guest_expires_at = $2 where id = $1 returning ",
@@ -308,8 +302,7 @@ async fn reactivate(app: App, actor: Actor, req: Reactivate) -> Result<Member> {
 /// Handles `members.transferOwnership`.
 async fn transfer_ownership(app: App, actor: Actor, req: TransferOwnership) -> Result<Member> {
     let now = app.now();
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), now).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     actor.require(Role::Owner, "transfer workspace ownership")?;
 
     if req.member == actor.member {
@@ -369,8 +362,7 @@ async fn transfer_ownership(app: App, actor: Actor, req: TransferOwnership) -> R
 /// departing member in the same transaction.
 async fn leave_workspace(app: App, actor: Actor, _: LeaveWorkspace) -> Result<Empty> {
     let now = app.now();
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), now).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     if actor.role == Role::Owner {
         require_another_owner(change.db(), actor.workspace, actor.member).await?;
     }
@@ -413,8 +405,7 @@ async fn set_guest_access(app: App, actor: Actor, req: SetGuestAccess) -> Result
         }
     };
 
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), now).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     actor.require(Role::Admin, "change guest access")?;
 
     let before = members::fetch_member(change.db(), actor.workspace, req.member)
@@ -546,8 +537,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     let edit_window = req.message_edit_window.map(check_edit_window).transpose()?;
     let allowed_domains = req.allowed_domains.as_deref().map(check_allowed_domains).transpose()?;
 
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), now).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     actor.require(Role::Admin, "change workspace settings")?;
 
     let before = workspaces::fetch_workspace(change.db(), actor.workspace).await?;
@@ -678,10 +668,52 @@ impl From<AuditRow> for AuditEntry {
     }
 }
 
-/// Fetches one newest-first page of audit rows after `after` with an extra row to detect pagination.
+/// Removes private channel IDs that `actor` cannot access from any `"channels"` array in
+/// audit-row `details`, matching [`access`] visibility rules.
+async fn redact_hidden_channels(db: &mut PgConnection, actor: &Actor, rows: &mut [AuditRow]) -> Result<()> {
+    let mut referenced = Vec::new();
+    let mut seen = HashSet::new();
+    for row in rows.iter() {
+        if let Some(channels) = row.details.0.get("channels").and_then(Value::as_array) {
+            for id in channels.iter().filter_map(Value::as_str).filter_map(|s| s.parse::<ChannelId>().ok()) {
+                if seen.insert(id) {
+                    referenced.push(id);
+                }
+            }
+        }
+    }
+    if referenced.is_empty() {
+        return Ok(());
+    }
+    // Audit readers are owners (above `Role::Guest`), so public channels are visible while private
+    // channels stay hidden unless `actor.member` belongs to them.
+    let visible: HashSet<ChannelId> = sqlx::query_scalar(
+        "select id from channels
+          where workspace_id = $1
+            and id = any($2)
+            and (kind = 'public'
+                 or exists(select from channel_members cm where cm.channel_id = channels.id and cm.member_id = $3))",
+    )
+    .bind(actor.workspace)
+    .bind(&referenced)
+    .bind(actor.member)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect();
+    for row in rows.iter_mut() {
+        if let Some(channels) = row.details.0.get_mut("channels").and_then(Value::as_array_mut) {
+            channels.retain(|value| value.as_str().and_then(|s| s.parse::<ChannelId>().ok()).is_some_and(|id| visible.contains(&id)));
+        }
+    }
+    Ok(())
+}
+
+/// Fetches one newest-first page of audit rows after `after` with an extra row to detect pagination,
+/// redacting private channel IDs that `actor` cannot access.
 async fn fetch_audit_rows(
     db: &mut PgConnection,
-    workspace: WorkspaceId,
+    actor: &Actor,
     after: Option<AuditLogId>,
     limit: u16,
 ) -> Result<(Vec<AuditRow>, Option<AuditLogId>)> {
@@ -695,14 +727,15 @@ async fn fetch_audit_rows(
           order by a.id desc
           limit $3",
     )
-    .bind(workspace)
+    .bind(actor.workspace)
     .bind(after)
     .bind(i64::from(limit) + 1)
-    .fetch_all(db)
+    .fetch_all(&mut *db)
     .await?;
     let wanted = usize::from(limit);
     let more = rows.len() > wanted;
     rows.truncate(wanted);
+    redact_hidden_channels(db, actor, &mut rows).await?;
     let next = rows.last().filter(|_| more).map(|row| row.id);
     Ok((rows, next))
 }
@@ -713,7 +746,7 @@ async fn list_audit(app: App, actor: Actor, req: ListAuditLog) -> Result<AuditLo
     let mut tx = app.snapshot().await?;
     let actor = actor.refresh(&mut tx, app.now()).await?;
     actor.require(Role::Owner, "read the audit log")?;
-    let (rows, next) = fetch_audit_rows(&mut tx, actor.workspace, req.after, limit).await?;
+    let (rows, next) = fetch_audit_rows(&mut tx, &actor, req.after, limit).await?;
     tx.commit().await?;
     Ok(AuditLogPage { entries: rows.into_iter().map(Into::into).collect(), next })
 }
@@ -724,7 +757,7 @@ async fn export_audit_csv(app: App, actor: Actor, req: ExportAuditCsv) -> Result
     let mut tx = app.snapshot().await?;
     let actor = actor.refresh(&mut tx, app.now()).await?;
     actor.require(Role::Owner, "export the audit log")?;
-    let (rows, next) = fetch_audit_rows(&mut tx, actor.workspace, req.after, limit).await?;
+    let (rows, next) = fetch_audit_rows(&mut tx, &actor, req.after, limit).await?;
     tx.commit().await?;
     Ok(AuditCsv { csv: render_csv(&rows), next })
 }

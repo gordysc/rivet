@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::auth::Actor;
 use crate::bus::{Bus, Notice};
 use crate::{App, Result};
 
@@ -80,12 +81,26 @@ pub struct Change {
 }
 
 impl Change {
-    /// Starts changing a workspace, once any change already under way has finished.
+    /// Starts changing a workspace on behalf of `actor`, once any change already under way has
+    /// finished, and re-reads `actor` inside the lock so a concurrent role change, deactivation,
+    /// or guest expiry cannot be skipped.
+    ///
+    /// # Errors
+    ///
+    /// When the workspace doesn't exist, or when `actor` is no longer an active member of it.
+    pub async fn begin(app: &App, actor: Actor) -> Result<(Self, Actor)> {
+        let mut change = Self::within(app, app.db.begin().await?, actor.workspace).await?;
+        let actor = actor.refresh(change.db(), app.now()).await?;
+        Ok((change, actor))
+    }
+
+    /// Starts changing a workspace for a background task (such as thumbnail generation) that has
+    /// no calling [`Actor`].
     ///
     /// # Errors
     ///
     /// When there's no such workspace.
-    pub async fn begin(app: &App, workspace: WorkspaceId) -> Result<Self> {
+    pub async fn begin_background(app: &App, workspace: WorkspaceId) -> Result<Self> {
         Self::within(app, app.db.begin().await?, workspace).await
     }
 

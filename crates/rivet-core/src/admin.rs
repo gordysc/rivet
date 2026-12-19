@@ -202,7 +202,8 @@ pub struct InviteInfo {
     /// Maximum allowed uses, or `None` when unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_uses: Option<i32>,
-    /// Channels assigned when a guest accepts this invite.
+    /// Channels assigned when a guest accepts this invite. Private channels the caller cannot
+    /// access are omitted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guest_channels: Vec<ChannelId>,
     /// End date assigned when a guest accepts this invite.
@@ -310,6 +311,8 @@ pub struct UpdateWorkspaceSettings {
 method!(UpdateWorkspaceSettings, "workspaces.updateSettings" => Workspace);
 
 /// Reads a page of the workspace audit log, newest first. Owners only.
+///
+/// Private channel IDs in entry details are omitted unless the caller belongs to those channels.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ListAuditLog {
     /// Cursor from the previous page's `next` field.
@@ -352,6 +355,8 @@ pub struct AuditLogPage {
 }
 
 /// Exports the workspace audit log as formula-safe CSV, newest first. Owners only.
+///
+/// Private channel IDs in entry details are omitted unless the caller belongs to those channels.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ExportAuditCsv {
     /// Cursor from the previous export's `next` field.

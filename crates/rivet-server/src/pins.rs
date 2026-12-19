@@ -59,7 +59,7 @@ pub(crate) async fn drop_for_message(change: &mut Change, channel: ChannelId, me
 /// Pinning an already-pinned message returns the existing pin without changing anything or posting
 /// a second notice.
 async fn add(app: App, actor: Actor, req: Add) -> Result<Pin> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let message = messages::find(change.db(), &actor, req.message).await?;
     writable(change.db(), &actor, message.channel).await?;
     if message.kind != MessageKind::Text {
@@ -111,7 +111,7 @@ async fn add(app: App, actor: Actor, req: Add) -> Result<Pin> {
 /// Any full member in the channel (or admin in a public channel) can unpin any pin; a guest in the
 /// channel can unpin only what they pinned themselves.
 async fn remove(app: App, actor: Actor, req: Remove) -> Result<Empty> {
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let message = messages::find(change.db(), &actor, req.message).await?;
     let Access { channel, joined } = access(change.db(), &actor, message.channel).await?;
     if channel.archived {

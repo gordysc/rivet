@@ -639,8 +639,7 @@ async fn update_profile(app: App, actor: Actor, req: UpdateProfile) -> Result<Me
         return Ok(current.into_member(now));
     }
 
-    let mut change = Change::begin(&app, actor.workspace).await?;
-    let actor = actor.refresh(change.db(), now).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     if editing_other {
         actor.require(Role::Admin, "edit someone else's profile")?;
     }
@@ -742,7 +741,7 @@ async fn set_status(app: App, actor: Actor, req: SetStatus) -> Result<Member> {
         }
     };
 
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let before = fetch_active(change.db(), actor.workspace, actor.member, now).await?;
     let before_until = before.status_until.map(|t| t.to_jiff());
     if before.status_emoji == emoji && before.status_text == text && before_until == until {
@@ -806,7 +805,7 @@ async fn set_dnd(app: App, actor: Actor, req: SetDnd) -> Result<Member> {
         return Ok(fetch_active(&mut conn, actor.workspace, actor.member, now).await?.into_member(now));
     }
 
-    let mut change = Change::begin(&app, actor.workspace).await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let before = fetch_active(change.db(), actor.workspace, actor.member, now).await?;
     let before_paused = before.dnd_paused_until.map(|t| t.to_jiff()).filter(|&until| now < until);
     let before_schedule = before.dnd_schedule.as_ref().map(|schedule| &schedule.0);
