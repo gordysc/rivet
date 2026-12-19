@@ -27,7 +27,7 @@ use uuid::Uuid;
 use crate::auth::Actor;
 use crate::bus::{Bus, Notice};
 use crate::change::Audience;
-use crate::{App, Error, Result};
+use crate::{App, Error, Result, rpc};
 
 /// Events a connection may fall behind by before it reads them from the database instead.
 const BACKLOG: usize = 1024;
@@ -430,7 +430,8 @@ impl Connection {
         loop {
             match self.socket.recv().await {
                 Some(Ok(Frame::Text(text))) => {
-                    return serde_json::from_str(&text).map_err(|e| ApiError::invalid(format!("That frame made no sense: {e}")).into());
+                    return serde_json::from_str(&text)
+                        .map_err(|e| ApiError::invalid(format!("That frame made no sense: {}", rpc::explain(&e))).into());
                 }
                 Some(Ok(Frame::Ping(_) | Frame::Pong(_))) => {}
                 Some(Ok(Frame::Binary(_))) => return Err(ApiError::invalid("Frames are text.").into()),

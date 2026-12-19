@@ -30,6 +30,19 @@ async fn a_new_workspace_is_ready_to_use(db: PgPool) {
 }
 
 #[sqlx::test]
+async fn a_workspace_that_cannot_be_finished_is_not_started(db: PgPool) {
+    let address = serve(db.clone(), Bus::local()).await;
+    let ada = Person::sign_up(&address, "Ada").await;
+    // Adding the owner comes last, so this fails after everything else has worked.
+    sqlx::query("alter table members add constraint broken check (display_name <> 'Ada')").execute(&db).await.unwrap();
+    assert_eq!(ada.refused(Create { name: "Acme".into(), org_id: None }).await, ErrorCode::Internal);
+    for table in ["organizations", "workspaces", "channels"] {
+        let left: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("select count(*) from {table}"))).fetch_one(&db).await.unwrap();
+        assert_eq!(left, 0, "{table} should be empty");
+    }
+}
+
+#[sqlx::test]
 async fn workspaces_are_closed_to_outsiders(db: PgPool) {
     let address = serve(db, Bus::local()).await;
     let ada = Person::founder(&address, "Ada").await;

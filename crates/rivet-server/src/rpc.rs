@@ -42,6 +42,21 @@ impl FromRequestParts<App> for Anyone {
     }
 }
 
+/// Says what's wrong with some JSON, without repeating any of it: it may hold a password.
+#[must_use]
+pub fn explain(error: &serde_json::Error) -> String {
+    let full = error.to_string();
+    let place = format!("at line {} column {}", error.line(), error.column());
+    if !error.is_data() {
+        format!("it isn't valid JSON {place}")
+    } else if full.starts_with("missing field") {
+        // The field's name comes from our types, not from the request.
+        full
+    } else {
+        format!("there's a value it can't use {place}")
+    }
+}
+
 /// The API's routes, gathered one method at a time.
 #[derive(Debug, Default)]
 pub struct Rpc {
@@ -63,7 +78,7 @@ impl Rpc {
         let route = move |State(app): State<App>, caller: C, body: Bytes| async move {
             let response: Result<Response> = async {
                 let request = serde_json::from_slice(&body)
-                    .map_err(|e| ApiError::invalid(format!("{} didn't understand the request: {e}", M::NAME)))?;
+                    .map_err(|e| ApiError::invalid(format!("{} didn't understand the request: {}", M::NAME, explain(&e))))?;
                 Ok(Json(handler(app, caller, request).await?).into_response())
             }
             .await;

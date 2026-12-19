@@ -356,10 +356,12 @@ async fn open_direct(app: App, actor: Actor, req: OpenDirect) -> Result<ChannelE
 
 async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<Membership> {
     let mut change = Change::begin(&app, actor.workspace).await?;
+    // Reading ahead of the log would hide messages nobody has written yet.
+    let read = req.seq.clamp(EventSeq::ZERO, change.position());
     let updated = sqlx::query("update channel_members set last_read = $3 where channel_id = $1 and member_id = $2")
         .bind(req.channel)
         .bind(actor.member)
-        .bind(EventSeq(req.seq.0.max(0)))
+        .bind(read)
         .execute(change.db())
         .await?;
     if updated.rows_affected() == 0 {

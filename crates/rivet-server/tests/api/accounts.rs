@@ -1,7 +1,7 @@
 //! Signing up, in and out.
 
-use rivet_core::ErrorCode;
 use rivet_core::account::{Me, Secret, SignIn, SignOut, SignUp};
+use rivet_core::{ApiError, ErrorCode};
 use rivet_server::bus::Bus;
 use sqlx::PgPool;
 
@@ -25,6 +25,19 @@ async fn an_account_signs_in_and_out(db: PgPool) {
     let wrong = phone.call(sign_in("ada.lovelace@example.com", "not her password")).await.unwrap_err();
     let unknown = phone.call(sign_in("nobody@example.com", PASSWORD)).await.unwrap_err();
     assert_eq!(wrong, unknown);
+}
+
+#[sqlx::test]
+async fn a_misread_request_is_explained_without_repeating_it(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let refusal = async |body: &'static str| {
+        let url = format!("http://{address}/api/accounts.signIn");
+        reqwest::Client::new().post(url).body(body).send().await.unwrap().json::<ApiError>().await.unwrap()
+    };
+    let error = refusal(r#"{"email": "ada@example.com", "password": 8675309}"#).await;
+    assert_eq!(error.code, ErrorCode::Invalid);
+    assert!(!error.message.contains("8675309"), "{}", error.message);
+    assert!(refusal(r#"{"email": "ada@example.com"}"#).await.message.contains("missing field `password`"));
 }
 
 #[sqlx::test]

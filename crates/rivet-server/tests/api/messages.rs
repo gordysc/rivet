@@ -1,8 +1,9 @@
 //! Messages, threads and reactions.
 
+use rivet_core::channel::{Create as CreateChannel, Leave};
 use rivet_core::message::{Anchor, Delete, Edit, History, MAX_TEXT, Message, Post, React};
 use rivet_core::workspace::Role;
-use rivet_core::{ChannelId, ErrorCode, MessageId};
+use rivet_core::{ChannelId, ErrorCode, EventSeq, MessageId};
 use rivet_server::bus::Bus;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -32,6 +33,17 @@ async fn sending_the_same_message_again_posts_it_once(db: PgPool) {
     let sent = futures_util::future::join_all(sends).await;
     assert!(sent.iter().all(|m| m.as_ref().unwrap().id == sent[0].as_ref().unwrap().id));
     assert_eq!(texts(&read(&ada, general, None).await), ["once"]);
+}
+
+#[sqlx::test]
+async fn sending_again_after_leaving_a_private_channel_shows_nothing(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let secret = ada.call(CreateChannel { name: "secret".into(), purpose: String::new(), private: true }).await.unwrap().channel.id;
+    let post = Post { channel: secret, text: "once".into(), thread: None, broadcast: false, nonce: Uuid::new_v4() };
+    ada.call(post.clone()).await.unwrap();
+    ada.call(Leave { channel: secret }).await.unwrap();
+    assert_eq!(ada.refused(post).await, ErrorCode::NotFound);
 }
 
 #[sqlx::test]
@@ -116,4 +128,6 @@ async fn history_pages_both_ways(db: PgPool) {
     assert_eq!(page(Anchor::Before(posted[2].seq), 3).await, ("01".into(), false, true));
     assert_eq!(page(Anchor::After(posted[6].seq), 3).await, ("78".into(), true, false));
     assert_eq!(page(Anchor::Around(posted[4].seq), 4).await, ("2345".into(), true, true));
+    assert_eq!(page(Anchor::Around(posted[4].seq), 1).await, ("4".into(), true, true));
+    assert_eq!(page(Anchor::Around(EventSeq(i64::MIN)), 3).await, ("01".into(), false, true));
 }

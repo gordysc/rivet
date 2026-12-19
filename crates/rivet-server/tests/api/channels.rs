@@ -80,6 +80,12 @@ async fn unread_and_mention_counts(db: PgPool) {
     // Marking unread brings them back.
     assert_eq!(bob.call(MarkRead { channel: general, seq: first.seq }).await.unwrap().mentions, 2);
     assert_eq!(bob.call(MarkRead { channel: general, seq: EventSeq(-5) }).await.unwrap().last_read, EventSeq::ZERO);
+    // Nobody can have read what hasn't been written.
+    let ahead = bob.call(MarkRead { channel: general, seq: EventSeq(i64::MAX) }).await.unwrap();
+    assert!(ahead.last_read <= bob.boot().await.seq);
+    let next = ada.post(general, &format!("<@{}> one more", bob.member())).await;
+    assert!(ahead.last_read < next.seq);
+    assert_eq!(side(&bob).await.membership.mentions, 1);
 
     // In a direct message everything calls for you.
     let direct = ada.call(OpenDirect { members: vec![bob.member()] }).await.unwrap().channel.id;

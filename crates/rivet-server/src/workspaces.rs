@@ -95,9 +95,7 @@ async fn create(app: App, caller: SignedIn, req: Create) -> Result<WorkspaceEntr
         }
     };
     insert_with_slug(&mut tx, id, org, name).await?;
-    tx.commit().await?;
-
-    let mut change = Change::begin(&app, id).await?;
+    let mut change = Change::within(&app, tx, id).await?;
     for (name, purpose) in FIRST_CHANNELS {
         sqlx::query("insert into channels (id, workspace_id, kind, name, purpose, auto_join) values ($1, $2, 'public', $3, $4, true)")
             .bind(ChannelId::new())

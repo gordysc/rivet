@@ -413,13 +413,19 @@ fn emoji(src: &str) -> Option<(usize, String)> {
 /// The length of the web address at the start of `src`, without punctuation that ends a sentence.
 fn bare_url(src: &str) -> Option<usize> {
     let scheme = ["https://", "http://"].into_iter().find(|s| src.starts_with(s))?;
-    let end = src.find(|c: char| c.is_whitespace() || c == '<' || c == '>').unwrap_or(src.len());
-    // An escaped `>` or `<` ends an address too.
-    let end = ["&gt;", "&lt;"].iter().filter_map(|e| src[..end].find(e)).min().unwrap_or(end);
+    // An escaped `>` or `<` ends an address too. Looking no further than the end matters: a message
+    // can hold thousands of addresses.
+    let ends = |(at, c): (usize, char)| {
+        let escaped = c == '&' && (src[at..].starts_with("&gt;") || src[at..].starts_with("&lt;"));
+        (c.is_whitespace() || c == '<' || c == '>' || escaped).then_some(at)
+    };
+    let end = src.char_indices().find_map(ends).unwrap_or(src.len());
     let mut url = src[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '"', '*', '_', '~']);
     // Keep a closing bracket only when the address opened it, as Wikipedia's do.
-    while url.ends_with(')') && url.matches(')').count() > url.matches('(').count() {
+    let mut unopened = url.matches(')').count().saturating_sub(url.matches('(').count());
+    while unopened > 0 && url.ends_with(')') {
         url = &url[..url.len() - 1];
+        unopened -= 1;
     }
     (url.len() > scheme.len()).then_some(url.len())
 }
@@ -533,9 +539,10 @@ mod tests {
     #[test]
     fn hostile_text_is_read_in_linear_time() {
         let started = std::time::Instant::now();
-        for hostile in ["*a ", "<", "`a\n", "_a *b ~c ", ":a", "https://("] {
+        for hostile in ["*a ", "<", "`a\n", "_a *b ~c ", ":a", "https://(", "https://&gt;"] {
             let _ = parse(&hostile.repeat(200_000 / hostile.len()));
         }
+        let _ = parse(&format!("https://a{}", ")".repeat(200_000)));
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
     }
 }

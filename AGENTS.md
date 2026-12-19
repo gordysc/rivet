@@ -66,4 +66,4 @@ Good documentation is part of the change, and CI fails without it (`missing_docs
 
 Commits and PR titles are Conventional Commits, such as `feat(channels): add topics`. Keep a pull
 request to one issue. Greptile reviews each one once, when it's opened, so open it when it's ready,
-then fix or answer every comment.
+then fix or answer every comment. Don't ask it to review your changes again.

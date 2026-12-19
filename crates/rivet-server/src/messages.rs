@@ -118,7 +118,10 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
         .fetch_optional(change.db())
         .await?;
     if let Some(id) = already {
-        return fetch(change.db(), id).await;
+        let message = fetch(change.db(), id).await?;
+        // They may have left since, and the message may have gained replies and reactions.
+        access(change.db(), &actor, message.channel).await?;
+        return Ok(message);
     }
     writable(change.db(), &actor, req.channel).await?;
     if let Some(root) = req.thread {
@@ -335,8 +338,10 @@ async fn history(app: App, actor: Actor, req: History) -> Result<HistoryOutput> 
         Anchor::Before(seq) => (source.older(seq, limit).await?, Page { messages: Vec::new(), more: true }),
         Anchor::After(seq) => (Page { messages: Vec::new(), more: true }, source.newer(seq, limit).await?),
         Anchor::Around(seq) => {
-            let half = (limit / 2).max(1);
-            (source.older(seq, half).await?, source.newer(EventSeq(seq.0 - 1), half).await?)
+            // The message itself is the first of the newer half, which is never empty.
+            let before = limit / 2;
+            let from = EventSeq(seq.0.saturating_sub(1));
+            (source.older(seq, before).await?, source.newer(from, limit - before).await?)
         }
     };
     let mut messages = older.messages;

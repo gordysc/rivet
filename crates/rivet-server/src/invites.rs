@@ -23,6 +23,7 @@ async fn create(app: App, actor: Actor, req: CreateInvite) -> Result<Invite> {
         return Err(ApiError::invalid("An invite lasts 1 to 365 days and lets in at least one person.").into());
     }
     let (id, code) = (InviteId::new(), new_token("rvi"));
+    let mut change = Change::begin(&app, actor.workspace).await?;
     let expires_at: jiff_sqlx::Timestamp = sqlx::query_scalar(
         "insert into invites (id, workspace_id, created_by, code_hash, role, max_uses, expires_at)
          values ($1, $2, $3, $4, $5, $6, now() + make_interval(days => $7)) returning expires_at",
@@ -34,8 +35,10 @@ async fn create(app: App, actor: Actor, req: CreateInvite) -> Result<Invite> {
     .bind(req.role)
     .bind(req.max_uses)
     .bind(i32::from(req.expires_in_days))
-    .fetch_one(&app.db)
+    .fetch_one(change.db())
     .await?;
+    // No event: nobody's copy of the workspace holds its invites.
+    change.commit().await?;
     Ok(Invite { id, code, expires_at: expires_at.to_jiff() })
 }
 

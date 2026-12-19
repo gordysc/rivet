@@ -77,7 +77,16 @@ impl Change {
     ///
     /// When there's no such workspace.
     pub async fn begin(app: &App, workspace: WorkspaceId) -> Result<Self> {
-        let mut tx = app.db.begin().await?;
+        Self::within(app, app.db.begin().await?, workspace).await
+    }
+
+    /// Goes on from a transaction that has done something else first, such as adding the workspace.
+    /// Everything in it commits together.
+    ///
+    /// # Errors
+    ///
+    /// When there's no such workspace.
+    pub async fn within(app: &App, mut tx: Transaction<'static, Postgres>, workspace: WorkspaceId) -> Result<Self> {
         // `no key update` lets rows that refer to the workspace be added meanwhile.
         let seq = sqlx::query_scalar("select event_seq from workspaces where id = $1 for no key update")
             .bind(workspace)
@@ -90,6 +99,12 @@ impl Change {
     /// The transaction, to read and write rows with.
     pub fn db(&mut self) -> &mut PgConnection {
         &mut self.tx
+    }
+
+    /// The position of the newest event, those of this change included.
+    #[must_use]
+    pub fn position(&self) -> EventSeq {
+        self.seq
     }
 
     /// Takes the next position, for a row that must hold the position of its own event. Log that
