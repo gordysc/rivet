@@ -11,6 +11,7 @@ repository = "https://github.com/gordysc/rivet"
 
 [workspace.dependencies]
 rivet-core = { path = "crates/rivet-core" }
+rivet-server = { path = "crates/rivet-server" }
 
 anyhow = "1"
 argon2 = "0.6"
@@ -33,6 +34,7 @@ tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tower-http = { version = "0.7", features = ["trace", "limit", "catch-panic", "compression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 
 [workspace.lints.rust]

@@ -1,23 +1,27 @@
 //! Messages, threads and reactions.
 
-use rivet_core::channel::{Create as CreateChannel, Leave};
+use rivet_core::channel::{Create as CreateChannel, Leave, MarkRead, OpenDirect};
+use rivet_core::event::{ClientFrame, ServerFrame};
 use rivet_core::message::{Anchor, Delete, Edit, History, MAX_TEXT, Message, Post, React};
 use rivet_core::workspace::Role;
-use rivet_core::{ChannelId, ErrorCode, EventSeq, MessageId};
+use rivet_core::{ChannelId, ErrorCode, Event, EventSeq, MessageId};
 use rivet_server::bus::Bus;
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::harness::{Person, serve};
 
+/// Builds a `Post` request replying to `thread` in `channel`.
 fn reply(channel: ChannelId, thread: MessageId, text: &str, broadcast: bool) -> Post {
     Post { channel, text: text.into(), thread: Some(thread), broadcast, nonce: Uuid::new_v4() }
 }
 
+/// Fetches the latest page of messages from `channel` (or `thread`).
 async fn read(person: &Person, channel: ChannelId, thread: Option<MessageId>) -> Vec<Message> {
     person.call(History { channel, thread, from: Anchor::Latest, limit: 100 }).await.unwrap().messages
 }
 
+/// Extracts each message's text in order for compact assertions.
 fn texts(messages: &[Message]) -> Vec<&str> {
     messages.iter().map(|m| m.text.as_str()).collect()
 }
@@ -130,4 +134,121 @@ async fn history_pages_both_ways(db: PgPool) {
     assert_eq!(page(Anchor::Around(posted[4].seq), 4).await, ("2345".into(), true, true));
     assert_eq!(page(Anchor::Around(posted[4].seq), 1).await, ("4".into(), true, true));
     assert_eq!(page(Anchor::Around(EventSeq(i64::MIN)), 3).await, ("01".into(), false, true));
+}
+
+#[sqlx::test]
+async fn replying_to_a_deleted_message_without_replies_is_refused(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let general = ada.channel("general").await;
+    let gone = ada.post(general, "never replied to").await;
+    ada.call(Delete { message: gone.id }).await.unwrap();
+    assert_eq!(ada.refused(reply(general, gone.id, "too late", false)).await, ErrorCode::NotFound);
+
+    // A deleted root that already has a reply keeps its tombstone and still accepts replies.
+    let root = ada.post(general, "has a reply").await;
+    ada.call(reply(general, root.id, "first", false)).await.unwrap();
+    ada.call(Delete { message: root.id }).await.unwrap();
+    ada.call(reply(general, root.id, "second", false)).await.unwrap();
+}
+
+#[sqlx::test]
+async fn editing_and_deleting_messages_updates_affected_members_mentions_only(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let carol = ada.invite("Carol", Role::Member).await;
+    let general = ada.channel("general").await;
+
+    let mut bobs = bob.listen().await;
+    let mut carols = carol.listen().await;
+
+    // Ada posts a plain message, then edits it to mention Bob.
+    let posted = ada.post(general, "plain").await;
+    assert_eq!(bobs.message().await.id, posted.id);
+    assert_eq!(carols.message().await.id, posted.id);
+
+    ada.call(Edit { message: posted.id, text: format!("hey <@{}>", bob.member()) }).await.unwrap();
+    let (_, ev) = bobs.event().await;
+    assert!(matches!(ev, Event::MessageUpdated { .. }));
+    let (_, ev) = bobs.event().await;
+    assert!(matches!(ev, Event::MembershipUpdated { channel, membership } if channel == general && membership.mentions == 1));
+
+    // Carol was NOT mentioned, so she receives MessageUpdated and NO MembershipUpdated.
+    let (_, ev) = carols.event().await;
+    assert!(matches!(ev, Event::MessageUpdated { .. }));
+    carols.send(&ClientFrame::Ping).await;
+    assert_eq!(carols.next().await, ServerFrame::Pong);
+
+    // Editing to remove Bob's mention drops his count back to 0.
+    ada.call(Edit { message: posted.id, text: "never mind".into() }).await.unwrap();
+    let (_, ev) = bobs.event().await;
+    assert!(matches!(ev, Event::MessageUpdated { .. }));
+    let (_, ev) = bobs.event().await;
+    assert!(matches!(ev, Event::MembershipUpdated { channel, membership } if channel == general && membership.mentions == 0));
+
+    // Deleting a message that mentions Bob drops his count from 1 to 0, while Carol (already read) gets nothing.
+    let mention = ada.post(general, &format!("look <@{}> <!channel>", bob.member())).await;
+    assert_eq!(bobs.message().await.id, mention.id);
+    assert_eq!(carols.message().await.id, mention.id);
+    carol.call(MarkRead { channel: general, seq: mention.seq }).await.unwrap();
+    let (_, ev) = carols.event().await;
+    assert!(matches!(ev, Event::MembershipUpdated { channel, membership } if channel == general && membership.mentions == 0));
+
+    ada.call(Delete { message: mention.id }).await.unwrap();
+    let (_, ev) = bobs.event().await;
+    assert!(matches!(ev, Event::MessageUpdated { .. }));
+    let (_, ev) = bobs.event().await;
+    assert!(matches!(ev, Event::MembershipUpdated { channel, membership } if channel == general && membership.mentions == 0));
+
+    let (_, ev) = carols.event().await;
+    assert!(matches!(ev, Event::MessageUpdated { .. }));
+    carols.send(&ClientFrame::Ping).await;
+    assert_eq!(carols.next().await, ServerFrame::Pong);
+
+    // Deleting an unread DM message also updates the recipient's mention count.
+    let dm = ada.call(OpenDirect { members: vec![bob.member()] }).await.unwrap().channel.id;
+    let dm_msg = ada.post(dm, "secret").await;
+    assert_eq!(bobs.message().await.id, dm_msg.id);
+    ada.call(Delete { message: dm_msg.id }).await.unwrap();
+    let (_, ev) = bobs.event().await;
+    assert!(matches!(ev, Event::MessageUpdated { .. }));
+    let (_, ev) = bobs.event().await;
+    assert!(matches!(ev, Event::MembershipUpdated { channel, membership } if channel == dm && membership.mentions == 0));
+}
+
+#[sqlx::test]
+async fn broadcast_reply_marks_channel_read_only_when_author_had_nothing_unread(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let general = ada.channel("general").await;
+
+    let entry_of = async |person: &Person| person.boot().await.channels.into_iter().find(|c| c.channel.id == general).unwrap();
+
+    // Case 1: Ada is up to date when she posts a broadcast reply; her own reply does not make #general unread.
+    let root = ada.post(general, "root").await;
+    let bc1 = ada.call(reply(general, root.id, "broadcast while caught up", true)).await.unwrap();
+    let entry = entry_of(&ada).await;
+    assert_eq!(entry.channel.last_seq, bc1.seq);
+    assert_eq!(entry.membership.last_read, bc1.seq);
+    assert_eq!(entry.membership.mentions, 0);
+
+    // Case 2: Bob posts an unread message in #general, then Ada broadcasts a reply; Ada's last_read must stay behind.
+    let unread_msg = bob.post(general, "for Ada to read later").await;
+    let bc2 = ada.call(reply(general, root.id, "broadcast with unread message", true)).await.unwrap();
+    let entry = entry_of(&ada).await;
+    assert_eq!(entry.channel.last_seq, bc2.seq);
+    assert_eq!(entry.membership.last_read, bc1.seq);
+    assert!(entry.membership.last_read < unread_msg.seq);
+
+    // Case 3: Ada catches up on #general, then Bob mentions Ada in a non-broadcast thread reply.
+    // Ada's last_read >= last_seq, but she has an unread mention, so her broadcast reply must keep both last_read and mentions.
+    ada.call(MarkRead { channel: general, seq: bc2.seq }).await.unwrap();
+    let _thread_mention = bob.call(reply(general, root.id, &format!("hey <@{}>", ada.member()), false)).await.unwrap();
+    let bc3 = ada.call(reply(general, root.id, "broadcast with unread thread mention", true)).await.unwrap();
+    let entry = entry_of(&ada).await;
+    assert_eq!(entry.channel.last_seq, bc3.seq);
+    assert_eq!(entry.membership.last_read, bc2.seq);
+    assert_eq!(entry.membership.mentions, 1);
 }

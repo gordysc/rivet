@@ -166,4 +166,9 @@ pub struct HistoryOutput {
     pub more_before: bool,
     /// There are newer ones than these.
     pub more_after: bool,
+    /// A position in the workspace's event log that this page is at least as new as.
+    ///
+    /// Read before the messages are fetched, so the page may already reflect events newer than
+    /// `seq`, but never misses any event at or before `seq`.
+    pub seq: EventSeq,
 }

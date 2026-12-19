@@ -6,6 +6,7 @@
 //! handled, so it misses nothing and needs to reload nothing.
 
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::channel::{Channel, ChannelEntry, Membership};
 use crate::message::Message;
@@ -59,6 +60,10 @@ pub enum Event {
         message: Message,
         /// Whom it calls for.
         mentions: Mentions,
+        /// The client nonce from [`Post::nonce`](crate::message::Post::nonce), sent only so the
+        /// author's devices can match this message to a pending one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nonce: Option<Uuid>,
     },
     /// An edit, a deletion, or a change to a thread's summary.
     MessageUpdated {
