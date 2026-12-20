@@ -11,11 +11,9 @@
 //! All writes touching workspace tables run inside [`Change`] (Tier 5 `workspaces` lock) and
 //! follow ascending table order: `workspaces` -> `app_event_secrets` -> `app_commands` ->
 //! `app_interactions` -> `app_triggers` -> `app_response_tokens` -> `app_modals` ->
-//! `app_block_images`. Short-lived callback tokens (`app_triggers`, `app_response_tokens`,
-//! `app_modals`) that nobody else observes are inserted or swept directly without locking
-//! `workspaces`.
+//! `app_block_images`. Trigger and response token creation and expiry sweeps run without
+//! the workspace lock. Modal submissions commit their claims before the callback starts.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use axum::Router;
@@ -28,8 +26,8 @@ use jiff::{SignedDuration, Timestamp};
 use rivet_core::apps::{APP_EVENT_SCHEMA_VERSION, BotScope, BotScopes};
 use rivet_core::blocks::{Block, find_action_element, validate_action_value, validate_modal_values};
 use rivet_core::commands::{
-    Act, ActOutput, AppCommand, AppCommandList, AppCommandRequest, AppInteractionRequest, AvailableCommand, BUILT_IN_COMMANDS, CloseModal,
-    CommandResponse, CommandSource, CreateCommand, CreateCommandOutput, DeleteCommand, EphemeralMessage, GetInteractions,
+    Act, ActModal, ActOutput, AppCommand, AppCommandList, AppCommandRequest, AppInteractionRequest, AvailableCommand, BUILT_IN_COMMANDS,
+    CloseModal, CommandResponse, CommandSource, CreateCommand, CreateCommandOutput, DeleteCommand, EphemeralMessage, GetInteractions,
     GetInteractionsOutput, GetModal, InteractionAction, InteractionResponse, List as ListCommands, ListAppCommands,
     ListOutput as ListCommandsOutput, MAX_COMMANDS_PER_APP, MAX_COMMANDS_PER_WORKSPACE, ModalView, ModalViewInput, OpenModal, ResponseType,
     ResponseUrlPayload, Run as RunCommand, RunOutput, SetInteractions, SetInteractionsOutput, SubmitModal, SubmitModalOutput,
@@ -82,6 +80,7 @@ pub(super) fn routes(rpc: Rpc) -> Rpc {
         .on(list_available)
         .on(run_command)
         .on(act)
+        .on(act_modal)
         .on(open_modal)
         .on(update_modal)
         .on(submit_modal)
@@ -194,6 +193,25 @@ fn check_app_scope(target: &AppRow, required_scope: BotScope, purpose: &str) -> 
     Ok(())
 }
 
+/// Checks the app again under the workspace lock after an external callback or image fetch.
+async fn require_callback_app(change: &mut Change, app: BotAppId, scope: BotScope) -> Result<()> {
+    let workspace = change.workspace();
+    let allowed: bool = sqlx::query_scalar(
+        "select exists(select from apps a join members m on m.id = a.bot_member_id
+                        where a.id = $1 and a.workspace_id = $2 and $3 = any(a.scopes)
+                          and a.disabled_at is null and m.deactivated_at is null)",
+    )
+    .bind(app)
+    .bind(workspace)
+    .bind(scope.as_str())
+    .fetch_one(change.db())
+    .await?;
+    if !allowed {
+        return Err(ApiError::forbidden("This app can no longer respond. Contact a workspace admin.").into());
+    }
+    Ok(())
+}
+
 /// Validates a callback HTTPS URL using the exact same rules and test allowlist as `apps/events.rs`.
 fn check_callback_url(app: &App, raw: &str) -> Result<String> {
     let parsed = validate_https_url(raw.trim(), &app.app_events.options().allowed_loopback_targets)
@@ -288,9 +306,10 @@ async fn create_response_token(
     let expires_at = add_duration(now, app.app_events.options().response_url_ttl);
     sqlx::query(
         "insert into app_response_tokens (
-             id, workspace_id, app_id, channel_id, thread_id, message_id, member_id, secret_hash, max_uses, expires_at, created_at
+             id, workspace_id, app_id, channel_id, thread_id, message_id, member_id, secret_hash, max_uses, expires_at, created_at, required_scope
          )
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
+                 case when $6::uuid is null then 'commands' else 'interactions' end)",
     )
     .bind(id)
     .bind(workspace)
@@ -847,8 +866,12 @@ async fn apply_command_answer(
     let resolved = resolve_blocks(app, caller.workspace, bot_member, target, blocks).await?;
     let text = resolve_response_text(raw_text, &resolved.blocks)?;
 
+    let (mut change, caller) = Change::begin(app, caller).await?;
+    require_callback_app(&mut change, app_id, BotScope::Commands).await?;
+    writable(change.db(), &caller, channel).await?;
     match response_type {
         ResponseType::Ephemeral => {
+            change.commit().await?;
             let ephemeral =
                 send_ephemeral(app, caller.workspace, channel, thread, bot_member, caller.member, text, resolved.blocks, app.now()).await;
             Ok(RunOutput { message: None, ephemeral: Some(ephemeral) })
@@ -856,8 +879,6 @@ async fn apply_command_answer(
         ResponseType::InChannel => {
             let mut mentions = markup::mentions(&text);
             let now = app.now();
-            let (mut change, caller) = Change::begin(app, caller).await?;
-            writable(change.db(), &caller, channel).await?;
             if let Some(root) = thread {
                 messages::check_thread_root(change.db(), channel, root).await?;
             }
@@ -906,7 +927,7 @@ struct ResponseTokenLookup {
     expires_at: jiff_sqlx::Timestamp,
     /// App's bot member ID.
     bot_member_id: MemberId,
-    /// Whether the app is currently enabled and its bot active.
+    /// Whether the app and bot are active with the original callback scope.
     app_active: bool,
 }
 
@@ -943,7 +964,7 @@ async fn respond_url_inner(app: &App, raw_id: String, secret: String, body: Body
         "select rt.workspace_id, rt.app_id, rt.channel_id, rt.thread_id, rt.message_id, rt.member_id,
                 rt.secret_hash, rt.uses_count, rt.max_uses, rt.expires_at,
                 a.bot_member_id,
-                (a.disabled_at is null and m.deactivated_at is null) as app_active
+                (a.disabled_at is null and m.deactivated_at is null and rt.required_scope = any(a.scopes)) as app_active
            from app_response_tokens rt
            join apps a on a.id = rt.app_id
            join members m on m.id = a.bot_member_id
@@ -967,7 +988,7 @@ async fn respond_url_inner(app: &App, raw_id: String, secret: String, body: Body
         return Err(ApiError::conflict("That response URL has reached its limit of responses.").into());
     }
     if !lookup.app_active {
-        return Err(ApiError::forbidden("That app is disabled.").into());
+        return Err(ApiError::forbidden("That app cannot respond. Check its status and permissions.").into());
     }
 
     let bytes = to_bytes(body, MAX_RESPONSE_URL_BODY).await.map_err(|_| ApiError::invalid("That response body is too large."))?;
@@ -1028,13 +1049,13 @@ async fn respond_url_inner(app: &App, raw_id: String, secret: String, body: Body
     match payload.response_type {
         ResponseType::Ephemeral => {
             // Confirm the invoking member is still active and can still access the channel.
-            let mut tx = app.begin_db().await?;
+            let mut change = Change::begin_background(app, lookup.workspace_id).await?;
             let now = app.now();
-            consume_response_use(&mut tx, token_id, now).await?;
-            let member_role = active_member_role(&mut tx, lookup.workspace_id, lookup.member_id, now).await?;
+            consume_response_use(change.db(), token_id, now).await?;
+            let member_role = active_member_role(change.db(), lookup.workspace_id, lookup.member_id, now).await?;
             let member_actor = Actor::for_member_check(lookup.workspace_id, lookup.member_id, member_role);
-            access(&mut tx, &member_actor, lookup.channel_id).await?;
-            tx.commit().await?;
+            access(change.db(), &member_actor, lookup.channel_id).await?;
+            change.commit().await?;
             let ephemeral = send_ephemeral(
                 app,
                 lookup.workspace_id,
@@ -1080,14 +1101,18 @@ async fn respond_url_inner(app: &App, raw_id: String, secret: String, body: Body
 }
 
 /// Atomically increments `uses_count` on `app_response_tokens`, failing with `Conflict` (`410 Gone`)
-/// if the token has expired or already used its quota.
+/// if the app lost permission or the token expired or reached its quota.
 async fn consume_response_use(db: &mut sqlx::PgConnection, id: AppResponseTokenId, now: Timestamp) -> Result<()> {
     let rows = sqlx::query(
         "update app_response_tokens
             set uses_count = uses_count + 1
           where id = $1
             and uses_count < max_uses
-            and expires_at > $2",
+            and expires_at > $2
+            and exists (select from apps a join members m on m.id = a.bot_member_id
+                         where a.id = app_response_tokens.app_id and a.workspace_id = app_response_tokens.workspace_id
+                           and a.disabled_at is null and m.deactivated_at is null
+                           and app_response_tokens.required_scope = any(a.scopes))",
     )
     .bind(id)
     .bind(jiff_sqlx::Timestamp::from(now))
@@ -1130,8 +1155,35 @@ struct InteractionTarget {
     url: String,
 }
 
-/// Handles `interactions.act`: verifies message visibility, live block/action existence, and
-/// option/member/channel validity, sends a signed `block_actions` request, and applies the answer.
+/// Checks the current control, its value and the caller's access to any selected member or channel.
+async fn check_action(
+    db: &mut sqlx::PgConnection,
+    actor: &Actor,
+    blocks: &[Block],
+    block: &str,
+    action: &str,
+    value: &rivet_core::blocks::ActionValue,
+) -> Result<()> {
+    let element = find_action_element(blocks, block, action).ok_or_else(|| ApiError::not_found("That action is no longer available."))?;
+    validate_action_value(element, value)?;
+
+    // Enforce visibility on member and channel pickers so callers cannot probe hidden IDs.
+    match value {
+        rivet_core::blocks::ActionValue::MemberSelect { selected } => {
+            if !members::all_visible(db, actor, &[*selected]).await? {
+                return Err(ApiError::invalid("That selected member is not available to you.").into());
+            }
+        }
+        rivet_core::blocks::ActionValue::ChannelSelect { selected } if access(db, actor, *selected).await.is_err() => {
+            return Err(ApiError::invalid("That selected channel is not available to you.").into());
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+/// Checks the message and control before sending a signed `block_actions` request and applying the answer.
 async fn act(app: App, actor: Actor, req: Act) -> Result<ActOutput> {
     app.limits.check(Bucket::InteractionAct, &actor.member.to_string()).await?;
 
@@ -1142,22 +1194,7 @@ async fn act(app: App, actor: Actor, req: Act) -> Result<ActOutput> {
         actor.require_human("use interactive messages")?;
 
         let message = messages::find(&mut tx, &actor, req.message).await?;
-        let element = find_action_element(&message.blocks, &req.block_id, &req.action_id)
-            .ok_or_else(|| ApiError::not_found("That action is no longer on this message."))?;
-        validate_action_value(element, &req.value)?;
-
-        // Enforce visibility on member and channel pickers so callers cannot probe hidden IDs.
-        match &req.value {
-            rivet_core::blocks::ActionValue::MemberSelect { selected } => {
-                if !members::all_visible(&mut tx, &actor, &[*selected]).await? {
-                    return Err(ApiError::invalid("That selected member is not available to you.").into());
-                }
-            }
-            rivet_core::blocks::ActionValue::ChannelSelect { selected } if access(&mut tx, &actor, *selected).await.is_err() => {
-                return Err(ApiError::invalid("That selected channel is not available to you.").into());
-            }
-            _ => {}
-        }
+        check_action(&mut tx, &actor, &message.blocks, &req.block_id, &req.action_id, &req.value).await?;
 
         let target: Option<InteractionTarget> = sqlx::query_as(
             "select a.id as app_id, a.bot_member_id, i.url
@@ -1248,14 +1285,7 @@ async fn act(app: App, actor: Actor, req: Act) -> Result<ActOutput> {
                 None => None,
             };
             let next_text = match (text, resolved.as_ref()) {
-                (Some(t), Some(res)) => resolve_response_text(&t, &res.blocks)?,
-                (Some(t), None) => {
-                    let trimmed = t.trim();
-                    if trimmed.is_empty() && message.blocks.is_empty() {
-                        return Err(ApiError::invalid("Provide message text or blocks when updating a message.").into());
-                    }
-                    trimmed.to_owned()
-                }
+                (Some(t), blocks) => resolve_response_text(&t, blocks.map_or(&message.blocks, |res| &res.blocks))?,
                 (None, Some(res)) => {
                     if !message.text.is_empty() {
                         message.text.clone()
@@ -1267,6 +1297,7 @@ async fn act(app: App, actor: Actor, req: Act) -> Result<ActOutput> {
             };
 
             let (mut change, actor) = Change::begin(&app, actor).await?;
+            require_callback_app(&mut change, target.app_id, BotScope::Interactions).await?;
             // Confirm the caller can still see the message before updating it.
             let _ = messages::find(change.db(), &actor, message.id).await?;
             let bot_actor = Actor::for_webhook(actor.workspace, target.bot_member_id, target.app_id);
@@ -1288,6 +1319,10 @@ async fn act(app: App, actor: Actor, req: Act) -> Result<ActOutput> {
             )
             .await?;
             let text = resolve_response_text(&text, &resolved.blocks)?;
+            let (mut change, actor) = Change::begin(&app, actor).await?;
+            require_callback_app(&mut change, target.app_id, BotScope::Interactions).await?;
+            messages::find(change.db(), &actor, message.id).await?;
+            change.commit().await?;
             let ephemeral = send_ephemeral(
                 &app,
                 actor.workspace,
@@ -1312,41 +1347,36 @@ async fn act(app: App, actor: Actor, req: Act) -> Result<ActOutput> {
                 view.blocks.clone(),
             )
             .await?;
+            let (mut change, actor) = Change::begin(&app, actor).await?;
+            require_callback_app(&mut change, target.app_id, BotScope::Interactions).await?;
+            messages::find(change.db(), &actor, message.id).await?;
             // Consume the trigger we just minted so the app cannot also reuse it to open a second modal.
             let used = sqlx::query("update app_triggers set used_at = $2 where id = $1 and used_at is null")
                 .bind(trigger_row_id)
                 .bind(jiff_sqlx::Timestamp::from(app.now()))
-                .execute(&app.db)
+                .execute(change.db())
                 .await?
                 .rows_affected();
             if used == 0 {
                 return Err(ApiError::conflict("A modal was already opened for that interaction.").into());
             }
-            let modal = insert_and_broadcast_modal(
-                &app,
-                actor.workspace,
-                target.app_id,
-                target.bot_member_id,
-                actor.member,
-                &view,
-                resolved,
-                app.now(),
-            )
-            .await?;
+            let modal =
+                insert_and_broadcast_modal(&app, change, target.app_id, target.bot_member_id, actor.member, &view, resolved, app.now())
+                    .await?;
             Ok(ActOutput { message: None, ephemeral: None, modal: Some(modal) })
         }
     }
 }
 
 // -------------------------------------------------------------------------------------------------
-// Modals: views.open, views.update, modals.submit, modals.close, modals.get
+// Modals: views.open, views.update, modals.act, modals.submit, modals.close, modals.get
 // -------------------------------------------------------------------------------------------------
 
 /// Inserts a new `app_modals` row and pushes [`Signal::ModalOpened`] solely to `member`.
 #[expect(clippy::too_many_arguments, reason = "explicit fields avoid a one-use wrapper struct")]
 async fn insert_and_broadcast_modal(
     app: &App,
-    workspace: WorkspaceId,
+    mut change: Change,
     app_id: BotAppId,
     bot_member: MemberId,
     member: MemberId,
@@ -1354,6 +1384,7 @@ async fn insert_and_broadcast_modal(
     resolved: ResolvedBlocks,
     now: Timestamp,
 ) -> Result<ModalView> {
+    let workspace = change.workspace();
     let modal_id = ModalId::new();
     let expires_at = add_duration(now, app.app_events.options().modal_ttl);
     let callback_id = view.callback_id.trim();
@@ -1381,8 +1412,9 @@ async fn insert_and_broadcast_modal(
     .bind(Json(&resolved.blocks))
     .bind(jiff_sqlx::Timestamp::from(expires_at))
     .bind(jiff_sqlx::Timestamp::from(now))
-    .execute(&app.db)
+    .execute(change.db())
     .await?;
+    change.commit().await?;
 
     let modal = ModalView {
         id: modal_id,
@@ -1462,6 +1494,7 @@ async fn open_modal(app: App, actor: Actor, req: OpenModal) -> Result<ModalView>
         resolve_blocks(&app, actor.workspace, actor.member, BlockTarget::Private { recipient, is_modal: true }, req.view.blocks.clone())
             .await?;
 
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     // Atomically consume the single-use trigger so concurrent calls can never both succeed.
     let now = app.now();
     let consumed: Option<MemberId> = sqlx::query_scalar(
@@ -1478,13 +1511,13 @@ async fn open_modal(app: App, actor: Actor, req: OpenModal) -> Result<ModalView>
     .bind(actor.workspace)
     .bind(bot.app)
     .bind(jiff_sqlx::Timestamp::from(now))
-    .fetch_optional(&app.db)
+    .fetch_optional(change.db())
     .await?;
     let Some(member) = consumed else {
         return Err(ApiError::conflict("That trigger ID has already been used or has expired.").into());
     };
 
-    insert_and_broadcast_modal(&app, actor.workspace, bot.app, actor.member, member, &req.view, resolved, now).await
+    insert_and_broadcast_modal(&app, change, bot.app, actor.member, member, &req.view, resolved, now).await
 }
 
 /// Handles `views.update`: replaces an open modal owned by this app and pushes `Signal::ModalUpdated`.
@@ -1530,6 +1563,20 @@ async fn update_modal(app: App, actor: Actor, req: UpdateModal) -> Result<ModalV
         resolve_blocks(&app, actor.workspace, actor.member, BlockTarget::Private { recipient, is_modal: true }, req.view.blocks.clone())
             .await?;
 
+    let (change, actor) = Change::begin(&app, actor).await?;
+    replace_modal(&app, change, bot.app, actor.member, req, resolved).await
+}
+
+/// Commits a replacement view before notifying the owner. A new revision cancels any older submission.
+async fn replace_modal(
+    app: &App,
+    mut change: Change,
+    app_id: BotAppId,
+    bot_member: MemberId,
+    req: UpdateModal,
+    resolved: ResolvedBlocks,
+) -> Result<ModalView> {
+    let workspace = change.workspace();
     let now = app.now();
     let expires_at = add_duration(now, app.app_events.options().modal_ttl);
     let callback_id = req.view.callback_id.trim();
@@ -1547,6 +1594,7 @@ async fn update_modal(app: App, actor: Actor, req: UpdateModal) -> Result<ModalV
                 notify_on_close = $9,
                 blocks = $10,
                 revision = revision + 1,
+                submission_id = null,
                 expires_at = $11,
                 updated_at = $12
           where id = $1
@@ -1558,8 +1606,8 @@ async fn update_modal(app: App, actor: Actor, req: UpdateModal) -> Result<ModalV
          returning revision, member_id",
     )
     .bind(req.modal)
-    .bind(actor.workspace)
-    .bind(bot.app)
+    .bind(workspace)
+    .bind(app_id)
     .bind(callback_id)
     .bind(title)
     .bind(submit)
@@ -1570,17 +1618,18 @@ async fn update_modal(app: App, actor: Actor, req: UpdateModal) -> Result<ModalV
     .bind(jiff_sqlx::Timestamp::from(expires_at))
     .bind(jiff_sqlx::Timestamp::from(now))
     .bind(req.expected_revision)
-    .fetch_optional(&app.db)
+    .fetch_optional(change.db())
     .await?;
 
     let Some((revision, member)) = updated else {
         return Err(ApiError::conflict("That modal expired, was closed, or changed concurrently.").into());
     };
 
+    change.commit().await?;
     let modal = ModalView {
         id: req.modal,
-        app: bot.app,
-        bot_member: actor.member,
+        app: app_id,
+        bot_member,
         callback_id: callback_id.to_owned(),
         title: title.to_owned(),
         submit: submit.map(str::to_owned),
@@ -1592,7 +1641,7 @@ async fn update_modal(app: App, actor: Actor, req: UpdateModal) -> Result<ModalV
 
     app.bus
         .publish(Notice::Signal {
-            workspace: actor.workspace,
+            workspace,
             audience: SignalAudience::Member { member },
             skip_member: None,
             skip_connection: None,
@@ -1603,50 +1652,95 @@ async fn update_modal(app: App, actor: Actor, req: UpdateModal) -> Result<ModalV
     Ok(modal)
 }
 
-/// Handles `modals.submit`: validates every submitted field against the open modal, sends a signed
-/// `view_submission` callback, and closes the modal, returns field errors, or updates the view.
-async fn submit_modal(app: App, actor: Actor, req: SubmitModal) -> Result<SubmitModalOutput> {
+/// Loads a live modal only for its owner. A different member cannot tell whether it exists.
+async fn read_modal(db: &mut sqlx::PgConnection, actor: &Actor, id: ModalId, now: Timestamp) -> Result<ModalRow> {
+    let modal: Option<ModalRow> = sqlx::query_as(
+        "select m.id, m.app_id, a.bot_member_id, m.callback_id, m.title, m.submit_label, m.close_label,
+                m.private_metadata, m.blocks, m.revision, m.expires_at
+           from app_modals m
+           join apps a on a.id = m.app_id
+          where m.id = $1
+            and m.workspace_id = $2
+            and m.member_id = $3
+            and m.closed_at is null
+            and m.expires_at > $4",
+    )
+    .bind(id)
+    .bind(actor.workspace)
+    .bind(actor.member)
+    .bind(jiff_sqlx::Timestamp::from(now))
+    .fetch_optional(db)
+    .await?;
+    let Some(modal) = modal else {
+        return Err(ApiError::not_found("That modal has expired or was closed.").into());
+    };
+    Ok(modal)
+}
+
+/// A member can use a single control or submit the whole form.
+enum ModalEvent<'a> {
+    /// A change to a control that dispatches immediately.
+    Action(&'a ActModal),
+    /// A form submission and the ID that claims this revision.
+    Submit(&'a SubmitModal, Uuid),
+}
+
+/// Validates the current view and claims submissions before releasing the workspace lock.
+async fn prepare_modal_callback(
+    app: &App,
+    actor: Actor,
+    event: ModalEvent<'_>,
+) -> Result<(ModalRow, String, Vec<rivet_core::account::Secret>)> {
     app.limits.check(Bucket::InteractionAct, &actor.member.to_string()).await?;
-
-    let (modal, url, secrets) = {
-        let now = app.now();
-        let mut tx = app.snapshot().await?;
-        let actor = actor.refresh(&mut tx, now).await?;
-        actor.require_human("submit modals")?;
-
-        let modal: Option<ModalRow> = sqlx::query_as(
-            "select m.id, m.app_id, a.bot_member_id, m.callback_id, m.title, m.submit_label, m.close_label,
-                    m.private_metadata, m.blocks, m.revision, m.expires_at
-               from app_modals m
-               join apps a on a.id = m.app_id
-              where m.id = $1
-                and m.workspace_id = $2
-                and m.member_id = $3
-                and m.closed_at is null
-                and m.expires_at > $4",
-        )
-        .bind(req.modal)
-        .bind(actor.workspace)
-        .bind(actor.member)
-        .bind(jiff_sqlx::Timestamp::from(now))
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(modal) = modal else {
-            return Err(ApiError::not_found("That modal has expired or was closed.").into());
-        };
-
-        let (selected_members, selected_channels) = validate_modal_values(&modal.blocks.0, &req.values)?;
-        if !selected_members.is_empty() && !members::all_visible(&mut tx, &actor, &selected_members).await? {
-            return Err(ApiError::invalid("One of the selected members is not available to you.").into());
+    let (mut change, actor) = Change::begin(app, actor).await?;
+    actor.require_human("use modals")?;
+    let now = app.now();
+    let id = match event {
+        ModalEvent::Action(req) => req.modal,
+        ModalEvent::Submit(req, _) => req.modal,
+    };
+    let modal = read_modal(change.db(), &actor, id, now).await?;
+    match event {
+        ModalEvent::Action(req) => {
+            if req.revision != modal.revision {
+                return Err(ApiError::conflict("This modal changed. Refresh it and try again.").into());
+            }
+            let control = modal.blocks.0.iter().find(|block| rivet_core::blocks::block_id(block) == Some(&req.block_id));
+            if matches!(control, Some(Block::Input { dispatch_action: false, .. })) {
+                return Err(ApiError::not_found("That control does not send changes.").into());
+            }
+            check_action(change.db(), &actor, &modal.blocks.0, &req.block_id, &req.action_id, &req.value).await?;
         }
-        for chan in selected_channels {
-            if access(&mut tx, &actor, chan).await.is_err() {
-                return Err(ApiError::invalid("One of the selected channels is not available to you.").into());
+        ModalEvent::Submit(req, interaction_id) => {
+            let (selected_members, selected_channels) = validate_modal_values(&modal.blocks.0, &req.values)?;
+            if !selected_members.is_empty() && !members::all_visible(change.db(), &actor, &selected_members).await? {
+                return Err(ApiError::invalid("One of the selected members is not available to you.").into());
+            }
+            for chan in selected_channels {
+                if access(change.db(), &actor, chan).await.is_err() {
+                    return Err(ApiError::invalid("One of the selected channels is not available to you.").into());
+                }
+            }
+            let claimed = sqlx::query(
+                "update app_modals set submission_id = $5
+                  where id = $1 and workspace_id = $2 and member_id = $3 and revision = $4
+                    and submission_id is null and closed_at is null and expires_at > $6",
+            )
+            .bind(id)
+            .bind(actor.workspace)
+            .bind(actor.member)
+            .bind(modal.revision)
+            .bind(interaction_id)
+            .bind(jiff_sqlx::Timestamp::from(now))
+            .execute(change.db())
+            .await?;
+            if claimed.rows_affected() == 0 {
+                return Err(ApiError::conflict("This modal changed or already has a pending submission.").into());
             }
         }
-
-        let url: Option<String> = sqlx::query_scalar(
-            "select i.url
+    }
+    let url: Option<String> = sqlx::query_scalar(
+        "select i.url
                from apps a
                join app_interactions i on i.app_id = a.id
                join members bm on bm.id = a.bot_member_id
@@ -1655,23 +1749,77 @@ async fn submit_modal(app: App, actor: Actor, req: SubmitModal) -> Result<Submit
                 and a.disabled_at is null
                 and bm.deactivated_at is null
                 and 'interactions' = any(a.scopes)",
-        )
-        .bind(modal.app_id)
-        .bind(actor.workspace)
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(url) = url else {
-            return Err(ApiError::conflict("The app that opened this modal is not accepting submissions right now.").into());
-        };
-        let secrets = load_active_secrets(&app, &mut tx, modal.app_id, now)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("app interaction endpoint is missing its signing secret"))?;
-        tx.commit().await?;
-        (modal, url, secrets)
+    )
+    .bind(modal.app_id)
+    .bind(actor.workspace)
+    .fetch_optional(change.db())
+    .await?;
+    let Some(url) = url else {
+        return Err(ApiError::conflict("The app that opened this modal is not accepting interactions right now.").into());
     };
+    let secrets = load_active_secrets(app, change.db(), modal.app_id, now)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("app interaction endpoint is missing its signing secret"))?;
+    change.commit().await?;
+    Ok((modal, url, secrets))
+}
 
+/// Sends a signed control change without closing the modal. Apps can call `views.update` to respond.
+async fn act_modal(app: App, actor: Actor, req: ActModal) -> Result<Empty> {
+    let (modal, url, secrets) = prepare_modal_callback(&app, actor, ModalEvent::Action(&req)).await?;
     let now = app.now();
     let interaction_id = Uuid::now_v7();
+    let payload = AppInteractionRequest::ViewActions {
+        schema_version: APP_EVENT_SCHEMA_VERSION,
+        interaction_id,
+        workspace_id: actor.workspace,
+        app_id: modal.app_id,
+        member_id: actor.member,
+        modal_id: modal.id,
+        revision: modal.revision,
+        callback_id: modal.callback_id,
+        private_metadata: modal.private_metadata,
+        action: InteractionAction { block_id: req.block_id, action_id: req.action_id, value: req.value },
+        occurred_at: now,
+    };
+    let body = Bytes::from(serde_json::to_vec(&payload).map_err(|_| anyhow::anyhow!("couldn't encode modal action JSON"))?);
+    let response =
+        send_signed_callback(&app, actor.workspace, modal.app_id, &url, &secrets, interaction_id, body, now, "interaction").await?;
+    if !response.status.is_success() {
+        return Err(ApiError::invalid("The app could not handle that action. Try again.").into());
+    }
+    Ok(Empty {})
+}
+
+/// Submits one revision. A failed callback frees only its own claim so the member can retry.
+async fn submit_modal(app: App, actor: Actor, req: SubmitModal) -> Result<SubmitModalOutput> {
+    let interaction_id = Uuid::now_v7();
+    let (modal, url, secrets) = prepare_modal_callback(&app, actor, ModalEvent::Submit(&req, interaction_id)).await?;
+    let result = deliver_submission(&app, actor, req, &modal, interaction_id, &url, &secrets).await;
+    if result.is_err() {
+        let mut change = Change::begin_background(&app, actor.workspace).await?;
+        sqlx::query("update app_modals set submission_id = null where id = $1 and workspace_id = $2 and submission_id = $3")
+            .bind(modal.id)
+            .bind(actor.workspace)
+            .bind(interaction_id)
+            .execute(change.db())
+            .await?;
+        change.commit().await?;
+    }
+    result
+}
+
+/// Runs the callback and any image fetches before taking the lock to apply the answer.
+async fn deliver_submission(
+    app: &App,
+    actor: Actor,
+    req: SubmitModal,
+    modal: &ModalRow,
+    interaction_id: Uuid,
+    url: &str,
+    secrets: &[rivet_core::account::Secret],
+) -> Result<SubmitModalOutput> {
+    let now = app.now();
     let payload = AppInteractionRequest::ViewSubmission {
         schema_version: APP_EVENT_SCHEMA_VERSION,
         interaction_id,
@@ -1685,126 +1833,72 @@ async fn submit_modal(app: App, actor: Actor, req: SubmitModal) -> Result<Submit
         occurred_at: now,
     };
     let body = Bytes::from(serde_json::to_vec(&payload).map_err(|_| anyhow::anyhow!("couldn't encode view submission JSON"))?);
-
-    let response = send_signed_callback(&app, actor.workspace, modal.app_id, &url, &secrets, interaction_id, body, now, "modal").await?;
-
+    let response = send_signed_callback(app, actor.workspace, modal.app_id, url, secrets, interaction_id, body, now, "modal").await?;
     if !response.status.is_success() {
         return Err(ApiError::invalid("The app returned an error while handling your submission. Try again.").into());
     }
-
-    if response.body.iter().all(u8::is_ascii_whitespace) {
-        finish_close_modal(&app, actor.workspace, actor.member, modal.id).await?;
-        return Ok(SubmitModalOutput::Closed);
-    }
-
-    let parsed: ViewSubmissionResponse = serde_json::from_slice(&response.body)
-        .map_err(|_| ApiError::invalid("The app returned an unreadable modal answer. Contact a workspace admin."))?;
-
-    match parsed {
-        ViewSubmissionResponse::Clear => {
-            finish_close_modal(&app, actor.workspace, actor.member, modal.id).await?;
-            Ok(SubmitModalOutput::Closed)
-        }
-        ViewSubmissionResponse::Errors { errors } => {
-            let cleaned: BTreeMap<String, String> = validate_modal_errors(&modal.blocks.0, &errors)?;
-            Ok(SubmitModalOutput::Errors { errors: cleaned })
-        }
+    let answer = if response.body.iter().all(u8::is_ascii_whitespace) {
+        ViewSubmissionResponse::Clear
+    } else {
+        serde_json::from_slice(&response.body)
+            .map_err(|_| ApiError::invalid("The app returned an unreadable modal answer. Contact a workspace admin."))?
+    };
+    let errors = match answer {
         ViewSubmissionResponse::Update { view } => {
             validate_modal_input(&view)?;
-            let resolved = resolve_blocks(
-                &app,
-                actor.workspace,
-                modal.bot_member_id,
-                BlockTarget::Private { recipient: actor.member, is_modal: true },
-                view.blocks.clone(),
-            )
-            .await?;
-            let now = app.now();
-            let expires_at = add_duration(now, app.app_events.options().modal_ttl);
-            let callback_id = view.callback_id.trim();
-            let title = view.title.trim();
-            let submit = view.submit.as_deref().map(str::trim);
-            let close = view.close.as_deref().map(str::trim);
-
-            let revision: Option<i64> = sqlx::query_scalar(
-                "update app_modals
-                    set callback_id = $3,
-                        title = $4,
-                        submit_label = $5,
-                        close_label = $6,
-                        private_metadata = $7,
-                        notify_on_close = $8,
-                        blocks = $9,
-                        revision = revision + 1,
-                        expires_at = $10,
-                        updated_at = $11
-                  where id = $1
-                    and workspace_id = $2
-                    and closed_at is null
-                 returning revision",
-            )
-            .bind(modal.id)
-            .bind(actor.workspace)
-            .bind(callback_id)
-            .bind(title)
-            .bind(submit)
-            .bind(close)
-            .bind(&view.private_metadata)
-            .bind(view.notify_on_close)
-            .bind(Json(&resolved.blocks))
-            .bind(jiff_sqlx::Timestamp::from(expires_at))
-            .bind(jiff_sqlx::Timestamp::from(now))
-            .fetch_optional(&app.db)
-            .await?;
-            let Some(revision) = revision else {
-                return Err(ApiError::conflict("That modal was already closed.").into());
-            };
-            let updated = ModalView {
-                id: modal.id,
-                app: modal.app_id,
-                bot_member: modal.bot_member_id,
-                callback_id: callback_id.to_owned(),
-                title: title.to_owned(),
-                submit: submit.map(str::to_owned),
-                close: close.map(str::to_owned),
-                blocks: resolved.blocks,
-                revision,
-                expires_at,
-            };
-            app.bus
-                .publish(Notice::Signal {
-                    workspace: actor.workspace,
-                    audience: SignalAudience::Member { member: actor.member },
-                    skip_member: None,
-                    skip_connection: None,
-                    version: None,
-                    signal: Signal::ModalUpdated { modal: Box::new(updated.clone()) },
-                })
-                .await;
-            Ok(SubmitModalOutput::Updated { modal: updated })
+            let target = BlockTarget::Private { recipient: actor.member, is_modal: true };
+            let resolved = resolve_blocks(app, actor.workspace, modal.bot_member_id, target, view.blocks.clone()).await?;
+            let update = UpdateModal { modal: modal.id, expected_revision: Some(modal.revision), view };
+            let change = begin_modal_reply(app, actor, modal, interaction_id, false).await?;
+            let modal = replace_modal(app, change, modal.app_id, modal.bot_member_id, update, resolved).await?;
+            return Ok(SubmitModalOutput::Updated { modal });
         }
+        ViewSubmissionResponse::Errors { errors } => Some(validate_modal_errors(&modal.blocks.0, &errors)?),
+        ViewSubmissionResponse::Clear => None,
+    };
+    let change = begin_modal_reply(app, actor, modal, interaction_id, errors.is_none()).await?;
+    change.commit().await?;
+    if let Some(errors) = errors {
+        return Ok(SubmitModalOutput::Errors { errors });
     }
-}
-
-/// Marks `modal_id` closed in Postgres and broadcasts [`Signal::ModalClosed`] to `member`.
-async fn finish_close_modal(app: &App, workspace: WorkspaceId, member: MemberId, modal_id: ModalId) -> Result<()> {
-    sqlx::query("update app_modals set closed_at = $3, updated_at = $3 where id = $1 and workspace_id = $2 and closed_at is null")
-        .bind(modal_id)
-        .bind(workspace)
-        .bind(jiff_sqlx::Timestamp::from(app.now()))
-        .execute(&app.db)
-        .await?;
     app.bus
         .publish(Notice::Signal {
-            workspace,
-            audience: SignalAudience::Member { member },
+            workspace: actor.workspace,
+            audience: SignalAudience::Member { member: actor.member },
             skip_member: None,
             skip_connection: None,
             version: None,
-            signal: Signal::ModalClosed { modal_id },
+            signal: Signal::ModalClosed { modal_id: modal.id },
         })
         .await;
-    Ok(())
+    Ok(SubmitModalOutput::Closed)
+}
+
+/// Consumes this submission's claim only if its view is still current.
+/// The caller commits this change together with any replacement view.
+async fn begin_modal_reply(app: &App, actor: Actor, modal: &ModalRow, interaction_id: Uuid, close: bool) -> Result<Change> {
+    let (mut change, actor) = Change::begin(app, actor).await?;
+    require_callback_app(&mut change, modal.app_id, BotScope::Interactions).await?;
+    let applied = sqlx::query(
+        "update app_modals set submission_id = null,
+                closed_at = case when $7 then $6 else null end, updated_at = $6
+          where id = $1 and workspace_id = $2 and member_id = $3 and revision = $4
+            and submission_id = $5 and closed_at is null and expires_at > $6",
+    )
+    .bind(modal.id)
+    .bind(actor.workspace)
+    .bind(actor.member)
+    .bind(modal.revision)
+    .bind(interaction_id)
+    .bind(jiff_sqlx::Timestamp::from(app.now()))
+    .bind(close)
+    .execute(change.db())
+    .await?;
+    if applied.rows_affected() == 0 {
+        return Err(ApiError::conflict("That modal changed or closed before the app replied.").into());
+    }
+
+    Ok(change)
 }
 
 /// Handles `modals.close`: closes the member's modal and sends a best-effort signed `view_closed`
@@ -1909,27 +2003,8 @@ async fn get_modal(app: App, actor: Actor, req: GetModal) -> Result<ModalView> {
     let actor = actor.refresh(&mut tx, now).await?;
     actor.require_human("read modals")?;
 
-    let modal: Option<ModalRow> = sqlx::query_as(
-        "select m.id, m.app_id, a.bot_member_id, m.callback_id, m.title, m.submit_label, m.close_label,
-                m.private_metadata, m.blocks, m.revision, m.expires_at
-           from app_modals m
-           join apps a on a.id = m.app_id
-          where m.id = $1
-            and m.workspace_id = $2
-            and m.member_id = $3
-            and m.closed_at is null
-            and m.expires_at > $4",
-    )
-    .bind(req.modal)
-    .bind(actor.workspace)
-    .bind(actor.member)
-    .bind(jiff_sqlx::Timestamp::from(now))
-    .fetch_optional(&mut *tx)
-    .await?;
+    let modal = read_modal(&mut tx, &actor, req.modal, now).await?;
     tx.commit().await?;
-    let Some(modal) = modal else {
-        return Err(ApiError::not_found("That modal has expired or was closed.").into());
-    };
     Ok(modal.into_view())
 }
 

@@ -98,10 +98,11 @@ pub(super) async fn invite(app: App, actor: Actor, req: Invite) -> Result<Empty>
 
     sqlx::query(
         "insert into channel_members (channel_id, member_id, last_read, joined_seq)
-         select c.id, m, c.last_seq, c.last_seq from channels c, unnest($2::uuid[]) as m where c.id = $1",
+         select c.id, m, c.last_seq, $3 from channels c, unnest($2::uuid[]) as m where c.id = $1",
     )
     .bind(channel.id)
     .bind(&to_add)
+    .bind(change.position())
     .execute(change.db())
     .await?;
     let added_count = i64::try_from(to_add.len()).map_err(|_| ApiError::invalid("Too many people at once."))?;

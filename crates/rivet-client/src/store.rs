@@ -22,6 +22,7 @@ use rivet_core::pins::{self, Pin};
 use rivet_core::reminders::{self, Reminder};
 use rivet_core::saved::{self, SavedEntry, SavedState};
 use rivet_core::scheduled::{self, ScheduledMessage};
+use rivet_core::search::MessageHit;
 use rivet_core::thread::{GetOutput as ThreadGetOutput, List as ThreadList, ListOutput as ThreadListOutput, ThreadEntry, ThreadState};
 use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceSettings};
 use rivet_core::{
@@ -2331,6 +2332,59 @@ impl Store {
         self.activity.is_item_unread(item_ref, item_seq)
     }
 
+    /// Returns the last edit or removal for each message changed after a request started.
+    /// The returned messages borrow the event buffer until the caller finishes merging the page.
+    fn message_changes_since(&self, since: EventSeq) -> HashMap<MessageId, Option<&Message>> {
+        let mut changes = HashMap::new();
+        for (seq, event) in self.recent_events.iter().rev() {
+            if *seq <= since {
+                break;
+            }
+            // The newest event wins, including a purge after an edit.
+            match event {
+                RecentEvent::Updated { message } => {
+                    changes.entry(message.id).or_insert((!message.deleted).then_some(message));
+                }
+                RecentEvent::MessagesPurged { messages, .. } => {
+                    for &id in messages {
+                        changes.entry(id).or_insert(None);
+                    }
+                }
+                _ => {}
+            }
+        }
+        changes
+    }
+
+    /// Applies edits and removals to Sent results, even outside loaded timelines.
+    /// Returns false when the event buffer no longer covers the request. Fetch that page again.
+    pub fn sync_sent_hits(&self, since: EventSeq, hits: &mut Vec<MessageHit>) -> bool {
+        if since < self.recent_floor {
+            hits.clear();
+            return false;
+        }
+        let changes = self.message_changes_since(since);
+        hits.retain_mut(|hit| {
+            match changes.get(&hit.message.id) {
+                Some(None) => return false,
+                Some(Some(message)) => {
+                    hit.message.clone_from(message);
+                    hit.excerpt.text.clone_from(&message.text);
+                    hit.excerpt.highlights.clear();
+                }
+                None => {}
+            }
+            true
+        });
+        true
+    }
+
+    /// Returns one Activity row after applying edits, removals and access changes.
+    #[must_use]
+    pub fn activity_item(&self, key: ActivityItemRef) -> Option<&ActivityItem> {
+        self.activity.item(key)
+    }
+
     /// Cached activity items ordered newest first.
     #[must_use]
     pub fn activity_items(&self) -> Vec<&ActivityItem> {
@@ -2338,9 +2392,25 @@ impl Store {
     }
 
     /// Merges one `activity.list` page into the store without reviving lost channels or rolling
-    /// back newer live unread state.
+    /// back newer live unread state. Returns false when the event buffer no longer covers this page.
     pub fn add_activity_page(&mut self, output: &ActivityListOutput, replace: bool) -> bool {
-        self.activity.add_page(self.me.role == Role::Guest, &self.channels, output, replace)
+        if output.seq < self.recent_floor {
+            return false;
+        }
+        let changes = self.message_changes_since(output.seq);
+        // Copy the page only if events arrived while the request was in flight.
+        let mut page = std::borrow::Cow::Borrowed(output);
+        if !changes.is_empty() {
+            page.to_mut().items.retain_mut(|item| match changes.get(&item.message) {
+                Some(None) => false,
+                Some(Some(message)) => {
+                    crate::activity::update_excerpt(item, message);
+                    true
+                }
+                None => true,
+            });
+        }
+        self.activity.add_page(self.me.role == Role::Guest, &self.channels, &page, replace)
     }
 
     /// Applies an immediate `activity.markRead` answer before its matching gateway event arrives.
@@ -5498,8 +5568,7 @@ impl Store {
             }
         }
 
-        // Only text messages advance `last_seq`, count as mentions, or notify; joins, leaves and
-        // notices never make a channel unread.
+        // Text and actions advance the read cursor. Channel notices stay out of unread counts.
         if message.kind.is_user()
             && let Some(entry) = self.channels.get_mut(&message.channel)
         {
@@ -7427,9 +7496,20 @@ mod tests {
         assert!(store2.timeline(general2).is_none());
     }
 
+    /// A direct action counts as an unread message and requests a notification.
+    #[test]
+    fn action_notifies_in_direct_messages() {
+        let (mut store, _, bob, _, dm) = fixture();
+        let mut message = msg(dm, bob.id, 6, "");
+        message.kind = MessageKind::Action;
+        let applied = store.apply(EventSeq(6), Event::MessagePosted { message, mentions: Mentions::default(), nonce: None });
+        assert!(applied.notify.is_some());
+        assert_eq!(store.unread(dm), Unread { has_unread: true, mentions: 1 });
+    }
+
     /// Checks that system messages never advance unread state or trigger notifications.
     #[test]
-    fn non_text_messages_do_not_make_channel_unread_or_notify() {
+    fn system_messages_do_not_make_channel_unread_or_notify() {
         let (mut store, me, bob, general, dm) = fixture();
         for (i, kind) in [MessageKind::Joined, MessageKind::Left, MessageKind::Notice].into_iter().enumerate() {
             let seq = 6 + i as i64;

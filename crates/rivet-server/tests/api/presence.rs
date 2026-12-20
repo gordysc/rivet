@@ -528,12 +528,15 @@ async fn session_ended_makes_member_away_when_no_other_connection_remains(db: Pg
 
 /// The next frame that doesn't introduce someone. Adds the people introduced before it to `met`.
 ///
+/// It skips [`Event::ActivityUpdated`], which says nothing about who is there.
+///
 /// A guest is sent a person's details when they first share a channel. For a direct message, that can
 /// come before or after `ChannelJoined`, depending on which of the two joins first.
 async fn next_after_introductions(guest: &mut Gateway, met: &mut Vec<MemberId>) -> ServerFrame {
     loop {
         match guest.next().await {
             ServerFrame::Event { event: Event::MemberUpdated { member }, .. } => met.push(member.id),
+            ServerFrame::Event { event: Event::ActivityUpdated { .. }, .. } => {}
             other => return other,
         }
     }

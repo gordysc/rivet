@@ -251,10 +251,11 @@ async fn add_tagged(
 ) -> Result<ChannelEntry> {
     sqlx::query(
         "insert into channel_members (channel_id, member_id, last_read, joined_seq)
-         select id, $2, last_seq, last_seq from channels where id = $1",
+         select id, $2, last_seq, $3 from channels where id = $1",
     )
     .bind(channel)
     .bind(member)
+    .bind(change.position())
     .execute(change.db())
     .await?;
     sqlx::query("update channels set member_count = member_count + 1 where id = $1").bind(channel).execute(change.db()).await?;
@@ -281,12 +282,13 @@ pub(crate) async fn add_many(change: &mut Change, channel: ChannelId, candidates
     }
     let added: Vec<MemberId> = sqlx::query_scalar(
         "insert into channel_members (channel_id, member_id, last_read, joined_seq)
-         select c.id, m, c.last_seq, c.last_seq from channels c, unnest($2::uuid[]) as m where c.id = $1
+         select c.id, m, c.last_seq, $3 from channels c, unnest($2::uuid[]) as m where c.id = $1
          on conflict (channel_id, member_id) do nothing
          returning member_id",
     )
     .bind(channel)
     .bind(candidates)
+    .bind(change.position())
     .fetch_all(change.db())
     .await?;
     if added.is_empty() {

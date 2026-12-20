@@ -373,6 +373,13 @@ pub struct LaterState {
 }
 
 impl LaterState {
+    /// Rejects both kinds of outstanding Sent requests after a change in access.
+    pub(crate) fn invalidate_sent_requests(&mut self) {
+        self.sent_gen = self.sent_gen.wrapping_add(1);
+        self.sent_loading = false;
+        self.sent_loading_more = false;
+    }
+
     /// Allocates a fresh monotonic dialog/request identifier.
     pub fn next_id(&mut self) -> u64 {
         self.next_dialog_id = self.next_dialog_id.wrapping_add(1);
@@ -418,6 +425,9 @@ impl LaterState {
     /// preserving UI state such as whether Later is open, the active tab and filters, open
     /// dialogs, in-flight schedule guards, and draft sync state.
     pub fn reset_loaded_for_store_replace(&mut self) {
+        self.invalidate_sent_requests();
+        self.sent_hits.clear();
+        self.sent_next = None;
         self.saved_states_loaded.clear();
         self.saved_state_retry.clear();
         self.completed_reminders_loaded = false;

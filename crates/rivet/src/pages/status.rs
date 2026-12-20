@@ -13,11 +13,11 @@ use crate::app::App;
 use crate::icons;
 use crate::preferences::Density;
 use crate::status::{
-    ClearAfter, STATUS_EMOJIS, STATUS_FIELD, STATUS_PRESETS, ScheduledLoadState, StartAt, StatusDialog, StatusTab,
+    ClearAfter, STATUS_EMOJI_BUTTON, STATUS_FIELD, STATUS_PRESETS, ScheduledLoadState, StartAt, StatusDialog, StatusTab,
     date_value_from_timestamp, default_end_datetime, default_start_datetime, format_starts_label, format_status_summary, format_window,
     repeated_hour_note_for, zone_name,
 };
-use crate::ui::{Ui, emoji, widgets};
+use crate::ui::{Ui, emoji, emoji_picker, widgets};
 
 /// Mounts the "Set a status" dialog (compose form, scheduled list, or scheduled edit view) into
 /// `ui.layer` when [`crate::pages::profile::ProfileUi::status_dialog`] is open.
@@ -34,7 +34,7 @@ pub fn dialog(app: &App, ui: &mut Ui<'_>) {
 
     let header = if dialog.editing.is_some() { edit_header(k, tight) } else { tab_bar(k, dialog.tab, scheduled.len(), tight) };
 
-    let content = if dialog.editing.is_some() || dialog.tab == StatusTab::Compose {
+    let content = if dialog.shows_form() {
         compose_form(app, dialog, &zone, tight, ui)
     } else {
         scheduled_list(app, dialog, &scheduled, &zone, tight, k)
@@ -56,7 +56,7 @@ pub fn dialog(app: &App, ui: &mut Ui<'_>) {
         .child(footer);
     // The preview above only runs while something in the body has focus. Focus can be elsewhere, such
     // as after a confirmation closes, and then Escape would close the whole dialog at once.
-    if dialog.has_inner_layer() {
+    if dialog.has_inner_layer() || app.status_emoji_picker_open() {
         body = body.on_escape(|s: &mut App, tx: &mut Tx| {
             let _ = s.close_top(tx);
         });
@@ -70,9 +70,14 @@ pub fn dialog(app: &App, ui: &mut Ui<'_>) {
         .height(height)
         .open(true)
         .focus_return(return_key)
-        .on_close(|s: &mut App| s.profile.status_dialog = None)
+        .on_close(|s: &mut App| {
+            s.profile.status_dialog = None;
+            s.close_status_emoji_picker();
+        })
         .child(body)
         .build(k, &mut ui.layer);
+    // After the dialog, so the picker is drawn above it.
+    emoji_picker::status_overlay(app, home, ui);
 }
 
 /// Draws the owner-only "Next scheduled status" card for the reader's own profile pane.
@@ -240,7 +245,7 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
     let emoji_btn_size = k.text_size(34.0).min(46.0);
     let emoji_btn = {
         let mut btn = row()
-            .key("status-emoji-btn")
+            .key(STATUS_EMOJI_BUTTON)
             .size(emoji_btn_size, emoji_btn_size)
             .center()
             .radius(k.radius.md)
@@ -251,11 +256,7 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
             .label(if dialog.emoji.is_empty() { "Choose status emoji".into() } else { format!("Status emoji: {}", dialog.emoji) })
             .help("Choose an emoji")
             .focusable(true)
-            .on_press(|s: &mut App| {
-                if let Some(d) = &mut s.profile.status_dialog {
-                    d.emoji_picker = !d.emoji_picker;
-                }
-            });
+            .on_press(|s: &mut App, tx: &mut Tx| s.open_status_emoji_picker(tx));
         if let Some(home) = &app.home
             && !dialog.emoji.trim().is_empty()
         {
@@ -303,10 +304,6 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
     }
     if let Some(err) = &dialog.text_error {
         form = form.child(col().key("status-text-error").w_full().child(widgets::problem(k, err)));
-    }
-
-    if dialog.emoji_picker {
-        form = form.child(emoji_grid(k, &dialog.emoji));
     }
 
     // Start section: Now vs Later (or date-time directly when editing an existing scheduled status).
@@ -529,7 +526,6 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
                             d.clear_after = p.clear;
                             // A suggestion replaces the old status, so its pause turns off too.
                             d.pause_notifications = false;
-                            d.emoji_picker = false;
                             d.clear_errors();
                         }
                     })
@@ -545,61 +541,6 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
         form = form.child(col().key("status-error").w_full().child(widgets::problem(k, error)));
     }
     form
-}
-
-/// Draws the inline emoji palette shown when [`StatusDialog::emoji_picker`] is open.
-fn emoji_grid(k: &Kit, selected_emoji: &str) -> El {
-    let cell = k.text_size(32.0).min(42.0);
-    let mut grid = row()
-        .key("status-emoji-grid")
-        .w_full()
-        .padding(8.0)
-        .gap(4.0)
-        .flex_wrap()
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_weak);
-    for name in STATUS_EMOJIS {
-        let selected = selected_emoji == name;
-        let glyph = emoji::glyph(name).unwrap_or(name);
-        grid = grid.child(
-            row()
-                .key(format!("status-emoji-{name}"))
-                .size(cell, cell)
-                .center()
-                .radius(k.radius.sm)
-                .fill(if selected { k.c.text_accent.alpha(0.16) } else { rune::Color::TRANSPARENT })
-                .hover_fill(k.c.hover)
-                .role("button")
-                .label(name.replace('_', " "))
-                .focusable(true)
-                .on_press(move |s: &mut App| {
-                    if let Some(d) = &mut s.profile.status_dialog {
-                        d.emoji = name.to_owned();
-                        d.emoji_picker = false;
-                        d.text_error = None;
-                        d.error = None;
-                    }
-                })
-                .child(text(glyph).font(k.text(TextStyle::new(16.0, 400.0)))),
-        );
-    }
-    if !selected_emoji.is_empty() {
-        grid = grid.child(
-            Button::new("Remove")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut App| {
-                    if let Some(d) = &mut s.profile.status_dialog {
-                        d.emoji.clear();
-                        d.emoji_picker = false;
-                    }
-                })
-                .build(k)
-                .key("status-emoji-clear"),
-        );
-    }
-    grid
 }
 
 /// Draws one selectable radio-chip button used for Start and Clear-after choices.

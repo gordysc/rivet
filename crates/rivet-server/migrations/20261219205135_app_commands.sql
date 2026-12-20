@@ -200,6 +200,7 @@ create table app_response_tokens (
     message_id   uuid references messages on delete set null,
     member_id    uuid not null references members on delete cascade,
     secret_hash  bytea not null,
+    required_scope text not null check (required_scope in ('commands', 'interactions')),
     uses_count   integer not null default 0 check (uses_count >= 0),
     max_uses     integer not null check (max_uses >= 1),
     expires_at   timestamptz not null,
@@ -223,6 +224,7 @@ create table app_modals (
     notify_on_close  boolean not null default false,
     blocks           jsonb not null,
     revision         bigint not null default 1 check (revision >= 1),
+    submission_id    uuid,
     expires_at       timestamptz not null,
     closed_at        timestamptz,
     created_at       timestamptz not null default now(),
@@ -235,7 +237,6 @@ create index app_modals_expires on app_modals (expires_at);
 create table app_block_images (
     id           uuid primary key,
     workspace_id uuid not null references workspaces on delete cascade,
-    message_id   uuid references messages on delete cascade,
     recipient_id uuid references members on delete cascade,
     storage_key  text not null unique,
     media_type   text not null check (media_type in ('image/jpeg', 'image/png')),
@@ -245,14 +246,38 @@ create table app_block_images (
     expires_at   timestamptz,
     created_at   timestamptz not null default now()
 );
-create index app_block_images_message on app_block_images (message_id) where message_id is not null;
 create index app_block_images_expires on app_block_images (expires_at) where expires_at is not null;
 create index app_block_images_workspace on app_block_images (workspace_id);
 
--- Every deleted block image row queues its storage key for cleanup, including message and workspace cascades.
+-- Each forward shares the proxy bytes but has independent read access and lifetime.
+create table message_block_images (
+    message_id uuid not null references messages on delete cascade,
+    image_id   uuid not null references app_block_images on delete cascade,
+    forwarded  boolean not null default false,
+    primary key (message_id, image_id, forwarded)
+);
+create index message_block_images_image on message_block_images (image_id);
+
+-- This also handles channel deletion, which cascades through messages.
+create function release_block_image() returns trigger language plpgsql as $$
+begin
+    delete from app_block_images
+     where id = old.image_id
+       and not exists (select from message_block_images where image_id = old.image_id);
+    return null;
+end;
+$$;
+
+create trigger message_block_images_release
+    after delete on message_block_images
+    for each row execute function release_block_image();
+
+-- A legal hold can outlive the last live message link.
 create function queue_app_block_image_deletions() returns trigger language plpgsql as $$
 begin
-    insert into storage_deletions (storage_key) values (old.storage_key) on conflict do nothing;
+    if not exists (select from preserved_files where storage_key = old.storage_key) then
+        insert into storage_deletions (storage_key) values (old.storage_key) on conflict do nothing;
+    end if;
     return null;
 end;
 $$;
@@ -268,9 +293,79 @@ create table message_block_files (
     message_id   uuid not null,
     channel_id   uuid not null,
     file_id      uuid not null references files on delete cascade,
-    primary key (message_id, file_id),
+    forwarded    boolean not null default false,
+    primary key (message_id, file_id, forwarded),
     foreign key (workspace_id, channel_id, message_id)
         references messages (workspace_id, channel_id, id) on delete cascade
 );
 create index message_block_files_file on message_block_files (file_id);
 create index message_block_files_channel on message_block_files (channel_id);
+
+-- Capture the image links before any edit, deletion or retention pass can remove them.
+-- Proxy IDs double as file IDs in the owner-only hold download route.
+alter table preserved_files drop constraint preserved_files_reason_check;
+alter table preserved_files add constraint preserved_files_reason_check
+    check (reason in ('edited', 'deleted', 'expired', 'channel_deleted'));
+
+create function preserve_block_files() returns trigger language plpgsql as $$
+begin
+    insert into preserved_files (
+        id, workspace_id, file_id, message_id, channel_id, author_id, uploaded_by,
+        name, size, media_type, kind, width, height, storage_key, thumbnail_key,
+        thumbnail_media_type, thumbnail_size, file_created_at, reason, captured_at
+    )
+    select uuidv7(), new.workspace_id, f.id, new.message_id, new.channel_id, new.author_id, f.uploaded_by,
+           f.name, f.size, f.media_type, f.kind, f.width, f.height, f.storage_key, f.thumbnail_key,
+           f.thumbnail_media_type, f.thumbnail_size, f.created_at, new.reason, new.captured_at
+      from message_block_files l join files f on f.id = l.file_id
+     where l.message_id = new.message_id and f.workspace_id = new.workspace_id
+    union all
+    select uuidv7(), new.workspace_id, i.id, new.message_id, new.channel_id, new.author_id, new.author_id,
+           case when i.media_type = 'image/png' then 'image.png' else 'image.jpg' end,
+           i.size, i.media_type, 'image', i.width, i.height, i.storage_key, null,
+           null, null, i.created_at, new.reason, new.captured_at
+      from message_block_images l join app_block_images i on i.id = l.image_id
+     where l.message_id = new.message_id and i.workspace_id = new.workspace_id;
+    return null;
+end;
+$$;
+
+create trigger preserved_messages_block_files
+    after insert on preserved_messages
+    for each row execute function preserve_block_files();
+
+-- A forward can still use a proxy when the last hold ends.
+create or replace function queue_preserved_file_deletions() returns trigger language plpgsql as $$
+begin
+    insert into storage_deletions (storage_key)
+    select k from unnest(array[old.storage_key, old.thumbnail_key]) as k
+     where k is not null
+       and not exists (select from files where storage_key = k or thumbnail_key = k)
+       and not exists (select from preserved_files where storage_key = k or thumbnail_key = k)
+       and not exists (select from app_block_images where storage_key = k)
+    on conflict do nothing;
+    return null;
+end;
+$$;
+
+-- Keep files shared through either type of link in any remaining channel.
+create or replace function preserve_forwarded_files_on_channel_delete() returns trigger language plpgsql as $$
+begin
+    delete from files f
+     where f.channel_id = old.id
+       and not exists (select from forwarded_files where file_id = f.id and channel_id <> old.id)
+       and not exists (select from message_block_files where file_id = f.id and channel_id <> old.id);
+    update files
+       set message_id = null, channel_id = null, position = null
+     where channel_id = old.id;
+    delete from files f
+     where f.message_id is null
+       and (exists (select from forwarded_files where file_id = f.id and channel_id = old.id)
+            or exists (select from message_block_files where file_id = f.id and channel_id = old.id))
+       and not exists (select from forwarded_files where file_id = f.id and channel_id <> old.id)
+       and not exists (select from message_block_files where file_id = f.id and channel_id <> old.id)
+       and not exists (select from scheduled_message_files where file_id = f.id)
+       and not exists (select from workspaces where icon_file_id = f.id);
+    return old;
+end;
+$$;
