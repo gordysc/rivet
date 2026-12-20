@@ -557,8 +557,8 @@ mod tests {
     #[tokio::test]
     async fn handoffs_wait_for_the_window_in_order() {
         let (send, receive) = tokio::sync::mpsc::unbounded_channel();
-        let link = RivetLink::Workspace { workspace: rivet_core::WorkspaceId::new() };
-        send.send(IncomingLaunch { link: Some(link), activation_token: None }).unwrap();
+        let link = DesktopLink::Workspace(rivet_core::links::RivetLink::Workspace { workspace: rivet_core::WorkspaceId::new() });
+        send.send(IncomingLaunch { link: Some(link.clone()), activation_token: None }).unwrap();
         send.send(IncomingLaunch { link: None, activation_token: None }).unwrap();
         drop(send);
         let mut seen = Vec::new();
