@@ -9,6 +9,7 @@ pub mod emoji_picker;
 pub mod files;
 pub mod link_preview;
 pub mod markup;
+pub mod people;
 pub mod settings;
 pub mod time;
 pub mod toasts;
