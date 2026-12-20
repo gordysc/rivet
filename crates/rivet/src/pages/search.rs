@@ -1649,7 +1649,9 @@ fn message_hit_card(app: &App, home: &Home, hit: &MessageHit, style: HitCardStyl
         .on_press(move |s: &mut App, tx: &mut Tx| s.open_search_message(index, tx))
         .child(header)
         .child(author_row);
-    if !hit.excerpt.text.trim().is_empty() {
+    if !hit.message.blocks.is_empty() {
+        card = card.child(crate::ui::blocks::message(app, home, k, &hit.message));
+    } else if !hit.excerpt.text.trim().is_empty() {
         card = card.child(excerpt_el);
     }
     if let Some(forwarded) = &hit.message.forwarded {

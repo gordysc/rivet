@@ -448,7 +448,9 @@ fn message_snippet(app: &App, home: &Home, message: &Message, is_root: bool, is_
     if message.deleted {
         body = body.child(text("This message was deleted.").font(k.ty.ui).color(k.c.text_muted));
     } else {
-        if !message.text.is_empty() {
+        if !message.blocks.is_empty() {
+            body = body.child(crate::ui::blocks::message(app, home, k, message));
+        } else if !message.text.is_empty() {
             body = body.child(markup::view(k, home, &message.text));
         }
         if !message.files.is_empty() {

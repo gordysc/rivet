@@ -7,9 +7,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use jiff::{SignedDuration, Timestamp};
+use rivet_core::EphemeralMessageId;
 use rivet_core::activity::{ActivityItem, ActivityItemRef, ListOutput as ActivityListOutput, MarkReadOutput as ActivityMarkReadOutput};
 use rivet_core::bookmarks::{self, Bookmark};
 use rivet_core::channel::{Channel, ChannelEntry, ChannelKind, Membership};
+use rivet_core::commands::EphemeralMessage;
 use rivet_core::drafts::{self, Draft};
 use rivet_core::emoji::{CustomEmoji, EmojiSource, MAX_ALIAS_DEPTH, is_builtin_name};
 use rivet_core::event::{Mentions, Presence, Signal};
@@ -36,6 +38,23 @@ use crate::activity::ActivityStore;
 use crate::lists::ListStore;
 use crate::sections::SectionStore;
 use crate::threads::ThreadStore;
+
+/// Live app answers and the IDs already delivered by either transport.
+#[derive(Clone, Default)]
+struct PrivateReplies {
+    /// Sorted by time within each conversation.
+    messages: HashMap<(ChannelId, Option<MessageId>), Vec<EphemeralMessage>>,
+    /// Includes dismissed IDs so a late RPC answer cannot restore them.
+    seen: HashSet<EphemeralMessageId>,
+    /// Invalidates transcript rows independently of history versions.
+    version: u64,
+}
+
+impl fmt::Debug for PrivateReplies {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrivateReplies").field("version", &self.version).finish_non_exhaustive()
+    }
+}
 
 /// How long a typing indicator stays visible without being refreshed.
 const TYPING_TTL: SignedDuration = SignedDuration::from_secs(6);
@@ -1206,6 +1225,8 @@ pub struct Store {
     active: HashSet<MemberId>,
     /// Active typing entries keyed by `(channel, thread)`, storing `(member, last_seen)`.
     typing: HashMap<(ChannelId, Option<MessageId>), Vec<(MemberId, Timestamp)>>,
+    /// Session-only replies, kept outside every durable message projection.
+    private: PrivateReplies,
     /// Loaded message timelines per channel.
     timelines: HashMap<ChannelId, Timeline>,
     /// Loaded message timelines per thread root message.
@@ -1402,6 +1423,7 @@ impl Store {
             self_presence_gen: 0,
             active: HashSet::new(),
             typing: HashMap::new(),
+            private: PrivateReplies::default(),
             timelines: HashMap::new(),
             threads: HashMap::new(),
             message_threads: HashMap::new(),
@@ -2026,6 +2048,40 @@ impl Store {
         self.self_presence_gen = self.self_presence_gen.wrapping_add(1);
     }
 
+    /// Accepts a private answer from a command, a control, or the live gateway once.
+    pub fn add_ephemeral(&mut self, message: EphemeralMessage) {
+        if message.recipient != self.me.id || !self.channels.contains_key(&message.channel) || !self.private.seen.insert(message.id) {
+            return;
+        }
+        let list = self.private.messages.entry((message.channel, message.thread)).or_default();
+        let index = list.partition_point(|item| item.created_at <= message.created_at);
+        list.insert(index, message);
+        self.private.version = self.private.version.wrapping_add(1);
+    }
+
+    /// Returns only the private answers for this channel or thread, oldest first.
+    #[must_use]
+    pub fn ephemeral(&self, channel: ChannelId, thread: Option<MessageId>) -> &[EphemeralMessage] {
+        self.private.messages.get(&(channel, thread)).map_or(&[], Vec::as_slice)
+    }
+
+    /// Changes when a private answer arrives or disappears.
+    #[must_use]
+    pub fn ephemeral_version(&self) -> u64 {
+        self.private.version
+    }
+
+    /// Forgets a private answer without changing history or read positions.
+    pub fn dismiss_ephemeral(&mut self, id: EphemeralMessageId) {
+        for list in self.private.messages.values_mut() {
+            if let Some(index) = list.iter().position(|item| item.id == id) {
+                list.remove(index);
+                self.private.version = self.private.version.wrapping_add(1);
+                break;
+            }
+        }
+    }
+
     /// Applies a transient gateway signal at `now`.
     pub fn signal(&mut self, signal: Signal, now: Timestamp) {
         match signal {
@@ -2052,11 +2108,8 @@ impl Store {
                     }
                 }
             }
-            Signal::EphemeralMessage { .. }
-            | Signal::ModalOpened { .. }
-            | Signal::ModalUpdated { .. }
-            | Signal::ModalClosed { .. }
-            | Signal::Unknown => {}
+            Signal::EphemeralMessage { message } => self.add_ephemeral(*message),
+            Signal::ModalOpened { .. } | Signal::ModalUpdated { .. } | Signal::ModalClosed { .. } | Signal::Unknown => {}
         }
     }
 
@@ -3619,6 +3672,8 @@ impl Store {
         if self.workspace.id != previous.workspace.id || self.me.id != previous.me.id {
             return;
         }
+        self.private = previous.private.clone();
+        self.private.messages.retain(|(channel, _), _| self.channels.contains_key(channel));
         for (&nonce, post) in &previous.pending {
             if !self.channels.contains_key(&post.channel) || self.pending.contains_key(&nonce) {
                 continue;
@@ -5814,6 +5869,8 @@ impl Store {
         self.bookmarks.remove(&channel);
         self.bookmarks_seq.remove(&channel);
         self.typing.retain(|&(ch, _), _| ch != channel);
+        self.private.messages.retain(|&(ch, _), _| ch != channel);
+        self.private.version = self.private.version.wrapping_add(1);
         self.pending.retain(|_, post| post.channel != channel);
         self.confirmed_messages.retain(|_, cm| cm.channel != channel);
         self.pending_changes.retain(|change| match &change.op {
@@ -7382,6 +7439,37 @@ mod tests {
             },
         );
         assert_eq!(store.unread(general), Unread { has_unread: false, mentions: 0 });
+    }
+
+    /// Both delivery orders keep private answers out of history, unread counts and paging.
+    #[test]
+    fn private_answers_are_session_only() {
+        let (mut store, me, bot, channel, _) = fixture();
+        let before = (store.seq(), store.unread(channel), store.confirmed_timeline(channel, None));
+        let reply = EphemeralMessage {
+            id: EphemeralMessageId::new(),
+            channel,
+            thread: None,
+            author: bot.id,
+            recipient: me.id,
+            text: String::new(),
+            blocks: vec![],
+            created_at: ts(15),
+        };
+        let signal = Signal::EphemeralMessage { message: Box::new(reply.clone()) };
+        store.signal(signal.clone(), ts(20));
+        store.add_ephemeral(reply.clone());
+        store.add_ephemeral(EphemeralMessage { id: EphemeralMessageId::new(), created_at: ts(10), ..reply.clone() });
+        store.add_ephemeral(EphemeralMessage { id: EphemeralMessageId::new(), recipient: bot.id, ..reply.clone() });
+        let root = MessageId::new();
+        store.add_ephemeral(EphemeralMessage { id: EphemeralMessageId::new(), thread: Some(root), ..reply.clone() });
+        assert_eq!(store.ephemeral(channel, Some(root)).len(), 1);
+        assert_eq!(store.ephemeral(channel, None).len(), 2);
+        assert_eq!(store.ephemeral(channel, None)[0].created_at, ts(10));
+        store.dismiss_ephemeral(reply.id);
+        store.signal(signal, ts(21));
+        assert_eq!(store.ephemeral(channel, None).len(), 1);
+        assert_eq!(before, (store.seq(), store.unread(channel), store.confirmed_timeline(channel, None)));
     }
 
     /// Checks six-second typing expiry, self-exclusion, and clearing on message post.

@@ -169,6 +169,8 @@ impl ManualUnread {
 pub struct Home {
     /// Bookmark controls and requests for the current channel.
     pub(crate) bookmarks: bookmarks::Bookmarks,
+    /// App controls and the current form live only in this workspace session.
+    pub(crate) blocks: crate::ui::blocks::State,
     /// What the server has told us.
     pub store: Store,
     /// Whether what's shown is live.
@@ -281,6 +283,7 @@ impl Home {
             message_menu: None,
             emoji_picker: None,
             emoji_images: EmojiImages::new(),
+            blocks: Default::default(),
             emoji_manager: EmojiManager::default(),
             groups: GroupsState::default(),
             apps: AppsState::default(),
@@ -738,6 +741,7 @@ impl App {
             || self.profile.has_dialog()
             || self.home.as_ref().is_some_and(|home| {
                 home.bookmarks.form.is_some()
+                    || home.blocks.blocking()
                     || home.sidebar.dialog.is_some()
                     || home.groups.manager.is_some()
                     || home.files.viewer.is_some()
@@ -799,6 +803,7 @@ impl App {
     /// Moves the clock on, expiring old notices and hover cards, and firing due backoff retries and search debounces.
     pub fn tick(&mut self, now: Timestamp) {
         self.now = now;
+        crate::ui::blocks::expire(self);
         self.toasts.retain(|toast| toast.until > now);
         if let Some(home) = &mut self.home {
             home.transcript.clear_expired_highlight(now);
@@ -1023,6 +1028,9 @@ impl App {
             home.drafts = old.drafts;
             home.composers = old.composers;
             home.attach = old.attach;
+            if home.store.me().id == old.store.me().id {
+                home.blocks = old.blocks;
+            }
             home.emoji_images = old.emoji_images;
             home.emoji_images.prune_removed(&home.store);
             home.toolbar_visible = old.toolbar_visible;
@@ -1114,6 +1122,7 @@ impl App {
                 self.load_if_empty();
                 self.sync_bookmarks();
                 self.on_gateway_online();
+                crate::ui::blocks::refresh(self);
                 self.flush_outbox();
                 if self.workspaces.is_empty() && self.account.is_some() {
                     self.refresh_account_silently();
@@ -1133,7 +1142,12 @@ impl App {
                 home.connection = Connection::Offline;
                 self.sync_bookmarks();
             }
-            Update::Signal(signal) => home.store.signal(signal, now),
+            Update::Signal(signal) => match signal {
+                rivet_core::event::Signal::ModalOpened { modal } => crate::ui::blocks::open(self, *modal),
+                rivet_core::event::Signal::ModalUpdated { modal } => crate::ui::blocks::update(self, *modal),
+                rivet_core::event::Signal::ModalClosed { modal_id } => crate::ui::blocks::closed(self, modal_id),
+                signal => home.store.signal(signal, now),
+            },
             Update::Event { seq, event } => {
                 let during_catch_up = home.connection != Connection::Online;
                 let mut outbox_settled = false;
@@ -2675,7 +2689,7 @@ impl App {
     }
 
     /// Closes the topmost open overlay in one consistent Escape order:
-    /// 1. Confirmation dialog (`confirm`)
+    /// 1. Confirmation dialog (`confirm`), then the app prompt, picker, or form (`home.blocks`)
     /// 2. Full-window file viewer (`home.files.viewer`)
     /// 3. Workspace invite dialog (`invite`)
     /// 4. Status dialog inner layer (its emoji picker, then `profile` inner: date picker popover, cancel confirmation, or scheduled-status edit view)
@@ -2725,6 +2739,9 @@ impl App {
             return true;
         }
         if self.confirm.take().is_some() {
+            return true;
+        }
+        if crate::ui::blocks::escape(self) {
             return true;
         }
         if self.home.as_ref().is_some_and(|home| home.files.viewer.is_some()) {

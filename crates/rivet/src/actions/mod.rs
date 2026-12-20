@@ -11,6 +11,7 @@
 
 pub mod activity;
 pub mod apps;
+pub mod blocks;
 pub mod channels;
 pub mod emoji;
 pub mod files;
@@ -603,6 +604,13 @@ pub const ACTIONS: &[ActionSpec] = &[
     spec::<apps::RevokeAppToken>(),
     spec::<apps::ListAppWebhooks>(),
     spec::<apps::RevokeAppWebhook>(),
+    // Interactive messages and app dialogs
+    spec::<blocks::Act>(),
+    spec::<blocks::ActModal>(),
+    spec::<blocks::SubmitModal>(),
+    spec::<blocks::CloseModal>(),
+    spec::<blocks::GetModal>(),
+    spec::<blocks::Dismiss>(),
     // Window navigation
     spec::<window::OpenChannel>(),
     spec::<window::OpenThread>(),
