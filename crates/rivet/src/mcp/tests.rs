@@ -414,8 +414,17 @@ fn owners_turn_agents_off() {
     assert_eq!(call(&mut app, "channels.list", json!({})).try_recv().unwrap(), Err(missing()));
     app.agents.book.workspaces.clear();
 
+    // The choice still counts after the person leaves the workspace, when no more events arrive.
+    let home = app.home.take();
+    let listed = call(&mut app, "workspaces.list", json!({})).try_recv().unwrap().unwrap();
+    assert!(!listed.to_string().contains(&workspace.to_string()));
+    app.home = home;
+
     owners_choose(&mut app, true);
-    assert!(call(&mut app, "channels.list", json!({})).try_recv().unwrap().is_ok());
+    // The call now waits for the server. A refusal would come at once.
+    assert!(call(&mut app, "channels.list", json!({})).try_recv().is_err());
+    let listed = call(&mut app, "workspaces.list", json!({})).try_recv().unwrap().unwrap();
+    assert!(listed.to_string().contains(&workspace.to_string()));
 }
 
 /// A test says who connected last and what that agent may do, or why it could not connect.
