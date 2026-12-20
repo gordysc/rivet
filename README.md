@@ -44,6 +44,8 @@ Run `make dev/diagnostics` to open both apps with the [Rune diagnostics console]
 It traces local traffic, combines both logs and charts CPU, memory and transfer rates.
 Agents can [query the live session over MCP](docs/diagnostics.md#connect-an-agent).
 
+Agents on your computer can also work in Rivet itself. [docs/agents.md](docs/agents.md) says how to connect one.
+
 On Linux, install the headers for libxkbcommon and Wayland first. On Debian and Ubuntu, the packages are
 `libxkbcommon-dev` and `libwayland-dev`.
 

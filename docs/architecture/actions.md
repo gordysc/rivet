@@ -324,6 +324,7 @@ Rivet defines every desktop action in one table: `crates/rivet/src/actions/mod.r
 | `agents.clear_download_folder` | `local` | Clear the agent download folder and disable agent downloads. |
 | `agents.set_workspace_hidden` | `local` | Hide or reveal a workspace from local agents. |
 | `agents.set_channel_hidden` | `local` | Hide or reveal a conversation from local agents. |
+| `agents.test_connection` | `local` | Test whether local agents can reach Rivet, and say which one connected last. |
 
 ### Workspace apps, bot tokens, and incoming webhooks
 

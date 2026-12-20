@@ -12,13 +12,17 @@ mod peer;
 mod policy;
 mod protocol;
 mod read;
+mod setup;
 use catalog::{Groups, allowed};
 use peer::Peer;
 pub(crate) use policy::closed;
 pub use policy::{Agent, Level};
-pub(crate) use policy::{Agents, Entry, Question, Target};
+pub(crate) use policy::{Agents, Entry, Question, Target, Test};
 use policy::{Decision, absent, follow_owners, missing, refused};
 pub(crate) use read::visible;
+pub use setup::Connection;
+pub(crate) use setup::{Client, test};
+use setup::{Contact, report};
 
 use std::io;
 use std::sync::{Arc, Weak};
@@ -68,12 +72,18 @@ const BRIDGE_DRAIN_TIMEOUT: Duration = Duration::from_secs(protocol::DRAIN_TIMEO
 
 /// The bridge has no window, saved state or logging subscriber.
 ///
-/// `args` are the arguments after `mcp`. The only option is `--tools` with the groups to offer.
+/// `args` are the arguments after `mcp`: nothing, `--tools` with the groups to offer, or `--check` to
+/// test the connection.
 pub(crate) fn bridge(mut args: impl Iterator<Item = String>) {
+    let mut check = false;
     let groups = match (args.next().as_deref(), args.next(), args.next()) {
         (None, ..) => Ok(Groups::default()),
         (Some("--tools"), Some(names), None) => Groups::parse(&names),
-        _ => Err("Use \"rivet mcp\" or \"rivet mcp --tools messages,channels\".".to_owned()),
+        (Some("--check"), None, None) => {
+            check = true;
+            Ok(Groups::default())
+        }
+        _ => Err("Use \"rivet mcp\", \"rivet mcp --tools messages,channels\" or \"rivet mcp --check\".".to_owned()),
     };
     let groups = match groups {
         Ok(groups) => groups,
@@ -86,6 +96,12 @@ pub(crate) fn bridge(mut args: impl Iterator<Item = String>) {
         eprintln!("Cannot start the MCP bridge. Restart Rivet and try again.");
         return;
     };
+    if check {
+        let found = runtime.block_on(setup::check());
+        // Nobody can read a message about a closed output, so ignore that error.
+        let _ = io::Write::write_all(&mut io::stdout(), format!("{}\n", found.message).as_bytes());
+        std::process::exit(i32::from(!found.ready));
+    }
     runtime.block_on(async {
         // Keep the stream for the lifetime of this bridge. Stop closes it, even between calls.
         if let Ok(stream) = local::connect().await {
@@ -167,6 +183,27 @@ impl Drop for Wait {
 }
 
 impl Dispatch {
+    /// Tells the window why a client could not connect, so that a test of the connection can say it.
+    fn refuse(&self, problem: &'static str) {
+        self.notify(Request::Refused(problem));
+    }
+
+    /// Sends something that needs no room for an answer. A full queue drops it.
+    fn notify(&self, request: Request) {
+        if self.jobs.try_send(request).is_ok()
+            && let Some(window) = self.window.get()
+        {
+            window.wake();
+        }
+    }
+
+    /// Asks the window what the last agent did. A busy or closed window gives advice instead.
+    async fn report(&self) -> Connection {
+        let (reply, answer) = oneshot::channel();
+        self.notify(Request::Check(reply));
+        answer.await.unwrap_or_else(|_| setup::busy())
+    }
+
     /// Offers one call without waiting for room in the window queue.
     ///
     /// # Errors
@@ -270,25 +307,38 @@ async fn serve_agents(listener: local::Listener, dispatch: Dispatch) -> io::Resu
             Some(_) = agents.join_next(), if !agents.is_empty() => {}
             stream = listener.accept() => {
                 let stream = stream?;
+                #[cfg(unix)]
+                let pid = stream.peer_cred().ok().and_then(|cred|cred.pid()).and_then(|p| u32::try_from(p).ok());
+                #[cfg(windows)]
+                let pid = stream.0.client_process_id().ok();
+                // The window also connects to itself to test the endpoint. That is no news about an agent.
+                let own = pid == Some(std::process::id());
                 if agents.len() < 32 {
                     let mut dispatch = dispatch.clone();
                     agents.spawn(async move {
-                        #[cfg(unix)]
-                        let pid = stream.peer_cred().ok().and_then(|cred|cred.pid()).and_then(|p| u32::try_from(p).ok());
-                        #[cfg(windows)]
-                        let pid = stream.0.client_process_id().ok();
-                        let Some(pid) = pid else {return};
-                        let Ok(Some(program)) = tokio::task::spawn_blocking(move ||peer::program(pid)).await else {return};
-                        dispatch.program=program;
-                        dispatch.stream=Arc::new(Wait{window:dispatch.window.clone()});
                         #[cfg(windows)]
                         let (read, write) = (&stream.0, &stream.0);
                         #[cfg(unix)]
                         let mut stream = stream;
                         #[cfg(unix)]
                         let (read, write) = stream.split();
+                        let program = match pid {
+                            Some(pid) => tokio::task::spawn_blocking(move || peer::program(pid)).await.ok().flatten(),
+                            None => None,
+                        };
+                        let Some(program) = program else {
+                            // The system does not always name the program that started the app.
+                            if own {
+                                return setup::greet(read, write).await;
+                            }
+                            return dispatch.refuse(setup::UNKNOWN_PROGRAM);
+                        };
+                        dispatch.program=program;
+                        dispatch.stream=Arc::new(Wait{window:dispatch.window.clone()});
                         let _ = protocol::serve(read, write, Some(dispatch)).await;
                     });
+                } else if !own {
+                    dispatch.refuse(setup::TOO_MANY);
                 }
             }
         }
@@ -299,6 +349,10 @@ async fn serve_agents(listener: local::Listener, dispatch: Dispatch) -> io::Resu
 enum Request {
     /// The handshake or discovery introduced this client.
     Connect(Peer),
+    /// A client could not connect, for this reason.
+    Refused(&'static str),
+    /// `rivet mcp --check` asks for a report.
+    Check(oneshot::Sender<Connection>),
     /// Run one tool. A box keeps the other variant small in the queue.
     Call(Box<Job>),
 }
@@ -397,6 +451,7 @@ fn connect(app: &mut App, peer: &Peer) {
     }
     if !app.agents.connected.iter().any(|s| s.ptr_eq(&peer.stream)) {
         app.agents.connected.push(peer.stream.clone());
+        app.agents.last = Some(Contact { agent: Ok(peer.agent.clone()), at: app.now });
     }
     if app.agents.book.grant(&peer.agent).is_none() {
         ask(app, peer.clone(), None, None, Target::current(app), "Allow this agent to read messages, files and drafts?".into());
@@ -639,6 +694,10 @@ pub(crate) fn poll(app: &mut App, tx: &mut rune::Tx) -> bool {
         changed = true;
         match request {
             Request::Connect(peer) => connect(app, &peer),
+            Request::Refused(problem) => app.agents.last = Some(Contact { agent: Err(problem), at: app.now }),
+            Request::Check(reply) => {
+                let _ = reply.send(report(app));
+            }
             Request::Call(job) => run(app, *job, None),
         }
     }

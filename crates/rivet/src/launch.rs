@@ -115,6 +115,7 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("agent-question", demo::agent_question_scene),
     ("agent-connected", demo::agent_connected_scene),
     ("agent-settings", demo::agent_settings_scene),
+    ("agent-setup", demo::agent_setup_scene),
     ("agent-settings-closed", demo::agent_settings_closed_scene),
     ("agent-activity", demo::agent_activity_scene),
     ("preferences-appearance", demo::preferences_appearance_scene),

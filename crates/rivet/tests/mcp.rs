@@ -95,3 +95,22 @@ async fn bridge_survives_restart() {
     };
     timeout(Duration::from_secs(20), exercise).await.unwrap();
 }
+
+/// Without the app, the check says what to turn on and fails. A wrong option names the right ones.
+#[tokio::test]
+async fn check_explains_a_closed_app() {
+    let runtime = tempfile::tempdir().unwrap();
+    fs::set_permissions(runtime.path(), Permissions::from_mode(0o700)).unwrap();
+    for (option, code, words) in [("--check", 1, "Allow local agents"), ("--chek", 2, "rivet mcp --check")] {
+        let run = Command::new(env!("CARGO_BIN_EXE_rivet"))
+            .args(["mcp", option])
+            .env("XDG_RUNTIME_DIR", runtime.path())
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output();
+        let result = timeout(Duration::from_secs(20), run).await.unwrap().unwrap();
+        let shown = if code == 1 { result.stdout } else { result.stderr };
+        assert_eq!(result.status.code(), Some(code));
+        assert!(String::from_utf8(shown).unwrap().contains(words), "{option}");
+    }
+}

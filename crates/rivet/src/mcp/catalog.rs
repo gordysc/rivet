@@ -14,6 +14,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("agents.clear_download_folder", "Only the person decides where an agent saves files."),
     ("agents.set_workspace_hidden", "Only the person decides which workspaces stay hidden."),
     ("agents.set_channel_hidden", "Only the person decides which conversations stay hidden."),
+    ("agents.test_connection", "It tests the connection that an agent already uses."),
     ("preferences.set_mcp", "Only the person turns agent access on or off."),
     ("imports.upload", "The archive holds the private conversations of another workspace. An owner chooses it at the window."),
     ("exports.download", "The archive holds the private conversations of other people. An admin saves it at the window."),
@@ -108,6 +109,21 @@ mod tests {
                 assert_eq!(GROUPS.iter().filter(|(_, other)| other.contains(area)).count(), 1, "{area} is in two groups");
             }
         }
+    }
+
+    /// People read this list to decide what an agent may do, so it must match the registry.
+    #[test]
+    fn the_guide_lists_every_tool() {
+        let guide = include_str!("../../../../docs/agents.md");
+        for (name, _) in GROUPS {
+            let mut tools: Vec<_> =
+                ACTIONS.iter().filter(|spec| allowed(spec) && group(spec) == Some(*name)).map(|spec| spec.name).collect();
+            tools.sort_unstable();
+            let row = format!("| `{name}` | `{}` |", tools.join("`, `"));
+            assert!(guide.lines().any(|line| line == row), "put this row in docs/agents.md:\n{row}");
+        }
+        let rows = guide.lines().filter(|line| line.starts_with("| `") && line.matches('`').count() > 2).count();
+        assert_eq!(rows, GROUPS.len(), "docs/agents.md has a row for a group that no longer exists");
     }
 
     /// A client gets only the groups that it named. A wrong name never means every group.

@@ -7,10 +7,10 @@ use crate::actions::{
 };
 use crate::app::App;
 use crate::icons;
-use crate::mcp::{self, Level, Target};
+use crate::mcp::{self, Client, Level, Target, Test};
 use crate::preferences::Section;
 use crate::ui::{Ui, settings, widgets};
-use rune::{El, Key, Tx, col, icon, row, text};
+use rune::{El, Key, TextStyle, Tx, col, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit, Switch};
 
 /// Stop is available even while a question owns keyboard focus.
@@ -161,6 +161,70 @@ fn download_folder(app: &App, k: &Kit) -> El {
     settings::setting_row(k, "Agent downloads", detail, controls)
 }
 
+/// The settings that connect each agent app, ready to copy.
+fn guide(app: &App, k: &Kit) -> El {
+    let shown = app.agents.guide;
+    let mut clients = row().w_full().flex_wrap().gap(6.0);
+    for client in Client::ALL {
+        let selected = client == shown;
+        clients = clients.child(
+            Button::new(client.name())
+                .variant(if selected { ButtonVariant::Contrast } else { ButtonVariant::Outline })
+                .on_press(move |s: &mut App| s.agents.guide = client)
+                .build(k)
+                .key(format!("guide-{}", client.name()))
+                .focus_selected(selected),
+        );
+    }
+    let Some(program) = &app.agents.program else {
+        let problem = text("Rivet cannot find its own program. Restart Rivet and try again.").font(k.ty.text_small).color(k.c.text_muted);
+        return settings::setting_block(k, "Connect an agent", "Choose your agent app.", problem.wrap());
+    };
+    let words = shown.text(program);
+    let copied = words.clone();
+    let copy = Button::new("Copy")
+        .variant(ButtonVariant::Outline)
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            tx.copy(&copied);
+            s.toast("Copied.");
+        })
+        .build(k)
+        .key("guide-copy");
+    let code = text(words).font(TextStyle { size: k.text_size(12.0), ..k.ty.mono }).color(k.c.text_base).wrap().key("guide-text");
+    let block = row()
+        .w_full()
+        .items_start()
+        .gap(10.0)
+        .padding(12.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_weak)
+        .child(col().grow(1.0).min_w(0.0).child(code))
+        .child(copy);
+    let body =
+        col().w_full().gap(10.0).child(clients).child(text(shown.advice()).font(k.ty.text_small).color(k.c.text_muted).wrap()).child(block);
+    settings::setting_block(k, "Connect an agent", "Any agent that supports MCP over standard input works too.", body)
+}
+
+/// Shows whether agents can reach this window, and what the last one did.
+fn connection(app: &App, k: &Kit) -> El {
+    let detail = match &app.agents.test {
+        None => "Check that agents can reach Rivet, and which one connected last.",
+        Some(Test::Running) => "Testing…",
+        Some(Test::Done(found)) => &found.message,
+    };
+    let test = Button::new("Test the connection")
+        .variant(ButtonVariant::Outline)
+        .disabled(matches!(app.agents.test, Some(Test::Running)))
+        .on_press(|s: &mut App| {
+            s.agents.test = Some(Test::Running);
+            mcp::test(s, |s, found| s.agents.test = Some(Test::Done(found)));
+        })
+        .build(k)
+        .key("agents-test");
+    settings::setting_row(k, "Connection", detail, test).key("agents-connection")
+}
+
 /// All permission changes live in this page. The preferences action contains none of them.
 pub(crate) fn settings(app: &App, k: &Kit) -> El {
     let book = &app.agents.book;
@@ -199,6 +263,9 @@ pub(crate) fn settings(app: &App, k: &Kit) -> El {
         .build(k);
     body = body
         .child(settings::setting_row(k, "Allow local agents", "Rivet asks before an agent can read messages, files and drafts.", switch))
+        .child(settings::divider(k))
+        .child(guide(app, k))
+        .child(connection(app, k))
         .child(settings::divider(k))
         .child(download_folder(app, k))
         .child(settings::divider(k))

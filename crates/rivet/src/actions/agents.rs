@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::actions::no_secret::impl_no_secret;
 use crate::actions::{Action, ActionError, Effect, require_workspace};
 use crate::app::App;
-pub use crate::mcp::{Agent, Level};
+pub use crate::mcp::{Agent, Connection, Level};
 
 /// Invalidates in-flight agent calls and saves the updated local policy book.
 fn apply_edit(app: &mut App) {
@@ -131,5 +131,26 @@ impl Action for SetChannelHidden {
         }
         apply_edit(app);
         done(Ok(Empty {}));
+    }
+}
+
+/// Tests whether a local agent can reach the window, as an agent would connect.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct TestConnection {}
+impl_no_secret!(TestConnection {});
+impl_no_secret!(Connection { ready, message });
+
+impl Action for TestConnection {
+    const NAME: &'static str = "agents.test_connection";
+    const DESCRIPTION: &'static str = "Test whether local agents can reach Rivet, and say which one connected last.";
+    const EFFECT: Effect = Effect::Local;
+    type Output = Connection;
+
+    fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        let (id, completion) = app.actions.register(None, done);
+        crate::mcp::test(app, move |app, found| {
+            app.actions.finish(id);
+            completion.resolve(Ok(found));
+        });
     }
 }

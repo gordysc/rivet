@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 
-use super::{Dispatch, Groups, Output, allowed, catalog, local};
+use super::{Connection, Dispatch, Groups, Output, allowed, catalog, local, setup};
 use crate::actions::{self, ActionError, ActionErrorCode, ActionSpec, Effect};
 
 /// Modern requests declare this version on each call.
@@ -34,6 +34,10 @@ pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const CALL_TIMEOUT: Duration = Duration::from_secs(105);
 /// The bridge sends this before any request, with the tool groups that its command line names.
 const TOOL_GROUPS: &str = "notifications/rivet/tools";
+/// `rivet mcp --check` asks this. Agents never need it, so no list of methods has it.
+const CHECK: &str = "rivet/check";
+/// Time for the window to answer a check. It is shorter than the wait of the terminal.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 /// Advice after a change that can have reached the server.
 const UNSURE: &str = "The change has no known result. Check whether it was made, or repeat the call with the same key.";
 /// Longest error text that an agent gets, in characters.
@@ -359,6 +363,9 @@ impl Session {
                 .or_else(|| meta["io.modelcontextprotocol/clientInfo"]["name"].as_str())
                 .unwrap_or("Unnamed agent");
             if !super::policy::plain(label, 80) {
+                if let Some(dispatch) = dispatch {
+                    dispatch.refuse(setup::BAD_NAME);
+                }
                 return invalid();
             }
             self.client = Some(label.to_owned());
@@ -366,10 +373,7 @@ impl Session {
                 && let Some(dispatch) = dispatch
                 && let Some(peer) = dispatch.peer(label)
             {
-                let _ = dispatch.jobs.try_send(super::Request::Connect(peer));
-                if let Some(window) = dispatch.window.get() {
-                    window.wake();
-                }
+                dispatch.notify(super::Request::Connect(peer));
             }
         }
         let server = json!({"name":"rivet","version":env!("CARGO_PKG_VERSION")});
@@ -388,6 +392,7 @@ impl Session {
             }
             "initialize" => return Some(error(id, -32600, "Invalid initialization request.")),
             "ping" => json!({}),
+            CHECK if dispatch.is_some() => return self.check(id.clone(), dispatch.clone()?),
             "server/discover" if !modern => return invalid(),
             "server/discover" => json!({
                 "supportedVersions":[MODERN,LEGACY[0],LEGACY[1]], "capabilities":{"tools":{},"resources":{"subscribe":true}},
@@ -419,6 +424,28 @@ impl Session {
             _ => return Some(error(id, -32601, "Method not found.")),
         };
         Some(success(id, result, modern))
+    }
+
+    /// Asks the window for a report. It needs no grant, because it says nothing about a workspace.
+    fn check(&mut self, id: Value, dispatch: Dispatch) -> Option<Value> {
+        if self.calls.len() >= 4 || !self.rate.admit(60) {
+            return Some(error(&id, -32000, "Too many calls. Try again later."));
+        }
+        let work = Box::pin(async move {
+            let found = timeout(CHECK_TIMEOUT, dispatch.report()).await.unwrap_or_else(|_| setup::busy());
+            (json!(found), "ok".to_owned())
+        });
+        self.calls.push(Call {
+            resource: None,
+            id,
+            modern: false,
+            progress: None,
+            name: CHECK,
+            start: Instant::now(),
+            code: "cancelled".into(),
+            work,
+        });
+        None
     }
 
     /// Starts one call and acknowledges a progress token before the first poll.
@@ -546,6 +573,17 @@ pub(super) async fn serve(read: impl AsyncRead + Unpin, write: impl PeerOutput, 
 pub(super) fn announce(groups: &Groups) -> Option<String> {
     let names = groups.text()?;
     Some(format!("{}\n", json!({"jsonrpc":"2.0","method":TOOL_GROUPS,"params":{"groups":names}})))
+}
+
+/// The line that asks the app for a report.
+pub(super) fn check_request() -> String {
+    format!("{}\n", json!({"jsonrpc":"2.0","id":1,"method":CHECK}))
+}
+
+/// Reads the report from the answer, or `None` from an app that does not know the question.
+pub(super) fn check_result(line: &str) -> Option<Connection> {
+    let mut answer: Value = serde_json::from_str(line).ok()?;
+    serde_json::from_value(answer["result"].take()).ok()
 }
 
 /// Serves a client while the app is closed. Each call looks for the app again.
