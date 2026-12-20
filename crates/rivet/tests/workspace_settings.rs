@@ -676,3 +676,204 @@ fn restoring_inheritance_is_distinct_from_keeping_messages_forever() {
     let call = rt.state.backend.take_call("channels.setRetention").unwrap();
     assert!(call.request["retention"].is_null());
 }
+
+/// Progress polling shares the action's access checks, uses background reads and ignores old visits.
+#[test]
+fn import_progress_uses_action_access_checks_and_background_reads() {
+    use rivet_core::imports::{ImportProgress, ImportStatus, WorkspaceImport};
+    let id = rivet_core::ImportId(uuid::Uuid::from_u128(8));
+    let job = |me, now, status| WorkspaceImport {
+        id,
+        requested_by: me,
+        status,
+        archive_name: "northwind-slack.zip".into(),
+        archive_size_bytes: 1024,
+        slack_team_id: "T0082".into(),
+        download_files: false,
+        progress: ImportProgress::default(),
+        check: None,
+        report: None,
+        failure_reason: None,
+        created_at: now,
+        updated_at: now,
+        started_at: None,
+        finished_at: None,
+        stopped_by: None,
+        stopped_at: None,
+    };
+
+    // Polling uses `Backend::read` and discards late replies after leaving the section.
+    let mut rt = window("settings-imports-running");
+    rt.update(|app, _| app.tick(app.now));
+    let poll = rt.state.backend.take_call("imports.get").unwrap();
+    assert!(!poll.refreshes_window());
+    press(&mut rt, "settings-General");
+    rt.update(|app, _| poll.deliver_err(app, ApiError::forbidden("Owners only.")));
+    settle(&mut rt);
+    assert!(rt.find("problem").is_none());
+    assert!(rt.find("settings-save").is_some());
+
+    // Losing ownership before a progress reply arrives rejects the answer through the action guard.
+    let mut rt = window("settings-imports-running");
+    rt.update(|app, _| app.tick(app.now));
+    let poll = rt.state.backend.take_call("imports.get").unwrap();
+    assert!(!poll.refreshes_window());
+    rt.update(|app, _| {
+        let home = app.home.as_mut().unwrap();
+        let mut member = home.store.me().clone();
+        member.role = Role::Admin;
+        home.store.apply(EventSeq(home.store.seq().0 + 1), Event::MemberUpdated { member });
+    });
+    rt.update(|app, _| {
+        let me = app.home.as_ref().unwrap().store.me().id;
+        let now = app.now;
+        poll.deliver(app, Ok(job(me, now, ImportStatus::Completed)));
+    });
+    settle(&mut rt);
+    assert!(rt.find(&format!("import-{id}")).is_none());
+    assert!(rt.find("settings-retry").is_some());
+}
+
+/// The UI passes a pasted Slack token to the shared import path without exposing it in the action.
+#[test]
+fn import_start_passes_pasted_token_through_shared_path() {
+    let mut rt = window("settings-imports-review");
+    rt.set_viewport((1280.0, 1600.0), 1.0);
+    let secret = Secret::new(uuid::Uuid::new_v4().to_string());
+    let clipboard = rune::clipboard::memory();
+    clipboard.set_offer(rune::ClipboardOffer::new().text(secret.expose()));
+    rt.use_clipboard(&clipboard);
+    press(&mut rt, "import-skip");
+    press(&mut rt, "import-remote");
+    press(&mut rt, "import-token");
+    assert!(rt.state.workspace_settings.as_ref().unwrap().has_secret());
+    press(&mut rt, "import-start");
+    press(&mut rt, "settings-confirm");
+    let call = rt.state.backend.take_call("imports.start").unwrap();
+    assert_eq!(call.request["slack_token"].as_str(), Some(secret.expose()));
+    assert_eq!(call.request["download_files"], true);
+    assert_eq!(call.request["skip_unverified_matches"], true);
+}
+
+/// Failed uploads and downloads show an error notice after navigation, unless cancelled or stale.
+#[test]
+fn transfer_failures_report_after_navigation_only_for_active_session() {
+    use rivet_core::compliance::ExportDownload;
+    use rivet_core::imports::{ImportProgress, ImportStatus, WorkspaceImport};
+    use rivet_core::{AccountId, ErrorCode, ExportId, ImportId};
+
+    let export_id = ExportId(uuid::Uuid::from_u128(9));
+    let link = |now| ExportDownload {
+        path: Secret::new(format!("/exports/{export_id}/download/tok")),
+        expires_at: now,
+        size_bytes: 42,
+        file_name: "export.zip".into(),
+    };
+    let sample_import = |me, now| WorkspaceImport {
+        id: ImportId::new(),
+        requested_by: me,
+        status: ImportStatus::Uploaded,
+        archive_name: "northwind-slack.zip".into(),
+        archive_size_bytes: 1024,
+        slack_team_id: String::new(),
+        download_files: false,
+        progress: ImportProgress::default(),
+        check: None,
+        report: None,
+        failure_reason: None,
+        created_at: now,
+        updated_at: now,
+        started_at: None,
+        finished_at: None,
+        stopped_by: None,
+        stopped_at: None,
+    };
+
+    // Export download link failure after leaving the section shows an error notice.
+    let mut rt = window("settings-exports-finished");
+    press(&mut rt, &format!("export-download-{export_id}"));
+    let call = rt.state.backend.take_call("exports.download").unwrap();
+    press(&mut rt, "settings-General");
+    rt.update(|app, _| call.deliver_err(app, ApiError::new(ErrorCode::Unreachable, "Could not reach the server.")));
+    settle(&mut rt);
+    assert!(rt.state.toasts.iter().any(|t| t.error && t.text.contains("Export download failed")));
+
+    // Streaming export download failure after leaving the section shows an error notice.
+    let mut rt = window("settings-exports-finished");
+    press(&mut rt, &format!("export-download-{export_id}"));
+    let call = rt.state.backend.take_call("exports.download").unwrap();
+    rt.update(|app, _| call.deliver(app, Ok(link(app.now))));
+    let transfer = rt.state.backend.take_archive().unwrap();
+    assert_eq!(transfer.export, Some(export_id));
+    press(&mut rt, "settings-General");
+    rt.update(|app, _| transfer.deliver_err(app, ApiError::new(ErrorCode::Unreachable, "Connection lost.")));
+    settle(&mut rt);
+    assert!(rt.state.toasts.iter().any(|t| t.error && t.text.contains("Export download failed")));
+
+    // ZIP upload failure after leaving the section shows an error notice.
+    let mut rt = window("settings-imports-empty");
+    press(&mut rt, "import-choose");
+    rt.resolve_file_dialog(Some(std::path::PathBuf::from("slack-export.zip"))).unwrap();
+    settle(&mut rt);
+    let transfer = rt.state.backend.take_archive().unwrap();
+    assert!(transfer.export.is_none());
+    press(&mut rt, "settings-General");
+    rt.update(|app, _| transfer.deliver_err(app, ApiError::new(ErrorCode::Unreachable, "Connection lost.")));
+    settle(&mut rt);
+    assert!(rt.state.toasts.iter().any(|t| t.error && t.text.contains("ZIP upload failed")));
+
+    // Cancelling an upload or download ourselves says nothing, even after leaving its section.
+    let mut rt = window("settings-imports-empty");
+    press(&mut rt, "import-choose");
+    rt.resolve_file_dialog(Some(std::path::PathBuf::from("slack-export.zip"))).unwrap();
+    settle(&mut rt);
+    let transfer = rt.state.backend.take_archive().unwrap();
+    press(&mut rt, "settings-Exports");
+    press(&mut rt, "archive-cancel");
+    rt.update(|app, _| transfer.deliver_err(app, ApiError::invalid("The transfer stopped.")));
+    settle(&mut rt);
+    assert!(rt.state.toasts.is_empty());
+
+    let mut rt = window("settings-exports-finished");
+    press(&mut rt, &format!("export-download-{export_id}"));
+    let call = rt.state.backend.take_call("exports.download").unwrap();
+    rt.update(|app, _| call.deliver(app, Ok(link(app.now))));
+    let transfer = rt.state.backend.take_archive().unwrap();
+    press(&mut rt, "settings-Imports");
+    press(&mut rt, "archive-cancel");
+    rt.update(|app, _| transfer.deliver_err(app, ApiError::invalid("The transfer stopped.")));
+    settle(&mut rt);
+    assert!(rt.state.toasts.is_empty());
+
+    // Late answers from an old workspace or another account are discarded silently.
+    let mut rt = window("settings-imports-empty");
+    press(&mut rt, "import-choose");
+    rt.resolve_file_dialog(Some(std::path::PathBuf::from("slack-export.zip"))).unwrap();
+    settle(&mut rt);
+    let transfer = rt.state.backend.take_archive().unwrap();
+    rt.update(|app, _| {
+        let mut other = rivet_core::samples::boot();
+        other.workspace.id = WorkspaceId::new();
+        other.members[0].role = Role::Owner;
+        app.show(rivet_client::store::Store::new(other).unwrap());
+    });
+    rt.update(|app, _| transfer.deliver_err(app, ApiError::new(ErrorCode::Unreachable, "Connection lost.")));
+    settle(&mut rt);
+    assert!(rt.state.toasts.is_empty());
+
+    let mut rt = window("settings-imports-empty");
+    press(&mut rt, "import-choose");
+    rt.resolve_file_dialog(Some(std::path::PathBuf::from("slack-export.zip"))).unwrap();
+    settle(&mut rt);
+    let transfer = rt.state.backend.take_archive().unwrap();
+    rt.update(|app, _| {
+        let me = app.home.as_ref().unwrap().store.me().id;
+        let now = app.now;
+        let mut other = app.account.clone().unwrap();
+        other.id = AccountId::new();
+        app.account = Some(other);
+        transfer.deliver(app, Ok(sample_import(me, now)));
+    });
+    settle(&mut rt);
+    assert!(rt.state.toasts.is_empty());
+}

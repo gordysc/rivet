@@ -4,12 +4,13 @@ use jiff::civil::Date;
 use rivet_core::account::Secret;
 use rivet_core::compliance::{self, StartExport, WorkspaceExport};
 use rivet_core::imports::{self, ImportStatus, WorkspaceImport};
-use rivet_core::{ApiError, ErrorCode, ExportId, ImportId, Method};
+use rivet_core::{ApiError, ErrorCode, ExportId, ImportId};
 use rune::{FileDialogOptions, TextEdit, Tx};
 use uuid::Uuid;
 
 use super::{Editor, Section, Settings};
-use crate::actions::data;
+use crate::actions::ReadTarget;
+use crate::actions::data::{self, DataRequest, TransferOutcome};
 use crate::app::{App, Connection};
 
 /// The history survives opening and closing individual job forms.
@@ -50,6 +51,11 @@ pub(crate) struct Archives {
 }
 
 impl Archives {
+    /// Starts a visit with a unique generation so late progress replies from another visit are discarded.
+    pub(super) fn new() -> Self {
+        Self { generation: Uuid::new_v4(), ..Self::default() }
+    }
+
     /// Forget credentials and form fields without disturbing progress or pagination.
     pub(super) fn reset_form(&mut self) {
         self.team = TextEdit::default();
@@ -79,7 +85,7 @@ impl Settings {
             self.items = None;
             self.data = super::Data::new(self.general.original.settings.message_retention);
             self.holds.clear();
-            self.archives = Archives::default();
+            self.archives = Archives::new();
             self.request = Uuid::new_v4();
             self.busy = false;
         }
@@ -96,6 +102,15 @@ fn date(field: &TextEdit) -> Result<Option<Date>, &'static str> {
     input.parse::<Date>().ok().filter(|d| d.to_string() == input).map(Some).ok_or("Enter a date as YYYY-MM-DD or leave the field blank.")
 }
 
+/// Updates the visible import row in place and clears temporary form fields.
+fn apply_import_change(app: &mut App, job: WorkspaceImport) {
+    let Some(p) = &mut app.workspace_settings else { return };
+    if let Some(old) = p.archives.imports.iter_mut().find(|i| i.id == job.id) {
+        *old = job;
+    }
+    p.archives.reset_form();
+}
+
 impl App {
     /// Adds imports without discarding older pages.
     pub(crate) fn load_imports(&mut self) {
@@ -104,7 +119,7 @@ impl App {
         if after.is_none() {
             p.archives.generation = Uuid::new_v4();
         }
-        self.settings_call(imports::ListImports { after, limit: None }, |app, out| {
+        self.data_call(imports::ListImports { after, limit: None }, |app, out| {
             let Some(p) = &mut app.workspace_settings else { return };
             p.archives.imports.extend(out.imports);
             p.archives.next_import = out.next;
@@ -118,7 +133,7 @@ impl App {
         if after.is_none() {
             p.archives.generation = Uuid::new_v4();
         }
-        self.settings_call(compliance::ListExports { after, limit: None }, |app, out| {
+        self.data_call(compliance::ListExports { after, limit: None }, |app, out| {
             let Some(p) = &mut app.workspace_settings else { return };
             p.archives.exports.extend(out.exports);
             p.archives.next_export = out.next;
@@ -159,10 +174,10 @@ impl App {
     }
 
     /// Progress is independent of the foreground request. Discard stale replies after navigation.
-    fn progress_call<M: Method>(&mut self, method: M, apply: fn(&mut Archives, M::Output)) {
-        let Some(p) = &self.workspace_settings else { return };
+    fn progress_call<M: DataRequest>(&mut self, method: M, apply: fn(&mut Archives, M::Output)) {
+        let Some(p) = self.workspace_settings.as_ref().filter(|p| !p.refused) else { return };
         let generation = p.archives.generation;
-        self.backend.read(method, move |app, result| {
+        data::dispatch_request(self, method, ReadTarget::Action, move |app, result| {
             let Some(p) = app.workspace_settings.as_mut().filter(|p| p.archives.generation == generation) else { return };
             p.archives.pending = p.archives.pending.saturating_sub(1);
             match result {
@@ -183,20 +198,31 @@ impl App {
         tx.open_file(options, move |app: &mut App, result, _| {
             let Some(p) = app.current_settings(id) else { return };
             match result {
-                Ok(Some(path)) => data::upload_zip(app, path, move |app, result| {
-                    if let Some(p) = app.current_settings(id) {
-                        p.busy = false;
-                        match result {
-                            Ok(job) => {
-                                let import = job.id;
-                                p.archives.imports.insert(0, job);
-                                app.check_import(import);
-                            }
-                            Err(error) => p.fail_data_request(error),
+                Ok(Some(path)) => data::upload_zip(app, path, move |app, outcome| match outcome {
+                    TransferOutcome::Done(job) => {
+                        if let Some(p) = app.current_settings(id) {
+                            p.busy = false;
+                            let import = job.id;
+                            p.archives.imports.insert(0, job);
+                            app.check_import(import);
+                        } else {
+                            app.toast("ZIP uploaded. Open Slack imports to review it.");
                         }
-                    } else if result.is_ok() {
-                        app.toast("ZIP uploaded. Open Slack imports to review it.");
                     }
+                    TransferOutcome::Failed(error) => {
+                        if let Some(p) = app.current_settings(id) {
+                            p.busy = false;
+                            p.fail_data_request(error);
+                        } else {
+                            app.toast_error("ZIP upload failed. Open Slack imports and try again.");
+                        }
+                    }
+                    TransferOutcome::Cancelled => {
+                        if let Some(p) = app.current_settings(id) {
+                            p.busy = false;
+                        }
+                    }
+                    TransferOutcome::Stale => {}
                 }),
                 Ok(None) => p.busy = false,
                 Err(_) => {
@@ -209,7 +235,7 @@ impl App {
 
     /// The ZIP remains available for another check if the server cannot read it yet.
     pub(crate) fn check_import(&mut self, import: ImportId) {
-        self.settings_call(imports::CheckImport { import }, move |app, job| {
+        self.data_call(imports::CheckImport { import }, move |app, job| {
             let Some(p) = &mut app.workspace_settings else { return };
             if let Some(old) = p.archives.imports.iter_mut().find(|i| i.id == import) {
                 *old = job;
@@ -234,14 +260,24 @@ impl App {
         });
     }
 
-    /// Keep the selected job in view even when it came from an older history page.
-    pub(crate) fn change_import(&mut self, request: impl Method<Output = WorkspaceImport>) {
-        self.settings_call(request, |app, job| {
-            let Some(p) = &mut app.workspace_settings else { return };
-            if let Some(old) = p.archives.imports.iter_mut().find(|i| i.id == job.id) {
-                *old = job;
-            }
-            p.archives.reset_form();
+    /// Stops an active import through the shared action path and keeps the row in view.
+    pub(crate) fn stop_import(&mut self, import: ImportId) {
+        self.data_call(imports::StopImport { import }, apply_import_change);
+    }
+
+    /// Starts a checked import through the shared action path with an optional UI Slack token.
+    fn start_import(&mut self, input: data::StartImport, slack_token: Option<Secret>) {
+        let Some(id) = self.begin_settings() else { return };
+        data::dispatch_start_import(self, input, slack_token, ReadTarget::Window, move |app, answer| {
+            app.finish_data_call(id, answer, apply_import_change);
+        });
+    }
+
+    /// Resumes an inactive import through the shared action path with an optional UI Slack token.
+    fn continue_import(&mut self, input: data::ContinueImport, slack_token: Option<Secret>) {
+        let Some(id) = self.begin_settings() else { return };
+        data::dispatch_continue_import(self, input, slack_token, ReadTarget::Window, move |app, answer| {
+            app.finish_data_call(id, answer, apply_import_change);
         });
     }
 
@@ -259,7 +295,7 @@ impl App {
                 "Rivet continues from the saved position. It keeps existing changes and skips duplicates.",
                 "Resume import",
                 "import-start",
-                move |app| app.change_import(imports::ContinueImport { import, slack_token }),
+                move |app| app.continue_import(data::ContinueImport { import }, slack_token),
             );
         } else if job.status == ImportStatus::Checked
             && let Some(check) = &job.check
@@ -269,10 +305,9 @@ impl App {
                 return;
             }
             let team = a.team.text.trim();
-            let req = imports::StartImport {
+            let req = data::StartImport {
                 import,
                 download_files: a.remote,
-                slack_token,
                 source_team: (!team.is_empty()).then(|| team.to_owned()),
                 skip_unverified_matches: a.skip,
             };
@@ -281,7 +316,7 @@ impl App {
                 "It merges public channels with matching names. Retention applies to original dates. ",
                 "Stopping leaves imported data in place."
             );
-            p.ask(format!("Import {name}?"), detail, "Start import", "import-start", move |app| app.change_import(req));
+            p.ask(format!("Import {name}?"), detail, "Start import", "import-start", move |app| app.start_import(req, slack_token));
         }
     }
 
@@ -334,22 +369,35 @@ impl App {
         if req.include_files {
             detail.push_str(" The ZIP includes file contents.");
         }
-        p.ask("Create workspace export?".into(), detail, "Create export", "export-start", move |app| app.save_settings(req));
+        p.ask("Create workspace export?".into(), detail, "Create export", "export-start", move |app| app.save_data(req));
     }
 
     /// Saves the ZIP outside the workspace cache, even when the reader leaves this page.
     pub(crate) fn download_export(&mut self, export: ExportId) {
         let Some(id) = self.begin_settings() else { return };
-        data::download_zip(self, export, move |app, result| {
-            if let Some(p) = app.current_settings(id) {
-                p.busy = false;
-                match result {
-                    Ok(path) => app.toast(format!("Saved to {path}")),
-                    Err(error) => p.fail_data_request(error),
+        data::download_zip(self, export, move |app, outcome| match outcome {
+            TransferOutcome::Done(path) => {
+                if let Some(p) = app.current_settings(id) {
+                    p.busy = false;
+                    app.toast(format!("Saved to {path}"));
+                } else {
+                    app.toast("Export saved in Downloads.");
                 }
-            } else if result.is_ok() {
-                app.toast("Export saved in Downloads.");
             }
+            TransferOutcome::Failed(error) => {
+                if let Some(p) = app.current_settings(id) {
+                    p.busy = false;
+                    p.fail_data_request(error);
+                } else {
+                    app.toast_error("Export download failed. Open Exports and try again.");
+                }
+            }
+            TransferOutcome::Cancelled => {
+                if let Some(p) = app.current_settings(id) {
+                    p.busy = false;
+                }
+            }
+            TransferOutcome::Stale => {}
         });
     }
 }
