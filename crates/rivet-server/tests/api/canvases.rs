@@ -1099,7 +1099,7 @@ async fn replay_hides_canvases_whose_share_ended(db: PgPool) {
 async fn channel_deletion_locks_the_canvas_before_its_files(db: PgPool) {
     let address = serve(db.clone(), Bus::local()).await;
     let ada = Person::founder(&address, "Ada").await;
-    let plans = ada.channel("plans").await;
+    let plans = ada.call(CreateChannel { name: "plans".into(), purpose: String::new(), private: false }).await.unwrap().channel.id;
     let file = ada.upload("plan.txt", b"plan".to_vec()).await;
     ada.call(Post {
         channel: plans,
