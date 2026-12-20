@@ -7,16 +7,17 @@
 use jiff::tz::TimeZone;
 use rivet_core::member::{MAX_STATUS_TEXT, ScheduledStatus};
 use rune::{El, Key, KeyEvent, Mods, TextEdit, TextStyle, Tx, col, el, icon, row, text};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, DateTimeField, Dialog, Kit, MenuItem, Switch, TextInput};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Kit, MenuItem, Switch, TextInput};
 
 use crate::app::App;
 use crate::icons;
 use crate::preferences::Density;
 use crate::status::{
     ClearAfter, STATUS_EMOJI_BUTTON, STATUS_FIELD, STATUS_PRESETS, ScheduledLoadState, StartAt, StatusDialog, StatusTab,
-    date_value_from_timestamp, default_end_datetime, default_start_datetime, format_starts_label, format_status_summary, format_window,
-    repeated_hour_note_for, zone_name,
+    date_value_from_timestamp, datetime_value_from_timestamp, default_end_datetime, default_start_datetime, format_span,
+    format_starts_label, format_status_summary, format_window, repeated_hour_note_for, zone_name,
 };
+use crate::ui::when::{WhenField, WhenState};
 use crate::ui::{Ui, emoji, emoji_picker, widgets};
 
 /// Mounts the "Set a status" dialog (compose form, scheduled list, or scheduled edit view) into
@@ -307,6 +308,7 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
     }
 
     // Start section: Now vs Later (or date-time directly when editing an existing scheduled status).
+    let start = dialog.check_start(app.now, zone);
     let tz_label = zone_name(zone, app.now);
     let mut start_section = col().key("status-start-section").w_full().gap(6.0);
     let mut start_heading =
@@ -329,7 +331,7 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
                 let zone = s.status_zone();
                 if let Some(d) = &mut s.profile.status_dialog {
                     d.start = StartAt::Now;
-                    d.start_dt.close_picker();
+                    d.start_dt.close();
                     if d.clear_after == ClearAfter::Custom && !d.end_dt_edited {
                         d.end_dt.set_value(default_end_datetime(now, &zone));
                     }
@@ -359,13 +361,15 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
     }
 
     if effective_start == StartAt::Later {
-        let mut field = DateTimeField::new(&dialog.start_dt)
-            .key("status-start-dt")
-            .label("Start date and time")
-            .width(None)
-            .invalid(dialog.start_error.is_some())
-            .on_edit(|s: &mut App| s.profile.status_dialog.as_mut().map_or(&mut s.profile.stray_dt, |d| &mut d.start_dt))
-            .on_change(|s: &mut App, _| {
+        let field = WhenField {
+            key: "status-start-dt",
+            name: "Start",
+            state: &dialog.start_dt,
+            today,
+            min: datetime_value_from_timestamp(app.now, zone),
+            invalid: dialog.start_error.is_some(),
+            edit: |s| s.profile.status_dialog.as_mut().map_or(&mut s.profile.stray_dt, |d| &mut d.start_dt),
+            changed: |s| {
                 let now = s.now;
                 let zone = s.status_zone();
                 if let Some(d) = &mut s.profile.status_dialog {
@@ -378,13 +382,14 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
                     d.end_error = None;
                     d.error = None;
                 }
-            });
-        if let Some(today) = today {
-            field = field.today(today);
+            },
+        };
+        start_section = start_section
+            .child(col().key("status-start-dt-wrap").w_full().on_key_preview(escape_closes_top).child(field.build(k, &mut ui.layer)));
+        if dialog.start_error.is_none() {
+            let line = start.as_ref().map(|&start| (start > app.now).then(|| format!("Starts in {}", format_span(app.now, start))));
+            start_section = start_section.children(when_line(k, "status-start-line", line, &dialog.start_dt));
         }
-        start_section = start_section.child(
-            col().key("status-start-dt-wrap").w_full().on_key_preview(escape_closes_top).child(field.build_with_picker(k, &mut ui.layer)),
-        );
         if let Some(note) = repeated_hour_note_for(dialog.start_dt.value(), dialog.kept_start(), zone) {
             start_section = start_section.child(text(note).key("status-start-tz-note").font(k.ty.small).color(k.c.text_muted).wrap());
         }
@@ -423,7 +428,7 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
                         d.end_dt.set_value(default_end_datetime(base, &zone));
                     }
                 } else {
-                    d.end_dt.close_picker();
+                    d.end_dt.close();
                     d.preserved_end = None;
                 }
                 d.end_error = None;
@@ -440,26 +445,32 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
     let mut clear_section = col().key("status-clear-section").w_full().gap(6.0).child(clear_heading).child(clear_row);
 
     if dialog.clear_after == ClearAfter::Custom {
-        let mut field = DateTimeField::new(&dialog.end_dt)
-            .key("status-end-dt")
-            .label("End date and time")
-            .width(None)
-            .invalid(dialog.end_error.is_some())
-            .on_edit(|s: &mut App| s.profile.status_dialog.as_mut().map_or(&mut s.profile.stray_dt, |d| &mut d.end_dt))
-            .on_change(|s: &mut App, _| {
+        let field = WhenField {
+            key: "status-end-dt",
+            name: "End",
+            state: &dialog.end_dt,
+            today,
+            min: datetime_value_from_timestamp(base_time, zone),
+            invalid: dialog.end_error.is_some(),
+            edit: |s| s.profile.status_dialog.as_mut().map_or(&mut s.profile.stray_dt, |d| &mut d.end_dt),
+            changed: |s| {
                 if let Some(d) = &mut s.profile.status_dialog {
                     d.preserved_end = None;
                     d.end_dt_edited = true;
                     d.end_error = None;
                     d.error = None;
                 }
-            });
-        if let Some(today) = today {
-            field = field.today(today);
+            },
+        };
+        clear_section = clear_section
+            .child(col().key("status-end-dt-wrap").w_full().on_key_preview(escape_closes_top).child(field.build(k, &mut ui.layer)));
+        if dialog.end_error.is_none() {
+            let start = start.as_ref().ok().copied();
+            let verb = if effective_start == StartAt::Now { "Clears in" } else { "Lasts" };
+            let end = dialog.check_end(start, zone);
+            let line = end.as_ref().map(|end| start.zip(*end).map(|(start, end)| format!("{verb} {}", format_span(start, end))));
+            clear_section = clear_section.children(when_line(k, "status-end-line", line, &dialog.end_dt));
         }
-        clear_section = clear_section.child(
-            col().key("status-end-dt-wrap").w_full().on_key_preview(escape_closes_top).child(field.build_with_picker(k, &mut ui.layer)),
-        );
         if let Some(note) = repeated_hour_note_for(dialog.end_dt.value(), dialog.kept_end(), zone) {
             clear_section = clear_section.child(text(note).key("status-end-tz-note").font(k.ty.small).color(k.c.text_muted).wrap());
         }
@@ -541,6 +552,18 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
         form = form.child(col().key("status-error").w_full().child(widgets::problem(k, error)));
     }
     form
+}
+
+/// Draws the line under a date and time: how far away it is, or what is wrong with it.
+///
+/// Draws no problem while the person is in the time box, because half of a time is often wrong.
+fn when_line(k: &Kit, key: &'static str, line: Result<Option<String>, &String>, field: &WhenState) -> Option<El> {
+    let (words, color) = match line {
+        Ok(words) => (words?, k.c.text_muted),
+        Err(_) if field.is_typing() => return None,
+        Err(problem) => (problem.clone(), k.c.danger.fg),
+    };
+    Some(text(words).key(key).font(k.ty.small).color(color).wrap())
 }
 
 /// Draws one selectable radio-chip button used for Start and Clear-after choices.
