@@ -3,7 +3,7 @@
 use super::{Job, missing};
 use crate::actions::ActionError;
 use crate::app::App;
-use rivet_core::{ChannelId, MemberId, WorkspaceId};
+use rivet_core::{ChannelId, ListId, MemberId, WorkspaceId};
 use schemars::Schema;
 use serde_json::{Value, json};
 
@@ -166,7 +166,13 @@ impl Page {
             let before = rows.len();
             rows.retain(|row| {
                 let workspace = row["workspace"]["id"].as_str().and_then(|id| id.parse().ok()).or(target.workspace);
-                let channel = channel_id(row).or_else(|| channel_id(&row["message"]));
+                let channel = channel_id(row).or_else(|| channel_id(&row["message"])).or_else(|| channel_id(&row["list"]));
+                if key == "lists"
+                    && let Some(id) = row["list"]["id"].as_str().and_then(|s| s.parse::<ListId>().ok())
+                    && app.home.as_ref().is_some_and(|h| h.store.is_list_removed(id))
+                {
+                    return false;
+                }
                 if !visible(app, workspace, channel) {
                     return false;
                 }
@@ -175,6 +181,7 @@ impl Page {
                 let joined = app.home.as_ref().is_some_and(|h| h.store.channel(id).is_some());
                 joined
                     || (name != "channels.list"
+                        && key != "lists"
                         && (collection(name).is_none() || key == "pins")
                         && (!row["channel"].is_object() || row["channel"]["kind"] == "public"))
             });

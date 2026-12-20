@@ -6,7 +6,7 @@ pub use rivet_core::lists::{
     DeleteView, Duplicate, EditComment, Get, GetItem, List, ListComments, ListItems, ListShares, ListTemplates, MoveItem, ReorderFields,
     ReorderOptions, Share, Unarchive, Unshare, Update, UpdateField, UpdateItem, UpdateOption, UpdateView,
 };
-use rivet_core::{ChannelId, Empty, ListId, ListItemId, ListViewId, Method};
+use rivet_core::{ApiError, ChannelId, Empty, ListId, ListItemId, ListViewId, Method};
 use serde::{Deserialize, Serialize};
 
 /// Opens the directory, a list, or one of its saved views and item discussions.
@@ -39,6 +39,19 @@ impl Action for Open {
     }
 }
 
+/// Sends one list request through the workspace-scoped path shared by actions and list pages.
+///
+/// Read actions pass [`ReadTarget::Action`] so background queries leave window state untouched.
+/// List pages and all writes pass [`ReadTarget::Window`].
+pub(crate) fn dispatch<M: Action + Method>(
+    app: &mut App,
+    request: M,
+    target: ReadTarget,
+    done: impl FnOnce(&mut App, Result<<M as Method>::Output, ApiError>) + Send + 'static,
+) {
+    target.dispatch(app, request, done);
+}
+
 /// Registers one wire method without duplicating its input or output fields.
 macro_rules! action {
     ($request:ident,$name:literal,$effect:ident,$description:literal) => {
@@ -49,11 +62,8 @@ macro_rules! action {
             type Output = <Self as Method>::Output;
             fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
                 if let Some(reply) = workspace_callback(app, done) {
-                    if Self::EFFECT == Effect::Read {
-                        ReadTarget::Action.dispatch(app, self, reply)
-                    } else {
-                        ReadTarget::Window.dispatch(app, self, reply)
-                    }
+                    let target = if Self::EFFECT == Effect::Read { ReadTarget::Action } else { ReadTarget::Window };
+                    dispatch(app, self, target, reply);
                 }
             }
         }
@@ -127,3 +137,48 @@ action!(AddComment, "lists.add_comment", Send, "Adds a comment to an item's disc
 action!(EditComment, "lists.edit_comment", Send, "Edits the text of one of the caller's own item comments.");
 action!(DeleteComment, "lists.delete_comment", Destroy, "Deletes a comment from an item's discussion thread.");
 action!(ListComments, "lists.list_comments", Read, "Lists one keyset-paged slice of comments on an item, oldest first.");
+
+#[cfg(test)]
+mod tests {
+    //! Verifies the shared list dispatch path for action reads and window calls.
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use super::*;
+    use crate::actions;
+    use crate::backend::Backend;
+    use crate::demo;
+    use rivet_core::lists::ListOutput;
+
+    /// Background list actions leave the window unread state alone, while window dispatches drop
+    /// late replies after the workspace closes.
+    #[test]
+    fn shared_dispatch_isolates_action_reads_and_guards_workspace() {
+        let mut app = demo::app(Backend::null());
+        app.backend.clear_pending();
+
+        let action_done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&action_done);
+        actions::run(&mut app, List::default(), move |res| {
+            assert!(res.is_ok());
+            flag.store(true, Ordering::SeqCst);
+        });
+        let seq = app.home.as_ref().unwrap().store.seq();
+        let call = app.backend.take_call("lists.list").unwrap();
+        call.deliver(&mut app, Ok(ListOutput { lists: Vec::new(), next: None, seq }));
+        assert!(action_done.load(Ordering::SeqCst));
+        assert_eq!(app.backend.pending_count("channels.markRead"), 0);
+
+        let window_done = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&window_done);
+        dispatch(&mut app, List::default(), ReadTarget::Window, move |_, _| {
+            flag.store(true, Ordering::SeqCst);
+        });
+        let call = app.backend.take_call("lists.list").unwrap();
+        app.leave_workspace();
+        call.deliver(&mut app, Ok(ListOutput { lists: Vec::new(), next: None, seq }));
+        assert!(!window_done.load(Ordering::SeqCst));
+    }
+}

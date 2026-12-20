@@ -1,8 +1,8 @@
 //! List navigation, access changes and optimistic moves through the window and null backend.
 use rivet::launch::{DEFAULT_SIZE, SCENES, spec};
 use rivet_client::gateway::Update;
-use rivet_core::lists::{FieldValue, GroupFilter, ListAccess, UpdateItem};
-use rivet_core::{ApiError, Event, EventSeq, FieldId, ListId, ListItemId, OptionId};
+use rivet_core::lists::{FieldValue, GroupFilter, ItemSort, ListAccess, ListItemsOutput, SortDirection, SortTarget, UpdateItem};
+use rivet_core::{ApiError, Event, EventSeq, FieldId, ListId, ListItemId, ListViewId, OptionId};
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
 use uuid::Uuid;
 
@@ -110,7 +110,7 @@ fn live_update_keeps_the_date_draft_and_save_patches_only_that_cell() {
     assert!(rt.find("lists-notice").is_some());
 }
 
-/// A keyboard move appears before either answer. A rejected edit requests the old rank again.
+/// A refused single-request board move restores the card locally without sending an undo request.
 #[test]
 fn refused_board_edit_restores_the_card() {
     let mut rt = window("list-board");
@@ -120,18 +120,183 @@ fn refused_board_edit_restores_the_card() {
     settle(&mut rt);
     key(&mut rt, Key::Left);
     assert!(rt.find(&handle(1)).is_some());
-    let moved = rt.state.backend.take_call("lists.moveItem").expect("move");
-    let row = rt.state.home.as_ref().expect("workspace").store.list_item(list(), item()).expect("first row").clone();
-    rt.update(|app, _| moved.deliver(app, Ok(row.clone())));
+    assert_eq!(rt.state.backend.pending_count("lists.moveItem"), 0);
     let edit = rt.state.backend.take_call("lists.updateItem").expect("change lane");
     let req: UpdateItem = serde_json::from_value(edit.request.clone()).expect("cell update");
     assert_eq!(req.values.get(&FieldId(Uuid::from_u128(1))), Some(&Some(FieldValue::SingleChoice(OptionId(Uuid::from_u128(1))))));
     rt.update(|app, _| edit.deliver_err(app, ApiError::forbidden("You cannot edit this list.")));
-    let undo = rt.state.backend.take_call("lists.moveItem").expect("restore position");
-    rt.update(|app, _| undo.deliver(app, Ok(row)));
+    assert_eq!(rt.state.backend.pending_count("lists.moveItem"), 0);
+    assert_eq!(rt.state.backend.pending_count("lists.updateItem"), 0);
     settle(&mut rt);
     assert!(rt.find(&handle(2)).is_some());
     assert!(rt.find("lists-notice").is_some());
+
+    // A refused same-column reorder also needs no undo request.
+    let reload = rt.state.backend.take_call("lists.listItems").expect("reload after failure");
+    let seq = rt.state.home.as_ref().expect("workspace").store.seq();
+    let items: Vec<_> = rt
+        .state
+        .home
+        .as_ref()
+        .expect("workspace")
+        .store
+        .list_items(list())
+        .into_iter()
+        .filter(|row| row.parent.is_none())
+        .cloned()
+        .collect();
+    rt.update(|app, _| reload.deliver(app, Ok(ListItemsOutput { items, next: None, seq })));
+    settle(&mut rt);
+    rt.update(|_, tx| tx.focus(handle(2), true));
+    settle(&mut rt);
+    key(&mut rt, Key::Down);
+    let reorder = rt.state.backend.take_call("lists.moveItem").expect("vertical reorder");
+    rt.update(|app, _| reorder.deliver_err(app, ApiError::forbidden("You cannot reorder this list.")));
+    assert_eq!(rt.state.backend.pending_count("lists.moveItem"), 0);
+    assert_eq!(rt.state.backend.pending_count("lists.updateItem"), 0);
+    settle(&mut rt);
+    assert!(rt.find(&handle(2)).is_some());
+    assert!(rt.find("lists-notice").is_some());
+}
+
+/// When a cross-column move fails on its second request, undo restores the original field value
+/// instead of guessing neighbours from a filtered cache.
+#[test]
+fn refused_rank_move_restores_original_field_value() {
+    let mut rt = window("list-board");
+    let group = |value| GroupFilter::Option { option: OptionId(Uuid::from_u128(value)) };
+    let handle = |value| format!("move-{:?}-{}", group(value), item());
+    rt.update(|_, tx| tx.focus(handle(2), true));
+    settle(&mut rt);
+    key(&mut rt, Key::Left);
+    let original = rt.state.home.as_ref().expect("workspace").store.list_item(list(), item()).expect("first row").clone();
+    let mut moved_lane = original.clone();
+    moved_lane.values.insert(FieldId(Uuid::from_u128(1)), FieldValue::SingleChoice(OptionId(Uuid::from_u128(1))));
+    let edit = rt.state.backend.take_call("lists.updateItem").expect("change lane");
+    rt.update(|app, _| edit.deliver(app, Ok(moved_lane)));
+    let move_call = rt.state.backend.take_call("lists.moveItem").expect("rank move");
+    rt.update(|app, _| move_call.deliver_err(app, ApiError::invalid("The neighbor item doesn't exist in that group.")));
+    assert_eq!(rt.state.backend.pending_count("lists.moveItem"), 0);
+    let undo = rt.state.backend.take_call("lists.updateItem").expect("restore column");
+    let req: UpdateItem = serde_json::from_value(undo.request.clone()).expect("undo update");
+    assert_eq!(req.values.get(&FieldId(Uuid::from_u128(1))), Some(&Some(FieldValue::SingleChoice(OptionId(Uuid::from_u128(2))))));
+    rt.update(|app, _| undo.deliver(app, Ok(original)));
+    settle(&mut rt);
+    assert!(rt.find(&handle(2)).is_some());
+    assert!(rt.find("lists-notice").is_some());
+}
+
+/// A board view with a custom sort turns off vertical reordering while keeping column moves that
+/// leave `position` untouched.
+#[test]
+fn sorted_board_disables_vertical_reorder_and_keeps_position() {
+    let mut rt = window("list-board");
+    let mut views = rt.state.home.as_ref().expect("workspace").store.list_views(list()).expect("views").to_vec();
+    views[0].sort = Some(ItemSort { target: SortTarget::Title, direction: SortDirection::Asc });
+    event(&mut rt, Event::ListViewsUpdated { list: list(), views });
+    let reload = rt.state.backend.take_call("lists.listItems").expect("sorted reload");
+    let seq = rt.state.home.as_ref().expect("workspace").store.seq();
+    let items: Vec<_> = rt
+        .state
+        .home
+        .as_ref()
+        .expect("workspace")
+        .store
+        .list_items(list())
+        .into_iter()
+        .filter(|row| row.parent.is_none())
+        .cloned()
+        .collect();
+    rt.update(|app, _| reload.deliver(app, Ok(ListItemsOutput { items, next: None, seq })));
+    settle(&mut rt);
+
+    let group = |value| GroupFilter::Option { option: OptionId(Uuid::from_u128(value)) };
+    let handle_first = format!("move-{:?}-{}", group(2), item());
+    let handle_second = format!("move-{:?}-{}", group(2), ListItemId(Uuid::from_u128(4)));
+    rt.update(|_, tx| tx.focus(handle_first.clone(), true));
+    settle(&mut rt);
+    key(&mut rt, Key::Down);
+    assert_eq!(rt.state.backend.pending_count("lists.moveItem"), 0);
+    assert_eq!(rt.state.backend.pending_count("lists.updateItem"), 0);
+
+    rt.update(|_, tx| tx.focus(handle_second, true));
+    settle(&mut rt);
+    key(&mut rt, Key::Up);
+    assert_eq!(rt.state.backend.pending_count("lists.moveItem"), 0);
+    assert_eq!(rt.state.backend.pending_count("lists.updateItem"), 0);
+
+    // Moving across columns still updates the grouping field without calling `lists.moveItem`.
+    rt.update(|_, tx| tx.focus(handle_first, true));
+    settle(&mut rt);
+    key(&mut rt, Key::Left);
+    assert_eq!(rt.state.backend.pending_count("lists.moveItem"), 0);
+    let edit = rt.state.backend.take_call("lists.updateItem").expect("column edit");
+    let req: UpdateItem = serde_json::from_value(edit.request.clone()).expect("column update");
+    assert_eq!(req.values.get(&FieldId(Uuid::from_u128(1))), Some(&Some(FieldValue::SingleChoice(OptionId(Uuid::from_u128(1))))));
+    let mut updated = rt.state.home.as_ref().expect("workspace").store.list_item(list(), item()).expect("first row").clone();
+    updated.values.insert(FieldId(Uuid::from_u128(1)), FieldValue::SingleChoice(OptionId(Uuid::from_u128(1))));
+    rt.update(|app, _| edit.deliver(app, Ok(updated)));
+    settle(&mut rt);
+    assert_eq!(rt.state.backend.pending_count("lists.moveItem"), 0);
+}
+
+/// Items added or deleted by gateway events during a manual-order page request survive the older
+/// HTTP reply.
+#[test]
+fn live_gateway_changes_survive_older_row_page() {
+    let mut rt = window("list-table");
+    press(&mut rt, "list-view-None");
+    let page = rt.state.backend.take_call("lists.listItems").expect("row page");
+    let old_seq = rt.state.home.as_ref().expect("workspace").store.seq();
+    let row1 = rt.state.home.as_ref().expect("workspace").store.list_item(list(), item()).expect("first row").clone();
+    let deleted_id = ListItemId(Uuid::from_u128(2));
+    let row2 = rt.state.home.as_ref().expect("workspace").store.list_item(list(), deleted_id).expect("second row").clone();
+
+    let added_id = ListItemId(Uuid::from_u128(999));
+    let mut added = row1.clone();
+    added.id = added_id;
+    added.title = "Fresh gateway item".into();
+    added.position = "A00V".into();
+    event(&mut rt, Event::ListItemUpdated { item: added });
+    event(&mut rt, Event::ListItemDeleted { list: list(), item: deleted_id });
+    assert!(rt.find(&format!("inspect-{added_id}")).is_some());
+
+    // Deliver the older HTTP page that predates both events.
+    rt.update(|app, _| page.deliver(app, Ok(ListItemsOutput { items: vec![row1, row2], next: None, seq: old_seq })));
+    settle(&mut rt);
+    assert!(rt.find(&format!("inspect-{added_id}")).is_some());
+    assert!(rt.find(&format!("inspect-{deleted_id}")).is_none());
+    assert!(rt.find(&format!("inspect-{}", item())).is_some());
+    assert_eq!(rt.state.backend.pending_count("lists.listItems"), 0);
+}
+
+/// A burst of live item events during an in-flight filtered query coalesces into one follow-up
+/// reload instead of looping or stacking concurrent requests.
+#[test]
+fn busy_filtered_view_coalesces_live_reloads() {
+    let mut rt = window("list-table");
+    let filtered = Some(ListViewId(Uuid::from_u128(2)));
+    press(&mut rt, &format!("list-view-{filtered:?}"));
+    let first = rt.state.backend.take_call("lists.listItems").expect("filtered page");
+    let old_seq = rt.state.home.as_ref().expect("workspace").store.seq();
+    let row1 = rt.state.home.as_ref().expect("workspace").store.list_item(list(), item()).expect("first row").clone();
+
+    for n in 0..5 {
+        let mut live = row1.clone();
+        live.title = format!("Revision {n}");
+        event(&mut rt, Event::ListItemUpdated { item: live });
+    }
+    assert_eq!(rt.state.backend.pending_count("lists.listItems"), 0);
+
+    rt.update(|app, _| first.deliver(app, Ok(ListItemsOutput { items: vec![row1.clone()], next: None, seq: old_seq })));
+    settle(&mut rt);
+    assert_eq!(rt.state.backend.pending_count("lists.listItems"), 1);
+
+    let follow_up = rt.state.backend.take_call("lists.listItems").expect("coalesced reload");
+    let current_seq = rt.state.home.as_ref().expect("workspace").store.seq();
+    rt.update(|app, _| follow_up.deliver(app, Ok(ListItemsOutput { items: vec![row1], next: None, seq: current_seq })));
+    settle(&mut rt);
+    assert_eq!(rt.state.backend.pending_count("lists.listItems"), 0);
 }
 
 /// A directory answer from a closed page must not reopen the page.

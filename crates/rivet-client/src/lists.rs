@@ -459,6 +459,11 @@ impl ListStore {
         out
     }
 
+    /// Returns whether `id` was removed by a gateway event and not restored since.
+    pub(crate) fn is_removed(&self, id: ListId) -> bool {
+        self.removed_at.contains_key(&id)
+    }
+
     /// Looks up one cached [`WorkList`] by ID.
     pub(crate) fn list(&self, id: ListId) -> Option<&WorkList> {
         self.lists.get(&id).map(|c| &c.list)

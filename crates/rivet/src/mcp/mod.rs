@@ -492,9 +492,13 @@ fn finish(app: &mut App, mut pending: Pending) {
         app.agents.book.learn(value);
     }
     let result = result.and_then(|value| {
+        // Re-check the target after learning any document owner from the answer so a first-use
+        // `lists.get` cannot release a list whose channel was excluded or lost in flight.
+        let resolved = app.agents.book.target(app, job.spec, &job.arguments).ok_or_else(missing)?;
+        pending.target = resolved;
         let mut data = app.agents.book.visible(value)?;
         if job.spec.effect == Effect::Read {
-            pending.page.present(app, pending.target, job.spec.name, &mut data)?;
+            pending.page.present(app, resolved, job.spec.name, &mut data)?;
         }
         app.agents.book.visible(data)
     });
