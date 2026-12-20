@@ -131,7 +131,11 @@ fn mount(app: &App, home: &Home, picker: &EmojiPicker, ui: &mut Ui<'_>) {
     ui.layer.push(popover::anchored(k, surface, &picker.anchor_key, placement, 6.0));
 }
 
-/// Handles Escape, Enter, and arrow keys inside the open emoji picker.
+/// Handles Escape and arrow keys inside the open emoji picker.
+///
+/// Return isn't handled here. In the search field it picks the selected emoji, and on a button it
+/// presses that button. An arrow key moves focus from a button back to the search field, so that
+/// Return then picks the emoji the arrows selected.
 ///
 /// While the search field has text, Left and Right remain available to move the text caret; when
 /// the search field is empty (or focus is outside the text input), all four arrow keys move across
@@ -145,6 +149,14 @@ fn handle_picker_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     let query_empty = app.home.as_ref().and_then(|h| h.emoji_picker.as_ref()).is_some_and(|p| p.query.text.is_empty());
     let text_focused = tx.text_focused();
+    let moves_selection = match event.key {
+        Key::Down | Key::Up => true,
+        Key::Left | Key::Right => !text_focused || query_empty,
+        _ => false,
+    };
+    if moves_selection && !text_focused {
+        tx.focus("reaction-search", false);
+    }
     match event.key {
         Key::Down => {
             app.emoji_picker_move(0, 1, tx);
@@ -154,16 +166,12 @@ fn handle_picker_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
             app.emoji_picker_move(0, -1, tx);
             true
         }
-        Key::Left if !text_focused || query_empty => {
+        Key::Left if moves_selection => {
             app.emoji_picker_move(-1, 0, tx);
             true
         }
-        Key::Right if !text_focused || query_empty => {
+        Key::Right if moves_selection => {
             app.emoji_picker_move(1, 0, tx);
-            true
-        }
-        Key::Enter if !text_focused => {
-            app.emoji_picker_submit(tx);
             true
         }
         _ => false,

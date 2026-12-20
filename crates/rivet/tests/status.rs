@@ -652,6 +652,33 @@ fn status_emoji_button_searches_every_emoji() {
     }
 }
 
+/// Return presses the picker's focused button, such as "Remove", instead of picking an emoji. After an
+/// arrow key, Return picks the selected emoji again.
+#[test]
+fn return_presses_the_focused_button_in_the_emoji_picker() {
+    let (mut rt, _, _) = window_with(base_now(), TimeZone::UTC, Some("UTC"), DEFAULT_SIZE);
+    rt.update(|s, tx| s.open_status_dialog(tx));
+    rt.update(|s, _| s.profile.status_dialog.as_mut().unwrap().emoji = "calendar".into());
+    settle(&mut rt);
+
+    press(&mut rt, "status-emoji-btn");
+    rt.update(|_, tx| tx.focus("status-emoji-clear", true));
+    settle(&mut rt);
+    send_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.profile.status_dialog.as_ref().unwrap().emoji, "", "Return removes the emoji");
+    assert!(!rt.state.status_emoji_picker_open());
+
+    press(&mut rt, "status-emoji-btn");
+    rt.update(|_, tx| tx.focus("emoji-cat-flags", true));
+    settle(&mut rt);
+    send_key(&mut rt, Key::Right);
+    let picker = rt.state.home.as_ref().unwrap().emoji_picker.as_ref().expect("picker is open");
+    assert_eq!(picker.selected, 1);
+    let expected = picker.layout.entries[1].shortcode.clone();
+    send_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.profile.status_dialog.as_ref().unwrap().emoji, expected);
+}
+
 /// When the server's answer closes the dialog, the dialog's emoji picker closes too, so it can't
 /// swallow a later Escape or change another status.
 #[test]
