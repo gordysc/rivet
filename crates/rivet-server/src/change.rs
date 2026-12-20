@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use jiff::Timestamp;
-use rivet_core::{ApiError, ChannelId, Event, EventSeq, MemberId, WorkspaceId};
+use rivet_core::{ApiError, ChannelId, Event, EventSeq, ListId, MemberId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
@@ -42,6 +42,8 @@ pub enum Audience {
     Outsiders(ChannelId),
     /// One member, on all their devices.
     Member(MemberId),
+    /// Everyone who currently has read access to this work-tracking list.
+    List(ListId),
 }
 
 impl Audience {
@@ -53,6 +55,7 @@ impl Audience {
             Self::Channel(id) => ("channel", Some(id.0)),
             Self::Outsiders(id) => ("outsiders", Some(id.0)),
             Self::Member(id) => ("member", Some(id.0)),
+            Self::List(id) => ("list", Some(id.0)),
         }
     }
 
@@ -64,6 +67,7 @@ impl Audience {
             ("channel", Some(id)) => Some(Self::Channel(ChannelId(id))),
             ("outsiders", Some(id)) => Some(Self::Outsiders(ChannelId(id))),
             ("member", Some(id)) => Some(Self::Member(MemberId(id))),
+            ("list", Some(id)) => Some(Self::List(ListId(id))),
             _ => None,
         }
     }

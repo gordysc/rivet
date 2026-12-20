@@ -630,6 +630,19 @@ impl App {
                 });
                 self.cache_boot(false);
             }
+            Event::ListUpdated { .. }
+            | Event::ListRemoved { .. }
+            | Event::ListFieldsUpdated { .. }
+            | Event::ListViewsUpdated { .. }
+            | Event::ListItemUpdated { .. }
+            | Event::ListPositionsUpdated { .. }
+            | Event::ListItemDeleted { .. }
+            | Event::ListCommentAdded { .. }
+            | Event::ListCommentUpdated { .. }
+            | Event::ListCommentDeleted { .. } => {
+                // Work-tracking lists are fetched on demand; only advance the cached sequence.
+                self.cache_boot(false);
+            }
             Event::MessagesPurged { channel, messages, .. } => {
                 // Saving only the new `seq` would leave the expired text on this computer, and the
                 // server never sends the purge again.

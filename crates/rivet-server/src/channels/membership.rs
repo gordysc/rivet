@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::channels::{Access, PAGE, access, add, announce, entry, escape_like, fetch, remove};
-use crate::{App, Error, Result, groups, members, messages, threads};
+use crate::{App, Error, Result, groups, lists, members, messages, threads};
 
 /// Handles `channels.join`, adding the caller to a readable public channel.
 pub(super) async fn join(app: App, actor: Actor, req: Join) -> Result<ChannelEntry> {
@@ -125,6 +125,7 @@ pub(super) async fn invite(app: App, actor: Actor, req: Invite) -> Result<Empty>
     let now = app.now();
     groups::refresh_for_guests(&mut change, channel.id, &to_add).await?;
     threads::on_channel_access_restored(&mut change, actor.workspace, channel.id, updated.kind, &to_add, now).await?;
+    lists::on_channel_members_added(&mut change, channel.id, &to_add).await?;
     announce(&mut change, updated).await?;
     let notice = messages::record(&mut change, &actor, channel.id, MessageKind::Notice, &invite_notice(&to_add)).await?;
     crate::activity::on_channel_invite(&mut change, actor.workspace, channel.id, actor.member, notice.id, notice.seq, &to_add, now).await?;

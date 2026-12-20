@@ -24,6 +24,7 @@ use crate::gateway::{self, Hub};
 use crate::imports::{ImportOptions, ImportRuntime};
 use crate::limits::{LimitRules, Limiter};
 use crate::links::{LinkPreviewOptions, LinkRuntime};
+use crate::lists::ListLimits;
 use crate::mail::Mailer;
 use crate::metrics::Metrics;
 use crate::ops::{Drain, DrainConfig};
@@ -34,7 +35,8 @@ use crate::storage::Storage;
 use crate::totp::SecretKey;
 use crate::{
     accounts, activity, admin, apps, bookmarks, channels, compliance, drafts, emoji, exports, files, groups, imports, invites, links,
-    members, messages, metrics, notify, ops, pins, presence, reminders, saved, scheduled, scim, search, sections, sso, threads, workspaces,
+    lists, members, messages, metrics, notify, ops, pins, presence, reminders, saved, scheduled, scim, search, sections, sso, threads,
+    workspaces,
 };
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
@@ -169,6 +171,8 @@ pub struct AppOptions {
     pub drain: DrainConfig,
     /// OpenID Connect settings, operator-verified domains, and outbound fetch policy.
     pub sso: SsoOptions,
+    /// Per-workspace and per-list limits enforced by [`crate::lists`].
+    pub list_limits: ListLimits,
     /// Timing and TTL settings for message retention, released-hold cleanup, and event log trimming.
     pub compliance: ComplianceOptions,
     /// Timeouts, retry policy, concurrency limits, and test-only targets for outgoing app events.
@@ -196,6 +200,7 @@ impl Default for AppOptions {
             links: LinkPreviewOptions::default(),
             drain: DrainConfig::default(),
             sso: SsoOptions::default(),
+            list_limits: ListLimits::default(),
             compliance: ComplianceOptions::default(),
             app_events: AppEventsOptions::default(),
             exports: ExportOptions::default(),
@@ -245,6 +250,8 @@ pub struct App {
     pub drain: Arc<Drain>,
     /// OpenID Connect runtime, discovery and JWKS caches, and operator-verified domain map.
     pub sso: Arc<SsoRuntime>,
+    /// Per-workspace and per-list limits enforced by [`crate::lists`].
+    pub list_limits: ListLimits,
     /// Timing and TTL settings for message retention, legal hold cleanup, and event log trimming.
     pub compliance: ComplianceOptions,
     /// Background outgoing app event runtime, TLS config, concurrency limits, and worker wake handle.
@@ -353,6 +360,7 @@ impl App {
             metrics,
             drain,
             sso: Arc::new(SsoRuntime::new(options.sso)),
+            list_limits: options.list_limits,
             compliance: options.compliance,
             app_events: Arc::new(AppEventsRuntime::new(options.app_events)),
             exports: Arc::new(ExportRuntime::new(options.exports)),
@@ -433,6 +441,7 @@ impl App {
         let rpc = drafts::routes(rpc);
         let rpc = files::routes(rpc);
         let rpc = links::routes(rpc);
+        let rpc = lists::routes(rpc);
         let rpc = emoji::routes(rpc);
         let rpc = sso::routes(rpc);
         let rpc = scim::routes(rpc);

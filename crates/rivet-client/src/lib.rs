@@ -11,6 +11,7 @@ mod activity;
 pub mod api;
 pub mod download;
 pub mod gateway;
+pub mod lists;
 pub mod sections;
 pub mod session;
 pub mod store;

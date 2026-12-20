@@ -831,6 +831,7 @@ mod tests {
                 "interactions.",
                 "invites.",
                 "links.",
+                "lists.",
                 "modals.",
                 "notifications.",
                 "presence.",

@@ -24,6 +24,7 @@ mod harness;
 mod imports;
 mod limits;
 mod links;
+mod lists;
 mod members;
 mod messages;
 mod notify;
