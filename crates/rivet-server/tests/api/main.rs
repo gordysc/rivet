@@ -14,6 +14,7 @@ mod channels;
 mod compliance;
 mod drafts;
 mod emoji;
+mod exports;
 mod files;
 mod forward;
 mod gateway;

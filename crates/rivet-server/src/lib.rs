@@ -24,6 +24,7 @@ pub mod config;
 pub mod drafts;
 pub mod emoji;
 pub mod error;
+pub mod exports;
 pub mod files;
 pub mod gateway;
 pub mod groups;

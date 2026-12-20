@@ -44,7 +44,7 @@ pub mod workspace;
 pub use error::{ApiError, ErrorCode};
 pub use event::Event;
 pub use id::{
-    AccountId, AppEventId, AuditLogId, BookmarkId, BotAppId, BotTokenId, ChannelId, EmojiId, EventSeq, FileId, GroupId, InviteId,
+    AccountId, AppEventId, AuditLogId, BookmarkId, BotAppId, BotTokenId, ChannelId, EmojiId, EventSeq, ExportId, FileId, GroupId, InviteId,
     LegalHoldId, MemberId, MessageId, OrgId, PreservedFileId, PreservedMessageId, PreviewImageId, ReminderId, ScheduledMessageId,
     ScheduledStatusId, ScimTokenId, SectionId, SessionId, SsoProviderId, WebhookId, WorkspaceId,
 };
