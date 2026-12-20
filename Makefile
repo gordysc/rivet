@@ -164,12 +164,15 @@ app/demo: app/build
 ## app/dev: run a debug build with its logs on (quicker to rebuild, slower to run)
 .PHONY: app/dev
 app/dev:
-	RIVET_LOG="$${RIVET_LOG:-info,rivet=debug,rivet_client=debug}" cargo run --locked -p rivet
+	cargo build --locked -p rivet
+	@scripts/sign-app.sh "$(TARGET)/debug/rivet"
+	RIVET_LOG="$${RIVET_LOG:-info,rivet=debug,rivet_client=debug}" $(TARGET)/debug/rivet
 
 ## app/build: build the app into target/release/rivet
 .PHONY: app/build
 app/build:
 	cargo build --release --locked -p rivet
+	@scripts/sign-app.sh "$(TARGET)/release/rivet"
 
 ## app/snap: draw a page to a PNG without a window (SCENE=thread THEME=light SIZE=860x520)
 .PHONY: app/snap
