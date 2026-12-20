@@ -98,6 +98,8 @@ ids! {
     PreservedFileId,
     /// One bearer token issued for an organisation's SCIM 2.0 provisioning client.
     ScimTokenId,
+    /// A workspace data export job.
+    ExportId,
 }
 
 /// A position in a workspace's event log.
