@@ -279,6 +279,22 @@ pub struct ComposerState {
     pub refining: Option<Refining>,
     /// Who refined this draft, until it changes again or the person undoes it.
     pub refined: Option<Provider>,
+    /// The writing area's height in points when it was last laid out, or 0 before that. A drag
+    /// starts from it while the box still fits its text.
+    pub field_height: f32,
+    /// The drag that is resizing this composer, from its press to its release.
+    pub resizing: Option<Resizing>,
+}
+
+/// A drag on the edge of a composer. [`ComposerState::resizing`] holds it while the pointer is down.
+#[derive(Clone, Copy, Debug)]
+pub struct Resizing {
+    /// The writing area's height in points when the drag began.
+    pub from: f32,
+    /// The saved height before the drag, put back if the drag is cancelled.
+    pub before: Option<u16>,
+    /// Whether the pointer has gone far enough to be a drag and not a click.
+    pub moved: bool,
 }
 
 /// A request to a provider to refine a draft. Dropping it stops the request.

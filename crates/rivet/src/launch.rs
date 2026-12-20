@@ -52,6 +52,8 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("suggest-channel", demo::suggest_channel_scene),
     ("suggest-emoji", demo::suggest_emoji_scene),
     ("composer-long", demo::composer_long_scene),
+    ("composer-resized", demo::composer_resized_scene),
+    ("composer-resized-small", demo::composer_resized_small_scene),
     ("editing", demo::editing_scene),
     ("failed-edit", demo::failed_edit_scene),
     ("channel-draft", demo::channel_draft_scene),

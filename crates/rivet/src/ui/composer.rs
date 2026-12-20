@@ -1,12 +1,12 @@
 //! Shared rich message composer used by channels, threads and inline message editing.
 
-use rune::{Align, El, Icon, Key, Side, TextEdit, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Align, Cursor, Drag, El, Icon, Key, Orientation, Phase, Side, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, PopupItem, PopupList, Spinner, TextArea, TextInput};
 use tokio::sync::oneshot;
 
 use crate::app::{App, Home, Place};
 use crate::compose::{
-    self, ComposerState, ComposerTarget, Editing, Format, HighlightColors, LinkEditor, Refining, Suggestion, Trigger, TriggerKind,
+    self, ComposerState, ComposerTarget, Editing, Format, HighlightColors, LinkEditor, Refining, Resizing, Suggestion, Trigger, TriggerKind,
 };
 use crate::pages::schedule;
 use crate::preferences::{Density, Preferences};
@@ -22,6 +22,16 @@ const MAX_GROW_ROWS: usize = 32;
 const MIN_FIELD_HEIGHT: f32 = 72.0;
 /// Maximum editable area height in points so a tall window never lets the composer dominate.
 const MAX_FIELD_HEIGHT: f32 = 260.0;
+/// Maximum rows when the person chose the height, high enough that only that height limits the field.
+const MAX_CHOSEN_ROWS: usize = 400;
+/// One line of the text area in points at 100% text size.
+const FIELD_LINE: f32 = 17.5;
+/// Padding in points that the text area puts above its text, and again below.
+const FIELD_PADDING: f32 = 8.0;
+/// How thick the strip that resizes a composer is, in points. Half of it is outside the card.
+const RESIZE_GRIP: f32 = 8.0;
+/// How far in points the pointer moves on the strip before a press becomes a drag.
+const RESIZE_SLOP: f32 = 3.0;
 /// Default popup width in points for `@`, `#`, and `:` suggestions.
 const SUGGESTION_WIDTH: f32 = 320.0;
 /// Maximum popup height in points before the suggestion list scrolls.
@@ -33,6 +43,8 @@ const SUGGESTION_MAX_HEIGHT: f32 = 240.0;
 struct Keys {
     /// Outer composer card, used as the suggestion popup anchor.
     box_anchor: &'static str,
+    /// Strip along the card's top edge that resizes it. Inline editing doesn't draw it.
+    resize: &'static str,
     /// Multi-line text field.
     field: &'static str,
     /// Formatting toolbar strip. Not `toolbar`: that is the key of the window's own bar.
@@ -72,6 +84,7 @@ const fn keys_for(target: ComposerTarget) -> Keys {
     match target {
         ComposerTarget::Place(Place { thread: None, .. }) => Keys {
             box_anchor: "composer-box",
+            resize: "composer-resize",
             field: "message-field",
             toolbar: "format-toolbar",
             toggle_toolbar: "toggle-toolbar",
@@ -91,6 +104,7 @@ const fn keys_for(target: ComposerTarget) -> Keys {
         },
         ComposerTarget::Place(Place { thread: Some(_), .. }) => Keys {
             box_anchor: "reply-composer-box",
+            resize: "reply-composer-resize",
             field: "reply-field",
             toolbar: "reply-toolbar",
             toggle_toolbar: "reply-toggle-toolbar",
@@ -110,6 +124,7 @@ const fn keys_for(target: ComposerTarget) -> Keys {
         },
         ComposerTarget::Edit => Keys {
             box_anchor: "edit-box",
+            resize: "edit-resize",
             field: "edit-field",
             toolbar: "edit-toolbar",
             toggle_toolbar: "edit-toggle-toolbar",
@@ -151,15 +166,60 @@ fn format_icon(format: Format) -> &'static Icon {
     }
 }
 
-/// Computes the editable area's max height so the whole composer grows to roughly one third of the
-/// window height and then scrolls.
-fn field_max_height(k: &Kit, window_height: f32, toolbar_open: bool, link_open: bool, has_files: bool, compact: bool) -> f32 {
+/// Adds up the composer's parts around its editable area, in points.
+fn chrome_height(k: &Kit, toolbar_open: bool, link_open: bool, has_files: bool, compact: bool) -> f32 {
     let toolbar_h = if toolbar_open { k.text_size(if compact { 30.0 } else { 34.0 }) } else { 0.0 };
     let link_h = if link_open { k.text_size(44.0) } else { 0.0 };
     let files_h = if has_files { k.text_size(if compact { 58.0 } else { 68.0 }) } else { 0.0 };
     let footer_h = k.text_size(if compact { 32.0 } else { 36.0 });
+    toolbar_h + link_h + files_h + footer_h
+}
+
+/// Computes the editable area's max height so the whole composer grows to roughly one third of the
+/// window height and then scrolls. `chrome` is what [`chrome_height`] returns.
+fn field_max_height(k: &Kit, window_height: f32, chrome: f32, compact: bool) -> f32 {
     let min_h = k.text_size(if compact { 48.0 } else { MIN_FIELD_HEIGHT }).min(window_height * 0.24);
-    (window_height / 3.0 - (toolbar_h + link_h + files_h + footer_h)).clamp(min_h, MAX_FIELD_HEIGHT)
+    (window_height / 3.0 - chrome).clamp(min_h, MAX_FIELD_HEIGHT)
+}
+
+/// Space in points above the editable area, and again below it.
+const fn field_inset(compact: bool) -> f32 {
+    if compact { 1.0 } else { 2.0 }
+}
+
+/// How tall a person can make the writing area.
+#[derive(Clone, Copy)]
+struct HeightLimits {
+    /// The height of one line of text in points.
+    min: f32,
+    /// The height in points that makes the whole composer two thirds of the window.
+    max: f32,
+}
+
+impl HeightLimits {
+    /// Works out the limits in a window `window_height` points tall. `chrome` is what
+    /// [`chrome_height`] returns.
+    fn new(k: &Kit, window_height: f32, chrome: f32, compact: bool) -> Self {
+        let min = (k.text_size(FIELD_LINE) + 2.0 * (FIELD_PADDING + field_inset(compact))).ceil();
+        // Keeps the limits in order in a window too short for both, as `clamp` panics otherwise.
+        Self { min, max: (window_height * 2.0 / 3.0 - chrome).floor().max(min) }
+    }
+
+    /// Brings `height` inside the limits.
+    const fn clamp(self, height: f32) -> f32 {
+        height.clamp(self.min, self.max)
+    }
+}
+
+/// How a channel or thread composer is resized. Inline editing has none.
+#[derive(Clone, Copy)]
+struct Resize {
+    /// The conversation whose composer this is.
+    place: Place,
+    /// How tall its writing area can be.
+    limits: HeightLimits,
+    /// The height in points that the person chose, inside `limits`. `None` fits the text.
+    chosen: Option<f32>,
 }
 
 /// Draws a channel or thread composer card and pushes its suggestion popup into `ui.layer` when
@@ -172,7 +232,10 @@ pub fn channel_view(app: &App, home: &Home, place: Place, placeholder: &str, ui:
     let edit = home.drafts.get(&place).unwrap_or(&empty_edit);
     let state = home.composers.get(&place).unwrap_or(&empty_state);
     let has_files = home.attach.has_files(place);
-    let max_h = field_max_height(ui.k, ui.height, home.toolbar_visible, state.link.is_some(), has_files, compact);
+    let chrome = chrome_height(ui.k, home.toolbar_visible, state.link.is_some(), has_files, compact);
+    let max_h = field_max_height(ui.k, ui.height, chrome, compact);
+    let limits = HeightLimits::new(ui.k, ui.height, chrome, compact);
+    let chosen = ui.prefs.composer_height.map(|height| limits.clamp(f32::from(height)));
     let active_option = mount_suggestions(app, home, target, edit, state, ui, compact);
     let attachments = attach::composer_strip(ui.k, home, place, ui.height, compact);
     let focused_rename = home.attach.renaming.as_ref().is_some_and(|r| r.place == place && r.edit.focused);
@@ -197,6 +260,7 @@ pub fn channel_view(app: &App, home: &Home, place: Place, placeholder: &str, ui:
             scheduling: home.later.is_scheduling(place),
             focused_extra: focused_rename,
             schedule_menu_open: home.later.schedule_menu == Some(place),
+            resize: Some(Resize { place, limits, chosen }),
         },
     )
 }
@@ -207,7 +271,8 @@ pub fn channel_view(app: &App, home: &Home, place: Place, placeholder: &str, ui:
 /// in `ui.layer`.
 pub fn edit_view(k: &Kit, toolbar_visible: bool, editing: &Editing, window_height: f32, prefs: &Preferences) -> El {
     let compact = prefs.density == Density::Compact;
-    let max_h = field_max_height(k, window_height, toolbar_visible, editing.ui.link.is_some(), false, compact).min(220.0);
+    let chrome = chrome_height(k, toolbar_visible, editing.ui.link.is_some(), false, compact);
+    let max_h = field_max_height(k, window_height, chrome, compact).min(220.0);
     composer_card(
         k,
         CardSpec {
@@ -229,6 +294,7 @@ pub fn edit_view(k: &Kit, toolbar_visible: bool, editing: &Editing, window_heigh
             scheduling: false,
             focused_extra: false,
             schedule_menu_open: false,
+            resize: None,
         },
     )
 }
@@ -282,6 +348,8 @@ struct CardSpec<'a> {
     focused_extra: bool,
     /// Whether this composer's quick-schedule menu beside Send is currently open.
     schedule_menu_open: bool,
+    /// How the card is resized, or `None` when it only fits its text.
+    resize: Option<Resize>,
 }
 
 /// Builds the full composer card: optional toolbar, optional link bar, auto-growing text area,
@@ -295,13 +363,14 @@ fn composer_card(k: &Kit, mut spec: CardSpec<'_>) -> El {
     let colors = HighlightColors { marker: k.c.text_faint, accent: k.c.text_accent, code_bg: k.c.layer_02 };
     let spans = compose::highlight_spans(spec.edit, colors);
 
+    let chosen = spec.resize.and_then(|resize| resize.chosen);
     let field = TextArea::new(spec.edit)
         .label(spec.placeholder)
         .placeholder(spec.placeholder)
         .width(None)
         .plain()
-        .auto_grow(1, MAX_GROW_ROWS)
-        .max_height(spec.max_h)
+        .auto_grow(1, if chosen.is_some() { MAX_CHOSEN_ROWS } else { MAX_GROW_ROWS })
+        .max_height(chosen.unwrap_or(spec.max_h))
         .scroll_bar(true)
         .scroll_fade(rune::ScrollFade::strength(10.0))
         .spans(spans)
@@ -323,7 +392,20 @@ fn composer_card(k: &Kit, mut spec: CardSpec<'_>) -> El {
     if let Some(link) = &spec.state.link {
         inner = inner.child(link_bar(k, target, keys, link));
     }
-    inner = inner.child(col().w_full().px(4.0).py(if spec.compact { 1.0 } else { 2.0 }).child(field));
+    let mut writing = col().w_full().px(4.0).py(field_inset(spec.compact));
+    writing = match chosen {
+        // The field fills the height, so a press anywhere in it puts the caret in the text.
+        Some(height) => writing.h(height).child(field.grow(1.0).shrink().min_h(0.0)),
+        None => writing.child(field),
+    };
+    if let Some(Resize { place, .. }) = spec.resize {
+        writing = writing.on_layout_tx(move |s: &mut App, [_, _, _, height], tx: &mut Tx| {
+            s.composer_measured(place, height);
+            // Only a later drag reads the height, so nothing has to be drawn again.
+            tx.live_only();
+        });
+    }
+    inner = inner.child(writing);
     if let Some(reason) = spec.error {
         inner = inner.child(col().key("edit-error").w_full().px(10.0).pb(6.0).child(widgets::problem(k, reason)));
     }
@@ -336,14 +418,61 @@ fn composer_card(k: &Kit, mut spec: CardSpec<'_>) -> El {
 
     // Inset `inner` by 1 pt so the toolbar's fill never paints over the outer 1 pt border, and
     // keep `.clip_rounded` on `inner` so the outer focus ring stays unclipped.
-    el().key(keys.box_anchor)
+    let mut card = el()
+        .key(keys.box_anchor)
         .w_full()
         .padding(1.0)
         .radius(k.radius.lg)
         .fill(k.c.bg_base)
         .border(1.0, if focused { k.c.border_focus } else { k.c.border_strong })
         .focus_within_ring(1.5, 0.0, k.c.border_focus.alpha(0.35))
-        .child(inner)
+        .child(inner);
+    if let Some(resize) = spec.resize {
+        card = card.child(resize_grip(k, keys, resize, spec.state));
+    }
+    card
+}
+
+/// Draws the strip along the card's top edge that resizes it. A small bar shows on it while the
+/// pointer or the keyboard is there.
+///
+/// Up, Down, Page Up, Page Down, Home and End resize it from the keyboard.
+fn resize_grip(k: &Kit, keys: Keys, resize: Resize, state: &ComposerState) -> El {
+    let Resize { place, limits, chosen } = resize;
+    let height = chosen.unwrap_or_else(|| limits.clamp(state.field_height));
+    let line = k.text_size(FIELD_LINE);
+    let bar = el().size(36.0, 4.0).radius(2.0).a11y_hidden();
+    let bar = if state.resizing.is_some() { bar.fill(k.c.border_focus) } else { bar.fill(k.c.icon_muted).group_opacity(0.0, 1.0) };
+    let outside = RESIZE_GRIP / -2.0;
+    row()
+        .key(keys.resize)
+        .pin(Some(0.0), Some(outside), Some(0.0), None)
+        .h(RESIZE_GRIP)
+        .center()
+        .hover_group()
+        .cursor(Cursor::ResizeRow)
+        // Dragging leaves the caret in the message.
+        .preserve_focus_on_press(true)
+        .role("separator")
+        .orientation(Orientation::Horizontal)
+        .label("Resize message box")
+        .help("Drag to resize. Double-click to fit the text.")
+        .range_value(f64::from(height), f64::from(limits.min), f64::from(limits.max))
+        .range_step(f64::from(line))
+        .on_drag(move |s: &mut App, drag: &mut Drag, tx: &mut Tx| s.composer_resize_drag(place, limits, drag, tx))
+        .on_double_press(move |s: &mut App| s.composer_fit_text())
+        .on_step(move |s: &mut App, steps: i32, _: &mut Tx| {
+            // Page Up and Page Down give ten steps, so the number is small and converts exactly.
+            #[expect(clippy::cast_precision_loss, reason = "a step count is at most ten")]
+            let by = steps as f32 * line;
+            s.composer_resize_to(place, limits, s.composer_height(place, limits) + by);
+        })
+        .on_step_limit(move |s: &mut App, to_max: bool, _: &mut Tx| {
+            s.composer_resize_to(place, limits, if to_max { limits.max } else { limits.min });
+        })
+        .focusable(true)
+        .keyboard_focus_only()
+        .child(bar)
 }
 
 /// Draws the hideable formatting toolbar strip across the top of the composer card.
@@ -787,12 +916,90 @@ fn suggestion_item(k: &Kit, home: &Home, suggestion: &Suggestion, compact: bool)
     }
 }
 
+/// Rounds a height in points to the whole number that [`Preferences::composer_height`] keeps.
+fn whole_points(height: f32) -> u16 {
+    // `as` from a float keeps the nearest value that fits, and turns NaN into 0.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a height on screen fits")]
+    let points = height.round() as u16;
+    points
+}
+
 /// Interactive composer actions on [`App`], shared by channels, threads, and inline editing.
 impl App {
     /// Shows or hides the formatting toolbar across composers.
     pub fn toggle_toolbar(&mut self) {
         if let Some(home) = &mut self.home {
             home.toolbar_visible = !home.toolbar_visible;
+        }
+    }
+
+    /// Remembers how tall the writing area in `place` was laid out, in points.
+    fn composer_measured(&mut self, place: Place, height: f32) {
+        if let Some(home) = &mut self.home {
+            home.composers.entry(place).or_default().field_height = height;
+        }
+    }
+
+    /// Returns the height in points that the writing area in `place` has now: the one the person
+    /// chose, or the one that fits the text.
+    fn composer_height(&self, place: Place, limits: HeightLimits) -> f32 {
+        let measured = || self.home.as_ref().and_then(|home| home.composers.get(&place)).map_or(0.0, |state| state.field_height);
+        limits.clamp(self.preferences.composer_height.map_or_else(measured, f32::from))
+    }
+
+    /// Follows a drag on the top edge of the composer in `place`. Up makes it taller. The height is
+    /// saved on release, and a cancelled drag puts the old one back.
+    fn composer_resize_drag(&mut self, place: Place, limits: HeightLimits, drag: &Drag, tx: &mut Tx) {
+        let from = self.composer_height(place, limits);
+        let before = self.preferences.composer_height;
+        let Some(home) = &mut self.home else { return };
+        let state = home.composers.entry(place).or_default();
+        match drag.phase {
+            Phase::Down => state.resizing = Some(Resizing { from, before, moved: false }),
+            Phase::Move => {
+                let Some(resizing) = &mut state.resizing else { return tx.live_only() };
+                if !resizing.moved && drag.dy.abs() <= RESIZE_SLOP {
+                    return tx.live_only();
+                }
+                resizing.moved = true;
+                let height = whole_points(limits.clamp(resizing.from - drag.dy));
+                if self.preferences.composer_height == Some(height) {
+                    return tx.live_only();
+                }
+                self.preferences.composer_height = Some(height);
+                // Without this the edge springs after the pointer instead of staying under it.
+                tx.instant();
+            }
+            Phase::Up => {
+                // `take` ends the drag whichever way it finished.
+                let Some(resizing) = state.resizing.take() else { return };
+                if !resizing.moved {
+                    return;
+                }
+                if drag.cancelled() {
+                    self.preferences.composer_height = resizing.before;
+                } else {
+                    self.composer_resize_to(place, limits, from);
+                }
+            }
+        }
+    }
+
+    /// Makes the writing area `height` points tall, inside `limits`, and saves that.
+    ///
+    /// At one line with a one-line draft it fits the text again, so that making the box small
+    /// doesn't stop it growing for the next long message.
+    fn composer_resize_to(&mut self, place: Place, limits: HeightLimits, height: f32) {
+        let height = limits.clamp(height);
+        let one_line = self.composer_edit(ComposerTarget::Place(place)).is_none_or(|edit| !edit.text.contains('\n'));
+        self.preferences.composer_height = if height <= limits.min && one_line { None } else { Some(whole_points(height)) };
+        self.save_preferences();
+    }
+
+    /// Lets composers fit their text again, after the person chose a height.
+    pub fn composer_fit_text(&mut self) {
+        if self.preferences.composer_height.take().is_some() {
+            self.save_preferences();
         }
     }
 

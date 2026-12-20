@@ -989,6 +989,18 @@ pub fn composer_long_scene(app: &mut App) {
     }
 }
 
+/// The message box dragged taller than its short draft.
+pub fn composer_resized_scene(app: &mut App) {
+    composer_toolbar_scene(app);
+    app.preferences.composer_height = Some(240);
+}
+
+/// The message box dragged shorter than its long draft, which scrolls.
+pub fn composer_resized_small_scene(app: &mut App) {
+    composer_long_scene(app);
+    app.preferences.composer_height = Some(56);
+}
+
 /// Editing your own message in place with the inline composer.
 pub fn editing_scene(app: &mut App) {
     let place = Place { channel: channel_id(GENERAL), thread: None };

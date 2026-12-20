@@ -1454,3 +1454,147 @@ fn a_typed_api_key_is_not_kept() {
     runtime.update(|s, _| s.close_preferences());
     assert_eq!(runtime.state.writing.key.text, "");
 }
+
+/// The height in points of the element keyed by `key`, as it's drawn.
+fn height(runtime: &Runtime<rivet::app::App>, key: &str) -> f32 {
+    let found = runtime.elements().into_iter().find(|element| element.key.as_deref() == Some(key));
+    found.unwrap_or_else(|| panic!("{key} is on the page")).rect[3]
+}
+
+/// Presses the element keyed by `key` and moves the pointer `dy` points down, without letting go.
+/// Returns where the pointer is.
+fn drag_down(runtime: &mut Runtime<rivet::app::App>, key: &str, dy: f32) -> (f32, f32) {
+    let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("{key} is on the page"));
+    runtime.pointer_move(x, y);
+    runtime.pointer_down(x, y);
+    runtime.pointer_move(x, y + dy);
+    settle(runtime);
+    (x, y + dy)
+}
+
+/// Drags the element keyed by `key` by `dy` points and lets go.
+fn drag(runtime: &mut Runtime<rivet::app::App>, key: &str, dy: f32) {
+    let (x, y) = drag_down(runtime, key, dy);
+    runtime.pointer_up(x, y);
+    settle(runtime);
+}
+
+/// Checks that dragging the edge up makes the box taller by as much, dragging down makes it smaller,
+/// and a double-click fits it to the text again.
+#[test]
+fn dragging_the_message_box_resizes_it() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    let fitted = height(&runtime, "composer-box");
+
+    drag(&mut runtime, "composer-resize", -120.0);
+    assert!((height(&runtime, "composer-box") - fitted - 120.0).abs() <= 1.0, "the edge follows the pointer up");
+    drag(&mut runtime, "composer-resize", 50.0);
+    assert!((height(&runtime, "composer-box") - fitted - 70.0).abs() <= 1.0, "the edge follows the pointer down");
+
+    let (x, y) = runtime.find("composer-resize").unwrap();
+    for _ in 0..2 {
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+    }
+    settle(&mut runtime);
+    assert_eq!(runtime.state.preferences.composer_height, None);
+    assert!((height(&runtime, "composer-box") - fitted).abs() <= 1.0, "a double-click fits the text");
+}
+
+/// Checks that the box stays between one line and two thirds of the window, and that a box made as
+/// small as it goes grows with the text again.
+#[test]
+fn the_message_box_has_a_smallest_and_a_largest_size() {
+    for size in [DEFAULT_SIZE, MIN_SIZE] {
+        let mut runtime = window("channel", size);
+        let fitted = height(&runtime, "composer-box");
+        drag(&mut runtime, "composer-resize", -2000.0);
+        let tallest = height(&runtime, "composer-box");
+        assert!(tallest > fitted && tallest <= size.1 * 2.0 / 3.0 + 4.0, "{tallest} in a window of {size:?}");
+        assert!(runtime.find("transcript").is_some());
+
+        drag(&mut runtime, "composer-resize", 2000.0);
+        assert_eq!(runtime.state.preferences.composer_height, None, "the smallest box fits its text");
+        assert!((height(&runtime, "composer-box") - fitted).abs() <= 1.0);
+    }
+}
+
+/// Checks that a long draft can be made small to see more messages, and stays small.
+#[test]
+fn a_long_draft_stays_as_small_as_it_was_made() {
+    let mut runtime = window("composer-long", DEFAULT_SIZE);
+    let fitted = height(&runtime, "composer-box");
+    drag(&mut runtime, "composer-resize", 2000.0);
+    assert!(runtime.state.preferences.composer_height.is_some());
+    assert!(height(&runtime, "composer-box") < fitted - 50.0);
+}
+
+/// Checks that Escape during a drag puts the old size back, and that the pointer moves nothing after.
+#[test]
+fn escape_cancels_resizing_the_message_box() {
+    let mut runtime = window("composer-resized", DEFAULT_SIZE);
+    let (chosen, before) = (runtime.state.preferences.composer_height, height(&runtime, "composer-box"));
+    let (x, y) = drag_down(&mut runtime, "composer-resize", 80.0);
+    assert!(height(&runtime, "composer-box") < before - 70.0, "the box follows the pointer before release");
+    key(&mut runtime, Key::Escape);
+    assert_eq!(runtime.state.preferences.composer_height, chosen);
+    runtime.pointer_move(x, y + 40.0);
+    runtime.pointer_up(x, y + 40.0);
+    settle(&mut runtime);
+    assert_eq!(runtime.state.preferences.composer_height, chosen);
+    assert!((height(&runtime, "composer-box") - before).abs() <= 1.0);
+}
+
+/// Checks that a click on the edge, with the small movement a hand makes, changes nothing.
+#[test]
+fn a_click_on_the_message_box_edge_does_not_resize_it() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    drag(&mut runtime, "composer-resize", -2.0);
+    assert_eq!(runtime.state.preferences.composer_height, None);
+}
+
+/// Checks that resizing leaves the caret in the message, so that typing goes on.
+#[test]
+fn resizing_the_message_box_keeps_the_caret_in_it() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    press(&mut runtime, "message-field");
+    let focused = focused_path(&runtime);
+    assert!(focused.as_ref().is_some_and(|path| path.contains("message-field")));
+    drag(&mut runtime, "composer-resize", -60.0);
+    assert_eq!(focused_path(&runtime), focused);
+}
+
+/// Checks that the thread's box resizes too, and that both boxes keep one size.
+#[test]
+fn the_thread_box_resizes_with_the_channels() {
+    let mut runtime = window("thread", DEFAULT_SIZE);
+    let channel = height(&runtime, "composer-box");
+    drag(&mut runtime, "reply-composer-resize", -100.0);
+    assert!((height(&runtime, "composer-box") - channel - 100.0).abs() <= 1.0);
+}
+
+/// Checks that a small window draws a saved height smaller and doesn't forget it.
+#[test]
+fn a_saved_message_box_height_fits_a_smaller_window() {
+    let mut runtime = window("channel", MIN_SIZE);
+    runtime.update(|s, _| s.preferences.composer_height = Some(5000));
+    settle(&mut runtime);
+    assert!(height(&runtime, "composer-box") <= MIN_SIZE.1 * 2.0 / 3.0 + 4.0);
+    assert_eq!(runtime.state.preferences.composer_height, Some(5000));
+}
+
+/// Checks that the arrow keys, Home and End resize the box from its focused edge.
+#[test]
+fn the_keyboard_resizes_the_message_box() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    let fitted = height(&runtime, "composer-box");
+    runtime.update(|_, tx| tx.focus("composer-resize", true));
+    settle(&mut runtime);
+    key(&mut runtime, Key::Up);
+    let taller = height(&runtime, "composer-box");
+    assert!(taller > fitted + 10.0);
+    key(&mut runtime, Key::End);
+    assert!(height(&runtime, "composer-box") > taller + 100.0);
+    key(&mut runtime, Key::Home);
+    assert_eq!(runtime.state.preferences.composer_height, None);
+}
