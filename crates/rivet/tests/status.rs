@@ -541,12 +541,12 @@ fn keyboard_escape_closes_one_layer_at_a_time_from_focused_fields() {
     settle(&mut rt);
     press(&mut rt, "status-start-later");
     rt.update(|s, _| {
-        s.profile.status_dialog.as_mut().unwrap().start_dt.open_picker(None);
+        s.profile.status_dialog.as_mut().unwrap().start_dt.open_calendar(None);
     });
     settle(&mut rt);
-    assert!(rt.state.profile.status_dialog.as_ref().unwrap().start_dt.is_picker_open());
+    assert!(rt.state.profile.status_dialog.as_ref().unwrap().start_dt.is_open());
     send_key(&mut rt, Key::Escape);
-    assert!(!rt.state.profile.status_dialog.as_ref().unwrap().start_dt.is_picker_open());
+    assert!(!rt.state.profile.status_dialog.as_ref().unwrap().start_dt.is_open());
     assert!(rt.state.profile.status_dialog.is_some());
     send_key(&mut rt, Key::Escape);
     assert!(rt.state.profile.status_dialog.is_none());
@@ -965,4 +965,74 @@ fn custom_end_defaults_relative_to_chosen_future_start() {
         Some(dt(2026, 6, 25, 14, 30)),
         "custom end from schedule-compose should follow the chosen start"
     );
+}
+
+/// The custom end can be picked from the calendar and the list, or typed, and the dialog sends it.
+#[test]
+fn custom_end_is_picked_from_the_calendar_and_list_or_typed() {
+    let (mut rt, _, _) = window_with(base_now(), TimeZone::UTC, Some("UTC"), DEFAULT_SIZE);
+    rt.update(|s, _| s.profile.scheduled.load = ScheduledLoadState::Loaded);
+    rt.update(|s, tx| s.open_status_dialog(tx));
+    settle(&mut rt);
+    press(&mut rt, "status-clear-custom");
+    let end = |rt: &Runtime<RivetApp>| rt.state.profile.status_dialog.as_ref().unwrap().end_dt.value();
+    assert_eq!(end(&rt), Some(dt(2026, 6, 15, 15, 0)));
+
+    // A day that has passed can't be chosen, and the calendar stays open.
+    press(&mut rt, "status-end-dt-date");
+    press(&mut rt, "status-end-dt-calendar-day-2026-06-14");
+    assert_eq!(end(&rt), Some(dt(2026, 6, 15, 15, 0)));
+    press(&mut rt, "status-end-dt-calendar-day-2026-06-17");
+    assert_eq!(end(&rt), Some(dt(2026, 6, 17, 15, 0)), "the calendar changes the day and keeps the time");
+    assert!(!rt.state.profile.status_dialog.as_ref().unwrap().end_dt.is_open());
+
+    // The list opens scrolled to the chosen time. Out of view, the press would miss the row.
+    press(&mut rt, "status-end-dt-times");
+    press(&mut rt, "status-end-dt-at-1630");
+    assert_eq!(end(&rt), Some(dt(2026, 6, 17, 16, 30)));
+
+    // Escape closes only the list.
+    press(&mut rt, "status-end-dt-times");
+    send_key(&mut rt, Key::Escape);
+    assert!(!rt.state.profile.status_dialog.as_ref().expect("the dialog stays open").end_dt.is_open());
+
+    // Both digits of the hour count, so the first one must not finish it.
+    press(&mut rt, "status-end-dt-time-hour");
+    for digit in ["1", "0", "4", "5"] {
+        send_key(&mut rt, Key::Text(digit.into()));
+    }
+    assert_eq!(end(&rt), Some(dt(2026, 6, 17, 22, 45)));
+
+    rt.update(|s, _| s.profile.status_dialog.as_mut().unwrap().text = TextEdit::new("Away"));
+    press(&mut rt, "status-save");
+    let call = rt.state.backend.take_call(SetStatus::NAME).expect("members.setStatus sent");
+    assert_eq!(call.request["status"]["until"].as_str(), Some("2026-06-17T22:45:00Z"));
+}
+
+/// The line under the end says how long is left, and says what is wrong before the person saves.
+#[test]
+fn custom_end_shows_its_length_and_its_problem_before_saving() {
+    let (mut rt, _, _) = window_with(base_now(), TimeZone::UTC, Some("UTC"), DEFAULT_SIZE);
+    rt.update(|s, _| s.profile.scheduled.load = ScheduledLoadState::Loaded);
+    rt.update(|s, tx| s.open_status_dialog(tx));
+    settle(&mut rt);
+    press(&mut rt, "status-clear-custom");
+    let line =
+        |rt: &Runtime<RivetApp>| rt.elements().into_iter().find(|el| el.key.as_deref() == Some("status-end-line")).and_then(|el| el.text);
+    assert_eq!(line(&rt).as_deref(), Some("Clears in 1 hour"));
+
+    rt.update(|s, _| {
+        let d = s.profile.status_dialog.as_mut().unwrap();
+        d.text = TextEdit::new("Away");
+        d.end_dt.set_value(Some(dt(2026, 6, 15, 13, 0)));
+    });
+    settle(&mut rt);
+    assert_eq!(line(&rt).as_deref(), Some("Choose an end time in the future."));
+    assert!(rt.find("status-end-error").is_none());
+
+    // Saving shows the same problem as an error, once.
+    press(&mut rt, "status-save");
+    assert!(rt.find("status-end-error").is_some());
+    assert!(line(&rt).is_none());
+    assert!(rt.state.backend.take_call(SetStatus::NAME).is_none());
 }
