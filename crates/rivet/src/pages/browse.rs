@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use jiff::Timestamp;
 use rivet_core::channel::{Browse, BrowseEntry, BrowseOutput, ChannelKind, Create, MAX_NAME, MAX_PURPOSE, Permissions, normalize_name};
-use rivet_core::workspace::Role;
+use rivet_core::workspace::{Member, Role};
 use rivet_core::{ApiError, ChannelId, MemberId};
 use rune::{El, HasPopup, Icon, Key, Mods, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::shell::Toolbar;
@@ -17,7 +17,7 @@ use crate::app::{App, Home};
 use crate::find::{BROWSE_DEBOUNCE, ChannelFilter, ChannelSort, Debounce, filter_and_sort_channels};
 use crate::icons;
 use crate::preferences::Density;
-use crate::ui::{Ui, avatar, dialogs, widgets};
+use crate::ui::{Ui, avatar, dialogs, people, widgets};
 
 /// More people than this won't be listed at once; typing finds the rest.
 const PEOPLE_SHOWN: usize = 50;
@@ -280,6 +280,12 @@ impl Browser {
     pub fn show_people(&mut self, chosen: Vec<MemberId>) {
         self.open = Some(Open::People);
         self.chosen = chosen;
+    }
+
+    /// The members checked in the new-message or add-people dialog, in the order they were chosen.
+    #[must_use]
+    pub fn chosen(&self) -> &[MemberId] {
+        &self.chosen
     }
 
     /// Shows channels that were found, for snapshots.
@@ -659,6 +665,39 @@ impl App {
                 }
             }
         });
+    }
+
+    /// Answers Return in the "Add people" search: chooses the first match, or adds the chosen people
+    /// when nothing is typed.
+    fn submit_people_to_add(&mut self) {
+        if self.browser.query.text.trim().is_empty() {
+            self.add_chosen_to_created();
+            return;
+        }
+        let first = self.home.as_ref().and_then(|home| people_to_add(home, &self.browser.query.text).first().map(|member| member.id));
+        if let Some(id) = first {
+            people::choose(&mut self.browser.chosen, &mut self.browser.query, id);
+        }
+    }
+
+    /// Answers Return in the "New message" search: chooses the first match, or opens the conversation
+    /// when nothing is typed.
+    fn submit_people_to_write_to(&mut self) {
+        if self.browser.query.text.trim().is_empty() {
+            self.write_to_chosen();
+            return;
+        }
+        let first = self.home.as_ref().and_then(|home| people_to_write_to(home, &self.browser.query.text).first().map(|member| member.id));
+        if let Some(id) = first {
+            people::choose(&mut self.browser.chosen, &mut self.browser.query, id);
+        }
+    }
+
+    /// Takes a person out of the choice from their chip, and goes back to the search field.
+    fn remove_chosen(&mut self, tx: &mut Tx, member: MemberId) {
+        self.browser.forget_chosen(member);
+        // The chip that had the focus is gone, so the focus needs a new place.
+        tx.focus(FIRST_FIELD, false);
     }
 
     /// Opens a direct message with the members currently selected in [`App::browser`].
@@ -1062,7 +1101,7 @@ pub fn view(app: &App, ui: &mut Ui<'_>) {
             let name = app.browser.created.as_ref().map_or("channel", |c| c.name.as_str());
             (format!("Add people to #{name}"), add_people(app, home, ui))
         }
-        Open::People => ("New message".into(), people(app, home, ui)),
+        Open::People => ("New message".into(), new_message(app, home, ui)),
     };
     let width = (ui.width - 32.0).min(ui.k.text_size(520.0).min(680.0));
     Dialog::new("browse", title)
@@ -1235,6 +1274,21 @@ fn visibility_choice(
         .child(dot)
 }
 
+/// The people who can join a new channel and match `query`: everyone active but the reader.
+fn people_to_add<'a>(home: &'a Home, query: &str) -> Vec<&'a Member> {
+    let me = home.store.me().id;
+    people::matching(home, query, |member| member.id != me)
+}
+
+/// The people to write to who match `query`, the reader last, as writing to oneself is rarer.
+fn people_to_write_to<'a>(home: &'a Home, query: &str) -> Vec<&'a Member> {
+    let me = home.store.me().id;
+    let mut found = people::matching(home, query, |member| !member.bot);
+    // This sort is stable, so everyone else stays in order of their names.
+    found.sort_by_key(|member| member.id == me);
+    found
+}
+
 /// Draws the follow-up "Add people" step straight after creating a channel.
 fn add_people(app: &App, home: &Home, ui: &Ui<'_>) -> El {
     let k = ui.k;
@@ -1247,23 +1301,14 @@ fn add_people(app: &App, home: &Home, ui: &Ui<'_>) -> El {
         "Add teammates now, or skip and let anyone join whenever they like."
     };
 
-    let query = browser.query.text.trim().to_lowercase();
-    let me = home.store.me().id;
-    let mut matching: Vec<_> = home
-        .store
-        .members()
-        .filter(|member| !member.deactivated && member.id != me)
-        .filter(|member| member.display_name.to_lowercase().contains(&query) || member.full_name.to_lowercase().contains(&query))
-        .collect();
-    matching.sort_by_cached_key(|member| (member.display_name.to_lowercase(), member.id));
-
+    let matching = people_to_add(home, &browser.query.text);
     let first_add = matching.first().map(|member| format!("add-person-{}", member.id));
     let field = TextInput::new(&browser.query)
         .label("Search people")
         .placeholder("Search people to add")
         .width(None)
         .on_edit(|s: &mut App| &mut s.browser.query)
-        .on_submit(|s: &mut App, _| s.add_chosen_to_created())
+        .on_submit(|s: &mut App, _| s.submit_people_to_add())
         .build(k)
         .key(FIRST_FIELD)
         .on_key_preview(move |_: &mut App, event, tx| {
@@ -1318,13 +1363,10 @@ fn add_people(app: &App, home: &Home, ui: &Ui<'_>) -> El {
                             .focusable(true)
                             .checked(chosen)
                             .on_press(move |s: &mut App, tx: &mut Tx| {
-                                if !tx.focus_visible() {
+                                let searched = people::toggle(&mut s.browser.chosen, &mut s.browser.query, id);
+                                // Someone who goes down the list with the keyboard stays there.
+                                if searched || !tx.focus_visible() {
                                     tx.focus(FIRST_FIELD, false);
-                                }
-                                let chosen = &mut s.browser.chosen;
-                                match chosen.iter().position(|other| *other == id) {
-                                    Some(at) => drop(chosen.remove(at)),
-                                    None => chosen.push(id),
                                 }
                             })
                             .child(avatar::member(k, member, k.text_size(28.0).min(36.0)))
@@ -1353,7 +1395,7 @@ fn add_people(app: &App, home: &Home, ui: &Ui<'_>) -> El {
         .w_full()
         .child(row().w_full().px(20.0).pb(10.0).child(text(subtitle).font(k.ty.text_small).color(k.c.text_muted).wrap()))
         .child(row().w_full().px(20.0).pb(12.0).child(field.grow(1.0)))
-        .child(el().w_full().h(list_height(ui)).child(list));
+        .child(choice(k, home, &browser.chosen, list, ui));
     if let Some(error) = &browser.error {
         body = body.child(row().key("add-people-error").w_full().px(20.0).pt(8.0).child(widgets::problem(k, error)));
     }
@@ -1363,27 +1405,29 @@ fn add_people(app: &App, home: &Home, ui: &Ui<'_>) -> El {
     ))
 }
 
-/// The people whose name has what's typed, the reader last, as writing to oneself is rarer.
-fn people(app: &App, home: &Home, ui: &Ui<'_>) -> El {
+/// The chips of the `chosen` people above the `list` to choose from.
+///
+/// Both share one fixed height, so the dialog keeps its size when the first chip appears.
+fn choice(k: &Kit, home: &Home, chosen: &[MemberId], list: El, ui: &Ui<'_>) -> El {
+    col()
+        .w_full()
+        .h(list_height(ui))
+        .children(people::chips(k, home, chosen, App::remove_chosen))
+        .child(el().w_full().grow(1.0).min_h(0.0).child(list))
+}
+
+/// Draws the "New message" dialog, where the reader chooses who to write to.
+fn new_message(app: &App, home: &Home, ui: &Ui<'_>) -> El {
     let k = ui.k;
     let browser = &app.browser;
-    let query = browser.query.text.trim().to_lowercase();
-    let me = home.store.me().id;
-    let mut matching: Vec<_> = home
-        .store
-        .members()
-        .filter(|member| !member.deactivated && !member.bot)
-        .filter(|member| member.display_name.to_lowercase().contains(&query) || member.full_name.to_lowercase().contains(&query))
-        .collect();
-    // `sort_by_cached_key` lowercases each display name once rather than on every comparison.
-    matching.sort_by_cached_key(|member| (member.id == me, member.display_name.to_lowercase(), member.id));
+    let matching = people_to_write_to(home, &browser.query.text);
     let first_person = matching.first().map(|member| format!("person-{}", member.id));
     let field = TextInput::new(&browser.query)
         .label("Search people")
         .placeholder("Search by name")
         .width(None)
         .on_edit(|s: &mut App| &mut s.browser.query)
-        .on_submit(|s: &mut App, _| s.write_to_chosen())
+        .on_submit(|s: &mut App, _| s.submit_people_to_write_to())
         .build(k)
         .key(FIRST_FIELD)
         .on_key_preview(move |_: &mut App, event, tx| {
@@ -1425,12 +1469,7 @@ fn people(app: &App, home: &Home, ui: &Ui<'_>) -> El {
                     .on_press(move |s: &mut App, tx: &mut Tx| {
                         // Back to the field, so that the next name can be typed and Return goes on.
                         tx.focus(FIRST_FIELD, false);
-                        let chosen = &mut s.browser.chosen;
-                        match chosen.iter().position(|other| *other == id) {
-                            // `drop` discards the removed ID so both match arms evaluate to `()`.
-                            Some(at) => drop(chosen.remove(at)),
-                            None => chosen.push(id),
-                        }
+                        people::toggle(&mut s.browser.chosen, &mut s.browser.query, id);
                     })
                     .child(avatar::member(k, member, k.text_size(28.0).min(38.0)))
                     .child(
@@ -1459,7 +1498,7 @@ fn people(app: &App, home: &Home, ui: &Ui<'_>) -> El {
         .key("browse-people")
         .w_full()
         .child(row().w_full().px(20.0).pb(12.0).child(field.grow(1.0)))
-        .child(el().w_full().h(list_height(ui)).child(list))
+        .child(choice(k, home, &browser.chosen, list, ui))
         .child(dialogs::footer(
             widgets::quiet(k, "Cancel", |s: &mut App| s.browser.close()),
             row().min_h(k.text_size(32.0)).center_y().child(go),
