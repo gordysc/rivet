@@ -601,11 +601,15 @@ async fn insert(
     let message = fetch(change.db(), id).await?;
     let event = Event::MessagePosted { message: message.clone(), mentions: mentions.clone(), nonce: new.client_nonce };
     change.log_at(seq, Audience::Channel(channel), &event).await?;
+    let mut newly_followed = Vec::new();
     if let Some(root) = new.thread {
         update_thread(change, root).await?;
         if new.kind == MessageKind::Text {
-            crate::threads::on_reply(change, actor, channel, root, seq, &mentions.members, now).await?;
+            newly_followed = crate::threads::on_reply(change, actor, channel, root, seq, &mentions.members, now).await?;
         }
+    }
+    if new.kind == MessageKind::Text {
+        crate::activity::on_message_posted(change, actor, channel, id, new.thread, seq, mentions, &newly_followed, now).await?;
     }
     Ok(message)
 }
@@ -860,7 +864,9 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
     };
     let wake_links = links::sync_on_edit(&mut change, before.id, text, settings.link_previews, now).await?;
     let message = fetch(change.db(), before.id).await?;
-    change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message: message.clone() }).await?;
+    change
+        .log_tagged(Audience::Channel(message.channel), &Event::MessageUpdated { message: message.clone() }, Some("message.edited"))
+        .await?;
     if let Some(root) = before.thread.or_else(|| before.replies.is_some().then_some(before.id)) {
         crate::threads::on_message_edited(
             &mut change,
@@ -881,6 +887,24 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
         )
         .await?;
     }
+    crate::activity::on_message_edited(
+        &mut change,
+        &crate::activity::EditedActivity {
+            workspace: actor.workspace,
+            channel: before.channel,
+            message_id: before.id,
+            thread: before.thread,
+            msg_seq: before.seq,
+            msg_created_at: before.created_at,
+            author: before.author,
+            old_everyone,
+            new_everyone: mentions.everyone,
+            old_mentions: &old_mentions,
+            new_mentions: &new_mentions,
+            now,
+        },
+    )
+    .await?;
     // Direct messages count unread messages regardless of `@mentions`, so edits never change their counts.
     if !channel.kind.is_direct() {
         match (old_everyone, mentions.everyone) {
@@ -998,10 +1022,23 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     .await?;
     sqlx::query("delete from mentions where message_id = $1").bind(before.id).execute(change.db()).await?;
     sqlx::query("delete from reactions where message_id = $1").bind(before.id).execute(change.db()).await?;
+    crate::activity::on_message_deleted(
+        &mut change,
+        &crate::activity::DeletedActivity {
+            workspace: actor.workspace,
+            channel: before.channel,
+            message_id: before.id,
+            msg_seq: before.seq,
+            author: before.author,
+            old_everyone,
+            now,
+        },
+    )
+    .await?;
     links::clear_on_delete(&mut change, before.id).await?;
     crate::pins::drop_for_message(&mut change, before.channel, before.id).await?;
     let message = fetch(change.db(), before.id).await?;
-    change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message }).await?;
+    change.log_tagged(Audience::Channel(message.channel), &Event::MessageUpdated { message }, Some("message.deleted")).await?;
     if let Some(root) = before.thread {
         update_thread(&mut change, root).await?;
         crate::threads::on_message_deleted(
@@ -1060,7 +1097,8 @@ async fn react(app: App, actor: Actor, req: React) -> Result<Empty> {
     let (mut change, actor) = Change::begin(&app, actor).await?;
     let message = find(change.db(), &actor, req.message).await?;
     writable(change.db(), &actor, message.channel).await?;
-    let changed = if req.on {
+    let now = app.now();
+    let (changed, seq) = if req.on {
         let others: i64 = sqlx::query_scalar("select count(distinct emoji) from reactions where message_id = $1 and emoji <> $2")
             .bind(message.id)
             .bind(&req.emoji)
@@ -1069,15 +1107,58 @@ async fn react(app: App, actor: Actor, req: React) -> Result<Empty> {
         if others >= MAX_REACTIONS {
             return Err(ApiError::invalid(format!("A message can have up to {MAX_REACTIONS} different reactions.")).into());
         }
-        sqlx::query("insert into reactions (message_id, member_id, emoji) values ($1, $2, $3) on conflict do nothing")
+        // Reserve the event sequence so the stored reaction row and the logged event share one position.
+        // If the insert is a no-op, `change` drops uncommitted without advancing `workspaces.event_seq`.
+        let seq = change.reserve();
+        let res = sqlx::query(
+            "insert into reactions (message_id, member_id, emoji, seq, created_at)
+             values ($1, $2, $3, $4, $5)
+             on conflict do nothing",
+        )
+        .bind(message.id)
+        .bind(actor.member)
+        .bind(&req.emoji)
+        .bind(seq)
+        .bind(jiff_sqlx::Timestamp::from(now))
+        .execute(change.db())
+        .await?;
+        (res, Some(seq))
     } else {
-        sqlx::query("delete from reactions where message_id = $1 and member_id = $2 and emoji = $3")
+        let res = sqlx::query("delete from reactions where message_id = $1 and member_id = $2 and emoji = $3")
+            .bind(message.id)
+            .bind(actor.member)
+            .bind(&req.emoji)
+            .execute(change.db())
+            .await?;
+        (res, None)
     };
-    let changed = changed.bind(message.id).bind(actor.member).bind(&req.emoji).execute(change.db()).await?;
     if changed.rows_affected() > 0 {
         let event =
             Event::ReactionUpdated { channel: message.channel, message: message.id, emoji: req.emoji, member: actor.member, on: req.on };
-        change.log(Audience::Channel(message.channel), &event).await?;
+        let event_seq = match seq {
+            Some(seq) => {
+                change.log_at(seq, Audience::Channel(message.channel), &event).await?;
+                seq
+            }
+            None => {
+                let seq = change.reserve();
+                change.log_at(seq, Audience::Channel(message.channel), &event).await?;
+                seq
+            }
+        };
+        crate::activity::on_reaction_changed(
+            &mut change,
+            actor.workspace,
+            message.channel,
+            message.id,
+            message.thread,
+            message.author,
+            actor.member,
+            event_seq,
+            req.on,
+            now,
+        )
+        .await?;
         change.commit().await?;
     }
     Ok(Empty {})

@@ -246,6 +246,13 @@ pub struct BootOutput {
     /// Followed threads with replies in channels the caller may read.
     #[serde(default)]
     pub followed_threads: Vec<FollowedThread>,
+    /// Unread items in the caller's activity feed across readable channels, capped at
+    /// [`MAX_UNREAD_COUNT`](crate::activity::MAX_UNREAD_COUNT).
+    #[serde(default)]
+    pub unread_activity: i64,
+    /// Position up to which all activity is marked read for the caller.
+    #[serde(default)]
+    pub activity_last_read: EventSeq,
     /// The caller's sidebar sections and built-in group preferences.
     // Snapshots recorded before sidebar sections existed omit this field.
     #[serde(default)]

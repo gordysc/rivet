@@ -331,11 +331,21 @@ pub async fn visible_ids(db: &mut PgConnection, actor: &Actor, ids: &[MemberId])
 ///
 /// When the database does.
 pub async fn announce(change: &mut Change, member: Member) -> Result<()> {
+    announce_tagged(change, member, None).await
+}
+
+/// Logs [`Event::MemberUpdated`] for `member`, tagging only the primary `Audience::Regulars` row
+/// with `app_event_kind` so guest-specific copies never emit duplicate outgoing app events.
+///
+/// # Errors
+///
+/// When the database does.
+pub(crate) async fn announce_tagged(change: &mut Change, member: Member, app_event_kind: Option<&str>) -> Result<()> {
     let id = member.id;
     let is_guest = member.role == Role::Guest;
     // Move `member` into one `Event` value and borrow `&event` for every recipient logged below.
     let event = Event::MemberUpdated { member };
-    change.log(Audience::Regulars, &event).await?;
+    change.log_tagged(Audience::Regulars, &event, app_event_kind).await?;
     if is_guest {
         change.log(Audience::Member(id), &event).await?;
     }

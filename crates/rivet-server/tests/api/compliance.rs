@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use jiff::SignedDuration;
+use rivet_core::activity::List as ListActivity;
 use rivet_core::admin::{ListAuditLog, UpdateWorkspaceSettings};
 use rivet_core::apps::{BotScope, Create as CreateApp, CreateToken, CreateWebhook};
 use rivet_core::channel::{
@@ -180,6 +181,50 @@ async fn channel_retention_overrides_workspace_default_and_audits(db: PgPool) {
     let report = enforce_retention_once(&app).await.unwrap();
     assert_eq!(report.purged_messages, 2);
     assert_eq!(text_count(archive).await, 0);
+}
+
+/// Expired messages leave the activity feed, also when a thread root stays as an empty placeholder.
+#[sqlx::test]
+async fn expired_messages_leave_activity_and_its_unread_count(db: PgPool) {
+    let clock = Clock::default();
+    let (address, app, _dir, _storage) = serve_compliance(db, clock.clone(), ComplianceOptions::default()).await;
+    let owner = Person::founder(&address, "Ada").await;
+    let bob = owner.invite("Bob", Role::Member).await;
+    let general = owner.channel("general").await;
+    owner.call(SetChannelRetention { channel: general, retention: Some(RetentionPolicy::Days(2)) }).await.unwrap();
+
+    owner.post(general, "<!channel> old announcement").await;
+    let root = owner.post(general, &format!("old question <@{}>", bob.member())).await;
+    assert_eq!(bob.boot().await.unread_activity, 2);
+
+    // A newer reply keeps the root as an empty placeholder after its text expires.
+    clock.advance(Duration::from_secs(DAY_SECS + DAY_SECS / 2));
+    owner
+        .call(Post {
+            channel: general,
+            text: "new reply".into(),
+            thread: Some(root.id),
+            broadcast: false,
+            nonce: Uuid::new_v4(),
+            files: vec![],
+        })
+        .await
+        .unwrap();
+    let unread_before = bob.boot().await.unread_activity;
+    let mut gateway = bob.listen().await;
+    clock.advance(Duration::from_secs(DAY_SECS));
+    let report = enforce_retention_once(&app).await.unwrap();
+    assert_eq!(report.tombstoned_roots, 1);
+
+    let unread = loop {
+        if let (_, Event::ActivityUpdated { unread_activity, .. }) = gateway.event().await {
+            break unread_activity;
+        }
+    };
+    assert_eq!(unread, unread_before - 2);
+    assert_eq!(bob.boot().await.unread_activity, unread);
+    let feed = bob.call(ListActivity::default()).await.unwrap();
+    assert!(feed.items.iter().all(|item| item.message != root.id && !item.excerpt.contains("old")));
 }
 
 /// Files shared in two places (original + forward) survive when the first message expires, and
