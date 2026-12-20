@@ -1163,7 +1163,7 @@ impl App {
         {
             return;
         }
-        let Some(provider) = self.preferences.refine_with.filter(|_| !self.writing.readiness.needs_setup()) else {
+        let Some(provider) = self.preferences.refine_with.filter(|&provider| !self.writing.of(provider).readiness.needs_setup()) else {
             self.open_writing_help();
             return;
         };
@@ -1182,7 +1182,8 @@ impl App {
         let Some(state) = self.composer_state_mut(target) else { return };
         state.refined = None;
         state.refining = Some(Refining { id, provider, masked, before, cancel });
-        self.backend.spawn(providers::ask(provider, prompt, cancelled), move |app, answer| app.refine_finished(target, id, answer));
+        let choice = self.preferences.choice(provider);
+        self.backend.spawn(providers::ask(provider, choice, prompt, cancelled), move |app, answer| app.refine_finished(target, id, answer));
     }
 
     /// The ID of the request that is refining `target`'s draft, if one is running.
