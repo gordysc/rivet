@@ -128,6 +128,7 @@ impl RetentionPolicy {
 }
 
 /// Sets or clears a channel's message retention override. Admins and owners only.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SetChannelRetention {
     /// The channel whose retention rule should change.
@@ -139,6 +140,7 @@ pub struct SetChannelRetention {
 method!(SetChannelRetention, "channels.setRetention" => Channel);
 
 /// Which member or channel a legal hold covers.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum HoldTarget {
@@ -170,6 +172,7 @@ impl HoldTarget {
 }
 
 /// A legal hold preserving content for a member or channel. Visible only to workspace owners.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LegalHold {
     /// Its ID.
@@ -183,14 +186,17 @@ pub struct LegalHold {
     /// Owner who created the hold.
     pub created_by: MemberId,
     /// When the hold was created.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When the hold was last updated or released.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
     /// Owner who released the hold, if released.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released_by: Option<MemberId>,
     /// When the hold was released, or `None` while active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub released_at: Option<Timestamp>,
 }
 
@@ -203,6 +209,7 @@ impl LegalHold {
 }
 
 /// Creates a new active legal hold on a member or channel. Owners only.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateHold {
     /// Short name for the hold (1 to [`MAX_HOLD_NAME`] characters, single line).
@@ -215,6 +222,7 @@ pub struct CreateHold {
 method!(CreateHold, "holds.create" => LegalHold);
 
 /// Updates the name or reason of an active legal hold. Owners only.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UpdateHold {
     /// The active legal hold to update.
@@ -231,6 +239,7 @@ method!(UpdateHold, "holds.update" => LegalHold);
 /// Releases an active legal hold. Owners only.
 ///
 /// Any preserved messages or files that no other active hold covers are removed once released.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReleaseHold {
     /// The active legal hold to release.
@@ -239,6 +248,7 @@ pub struct ReleaseHold {
 method!(ReleaseHold, "holds.release" => LegalHold);
 
 /// Lists legal holds in the workspace, newest first. Owners only.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ListHolds {
     /// Include already-released holds when `true`; defaults to active holds only.
@@ -248,6 +258,7 @@ pub struct ListHolds {
 method!(ListHolds, "holds.list" => ListHoldsOutput);
 
 /// Response from [`ListHolds`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListHoldsOutput {
     /// Matching legal holds, newest first.
@@ -255,6 +266,7 @@ pub struct ListHoldsOutput {
 }
 
 /// Why a message or file snapshot was preserved under a legal hold.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -270,6 +282,7 @@ pub enum PreservationReason {
 }
 
 /// Snapshot of a forwarded message preserved inside a [`PreservedMessage`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreservedForwarded {
     /// Original message's ID.
@@ -279,6 +292,7 @@ pub struct PreservedForwarded {
     /// Original message's author ID.
     pub author: MemberId,
     /// When the original message was posted.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// Text of the original message at forward time.
     pub text: String,
@@ -288,6 +302,7 @@ pub struct PreservedForwarded {
 }
 
 /// One message version preserved in the hold vault, reachable only to workspace owners.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreservedMessage {
     /// Snapshot ID, ordered newest first.
@@ -316,19 +331,23 @@ pub struct PreservedMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarded: Option<PreservedForwarded>,
     /// When the message was originally posted.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub message_created_at: Timestamp,
     /// When the message was last edited before this snapshot, if ever.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub message_edited_at: Option<Timestamp>,
     /// Why this snapshot was preserved.
     pub reason: PreservationReason,
     /// When this snapshot was recorded.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub captured_at: Timestamp,
 }
 
 /// One file preserved in the hold vault, reachable only to workspace owners.
 ///
 /// Owners download its bytes via `GET /holds/{hold}/files/{file}`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreservedFile {
     /// Snapshot ID, ordered newest first.
@@ -363,14 +382,17 @@ pub struct PreservedFile {
     /// Whether a thumbnail is preserved alongside the original bytes.
     pub has_thumbnail: bool,
     /// When the file was originally uploaded.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub file_created_at: Timestamp,
     /// Why this file was preserved.
     pub reason: PreservationReason,
     /// When this preservation record was created.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub captured_at: Timestamp,
 }
 
 /// Lists preserved messages and files covered by a legal hold, newest first. Owners only.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ListHoldItems {
     /// Legal hold to inspect.
@@ -388,6 +410,7 @@ pub struct ListHoldItems {
 method!(ListHoldItems, "holds.items" => HoldItemsPage);
 
 /// One page of preserved messages and files covered by a legal hold.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HoldItemsPage {
     /// Preserved message snapshots matching the hold, newest first.
@@ -409,6 +432,7 @@ pub fn hold_file_path(hold: LegalHoldId, file: FileId) -> String {
 }
 
 /// Lifecycle state of a workspace data export job.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -436,6 +460,7 @@ impl ExportStatus {
 }
 
 /// Live progress counters reported while an export runs and once it completes.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportProgress {
     /// Conversations completely written to the archive so far.
@@ -451,6 +476,7 @@ pub struct ExportProgress {
 }
 
 /// Metadata and status for one workspace data export job.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceExport {
     /// Its ID, ordered newest first.
@@ -461,9 +487,11 @@ pub struct WorkspaceExport {
     pub status: ExportStatus,
     /// Inclusive UTC start date filter (`YYYY-MM-DD`), if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub from: Option<Date>,
     /// Inclusive UTC end date filter (`YYYY-MM-DD`), if set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub to: Option<Date>,
     /// Specific channels selected, or empty when all eligible channels are included.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -475,6 +503,7 @@ pub struct WorkspaceExport {
     /// Whether messages and files preserved under active legal holds are included (owners only).
     pub include_held: bool,
     /// Consistent workspace cutoff moment recorded when the export was requested.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub snapshot_at: Timestamp,
     /// Progress counters for client display.
     pub progress: ExportProgress,
@@ -485,23 +514,29 @@ pub struct WorkspaceExport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
     /// When the export was requested.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When the export record last changed.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
     /// When a worker first began generating the archive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub started_at: Option<Timestamp>,
     /// When the export finished, failed, or was cancelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub finished_at: Option<Timestamp>,
     /// Member who cancelled the export, if cancelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancelled_by: Option<MemberId>,
     /// When the export was cancelled, if cancelled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub cancelled_at: Option<Timestamp>,
     /// When a finished archive expires and becomes unavailable for download.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub expires_at: Option<Timestamp>,
 }
 
@@ -510,13 +545,16 @@ pub struct WorkspaceExport {
 /// Admins and owners may export public channels. Setting [`include_private`](Self::include_private)
 /// or [`include_held`](Self::include_held) requires workspace owner privileges and is recorded in
 /// the audit log.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct StartExport {
     /// Inclusive UTC start date (`YYYY-MM-DD`). Omit for no lower bound.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub from: Option<Date>,
     /// Inclusive UTC end date (`YYYY-MM-DD`). Omit for no upper bound.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub to: Option<Date>,
     /// Optional explicit list of channels (up to [`MAX_EXPORT_CHANNELS`]). Empty exports all
     /// eligible channels.
@@ -538,6 +576,7 @@ method!(StartExport, "exports.start" => WorkspaceExport);
 /// Lists workspace exports visible to the caller, newest first.
 ///
 /// Admins see public-only exports; owners see all workspace exports including private and held ones.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ListExports {
     /// Cursor from the previous page's `next` field.
@@ -550,6 +589,7 @@ pub struct ListExports {
 method!(ListExports, "exports.list" => ListExportsOutput);
 
 /// One page of workspace exports.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListExportsOutput {
     /// Matching exports, newest first.
@@ -560,6 +600,7 @@ pub struct ListExportsOutput {
 }
 
 /// Fetches the current status and progress of one workspace export.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GetExport {
     /// The export to inspect.
@@ -568,6 +609,7 @@ pub struct GetExport {
 method!(GetExport, "exports.get" => WorkspaceExport);
 
 /// Cancels a pending or running workspace export.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CancelExport {
     /// The export to cancel.
@@ -576,6 +618,7 @@ pub struct CancelExport {
 method!(CancelExport, "exports.cancel" => WorkspaceExport);
 
 /// Permanently deletes a finished, failed, cancelled, or expired export and removes its stored ZIP.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeleteExport {
     /// The export to delete.

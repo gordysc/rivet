@@ -15,6 +15,8 @@ workspace = true
 # Crates required to build the desktop app. Each `.workspace = true` entry
 # inherits its version and feature flags from the root `Cargo.toml`.
 [dependencies]
+# Read the bridge parent executable without collecting command lines. Only the system module is needed.
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 # Encrypted on-disk SQLite workspace cache for instant startup, offline reading, and offline sends.
 rivet-cache.workspace = true
 # Typed HTTP API calls, live WebSocket gateway, and in-memory workspace store.
@@ -80,6 +82,8 @@ uuid.workspace = true
 rustix = { version = "1", features = ["process", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
+# Verify the owner and integrity of the server through the connected handle.
+rivet-pipe = { path = "../rivet-pipe" }
 # Create local named pipes with a user-specific access list. Tokio enables async pipes.
 interprocess = { version = "2.4", features = ["tokio"] }
 # Convert the Windows access list to the wide string that interprocess requires.

@@ -52,7 +52,7 @@ impl_no_secret!(CreateApp { name, description, scopes });
 impl Action for CreateApp {
     const NAME: &'static str = "apps.create";
     const DESCRIPTION: &'static str = "Create a workspace app and its bot user.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = BotApp;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -106,7 +106,7 @@ impl_no_secret!(UpdateApp { app, name, description, scopes });
 impl Action for UpdateApp {
     const NAME: &'static str = "apps.update";
     const DESCRIPTION: &'static str = "Update a workspace app's name, description, or scopes.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = BotApp;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -164,7 +164,7 @@ impl_no_secret!(SetAppEnabled { app, enabled });
 impl Action for SetAppEnabled {
     const NAME: &'static str = "apps.set_enabled";
     const DESCRIPTION: &'static str = "Enable or disable a workspace app and its bot.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = BotApp;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -315,6 +315,7 @@ pub(crate) fn dispatch_create(app: &mut App, request: Create, on_done: impl FnOn
             && let Some(home) = &mut app.home
         {
             home.apps.upsert_app(bot_app.clone());
+            app.refresh_commands();
         }
         on_done(app, answer);
     });
@@ -327,6 +328,7 @@ pub(crate) fn dispatch_update(app: &mut App, request: Update, on_done: impl FnOn
             && let Some(home) = &mut app.home
         {
             home.apps.upsert_app(bot_app.clone());
+            app.refresh_commands();
         }
         on_done(app, answer);
     });
@@ -344,6 +346,7 @@ pub(crate) fn dispatch_set_enabled(
             && let Some(home) = &mut app.home
         {
             home.apps.upsert_app(updated.clone());
+            app.refresh_commands();
         }
         on_done(app, answer);
     });

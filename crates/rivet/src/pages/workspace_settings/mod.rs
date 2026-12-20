@@ -1,9 +1,11 @@
 //! Workspace settings navigation, shared form controls and confirmation layers.
 
 mod access;
+mod archives;
 mod audit;
 mod data;
 mod identity;
+mod imports;
 
 use rivet_core::member::Update;
 use rivet_core::workspace::{Role, WhoCan};
@@ -24,6 +26,8 @@ const TABS: &[(Section, &str, &Icon)] = &[
     (Section::Invites, "Invites", &icons::USER_PLUS),
     (Section::SignIn, "Sign-in", &icons::LOCK),
     (Section::Data, "Data", &icons::ARCHIVE),
+    (Section::Imports, "Slack imports", &icons::UPLOAD),
+    (Section::Exports, "Exports", &icons::DOWNLOAD),
     (Section::Audit, "Audit log", &icons::CLOCK),
 ];
 
@@ -101,21 +105,34 @@ pub(crate) fn page(app: &App, home: &Home, p: &Settings, ui: &Ui<'_>) -> (Toolba
         .child(widgets::scroll(k, "settings-nav-scroll", nav));
     let mut body = col().w_full().max_w(760.0).padding(if compact { 14.0 } else { 20.0 }).gap(if compact { 10.0 } else { 16.0 });
     if p.editor.is_some() {
-        body = body.child(widgets::quiet(k, &format!("‹  {name}"), App::close_settings_layer).key("settings-back"));
+        // A column stretches its children. The row keeps the link at the left edge.
+        body = body.child(row().child(widgets::quiet(k, &format!("‹  {name}"), App::close_settings_layer).key("settings-back")));
     } else {
         body = body.child(text(name).font(k.text(widgets::TITLE)).role("heading").color(k.c.text_base));
     }
+    let offline = p.is_data_section() && home.connection == crate::app::Connection::Offline;
+    if offline {
+        body = body.child(note(k, "You’re offline. Reconnect to refresh or change workspace data.").key("settings-offline").role("alert"));
+    }
     if let Some(error) = &p.error {
         body = body.child(widgets::problem(k, error));
-        if p.editor.is_none() && p.section != Section::General {
+        if !offline && p.editor.is_none() && p.section != Section::General {
             let section = p.section;
             body = body.child(widgets::secondary(k, "Reload", move |app: &mut App| app.select_settings(section)).key("settings-retry"));
         }
     }
-    if p.busy {
+    if p.busy && home.archive.is_none() {
         body = body.child(widgets::busy(k, "Please wait…").key("settings-busy"));
     }
+    if let Some(transfer) = &home.archive
+        && matches!(p.section, Section::Imports | Section::Exports)
+    {
+        body = body.child(archives::transfer(k, transfer));
+    }
     let contents = match p.section {
+        _ if p.refused => stack(),
+        Section::Imports => imports::view(app, home, p, k),
+        Section::Exports => archives::exports(app, home, p, k),
         Section::General => general(home, p, k),
         Section::Members => access::members(app, home, p, k),
         Section::Invites => access::invites(app, home, p, k),
@@ -123,7 +140,8 @@ pub(crate) fn page(app: &App, home: &Home, p: &Settings, ui: &Ui<'_>) -> (Toolba
         Section::Data => data::view(app, home, p, k),
         Section::Audit => audit::view(app, home, p, k),
     };
-    body = body.child(contents.disabled(p.busy));
+    // Rune's disabled flag affects one node. Inert also blocks the controls inside the form.
+    body = body.child(if p.is_data_section() && (p.busy || offline) { contents.inert().opacity(0.6) } else { contents.disabled(p.busy) });
     let scroll = widgets::scroll(k, &format!("settings-{:?}-{:?}", p.section, p.editor), body);
     let panel = col().key("settings-panel").role("tabpanel").label(name).min_w(0.0).grow(1.0).h_full().child(scroll);
     (toolbar, row().key("workspace-settings-page").w_full().h_full().min_h(0.0).child(rail).child(panel))
@@ -135,7 +153,12 @@ pub(crate) fn dialog(app: &App, ui: &mut Ui<'_>) {
     let k = ui.k;
     if let Some(q) = &p.question {
         let cancel = widgets::quiet(k, "Cancel", App::close_settings_layer).key("settings-cancel").autofocus();
-        let confirm = Button::new(q.verb).variant(ButtonVariant::Danger).on_press(App::confirm_settings).build(k).key("settings-confirm");
+        let confirm = Button::new(q.verb)
+            .variant(ButtonVariant::Danger)
+            .on_press(App::confirm_settings)
+            .build(k)
+            .key("settings-confirm")
+            .disabled(p.is_data_section() && app.home.as_ref().is_some_and(|h| h.connection == crate::app::Connection::Offline));
         Dialog::alert("settings-question", q.title.clone())
             .description(q.detail.clone())
             .width(470.0)

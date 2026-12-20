@@ -246,7 +246,17 @@ mod tests {
             app.mcp = Some(Service { control, jobs: None, pending: Vec::new(), rate: Default::default() });
             assert!(!app.preferences.mcp);
             actions::run(&mut app, actions::preferences::SetMcp { enabled: true }, |_| {});
-            let dispatch = Dispatch { jobs: changes.borrow().clone().unwrap(), window: Default::default() };
+            let program = crate::mcp::peer::program(std::process::id()).unwrap();
+            app.agents
+                .book
+                .grants
+                .push((crate::mcp::Agent { name: "Unnamed agent".into(), program: program.clone() }, crate::mcp::Level::Read));
+            let dispatch = Dispatch {
+                jobs: changes.borrow().clone().unwrap(),
+                window: Default::default(),
+                program,
+                stream: std::sync::Arc::new(crate::mcp::Wait { window: Default::default() }),
+            };
             let server = tokio::spawn(serve_agents(listener, dispatch));
             let mut first = BufReader::new(UnixStream::connect(&path).await.unwrap());
             let mut second = BufReader::new(UnixStream::connect(&path).await.unwrap());
@@ -254,7 +264,9 @@ mod tests {
             let list = response(&mut first).await;
             let tools = list["result"]["tools"].as_array().unwrap();
             assert!(tools.iter().any(|tool| tool["name"] == "preferences.get"));
-            assert!(tools.iter().all(|tool| tool["annotations"]["readOnlyHint"] == true));
+            assert!(tools.iter().all(|tool| tool["annotations"]["readOnlyHint"] == (tool["name"] != "files.download")));
+            // Drain the connection notice before counting queued calls.
+            poll(&mut app, &mut rune::Tx::default());
             request(&mut first, 2, "tools/call", json!({"name":"preferences.set_mcp","arguments":{"enabled":false}})).await;
             assert_eq!(response(&mut first).await["error"]["code"], -32602);
             request(&mut first, 3, "tools/call", json!({"name":"files.list"})).await;

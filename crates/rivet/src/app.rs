@@ -169,10 +169,16 @@ impl ManualUnread {
 pub struct Home {
     /// Bookmark controls and requests for the current channel.
     pub(crate) bookmarks: bookmarks::Bookmarks,
+    /// Dropping the workspace ends all live subscriptions.
+    pub(crate) news: crate::actions::news::News,
+    /// App controls and the current form live only in this workspace session.
+    pub(crate) blocks: crate::ui::blocks::State,
     /// What the server has told us.
     pub store: Store,
     /// Whether what's shown is live.
     pub connection: Connection,
+    /// A local ZIP transfer can continue while the reader changes settings sections.
+    pub(crate) archive: Option<crate::actions::data::Transfer>,
     /// `true` while showing a workspace loaded from disk before the gateway catches up.
     pub showing_cached: bool,
     /// When the server last confirmed what's on screen, shown in the calm offline notice.
@@ -189,6 +195,8 @@ pub struct Home {
     pub drafts: HashMap<Place, TextEdit>,
     /// Per-place suggestion popup and inline link form state.
     pub composers: HashMap<Place, ComposerState>,
+    /// Available commands and pending requests belong to this workspace.
+    pub(crate) slash: crate::slash::Commands,
     /// Staged composer file attachments, drop-hover state, and pending-send files.
     pub attach: AttachState,
     /// Bounded workspace file preview caches, active downloads, origin index, and file viewer.
@@ -229,7 +237,7 @@ pub struct Home {
     /// Pending jump from a `rivet://` link waiting for `messages.history` to load around the message.
     pub(crate) pending_jump: Option<JumpTarget>,
     /// When the server was last told that the reader is writing, and where.
-    typing_told: Option<(Place, Timestamp)>,
+    pub(crate) typing_told: Option<(Place, Timestamp)>,
     /// Reads sent and not yet confirmed, so that each is sent once.
     pub(crate) read_told: HashMap<ChannelId, EventSeq>,
     /// Exponential backoff per channel after failed `channels.markRead` calls.
@@ -261,7 +269,9 @@ impl Home {
         Self {
             store,
             bookmarks: bookmarks::Bookmarks::default(),
+            news: Default::default(),
             connection: Connection::Connecting,
+            archive: None,
             showing_cached: false,
             synced_at: None,
             cache: None,
@@ -271,6 +281,7 @@ impl Home {
             thread: None,
             drafts: HashMap::new(),
             composers: HashMap::new(),
+            slash: Default::default(),
             attach: AttachState::default(),
             files: FilesState::new(),
             link_previews: PreviewImageCache::new(),
@@ -281,6 +292,7 @@ impl Home {
             message_menu: None,
             emoji_picker: None,
             emoji_images: EmojiImages::new(),
+            blocks: Default::default(),
             emoji_manager: EmojiManager::default(),
             groups: GroupsState::default(),
             apps: AppsState::default(),
@@ -560,6 +572,8 @@ pub struct App {
     pub preferences: Preferences,
     /// Local agent access. Demo and diagnostic windows never listen.
     pub(crate) mcp: Option<crate::mcp::Service>,
+    /// Local decisions, activity and the pending question. These never enter an action output.
+    pub(crate) agents: crate::mcp::Agents,
     /// Background thread that writes `preferences` in order off the UI thread.
     preferences_saver: Option<Arc<saved::Saver<Preferences>>>,
     /// The active Preferences section while the Preferences dialog is open.
@@ -568,7 +582,7 @@ pub struct App {
     pub(crate) composer_layouts: ComposerLayouts,
     /// The drag that is resizing a composer, while the pointer is down.
     pub(crate) composer_resizing: Option<Resizing>,
-    /// Setting up the provider that refines drafts.
+    /// Setting up the providers that refine drafts.
     pub writing: WritingHelp,
     /// Desktop notifications, tray/badge bridge, and Preferences > Notifications state.
     pub notifications: NotificationsState,
@@ -640,6 +654,7 @@ impl App {
             workspace_menu: false,
             preferences: Preferences::default(),
             mcp: None,
+            agents: Default::default(),
             preferences_saver: None,
             preferences_open: None,
             composer_layouts: ComposerLayouts::default(),
@@ -747,6 +762,7 @@ impl App {
             || self.profile.has_dialog()
             || self.home.as_ref().is_some_and(|home| {
                 home.bookmarks.form.is_some()
+                    || home.blocks.blocking()
                     || home.sidebar.dialog.is_some()
                     || home.groups.manager.is_some()
                     || home.files.viewer.is_some()
@@ -773,6 +789,11 @@ impl App {
     pub fn changed(&mut self) {
         if self.lists.open && self.other_utility_page() {
             self.leave_lists();
+        }
+        if let Some(home) = &mut self.home
+            && home.archive.as_ref().is_some_and(|t| t.role != home.store.me().role || !crate::workspace_settings::allowed(home, self.now))
+        {
+            home.archive = None;
         }
         let arrived = self.home.as_ref().and_then(|home| home.heading_to.filter(|id| home.store.channel(*id).is_some()));
         if let Some(channel) = arrived {
@@ -811,6 +832,8 @@ impl App {
     /// Moves the clock on, expiring old notices and hover cards, and firing due backoff retries and search debounces.
     pub fn tick(&mut self, now: Timestamp) {
         self.now = now;
+        self.poll_archives();
+        crate::ui::blocks::expire(self);
         self.toasts.retain(|toast| toast.until > now);
         if let Some(home) = &mut self.home {
             home.transcript.clear_expired_highlight(now);
@@ -1015,6 +1038,7 @@ impl App {
     /// stay when it's the same workspace.
     pub fn show(&mut self, mut store: Store) {
         let workspace = store.workspace().id;
+        crate::actions::news::close(self);
         let old = self.home.take().filter(|old| old.store.workspace().id == workspace);
         let last = match &old {
             Some(old) => old.heading_to.or_else(|| old.transcript.place().map(|place| place.channel)),
@@ -1035,6 +1059,10 @@ impl App {
             home.drafts = old.drafts;
             home.composers = old.composers;
             home.attach = old.attach;
+            home.archive = old.archive;
+            if home.store.me().id == old.store.me().id {
+                home.blocks = old.blocks;
+            }
             home.emoji_images = old.emoji_images;
             home.emoji_images.prune_removed(&home.store);
             home.toolbar_visible = old.toolbar_visible;
@@ -1129,6 +1157,8 @@ impl App {
                 self.load_if_empty();
                 self.sync_bookmarks();
                 self.on_gateway_online();
+                crate::ui::blocks::refresh(self);
+                self.refresh_commands();
                 self.flush_outbox();
                 if self.workspaces.is_empty() && self.account.is_some() {
                     self.refresh_account_silently();
@@ -1149,7 +1179,12 @@ impl App {
                 home.connection = Connection::Offline;
                 self.sync_bookmarks();
             }
-            Update::Signal(signal) => home.store.signal(signal, now),
+            Update::Signal(signal) => match signal {
+                rivet_core::event::Signal::ModalOpened { modal } => crate::ui::blocks::open(self, *modal),
+                rivet_core::event::Signal::ModalUpdated { modal } => crate::ui::blocks::update(self, *modal),
+                rivet_core::event::Signal::ModalClosed { modal_id } => crate::ui::blocks::closed(self, modal_id),
+                signal => home.store.signal(signal, now),
+            },
             Update::Event { seq, event } => {
                 let during_catch_up = home.connection != Connection::Online;
                 let mut outbox_settled = false;
@@ -1241,10 +1276,14 @@ impl App {
                 if let Some(message) = expand_candidate {
                     self.request_expansions_for(&message);
                 }
+                if applied.applied {
+                    crate::actions::news::publish(self, &notify_event);
+                }
                 self.on_gateway_event_notify(&notify_event, &applied, during_catch_up);
                 self.on_gateway_event_status(seq, &notify_event);
                 if apps_may_have_changed {
                     self.on_apps_workspace_event();
+                    self.refresh_commands();
                 }
             }
             Update::Reload => self.reload_workspace(),
@@ -2105,12 +2144,25 @@ impl App {
     /// the composer as waiting and sends automatically once they finish. If any upload failed,
     /// nothing is sent and nothing is lost.
     pub fn send(&mut self, place: Place) {
+        let Some(home) = &self.home else { return };
+        if home.later.is_scheduling(place) || home.slash.running.contains(&place) {
+            return;
+        }
+        if home.drafts.get(&place).is_some_and(|d| d.text.starts_with('/')) {
+            self.run_slash(place);
+        } else {
+            self.send_as(place, None);
+        }
+    }
+
+    /// Queues the current draft, optionally replacing its text with a command's result.
+    pub(crate) fn send_as(&mut self, place: Place, replacement: Option<(rivet_core::message::PostKind, String)>) {
         let now = self.now;
         let Some(home) = &mut self.home else { return };
         if home.later.is_scheduling(place) {
             return;
         }
-        let raw = compose::to_markup(home.draft(place));
+        let (kind, raw) = replacement.unwrap_or_else(|| (Default::default(), compose::to_markup(home.draft(place))));
         let text = raw.trim().to_owned();
         let has_files = home.attach.has_files(place);
         if text.is_empty() && !has_files {
@@ -2159,16 +2211,7 @@ impl App {
             home.manual_unread.remove(&place.channel);
         }
         let nonce = Uuid::new_v4();
-        let post = Post {
-            channel: place.channel,
-            text,
-            thread: place.thread,
-            broadcast,
-            nonce,
-            files: file_ids,
-            kind: Default::default(),
-            blocks: Vec::new(),
-        };
+        let post = Post { channel: place.channel, text, thread: place.thread, broadcast, nonce, files: file_ids, kind, blocks: Vec::new() };
         home.attach.record_pending(nonce, files);
         home.store.post_started(&post, now);
         if let Some(transcript) = home.transcript_at(place) {
@@ -2522,8 +2565,8 @@ impl App {
             self.notifications.sync_schedule_editor(home.store.workspace().id, home.store.me().dnd_schedule.as_ref());
         }
         if section == Section::Writing {
-            // The person may have installed a tool or signed in to it since the last time.
-            self.check_provider();
+            // The person may have installed a tool or signed in to one since the last time.
+            self.check_providers();
         }
         if section == Section::General {
             // Query real OS autostart state in case the person changed it outside Rivet.
@@ -2537,6 +2580,7 @@ impl App {
         // An API key that was typed and not saved doesn't stay in memory.
         self.writing.key = TextEdit::default();
         self.writing.error = None;
+        self.writing.close_menus();
         self.notifications.custom_pause_open = false;
         self.notifications.keyword_error = None;
         self.notifications.custom_pause_error = None;
@@ -2546,7 +2590,7 @@ impl App {
     /// Queues local preferences to be written off the UI thread when persistence is configured.
     pub fn save_preferences(&self) {
         if let Some(saver) = &self.preferences_saver {
-            saver.save(self.preferences);
+            saver.save(self.preferences.clone());
         }
     }
 
@@ -2700,13 +2744,14 @@ impl App {
         }
     }
 
-    /// Closes the topmost open overlay in one consistent Escape order:
-    /// 1. Confirmation dialog (`confirm`)
+    /// Escape first refuses an agent question, then cancels a pending join, then closes the first open item below.
+    /// 1. Confirmation dialog (`confirm`), then the app prompt, picker, or form (`home.blocks`)
     /// 2. Full-window file viewer (`home.files.viewer`)
     /// 3. Workspace invite dialog (`invite`)
     /// 4. Status dialog inner layer (its emoji picker, then `profile` inner: date picker popover, cancel confirmation, or scheduled-status edit view)
     /// 5. Status or edit-profile dialog (`profile` dialogs)
-    /// 6. Custom notification pause input inside Preferences (`notifications.custom_pause_open`)
+    /// 6. Custom notification pause input, or a menu of models or efforts, inside Preferences
+    ///    (`notifications.custom_pause_open`, `writing`)
     /// 7. Preferences dialog (`preferences_open`)
     /// 8. Quick switcher (`quick_switcher`)
     /// 9. Create-channel, add-people, or direct-message dialog (`browser` dialogs)
@@ -2746,11 +2791,18 @@ impl App {
     ///
     /// Restores keyboard focus cleanly on close. Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
+        if self.agents.question.is_some() {
+            crate::mcp::answer(self, false);
+            return true;
+        }
         if self.account.is_some() && self.sign_in.invite.is_some() {
             self.cancel_join();
             return true;
         }
         if self.confirm.take().is_some() {
+            return true;
+        }
+        if crate::ui::blocks::escape(self) {
             return true;
         }
         if self.home.as_ref().is_some_and(|home| home.files.viewer.is_some()) {
@@ -2776,6 +2828,9 @@ impl App {
             self.notifications.custom_pause_open = false;
             self.notifications.custom_pause_error = None;
             tx.focus("dnd-pause-custom", false);
+            return true;
+        }
+        if self.preferences_open == Some(Section::Writing) && self.writing.close_menus() {
             return true;
         }
         if self.preferences_open.is_some() {

@@ -2,6 +2,7 @@
 
 pub mod attach;
 pub mod avatar;
+pub(crate) mod blocks;
 pub mod composer;
 pub mod dialogs;
 pub mod emoji;
@@ -9,9 +10,11 @@ pub mod emoji_picker;
 pub mod files;
 pub mod link_preview;
 pub mod markup;
+pub mod people;
 pub mod settings;
 pub mod time;
 pub mod toasts;
+pub mod when;
 pub mod widgets;
 
 use rune::{Cx, El, KeyEvent, Tx, col};
@@ -29,12 +32,13 @@ use crate::theme;
 
 /// What a page needs to draw itself.
 ///
-/// The lifetime `'a` ties this context to the [`Kit`] created for the current frame.
+/// The lifetime `'a` ties this context to the [`Kit`] created for the current frame, and to the [`App`]
+/// that owns the preferences.
 pub struct Ui<'a> {
     /// Colours, type and spacing.
     pub k: &'a Kit,
     /// Active user preferences for this frame.
-    pub prefs: Preferences,
+    pub prefs: &'a Preferences,
     /// Drawn above the page: menus and dialogs push theirs here.
     pub layer: Vec<El>,
     /// The window's width, in points.
@@ -48,7 +52,7 @@ pub(crate) const MIN_CONVERSATION: f32 = 360.0;
 
 /// Draws the window.
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
-    let prefs = app.preferences;
+    let prefs = &app.preferences;
     if let Some(reduced) = prefs.reduced_motion {
         cx.reduced_motion(reduced);
     }
@@ -84,9 +88,12 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     profile::dialogs(app, &mut ui);
     dialogs::invite(app, &mut ui);
     file_viewer::view(app, &mut ui);
+    blocks::dialogs(app, &mut ui);
     dialogs::confirm(app, &mut ui);
     sign_in::join_dialog(app, &mut ui);
     toasts::view(app, &mut ui);
+    let body = if app.agents.connected() { crate::pages::agents::connected(body, &k) } else { body };
+    crate::pages::agents::question(app, &mut ui);
     rune_kit::root(body, ui.layer).chain_on_layout_tx(|s: &mut App, [_, _, width, _], tx| {
         if !s.set_window_width(width) {
             tx.live_only();
@@ -189,6 +196,9 @@ fn on_workspace_key_preview(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> boo
 
 /// Shortcuts that work wherever focus is. `true` when the key was one.
 pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if app.agents.question.is_some() {
+        return event.key == rune::Key::Escape && app.close_top(tx);
+    }
     if app.home.is_some() && shell::is_sidebar_toggle(event) {
         app.sidebar.toggle();
         app.changed();

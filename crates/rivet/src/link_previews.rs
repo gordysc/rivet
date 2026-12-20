@@ -413,9 +413,40 @@ impl App {
             let Some(home) = &self.home else { return };
             let mut active = Vec::with_capacity(MAX_PREFETCH_IMAGES);
             let mut seen = HashSet::with_capacity(MAX_PREFETCH_IMAGES);
+            let mut consider_blocks = |blocks: &[rivet_core::blocks::Block]| {
+                for path in crate::ui::blocks::image_paths(blocks) {
+                    if active.len() >= MAX_PREFETCH_IMAGES {
+                        break;
+                    }
+                    if seen.insert(path.to_owned()) {
+                        active.push(path.to_owned());
+                    }
+                }
+            };
+            if let Some(dialog) = &home.blocks.dialog {
+                consider_blocks(&dialog.view.blocks);
+            }
+            for transcript in [home.thread.as_ref(), Some(&home.transcript)].into_iter().flatten() {
+                if let Some(place) = transcript.place() {
+                    for answer in home.store.ephemeral(place.channel, place.thread).iter().rev() {
+                        consider_blocks(&answer.blocks);
+                    }
+                }
+            }
             let mut consider = |msg: &Message| -> bool {
                 if msg.deleted {
                     return active.len() < MAX_PREFETCH_IMAGES;
+                }
+                for path in crate::ui::blocks::image_paths(&msg.blocks)
+                    .into_iter()
+                    .chain(msg.forwarded.iter().flat_map(|snapshot| crate::ui::blocks::image_paths(&snapshot.blocks)))
+                {
+                    if active.len() >= MAX_PREFETCH_IMAGES {
+                        return false;
+                    }
+                    if seen.insert(path.to_owned()) {
+                        active.push(path.to_owned());
+                    }
                 }
                 for preview in &msg.previews {
                     if active.len() >= MAX_PREFETCH_IMAGES {
@@ -449,7 +480,15 @@ impl App {
                     }
                 }
             }
-            for transcript in [Some(&home.transcript), home.thread.as_ref()].into_iter().flatten() {
+            if has_room && home.threads_page.open {
+                for thread in home.store.followed_threads() {
+                    has_room = std::iter::once(&thread.root).chain(&thread.replies).all(&mut consider);
+                    if !has_room {
+                        break;
+                    }
+                }
+            }
+            for transcript in [home.thread.as_ref(), Some(&home.transcript)].into_iter().flatten() {
                 if !has_room {
                     break;
                 }
@@ -457,7 +496,10 @@ impl App {
                 let items = timeline.items();
                 let focus_idx =
                     transcript.selected().and_then(|sel| items.iter().position(|item| matches!(item, Item::Message(msg) if msg.id == sel)));
-                for idx in priority_indices(items.len(), focus_idx, true) {
+                let visible = transcript.visible_item_range().unwrap_or_default();
+                for idx in
+                    visible.clone().rev().chain(priority_indices(items.len(), focus_idx, true).into_iter().filter(|i| !visible.contains(i)))
+                {
                     if let Item::Message(msg) = &items[idx] {
                         has_room = consider(msg);
                         if !has_room {

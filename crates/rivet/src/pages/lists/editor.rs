@@ -154,6 +154,9 @@ impl App {
                         if let FieldValue::Link(link) = v {
                             draft.text = TextEdit::new(&link.url);
                             draft.extra = TextEdit::new(link.label.as_deref().unwrap_or_default());
+                        } else if let FieldValue::Date(date) = v {
+                            // The field reads dates in this form, not as the table shows them.
+                            draft.text = TextEdit::new(date.to_string());
                         } else {
                             draft.text = TextEdit::new(super::table::value(h, f, Some(v)));
                         }

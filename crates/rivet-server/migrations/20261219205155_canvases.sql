@@ -141,6 +141,9 @@ create index canvas_files_file on canvas_files (file_id, canvas_id);
 -- blocks and lists.
 create or replace function preserve_forwarded_files_on_channel_delete() returns trigger language plpgsql as $$
 begin
+    -- A live edit locks its canvas and then the files it shows. Deleting the channel also deletes
+    -- its canvas, so lock that canvas before any file. The other order can deadlock.
+    perform id from canvases where channel_id = old.id order by id for update;
     -- Wait for concurrent canvas edits before checking which files still have readers.
     perform id from files
      where channel_id = old.id

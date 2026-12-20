@@ -258,8 +258,8 @@ pub fn channel_view(app: &App, home: &Home, place: Place, placeholder: &str, ui:
             placeholder,
             max_h,
             active_option,
-            error: None,
-            saving: false,
+            error: home.slash.errors.get(&place).map(String::as_str),
+            saving: home.slash.running.contains(&place),
             refine_with: ui.prefs.refine_with,
             show_hint: place.thread.is_none() && ui.width >= 960.0 && ui.k.text_scale() <= 1.25,
             attachments,
@@ -416,7 +416,14 @@ fn composer_card(k: &Kit, mut spec: CardSpec<'_>) -> El {
     };
     inner = inner.child(measured(writing, &spec, |layout| &mut layout.field));
     if let Some(reason) = spec.error {
-        inner = inner.child(col().key("edit-error").w_full().px(10.0).pb(6.0).child(widgets::problem(k, reason)));
+        inner = inner.child(
+            col()
+                .key(if target == ComposerTarget::Edit { "edit-error".to_owned() } else { format!("{}-error", keys.send) })
+                .w_full()
+                .px(10.0)
+                .pb(6.0)
+                .child(widgets::problem(k, reason)),
+        );
     }
     let has_files = spec.has_files;
     let waiting_to_send = spec.waiting_to_send;
@@ -621,7 +628,7 @@ fn link_bar(k: &Kit, target: ComposerTarget, keys: Keys, link: &LinkEditor) -> E
 /// optional keyboard hint, and either the Send button or Save/Cancel buttons.
 fn footer(k: &Kit, target: ComposerTarget, keys: Keys, spec: &CardSpec<'_>, has_files: bool, waiting_to_send: bool) -> El {
     let toolbar_visible = spec.toolbar_visible;
-    let ready = (!spec.edit.text.trim().is_empty() || has_files) && !waiting_to_send && !spec.scheduling;
+    let ready = (!spec.edit.text.trim().is_empty() || has_files) && !waiting_to_send && !spec.scheduling && !spec.saving;
     let btn_h = k.text_size(if spec.compact { 24.0 } else { 26.0 });
     let icon_side = k.text_size(14.0);
     let mut toggle = row()
@@ -706,17 +713,30 @@ fn footer(k: &Kit, target: ComposerTarget, keys: Keys, spec: &CardSpec<'_>, has_
 
     let right = match target {
         ComposerTarget::Place(place) => {
-            let send = schedule::send_split(k, place, keys.send, ready, spec.compact, spec.schedule_menu_open);
+            let command = spec.edit.text.starts_with('/');
+            let send = if spec.saving {
+                widgets::busy(k, "Running…").key(format!("{}-running", keys.send)).role("status").live_region(rune::LiveRegion::Polite)
+            } else if command {
+                widgets::primary(k, "Run", move |s: &mut App| s.send(place)).key(keys.send).label("Run command").disabled(!ready)
+            } else {
+                schedule::send_split(k, place, keys.send, ready, spec.compact, spec.schedule_menu_open)
+            };
             let mut controls = row().gap(10.0).center_y().shrink().min_w(0.0);
             // A note about refining takes the hint's place, as there isn't room for both.
-            if spec.show_hint && spec.state.refining.is_none() && spec.state.refined.is_none() {
+            if spec.show_hint && !spec.saving && spec.state.refining.is_none() && spec.state.refined.is_none() {
                 controls = controls.child(
-                    text("Enter to send · Shift+Enter for new line")
-                        .font(k.text(TextStyle::new(11.5, 400.0)))
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
+                    text(if command && spec.active_option.is_some() {
+                        "Tab to choose · Esc to close"
+                    } else if command {
+                        "Enter to run"
+                    } else {
+                        "Enter to send · Shift+Enter for new line"
+                    })
+                    .font(k.text(TextStyle::new(11.5, 400.0)))
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
                 );
             }
             controls.child(send)
@@ -813,7 +833,7 @@ fn mount_suggestions(
     if state.suggestions.is_dismissed(&trigger) {
         return None;
     }
-    let candidates = compose::suggestions_for_with_recent(&home.store, &trigger, app.recent_emoji(), app.preferences.emoji_skin_tone);
+    let candidates = app.composer_choices(target, &trigger);
     if candidates.is_empty() {
         return None;
     }
@@ -824,6 +844,7 @@ fn mount_suggestions(
     let active_option_key = format!("{}-option-{}", keys.suggestions, candidates[active_idx].id());
 
     let heading = match trigger.kind {
+        TriggerKind::Command => "Commands",
         TriggerKind::Mention => "People & groups",
         TriggerKind::Channel => "Channels",
         TriggerKind::Emoji => "Emoji",
@@ -832,7 +853,8 @@ fn mount_suggestions(
 
     let items: Vec<PopupItem> = candidates.iter().map(|item| suggestion_item(k, home, item, compact)).collect();
     let list_label = format!("{heading} suggestions");
-    let popup_w = k.text_size(SUGGESTION_WIDTH).min((ui.width - 48.0).max(220.0));
+    let popup_w =
+        k.text_size(if trigger.kind == TriggerKind::Command { 460.0 } else { SUGGESTION_WIDTH }).min((ui.width - 48.0).max(220.0));
     let popup_max_h = k.text_size(SUGGESTION_MAX_HEIGHT).min((ui.height - k.text_size(230.0)).clamp(140.0, 260.0));
 
     PopupList::new(keys.suggestions, keys.box_anchor)
@@ -862,6 +884,27 @@ fn suggestion_item(k: &Kit, home: &Home, suggestion: &Suggestion, compact: bool)
     let avatar_size = k.text_size(22.0).min(30.0);
     let row_h = |base: f32| k.text_size(if compact { base - 4.0 } else { base });
     match suggestion {
+        Suggestion::Command(cmd) => {
+            let source = match &cmd.source {
+                rivet_core::commands::CommandSource::BuiltIn => "Rivet",
+                rivet_core::commands::CommandSource::App { app_name, .. } => app_name,
+            };
+            let title = format!("/{} {}", cmd.name, cmd.usage_hint);
+            let label = col()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .child(text(title.clone()).font(k.ty.ui_medium).color(k.c.text_base).grow(1.0).min_w(0.0).truncate())
+                        .child(text(source.to_owned()).font(k.ty.small).color(k.c.text_muted).truncate()),
+                )
+                .child(text(cmd.description.clone()).font(k.ty.text_small).color(k.c.text_muted).truncate());
+            PopupItem::new(suggestion.id(), format!("{title}, {}, {source}", cmd.description)).label_with(label).height(row_h(50.0))
+        }
         Suggestion::Member { id, display_name, detail, active, bot } => {
             let face = match home.store.member(*id) {
                 Some(member) => avatar::member(k, member, avatar_size),
@@ -1091,6 +1134,14 @@ impl App {
             ComposerTarget::Place(place) => {
                 if let Some(home) = &mut self.home {
                     home.drafts_dirty = true;
+                    home.slash.errors.remove(&place);
+                    if home
+                        .drafts
+                        .get(&place)
+                        .is_some_and(|d| d.text == "/" || (d.text.starts_with('/') && !home.slash.loaded && !home.slash.loading))
+                    {
+                        self.refresh_commands();
+                    }
                 }
                 self.note_draft_edited(place);
                 self.typed(place);
@@ -1112,7 +1163,7 @@ impl App {
         {
             return;
         }
-        let Some(provider) = self.preferences.refine_with.filter(|_| !self.writing.readiness.needs_setup()) else {
+        let Some(provider) = self.preferences.refine_with.filter(|&provider| !self.writing.of(provider).readiness.needs_setup()) else {
             self.open_writing_help();
             return;
         };
@@ -1131,7 +1182,8 @@ impl App {
         let Some(state) = self.composer_state_mut(target) else { return };
         state.refined = None;
         state.refining = Some(Refining { id, provider, masked, before, cancel });
-        self.backend.spawn(providers::ask(provider, prompt, cancelled), move |app, answer| app.refine_finished(target, id, answer));
+        let choice = self.preferences.choice(provider);
+        self.backend.spawn(providers::ask(provider, choice, prompt, cancelled), move |app, answer| app.refine_finished(target, id, answer));
     }
 
     /// The ID of the request that is refining `target`'s draft, if one is running.
@@ -1193,14 +1245,10 @@ impl App {
 
     /// Updates suggestion highlight and dismissal state after text or caret changes.
     pub(crate) fn composer_sync_suggestions(&mut self, target: ComposerTarget) {
-        let recent = self.recent_emoji().to_vec();
-        let tone = self.preferences.emoji_skin_tone;
         let (trigger, count, custom_ids) = {
-            let Some(home) = &self.home else { return };
             let Some(edit) = self.composer_edit(target) else { return };
             let trigger = compose::detect_trigger(edit);
-            let candidates =
-                trigger.as_ref().map(|t| compose::suggestions_for_with_recent(&home.store, t, &recent, tone)).unwrap_or_default();
+            let candidates = trigger.as_ref().map(|t| self.composer_choices(target, t)).unwrap_or_default();
             let ids: Vec<_> = candidates
                 .iter()
                 .filter_map(|item| match item {
@@ -1470,8 +1518,20 @@ impl App {
         if state.is_some_and(|s| s.suggestions.is_dismissed(&trigger)) {
             return None;
         }
-        let candidates = compose::suggestions_for_with_recent(&home.store, &trigger, self.recent_emoji(), self.preferences.emoji_skin_tone);
+        let candidates = self.composer_choices(target, &trigger);
         (!candidates.is_empty()).then_some((trigger, candidates))
+    }
+
+    /// Uses the same candidates for drawing, keyboard navigation and pointer selection.
+    fn composer_choices(&self, target: ComposerTarget, trigger: &Trigger) -> Vec<Suggestion> {
+        let Some(home) = &self.home else { return Vec::new() };
+        if trigger.kind == TriggerKind::Command {
+            if target == ComposerTarget::Edit || !self.composer_edit(target).is_some_and(|edit| edit.focused) {
+                return Vec::new();
+            }
+            return home.slash.available.iter().filter(|c| c.name.starts_with(&trigger.query)).cloned().map(Suggestion::Command).collect();
+        }
+        compose::suggestions_for_with_recent(&home.store, trigger, self.recent_emoji(), self.preferences.emoji_skin_tone)
     }
 
     /// Applies `choice` to `target`, clears suggestion state, and marks the draft changed.

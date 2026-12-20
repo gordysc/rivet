@@ -40,6 +40,20 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("bookmarks-large", demo::bookmarks_large_scene),
     ("bookmarks-offline", demo::bookmarks_offline_scene),
     ("thread", demo::thread_scene),
+    ("blocks", demo::blocks_scene),
+    ("blocks-small", demo::blocks_small_scene),
+    ("blocks-members", demo::blocks_members_scene),
+    ("blocks-channels", demo::blocks_channels_scene),
+    ("blocks-busy", demo::blocks_busy_scene),
+    ("blocks-confirm", demo::blocks_confirm_scene),
+    ("blocks-menu", demo::blocks_menu_scene),
+    ("blocks-select", demo::blocks_select_scene),
+    ("blocks-date", demo::blocks_date_scene),
+    ("blocks-time", demo::blocks_time_scene),
+    ("blocks-private", demo::private_scene),
+    ("blocks-dialog", demo::app_dialog_scene),
+    ("blocks-errors", demo::app_errors_scene),
+    ("blocks-unknown", demo::unknown_block_scene),
     ("direct", demo::direct_scene),
     ("loading", demo::loading_scene),
     ("older-failed", demo::older_failed_scene),
@@ -53,6 +67,8 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("find-channel", demo::find_scene),
     ("make-channel", demo::create_scene),
     ("new-message", demo::people_scene),
+    ("new-message-search", demo::people_search_scene),
+    ("new-message-many", demo::people_many_scene),
     ("invite", demo::invite_scene),
     ("join-invite", demo::join_invite_scene),
     ("invite-sign-in", demo::invite_sign_in_scene),
@@ -64,6 +80,14 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("workspaces", demo::workspaces_scene),
     ("first-workspace", demo::first_workspace_scene),
     ("composer-toolbar", demo::composer_toolbar_scene),
+    ("slash-menu", demo::slash_menu_scene),
+    ("slash-filtered", demo::slash_filtered_scene),
+    ("slash-running", demo::slash_running_scene),
+    ("slash-error", demo::slash_error_scene),
+    ("slash-action", demo::slash_action_scene),
+    ("apps-commands", demo::apps_commands_scene),
+    ("apps-command-form", demo::apps_command_form_scene),
+    ("apps-commands-empty", demo::apps_commands_empty_scene),
     ("suggest-mention", demo::suggest_mention_scene),
     ("suggest-channel", demo::suggest_channel_scene),
     ("suggest-emoji", demo::suggest_emoji_scene),
@@ -76,6 +100,10 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("channel-draft", demo::channel_draft_scene),
     ("preferences-agents", demo::agents_scene),
     ("preferences-agents-enabled", demo::agents_enabled_scene),
+    ("agent-question", demo::agent_question_scene),
+    ("agent-connected", demo::agent_connected_scene),
+    ("agent-settings", demo::agent_settings_scene),
+    ("agent-activity", demo::agent_activity_scene),
     ("preferences-appearance", demo::preferences_appearance_scene),
     ("preferences-notifications", demo::preferences_notifications_scene),
     ("preferences-notifications-paused", demo::preferences_notifications_paused_scene),
@@ -85,6 +113,8 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("preferences-shortcuts", demo::preferences_shortcuts_scene),
     ("preferences-writing", demo::preferences_writing_scene),
     ("preferences-writing-key", demo::preferences_writing_key_scene),
+    ("preferences-writing-models", demo::preferences_writing_models_scene),
+    ("preferences-writing-refused-key", demo::preferences_writing_refused_key_scene),
     ("preferences-writing-signed-out", demo::preferences_writing_signed_out_scene),
     ("sidebar-paused", demo::sidebar_paused_scene),
     ("sidebar-channel-notifications", demo::sidebar_channel_notifications_scene),
@@ -140,6 +170,8 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("set-status-emoji", demo::set_status_emoji_scene),
     ("set-status-emoji-search", demo::set_status_emoji_search_scene),
     ("set-status-schedule", demo::set_status_schedule_scene),
+    ("set-status-calendar", demo::set_status_calendar_scene),
+    ("set-status-times", demo::set_status_times_scene),
     ("set-status-error", demo::set_status_error_scene),
     ("set-status-scheduled", demo::set_status_scheduled_scene),
     ("set-status-scheduled-edit", demo::set_status_scheduled_edit_scene),
@@ -182,6 +214,32 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("settings-invites", |app| demo::settings_scene(app, "invites")),
     ("settings-sign-in", |app| demo::settings_scene(app, "sign-in")),
     ("settings-data", |app| demo::settings_scene(app, "data")),
+    ("settings-hold-form", |app| demo::settings_scene(app, "hold-form")),
+    ("settings-hold-items", |app| demo::settings_scene(app, "hold-items")),
+    ("settings-imports-upload", |app| demo::archive_scene(app, "imports-upload")),
+    ("settings-release", |app| demo::settings_scene(app, "release")),
+    ("settings-channel-rule", |app| demo::settings_scene(app, "channel-rule")),
+    ("settings-data-empty", |app| demo::settings_scene(app, "data-empty")),
+    ("settings-data-loading", |app| demo::settings_scene(app, "data-loading")),
+    ("settings-data-error", |app| demo::settings_scene(app, "data-error")),
+    ("settings-data-offline", |app| demo::settings_scene(app, "data-offline")),
+    ("settings-imports-empty", |app| demo::archive_scene(app, "imports-empty")),
+    ("settings-imports-loading", |app| demo::archive_scene(app, "imports-loading")),
+    ("settings-imports-error", |app| demo::archive_scene(app, "imports-error")),
+    ("settings-imports-offline", |app| demo::archive_scene(app, "imports-offline")),
+    ("settings-imports-running", |app| demo::archive_scene(app, "imports-running")),
+    ("settings-imports-review", |app| demo::archive_scene(app, "imports-review")),
+    ("settings-imports-confirm", |app| demo::archive_scene(app, "imports-confirm")),
+    ("settings-imports-report", |app| demo::archive_scene(app, "imports-report")),
+    ("settings-imports-stopped", |app| demo::archive_scene(app, "imports-stopped")),
+    ("settings-exports-empty", |app| demo::archive_scene(app, "exports-empty")),
+    ("settings-exports-loading", |app| demo::archive_scene(app, "exports-loading")),
+    ("settings-exports-error", |app| demo::archive_scene(app, "exports-error")),
+    ("settings-exports-offline", |app| demo::archive_scene(app, "exports-offline")),
+    ("settings-exports-running", |app| demo::archive_scene(app, "exports-running")),
+    ("settings-exports-form", |app| demo::archive_scene(app, "exports-form")),
+    ("settings-exports-confirm", |app| demo::archive_scene(app, "exports-confirm")),
+    ("settings-exports-finished", |app| demo::archive_scene(app, "exports-finished")),
     ("settings-audit", |app| demo::settings_scene(app, "audit")),
     ("settings-empty", |app| demo::settings_scene(app, "empty")),
     ("settings-loading", |app| demo::settings_scene(app, "loading")),
@@ -269,8 +327,8 @@ pub fn spec() -> AppSpec<App> {
         fonts: FONTS,
         families: ("Geist", "Geist Mono"),
         poll: Some(|app, now, tx| {
-            crate::mcp::poll(app, tx);
-            app.home.as_mut().and_then(|home| home.files.viewer.as_mut()).is_some_and(|viewer| viewer.zoom.poll(now, tx))
+            let changed = crate::mcp::poll(app, tx);
+            app.home.as_mut().and_then(|home| home.files.viewer.as_mut()).is_some_and(|viewer| viewer.zoom.poll(now, tx)) || changed
         }),
         on_key: Some(ui::on_key),
         ..AppSpec::new("Rivet", DEFAULT_SIZE, || demo::app(Backend::null()), ui::view)
@@ -433,6 +491,7 @@ pub fn run() {
     let path = folder.as_ref().map(|dir| dir.join("state.json"));
     let cache_dir = folder.as_ref().map(|dir| dir.join("cache"));
     let updates_dir = folder.as_deref().map(saved::updates_folder);
+    let agents = crate::mcp::Agents::load(folder.as_ref().map(|dir| dir.join("agents.json")));
     let prefs_path = folder.map(|dir| dir.join("preferences.json"));
     // Read the small preferences file once before the window opens so the native window chrome and
     // first frame start in the user's chosen light/dark mode without flashing. All saves after
@@ -459,8 +518,9 @@ pub fn run() {
             let now = Timestamp::now();
             let mut app = App::new(backend, SavedState::new(), now, TimeZone::system());
             app.preferences = preferences;
+            app.agents = agents;
             if diagnostics.is_none() {
-                app.mcp = Some(crate::mcp::Service::start(mcp_runtime, mcp_window, preferences.mcp));
+                app.mcp = Some(crate::mcp::Service::start(mcp_runtime, mcp_window, app.preferences.mcp));
             }
             if let Some(port) = diagnostics {
                 app.sign_in.server = rune::TextEdit::new(format!("127.0.0.1:{port}"));
@@ -504,6 +564,9 @@ pub fn run() {
         })
         .on_focus(|s, focused, tx| {
             s.focused = focused;
+            if focused {
+                s.recheck_tools();
+            }
             s.changed();
             s.sync_title(tx);
         })

@@ -94,6 +94,8 @@ fn take_result<T>(slot: &Slot<T>) -> Result<T, ActionError> {
 /// Any rename, removal, addition, or effect change fails [`saved_action_list_and_unique_names`].
 const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     // Workspaces and members
+    ("window.location", Effect::Read),
+    ("news.wait", Effect::Read),
     ("workspaces.list", Effect::Read),
     ("workspaces.current", Effect::Read),
     ("workspaces.create", Effect::Write),
@@ -101,21 +103,44 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("workspaces.leave_view", Effect::Window),
     ("members.list", Effect::Read),
     ("members.get", Effect::Read),
+    // Workspace data
+    ("imports.list", Effect::Read),
+    ("imports.get", Effect::Read),
+    ("imports.check", Effect::Write),
+    ("imports.stop", Effect::Write),
+    ("imports.delete", Effect::Destroy),
+    ("exports.list", Effect::Read),
+    ("exports.get", Effect::Read),
+    ("exports.start", Effect::Write),
+    ("exports.cancel", Effect::Destroy),
+    ("exports.delete", Effect::Destroy),
+    ("channels.set_retention", Effect::Destroy),
+    ("holds.list", Effect::Read),
+    ("holds.items", Effect::Read),
+    ("holds.create", Effect::Write),
+    ("holds.update", Effect::Write),
+    ("holds.release", Effect::Destroy),
+    ("workspaces.set_retention", Effect::Destroy),
+    ("imports.start", Effect::Write),
+    ("imports.continue", Effect::Write),
+    ("imports.upload", Effect::Write),
+    ("exports.download", Effect::Write),
+    ("archives.cancel_transfer", Effect::Write),
     // Channels and channel members
     ("channels.list", Effect::Read),
     ("channels.browse", Effect::Read),
-    ("channels.create", Effect::Write),
-    ("channels.join", Effect::Write),
-    ("channels.leave", Effect::Write),
-    ("channels.open_direct", Effect::Write),
+    ("channels.create", Effect::Access),
+    ("channels.join", Effect::Access),
+    ("channels.leave", Effect::Access),
+    ("channels.open_direct", Effect::Access),
     ("channels.update", Effect::Write),
-    ("channels.archive", Effect::Write),
-    ("channels.unarchive", Effect::Write),
+    ("channels.archive", Effect::Access),
+    ("channels.unarchive", Effect::Access),
     ("channels.make_private", Effect::Destroy),
     ("channels.delete", Effect::Destroy),
     ("channels.members", Effect::Read),
-    ("channels.invite", Effect::Write),
-    ("channels.remove_member", Effect::Write),
+    ("channels.invite", Effect::Access),
+    ("channels.remove_member", Effect::Access),
     ("channels.mark_read", Effect::Write),
     ("channels.set_preferences", Effect::Write),
     // Messages, pins, saved items, and link previews
@@ -124,17 +149,17 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("messages.edit", Effect::Send),
     ("messages.delete", Effect::Destroy),
     ("messages.react", Effect::Write),
-    ("messages.forward", Effect::Send),
+    ("messages.forward", Effect::Access),
     ("messages.link", Effect::Read),
     ("messages.mark_unread", Effect::Write),
     ("pins.list", Effect::Read),
     ("pins.add", Effect::Write),
-    ("pins.remove", Effect::Write),
+    ("pins.remove", Effect::Destroy),
     ("saved.list", Effect::Read),
     ("saved.save", Effect::Write),
     ("saved.update", Effect::Write),
-    ("saved.remove", Effect::Write),
-    ("links.remove_preview", Effect::Write),
+    ("saved.remove", Effect::Destroy),
+    ("links.remove_preview", Effect::Destroy),
     // Activity
     ("activity.list", Effect::Read),
     ("activity.mark_read", Effect::Write),
@@ -148,7 +173,7 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("threads.mark_read", Effect::Write),
     // Files
     ("files.list", Effect::Read),
-    ("files.upload", Effect::Write),
+    ("files.upload", Effect::Local),
     ("files.download", Effect::Write),
     ("files.rename", Effect::Write),
     ("files.delete", Effect::Destroy),
@@ -195,11 +220,11 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("scheduled.list", Effect::Read),
     ("scheduled.create", Effect::Write),
     ("scheduled.edit", Effect::Write),
-    ("scheduled.send_now", Effect::Send),
+    ("scheduled.send_now", Effect::Access),
     ("scheduled.cancel", Effect::Destroy),
     ("drafts.list", Effect::Read),
     ("drafts.set", Effect::Write),
-    ("drafts.clear", Effect::Write),
+    ("drafts.clear", Effect::Destroy),
     ("messages.sent", Effect::Read),
     // Search
     ("search.messages", Effect::Read),
@@ -216,11 +241,11 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     // User groups
     ("groups.list", Effect::Read),
     ("groups.members", Effect::Read),
-    ("groups.create", Effect::Write),
-    ("groups.update", Effect::Write),
-    ("groups.set_members", Effect::Write),
-    ("groups.disable", Effect::Write),
-    ("groups.enable", Effect::Write),
+    ("groups.create", Effect::Access),
+    ("groups.update", Effect::Access),
+    ("groups.set_members", Effect::Access),
+    ("groups.disable", Effect::Access),
+    ("groups.enable", Effect::Access),
     // Custom emoji
     ("emoji.list", Effect::Read),
     ("emoji.add", Effect::Write),
@@ -243,17 +268,33 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("notifications.set", Effect::Write),
     ("notifications.set_channel", Effect::Write),
     ("preferences.get", Effect::Read),
-    ("preferences.set", Effect::Window),
-    ("preferences.set_mcp", Effect::Window),
+    ("preferences.set", Effect::Local),
+    ("preferences.set_mcp", Effect::Local),
     // Workspace apps, bot tokens, and incoming webhooks
     ("apps.list", Effect::Read),
-    ("apps.create", Effect::Write),
-    ("apps.update", Effect::Write),
-    ("apps.set_enabled", Effect::Write),
+    ("apps.create", Effect::Access),
+    ("apps.update", Effect::Access),
+    ("apps.set_enabled", Effect::Access),
     ("apps.list_tokens", Effect::Read),
     ("apps.revoke_token", Effect::Destroy),
     ("apps.list_webhooks", Effect::Read),
     ("apps.revoke_webhook", Effect::Destroy),
+    // Interactive messages and app dialogs
+    ("interactions.act", Effect::Send),
+    ("modals.act", Effect::Send),
+    ("modals.submit", Effect::Send),
+    ("modals.close", Effect::Write),
+    ("modals.get", Effect::Read),
+    ("messages.dismiss_ephemeral", Effect::Window),
+    ("commands.list", Effect::Read),
+    ("commands.run", Effect::Send),
+    ("window.open_app_commands", Effect::Window),
+    ("apps.list_commands", Effect::Read),
+    ("apps.create_command", Effect::Write),
+    ("apps.update_command", Effect::Write),
+    ("apps.delete_command", Effect::Destroy),
+    ("apps.get_interactions", Effect::Read),
+    ("apps.set_interactions", Effect::Write),
     // Window navigation
     ("window.open_channel", Effect::Window),
     ("window.open_thread", Effect::Window),
@@ -463,8 +504,18 @@ fn workspaces_channels_messages_and_threads_call_expected_apis() {
     );
     assert_eq!(take_result(&slot).expect("history ok").messages.len(), 1);
 
-    let slot =
-        start(&mut app, SendMessage { channel: ch_id, text: "Ping".into(), thread: None, broadcast: false, files: vec![], nonce: None });
+    let slot = start(
+        &mut app,
+        SendMessage {
+            kind: Default::default(),
+            channel: ch_id,
+            text: "Ping".into(),
+            thread: None,
+            broadcast: false,
+            files: vec![],
+            nonce: None,
+        },
+    );
     app.backend.take_call("messages.post").expect("messages.post").deliver(&mut app, Ok(msg.clone()));
     assert_eq!(take_result(&slot).expect("send ok").id, msg_id);
 
@@ -1068,7 +1119,15 @@ fn errors_workspace_switch_sign_out_and_window_close_reach_caller() {
     //    from landing in the new workspace.
     let in_flight = start(
         &mut app,
-        SendMessage { channel: ch_id, text: "Old workspace message".into(), thread: None, broadcast: false, files: vec![], nonce: None },
+        SendMessage {
+            kind: Default::default(),
+            channel: ch_id,
+            text: "Old workspace message".into(),
+            thread: None,
+            broadcast: false,
+            files: vec![],
+            nonce: None,
+        },
     );
     let old_post = app.backend.take_call("messages.post").expect("messages.post queued in workspace 1");
 
@@ -1149,7 +1208,15 @@ fn background_actions_leave_focus_draft_and_dialog_untouched() {
     // Run background send, channel create, channel join, channel update, status set, and search.
     let send_slot = start(
         &mut app,
-        SendMessage { channel: other_ch, text: "Background notice".into(), thread: None, broadcast: false, files: vec![], nonce: None },
+        SendMessage {
+            kind: Default::default(),
+            channel: other_ch,
+            text: "Background notice".into(),
+            thread: None,
+            broadcast: false,
+            files: vec![],
+            nonce: None,
+        },
     );
     let mut posted = samples::message("Background notice");
     posted.channel = other_ch;
@@ -1871,4 +1938,59 @@ fn list_queries_and_window_navigation_are_independent() {
     take_result(&start(&mut app, OpenPage { page: WorkspacePage::Lists })).expect("open lists");
     assert!(app.showing_utility_page());
     assert_eq!(app.backend.pending_count("lists.list"), 1);
+}
+
+/// An owner-only read must not return preserved records after a role change.
+#[test]
+fn data_actions_recheck_access_on_delivery() {
+    use rivet_core::compliance::{ListHolds, ListHoldsOutput};
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+    let read = start(&mut app, ListHolds::default());
+    let call = app.backend.take_call("holds.list").unwrap();
+    let home = app.home.as_mut().unwrap();
+    let mut member = home.store.me().clone();
+    member.role = Role::Admin;
+    home.store.apply(EventSeq(home.store.seq().0 + 1), Event::MemberUpdated { member });
+    call.deliver(&mut app, Ok(ListHoldsOutput { holds: vec![] }));
+    assert_eq!(take_result(&read).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Forbidden));
+    let refused = start(&mut app, rivet_core::imports::ListImports::default());
+    assert_eq!(take_result(&refused).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Forbidden));
+    assert!(app.backend.take_call("imports.list").is_none());
+}
+
+/// Automation cannot supply a Slack credential or receive a signed URL.
+#[test]
+fn archive_actions_keep_credentials_out_of_their_contract() {
+    use rivet::actions::data::{DownloadExport, StartImport};
+    let input = schemars::schema_for!(StartImport);
+    assert!(serde_json::json!(input)["properties"].get("slack_token").is_none());
+    assert_eq!(<DownloadExport as Action>::NAME, "exports.download");
+    let mut app = demo::app(Backend::null());
+    let slot = start(&mut app, DownloadExport { export: rivet_core::ExportId::new() });
+    let call = app.backend.take_call("exports.download").unwrap();
+    call.deliver_err(&mut app, ApiError::forbidden("Access denied."));
+    assert_eq!(take_result(&slot).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Forbidden));
+}
+
+/// Even a reply that creates a signing secret returns only the public settings.
+#[test]
+fn command_actions_omit_the_signing_secret() {
+    use rivet_core::commands::{SetInteractions, SetInteractionsOutput};
+    let mut app = demo::app(Backend::null());
+    demo::apps_commands_scene(&mut app);
+    let id = app.home.as_ref().unwrap().apps.apps[0].id;
+    let url = Some("https://build.example.com/interactions".to_owned());
+    let slot = start(&mut app, SetInteractions { app: id, url: url.clone() });
+    app.backend.take_call("apps.setInteractions").unwrap().deliver(
+        &mut app,
+        Ok(SetInteractionsOutput {
+            app: id,
+            url,
+            signing_secret: Some(rivet_core::account::Secret::new(uuid::Uuid::new_v4().to_string())),
+        }),
+    );
+    let public = serde_json::to_value(take_result(&slot).unwrap()).unwrap();
+    assert!(public.get("signing_secret").is_none());
+    assert_eq!(public["app"], serde_json::to_value(id).unwrap());
 }

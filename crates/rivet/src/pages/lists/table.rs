@@ -20,7 +20,7 @@ pub(super) fn value(h: &Home, f: &Field, v: Option<&FieldValue>) -> String {
         None => "—".into(),
         Some(FieldValue::Text(t) | FieldValue::LongText(t)) => t.clone(),
         Some(FieldValue::Number(n)) => n.to_string(),
-        Some(FieldValue::Date(d)) => d.to_string(),
+        Some(FieldValue::Date(d)) => d.strftime("%b %-d, %Y").to_string(),
         Some(FieldValue::Checkbox(b)) => if *b { "Yes" } else { "No" }.into(),
         Some(FieldValue::Person(ids)) => ids.iter().map(|id| h.member_name(*id)).collect::<Vec<_>>().join(", "),
         Some(FieldValue::SingleChoice(id)) => option(*id).into(),

@@ -349,3 +349,26 @@ async fn mark_unread_moves_read_position_before_message_on_all_devices(db: PgPoo
     let notice = history(&ada, open).await.into_iter().find(|m| m.kind == MessageKind::Notice).unwrap();
     assert_eq!(ada.refused(MarkUnread { message: notice.id }).await, ErrorCode::Invalid);
 }
+
+/// Counting does not advance the read cursor or expose private and unrelated conversations.
+#[sqlx::test]
+async fn unread_counts_require_membership(db: PgPool) {
+    use rivet_core::channel::UnreadCounts;
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let other = Person::founder(&address, "Cleo").await;
+    let general = ada.channel("general").await;
+    let private = ada.call(channel("private", true)).await.unwrap().channel.id;
+    let foreign = other.channel("general").await;
+    let post = ada.post(general, &Uuid::new_v4().to_string()).await;
+    let request = UnreadCounts { channels: vec![general, private, foreign] };
+    for _ in 0..2 {
+        let rows = bob.call(request.clone()).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].channel, rows[0].unread), (general, 1));
+        assert!(rows[0].last_read < post.seq);
+    }
+    bob.call(MarkRead { channel: general, seq: post.seq }).await.unwrap();
+    assert_eq!(bob.call(request).await.unwrap()[0].unread, 0);
+}
