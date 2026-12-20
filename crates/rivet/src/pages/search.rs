@@ -38,6 +38,9 @@ pub const RESULTS_LIST_KEY: &str = "search-results-list";
 impl App {
     /// Opens Message search pre-scoped to the open conversation (`Ctrl+F` / `Cmd+F`).
     pub fn open_search_in_current_conversation(&mut self, tx: &mut Tx) {
+        if !self.leave_canvas_tx(Self::open_search_in_current_conversation) {
+            return;
+        }
         let Some(home) = &self.home else { return };
         let scope = home.channel().and_then(|channel| match channel.kind {
             ChannelKind::Public | ChannelKind::Private => Some(InFilter::Channel { name: channel.name.clone() }.to_string()),
@@ -77,12 +80,20 @@ impl App {
 
     /// Opens Message search with `query` and immediately runs the search.
     pub fn open_search_with_query(&mut self, query: String, tx: &mut Tx) {
+        let deferred = query.clone();
+        if !self.leave_canvas_tx(move |s, tx| s.open_search_with_query(deferred.clone(), tx)) {
+            return;
+        }
         self.show_search_query(query);
         tx.focus_when_shown(INPUT_KEY, false);
     }
 
     /// Runs a query from a command or the search control.
     pub(crate) fn show_search_query(&mut self, query: String) {
+        let deferred = query.clone();
+        if !self.leave_canvas(move |s| s.show_search_query(deferred.clone())) {
+            return;
+        }
         if self.home.is_none() {
             return;
         }

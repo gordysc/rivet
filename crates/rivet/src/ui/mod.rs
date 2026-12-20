@@ -89,6 +89,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     profile::dialogs(app, &mut ui);
     dialogs::invite(app, &mut ui);
     file_viewer::view(app, &mut ui);
+    crate::pages::canvases::dialog(app, &mut ui);
     blocks::dialogs(app, &mut ui);
     dialogs::confirm(app, &mut ui);
     sign_in::join_dialog(app, &mut ui);
@@ -105,7 +106,9 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
 /// Builds the main workspace split view with sidebar, toolbar, page, and optional right pane.
 fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
     let window_width = cx.window_size().0;
-    let (toolbar, base_page) = if app.search.is_page() {
+    let (toolbar, base_page) = if app.canvas_full(window_width) {
+        (crate::pages::canvases::toolbar(app, ui.k), crate::pages::canvases::page(app, home, ui, false))
+    } else if app.search.is_page() {
         (search::toolbar(app, ui), search::page(app, home, ui))
     } else if app.browser.is_page() {
         (browse::toolbar(app, home, ui), browse::page(app, home, ui))
@@ -134,7 +137,9 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
     // Beside a thread or profile, the main view may be left too narrow to read. The pane then takes
     // its place, except when a utility page (search, channel browser, people directory, or Later)
     // was opened more recently than the pane (`!app.inspector_visible()`).
-    let (page, beside, inspector_label) = if app.thread_hides_channel(window_width) {
+    let (page, beside, inspector_label) = if app.canvases.visible && !app.canvas_full(window_width) {
+        (base_page, Some(crate::pages::canvases::page(app, home, ui, true)), "Canvas")
+    } else if app.thread_hides_channel(window_width) {
         let pane = channel::thread(app, home, ui).or_else(|| profile::pane(app, home, ui)).unwrap_or(base_page);
         let label = if app.profile.open.is_some() { "Profile" } else { "Thread" };
         (pane, None, label)

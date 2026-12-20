@@ -5,6 +5,7 @@ pub(crate) mod agents;
 pub mod apps;
 pub(crate) mod bookmarks;
 pub mod browse;
+pub(crate) mod canvases;
 pub mod channel;
 pub mod composer;
 pub mod details;

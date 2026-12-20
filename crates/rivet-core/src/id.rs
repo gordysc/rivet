@@ -161,6 +161,7 @@ impl fmt::Display for EventSeq {
 ///
 /// Each collaborative edit batch applied to a canvas takes the next number in that canvas's log,
 /// independent of the workspace's [`EventSeq`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(transparent))]

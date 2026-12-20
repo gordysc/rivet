@@ -401,6 +401,35 @@ fn hidden_lists() {
     }
 }
 
+/// A canvas in a hidden conversation stays closed, whichever request names it.
+#[test]
+fn hidden_canvases() {
+    let (mut app, wait) = enabled();
+    app.agents.book.grants.push((peer(&wait).agent, Level::Read));
+    let home = app.home.as_ref().unwrap();
+    let (hidden, owner) = (home.store.channels().next().unwrap().channel.id, home.store.me().id);
+    app.agents.book.channels.insert(hidden);
+    for (channel, shown) in [(json!(hidden), false), (Value::Null, true)] {
+        let canvas = rivet_core::CanvasId::new();
+        let row = json!({"id":canvas,"channel":channel,"owner":owner,"title":"","seq":1,
+            "created_at":app.now,"updated_at":app.now,"updated_by":owner});
+        let comments = json!({"canvas":canvas,"include_resolved":true});
+        let (request, mut rx) = job(&wait, "canvases.list_comments", comments.clone());
+        run(&mut app, request, None);
+        assert_eq!(rx.try_recv().unwrap(), Err(missing()), "an unknown canvas cannot be read");
+
+        let (request, mut rx) = job(&wait, "canvases.list", json!({}));
+        run(&mut app, request, None);
+        app.backend.take_call("canvases.list").unwrap().deliver(&mut app, Ok(json!({"canvases":[row],"next":null})));
+        poll(&mut app, &mut rune::Tx::default());
+        assert_eq!(rx.try_recv().unwrap().unwrap()["canvases"].as_array().unwrap().len(), usize::from(shown));
+
+        let (request, _rx) = job(&wait, "canvases.list_comments", comments);
+        run(&mut app, request, None);
+        assert_eq!(app.backend.take_call("canvases.comments").is_some(), shown);
+    }
+}
+
 /// Losing a private channel or a list in flight blocks item, comment and metadata replies,
 /// even when no channel is excluded.
 #[test]

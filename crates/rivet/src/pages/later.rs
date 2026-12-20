@@ -833,6 +833,9 @@ impl App {
     /// Opens the Later page, optionally jumping directly to `tab`, closing any other utility page
     /// and flushing open composer drafts first.
     pub fn open_later(&mut self, tab: Option<LaterTab>) {
+        if !self.leave_canvas(move |s| s.open_later(tab)) {
+            return;
+        }
         let open_places: Vec<Place> = self
             .home
             .as_ref()

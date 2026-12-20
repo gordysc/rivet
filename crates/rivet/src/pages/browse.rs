@@ -325,6 +325,9 @@ impl Browser {
 impl App {
     /// Opens the Channel browser page (`Ctrl+Shift+L` / `Cmd+Shift+L`) and loads channels.
     pub fn open_channel_browser(&mut self, tx: &mut Tx) {
+        if !self.leave_canvas_tx(Self::open_channel_browser) {
+            return;
+        }
         if self.home.is_none() {
             return;
         }

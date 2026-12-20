@@ -331,7 +331,12 @@ pub(crate) fn dispatch_open(
     action_id: Option<u64>,
     on_done: impl FnOnce(&mut App, Result<OpenWorkspaceOutput, ActionError>) + Send + 'static,
 ) {
+    if app.canvases.dirty() {
+        on_done(app, Err(ActionError::invalid("Save or close the canvas first.")));
+        return;
+    }
     let attempt = app.begin_workspace_switch(ui_feedback, action_id);
+
     if let (Some(store_cfg), Some((server, account))) = (app.cache_store.clone(), app.cache_identity()) {
         app.backend.background(
             move || crate::cache::load_existing_workspace(&store_cfg, &server, account, id),

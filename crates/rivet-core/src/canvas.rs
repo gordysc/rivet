@@ -61,6 +61,7 @@ pub const MAX_VERSIONS_PAGE: u16 = 100;
 pub const MAX_LIVE_FRAME: usize = 64 * 1024;
 
 /// Access level granted when sharing a standalone canvas.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -72,6 +73,7 @@ pub enum ShareAccess {
 }
 
 /// Effective access level the calling member currently holds on a canvas.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CanvasAccess {
@@ -98,6 +100,7 @@ impl CanvasAccess {
 }
 
 /// Structural kind of one block inside a canvas.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockKind {
@@ -127,6 +130,7 @@ pub enum BlockKind {
 }
 
 /// Target stored inside an [`BlockKind::Embed`] block in the CRDT document.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EmbedTarget {
@@ -156,6 +160,7 @@ pub enum EmbedTarget {
 }
 
 /// Which kind of embedded resource a [`ResolvedEmbed::Hidden`] placeholder stands in for.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HiddenEmbedKind {
@@ -171,6 +176,7 @@ pub enum HiddenEmbedKind {
 ///
 /// Targets that the reader may not see (or that no longer exist) always resolve to [`Self::Hidden`]
 /// so private text, file names, and channel names are never exposed.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ResolvedEmbed {
@@ -207,6 +213,7 @@ pub enum ResolvedEmbed {
 }
 
 /// Who a standalone canvas share applies to.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ShareTarget {
@@ -223,6 +230,7 @@ pub enum ShareTarget {
 }
 
 /// One share entry on a standalone canvas.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanvasShare {
     /// Who receives access.
@@ -232,10 +240,12 @@ pub struct CanvasShare {
     /// Member who granted or last updated the share.
     pub shared_by: MemberId,
     /// When the share was last updated.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
 }
 
 /// Summary metadata of a canvas, carried in lists, search hits, and workspace events.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanvasSummary {
     /// Its ID.
@@ -250,14 +260,17 @@ pub struct CanvasSummary {
     /// Current per-canvas operation sequence number.
     pub seq: CanvasSeq,
     /// When the canvas was created.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When the canvas metadata or content was last updated.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
     /// Member who made the most recent update.
     pub updated_by: MemberId,
 }
 
 /// One live block rendered for a reader, with embeds resolved against that reader's permissions.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RenderedBlockView {
     /// Stable block identifier.
@@ -298,6 +311,7 @@ pub struct VersionBlock {
 }
 
 /// Initial block supplied when creating a canvas with [`Create`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewBlock {
     /// Structural kind.
@@ -318,6 +332,7 @@ pub struct NewBlock {
 }
 
 /// Full view of a canvas returned by [`Create`], [`Get`], [`GetForChannel`], and [`Duplicate`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CanvasView {
     /// Canvas metadata.
@@ -334,6 +349,7 @@ pub struct CanvasView {
 }
 
 /// Metadata for one saved history version of a canvas.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanvasVersionSummary {
     /// Version identifier (UUIDv7, ordered chronologically).
@@ -349,10 +365,12 @@ pub struct CanvasVersionSummary {
     /// Optional label describing the version.
     pub label: String,
     /// When this version was recorded.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
 }
 
 /// Full contents of one saved history version, with embeds resolved for the calling reader.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CanvasVersionView {
     /// Version metadata.
@@ -362,6 +380,7 @@ pub struct CanvasVersionView {
 }
 
 /// One comment or reply attached to a canvas block.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanvasComment {
     /// Comment identifier.
@@ -379,17 +398,21 @@ pub struct CanvasComment {
     pub text: String,
     /// When a root comment thread was resolved, or `None` while open.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub resolved_at: Option<Timestamp>,
     /// Member who resolved the thread, if resolved.
     #[serde(default)]
     pub resolved_by: Option<MemberId>,
     /// When the comment was created.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When the comment was last updated.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
 }
 
 /// One root comment thread on a canvas block together with its chronological replies.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanvasCommentThread {
     /// Root comment anchored to a block.
@@ -602,6 +625,7 @@ pub fn check_version_label(input: &str) -> Result<&str, ApiError> {
 }
 
 /// Creates a channel's main canvas (when `channel` is set) or a private standalone canvas.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Create {
     /// Channel to attach this main canvas to, or `None` for a standalone canvas.
@@ -617,6 +641,7 @@ pub struct Create {
 method!(Create, "canvases.create" => CanvasView);
 
 /// Fetches one canvas by ID with its CRDT snapshot and reader-resolved embeds.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Get {
     /// Canvas to open.
@@ -625,6 +650,7 @@ pub struct Get {
 method!(Get, "canvases.get" => CanvasView);
 
 /// Fetches a channel's main canvas, or `None` when the channel has no canvas yet.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GetForChannel {
     /// Channel whose main canvas to fetch.
@@ -633,6 +659,7 @@ pub struct GetForChannel {
 method!(GetForChannel, "canvases.getForChannel" => Option<CanvasView>);
 
 /// Lists canvases the caller may see, ordered by most recently updated with keyset pagination.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct List {
     /// Optional channel filter (returns that channel's canvas and standalone canvases shared with it).
@@ -651,6 +678,7 @@ pub struct List {
 method!(List, "canvases.list" => ListOutput);
 
 /// One page of visible canvases.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListOutput {
     /// Canvases on this page, newest update first.
@@ -660,6 +688,7 @@ pub struct ListOutput {
 }
 
 /// Renames a canvas.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Rename {
     /// Canvas to rename.
@@ -670,6 +699,7 @@ pub struct Rename {
 method!(Rename, "canvases.rename" => CanvasSummary);
 
 /// Creates a new private standalone canvas copying a readable canvas's visible blocks.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Duplicate {
     /// Source canvas to copy.
@@ -681,6 +711,7 @@ pub struct Duplicate {
 method!(Duplicate, "canvases.duplicate" => CanvasView);
 
 /// Grants, updates, or revokes a share on a standalone canvas.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Share {
     /// Standalone canvas to share.
@@ -694,6 +725,7 @@ pub struct Share {
 method!(Share, "canvases.share" => ShareOutput);
 
 /// Current share list of a standalone canvas after [`Share`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareOutput {
     /// All active shares on this canvas.
@@ -701,6 +733,7 @@ pub struct ShareOutput {
 }
 
 /// Deletes a canvas.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Delete {
     /// Canvas to delete.
@@ -711,6 +744,7 @@ method!(Delete, "canvases.delete" => Empty);
 /// Applies one idempotent batch of CRDT edit operations to a canvas over HTTP.
 ///
 /// On a conflict, fetch the current snapshot and rebase the pending queue before retrying.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Apply {
     /// Target canvas.
@@ -723,6 +757,7 @@ pub struct Apply {
 method!(Apply, "canvases.apply" => ApplyOutput);
 
 /// Server acknowledgement for [`Apply`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyOutput {
     /// Assigned per-canvas operation sequence.
@@ -734,6 +769,7 @@ pub struct ApplyOutput {
 }
 
 /// Catches up a canvas client from `since`, returning missed ops or a full reload snapshot.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Sync {
     /// Target canvas.
@@ -744,6 +780,7 @@ pub struct Sync {
 method!(Sync, "canvases.sync" => SyncOutput);
 
 /// Incremental ops or a full snapshot returned by [`Sync`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SyncOutput {
@@ -766,6 +803,7 @@ pub enum SyncOutput {
 }
 
 /// Resolves embed targets for the calling reader within a readable canvas.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ResolveEmbeds {
     /// Readable canvas context.
@@ -776,6 +814,7 @@ pub struct ResolveEmbeds {
 method!(ResolveEmbeds, "canvases.resolveEmbeds" => ResolveEmbedsOutput);
 
 /// Resolved embeds in the same order as [`ResolveEmbeds::targets`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResolveEmbedsOutput {
     /// Resolved embeds or [`ResolvedEmbed::Hidden`] placeholders.
@@ -783,6 +822,7 @@ pub struct ResolveEmbedsOutput {
 }
 
 /// Lists saved history versions of a canvas, newest first, with keyset pagination.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Versions {
     /// Target canvas.
@@ -797,6 +837,7 @@ pub struct Versions {
 method!(Versions, "canvases.versions" => VersionsOutput);
 
 /// One page of saved history versions.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionsOutput {
     /// Version summaries, newest first.
@@ -806,6 +847,7 @@ pub struct VersionsOutput {
 }
 
 /// Reads the full blocks of one saved history version, with embeds resolved for the caller.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GetVersion {
     /// Target canvas.
@@ -816,6 +858,7 @@ pub struct GetVersion {
 method!(GetVersion, "canvases.getVersion" => CanvasVersionView);
 
 /// Records a manual history snapshot of the canvas's current state.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SaveVersion {
     /// Target canvas.
@@ -827,6 +870,7 @@ pub struct SaveVersion {
 method!(SaveVersion, "canvases.saveVersion" => CanvasVersionSummary);
 
 /// Restores a canvas to an earlier saved version, recording a new version so nothing is lost.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RestoreVersion {
     /// Target canvas.
@@ -837,6 +881,7 @@ pub struct RestoreVersion {
 method!(RestoreVersion, "canvases.restoreVersion" => RestoreVersionOutput);
 
 /// Result of [`RestoreVersion`], including the new restored version and updated canvas view.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RestoreVersionOutput {
     /// The newly recorded version representing the restored state.
@@ -846,6 +891,7 @@ pub struct RestoreVersionOutput {
 }
 
 /// Lists comment threads on a canvas, optionally filtered to one block or open threads only.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Comments {
     /// Target canvas.
@@ -865,6 +911,7 @@ fn default_true() -> bool {
 }
 
 /// Comment threads on a canvas.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommentsOutput {
     /// Root threads with their chronological replies.
@@ -872,6 +919,7 @@ pub struct CommentsOutput {
 }
 
 /// Adds a root comment to a block or a reply to an existing root comment.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommentAdd {
     /// Target canvas.
@@ -887,6 +935,7 @@ pub struct CommentAdd {
 method!(CommentAdd, "canvases.commentAdd" => CanvasComment);
 
 /// Marks a root comment thread as resolved or reopens it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommentResolve {
     /// Target canvas.

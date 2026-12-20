@@ -2706,6 +2706,9 @@ impl App {
 
     /// Opens the workspace File browser page, closing Search, Channel browser, and People directory.
     pub fn open_file_browser(&mut self, tx: &mut Tx) {
+        if !self.leave_canvas_tx(Self::open_file_browser) {
+            return;
+        }
         if self.home.is_none() {
             return;
         }

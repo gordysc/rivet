@@ -161,6 +161,7 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         .header(activity::sidebar_row(app, home, ui))
         .header(threads::sidebar_row(app, home, ui))
         .header(later::sidebar_row(app, home, ui))
+        .header(crate::pages::canvases::sidebar(app, ui.k))
         .header(crate::pages::lists::sidebar(app, ui.k))
         .header(files_nav(app, ui))
         .header(controls(home, ui))

@@ -70,6 +70,10 @@ pub fn title(app: &App, home: &Home, ui: &Ui<'_>) -> El {
 pub fn actions(app: &App, home: &Home, ui: &mut Ui<'_>) -> Vec<El> {
     let k = ui.k;
     let mut out = Vec::new();
+    if let Some(channel) = home.channel() {
+        let id = channel.id;
+        out.push(widgets::icon_button(k, &icons::FILE_TEXT, "Canvas", move |s: &mut App| s.channel_canvas(id)).key("channel-canvas"));
+    }
     if home.channel().is_some() {
         let search_help = format!("Search in conversation ({})", shortcuts::hint(ShortcutId::SearchConversation));
         out.push(

@@ -461,7 +461,7 @@ async fn deliver(updates: &mpsc::Sender<Update>, outbound: &mut mpsc::Receiver<C
 /// # Errors
 ///
 /// Returns an [`ApiError`] if the token or workspace is missing, or if any header value is invalid.
-fn build_request(api: &Api) -> Result<tungstenite::http::Request<()>, ApiError> {
+pub(crate) fn build_request(api: &Api) -> Result<tungstenite::http::Request<()>, ApiError> {
     let token = api.token().ok_or_else(|| ApiError::new(ErrorCode::Unauthenticated, "Sign in first."))?;
     let workspace = api.workspace().ok_or_else(|| ApiError::invalid("Choose a workspace first."))?;
     let mut request = api
@@ -469,10 +469,11 @@ fn build_request(api: &Api) -> Result<tungstenite::http::Request<()>, ApiError> 
         .as_str()
         .into_client_request()
         .map_err(|_| ApiError::invalid("The server address isn't valid for a gateway connection."))?;
-    let auth = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
+    let mut auth = HeaderValue::from_str(&format!("Bearer {}", token.expose()))
         .map_err(|_| ApiError::new(ErrorCode::Unauthenticated, "Your sign-in token isn't valid. Sign in again."))?;
     let ws_header = HeaderValue::from_str(&workspace.to_string()).map_err(|_| ApiError::invalid("That workspace ID isn't valid."))?;
     let headers = request.headers_mut();
+    auth.set_sensitive(true);
     headers.insert(AUTHORIZATION, auth);
     headers.insert(WORKSPACE_HEADER, ws_header);
     Ok(request)
@@ -548,7 +549,7 @@ async fn wait_or_closed(delay: Duration, outbound: &mut mpsc::Receiver<ClientFra
 }
 
 /// Exponential backoff starting at `initial`, capped at `max`, with ±25% jitter.
-fn backoff_delay(attempt: u32, initial: Duration, max: Duration) -> Duration {
+pub(crate) fn backoff_delay(attempt: u32, initial: Duration, max: Duration) -> Duration {
     let factor = 1u32.checked_shl(attempt.min(16)).unwrap_or(u32::MAX);
     let base = initial.saturating_mul(factor).min(max);
     let jitter = rand::random_range(0.75_f64..=1.25_f64);

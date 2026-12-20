@@ -503,6 +503,108 @@ impl_no_secret!(Preferences {
     mcp
 });
 
+/// Compile-time checks for canvas actions and the nested operation log.
+mod canvases {
+    use crate::actions::canvases::{Layout, Open};
+    impl_no_secret!(Open { canvas, channel });
+    impl_no_secret!(Layout { beside });
+    use super::{NoSecret, check};
+    use rivet_core::canvas_crdt::PositionKey;
+    use rivet_core::{CanvasBlockId, CanvasCommentId, CanvasId, CanvasSeq, CanvasVersionId};
+    check_wrappers!(CanvasBlockId, CanvasCommentId, CanvasId, CanvasSeq, CanvasVersionId);
+    impl NoSecret for PositionKey {}
+    /// The core accessor destructures the private tuple exhaustively.
+    const _: fn(&PositionKey) = |key| check(key.as_inner());
+    use rivet_core::canvas::{
+        Apply, ApplyOutput, BlockKind, CanvasAccess, CanvasComment, CanvasCommentThread, CanvasShare, CanvasSummary, CanvasVersionSummary,
+        CanvasVersionView, CanvasView, CommentAdd, CommentResolve, Comments, CommentsOutput, Create, Delete, Duplicate, EmbedTarget, Get,
+        GetForChannel, GetVersion, HiddenEmbedKind, List, ListOutput, NewBlock, Rename, RenderedBlockView, ResolveEmbeds,
+        ResolveEmbedsOutput, ResolvedEmbed, RestoreVersion, RestoreVersionOutput, SaveVersion, Share, ShareAccess, ShareOutput,
+        ShareTarget, Sync, SyncOutput, Versions, VersionsOutput,
+    };
+    use rivet_core::canvas_crdt::{BlockSnapshot, CanvasLogEntry, CanvasOp, CanvasSnapshot, CharId, CharRange, RgaRun, RgaSnapshot, Stamp};
+    use rivet_core::search::{CanvasHit, Canvases, CanvasesOutput};
+    impl_no_secret!(CommentResolve { canvas, comment, resolved });
+    impl_no_secret!(CommentAdd { canvas, block, parent, text });
+    impl_no_secret!(CommentsOutput { threads });
+    impl_no_secret!(Comments { canvas, block, include_resolved });
+    impl_no_secret!(RestoreVersionOutput { version, view });
+    impl_no_secret!(RestoreVersion { canvas, version });
+    impl_no_secret!(SaveVersion { canvas, label });
+    impl_no_secret!(GetVersion { canvas, version });
+    impl_no_secret!(VersionsOutput { versions, next });
+    impl_no_secret!(Versions { canvas, after, limit });
+    impl_no_secret!(ResolveEmbedsOutput { embeds });
+    impl_no_secret!(ResolveEmbeds { canvas, targets });
+    check_enum!(SyncOutput { Ops { seq, ops }, Reload { seq, snapshot, blocks } });
+    impl_no_secret!(Sync { canvas, since });
+    impl_no_secret!(ApplyOutput { seq, compacted, replayed });
+    impl_no_secret!(Apply { canvas, op_id, ops });
+    impl_no_secret!(Delete { canvas });
+    impl_no_secret!(ShareOutput { shares });
+    impl_no_secret!(Share { canvas, target, access });
+    impl_no_secret!(Duplicate { canvas, title });
+    impl_no_secret!(Rename { canvas, title });
+    impl_no_secret!(ListOutput { canvases, next });
+    impl_no_secret!(List { channel, standalone_only, after, limit });
+    impl_no_secret!(GetForChannel { channel });
+    impl_no_secret!(Get { canvas });
+    impl_no_secret!(Create { channel, title, blocks });
+    impl_no_secret!(CanvasCommentThread { root, replies });
+    impl_no_secret!(CanvasComment { id, canvas, block, parent, author, text, resolved_at, resolved_by, created_at, updated_at });
+    impl_no_secret!(CanvasVersionView { version, blocks });
+    impl_no_secret!(CanvasVersionSummary { id, canvas, seq, title, author, label, created_at });
+    impl_no_secret!(CanvasView { canvas, access, snapshot, blocks, shares });
+    impl_no_secret!(NewBlock { kind, text, checked, language, embed });
+    impl_no_secret!(RenderedBlockView { id, kind, text, checked, language, embed });
+    impl_no_secret!(CanvasSummary { id, channel, owner, title, seq, created_at, updated_at, updated_by });
+    impl_no_secret!(CanvasShare { target, access, shared_by, updated_at });
+    check_enum!(ShareTarget { Member { member }, Channel { channel } });
+    check_enum!(ResolvedEmbed { File { file }, Message { message, channel_name }, Channel { channel }, Link { url, title }, Hidden { kind } });
+    check_enum!(HiddenEmbedKind { File, Message, Channel });
+    check_enum!(EmbedTarget { File { file }, Message { message }, Channel { channel }, Link { url, title } });
+    check_enum!(BlockKind { Paragraph, Heading1, Heading2, Heading3, Bullet, Number, Checklist, Quote, Code, Divider, Embed });
+    check_enum!(CanvasAccess { View, Edit, Manage });
+    check_enum!(ShareAccess { View, Edit });
+    impl_no_secret!(CanvasLogEntry { seq, op_id, author, ops, created_at });
+    check_enum!(CanvasOp {
+        CreateBlock { block, kind, position, stamp, checked, language, embed },
+        DeleteBlock { block, stamp },
+        MoveBlock { block, position, stamp },
+        SetBlockKind { block, kind, stamp },
+        SetBlockChecked { block, checked, stamp },
+        SetBlockLanguage { block, language, stamp },
+        SetBlockEmbed { block, embed, stamp },
+        InsertText { block, start, origin, text },
+        DeleteText { block, targets }
+    });
+    impl_no_secret!(CanvasSnapshot { version, max_clock, blocks });
+    impl_no_secret!(BlockSnapshot {
+        id,
+        alive,
+        alive_stamp,
+        position,
+        position_stamp,
+        kind,
+        kind_stamp,
+        checked,
+        checked_stamp,
+        language,
+        language_stamp,
+        embed,
+        embed_stamp,
+        text
+    });
+    impl_no_secret!(RgaSnapshot { runs, pending_deletes });
+    impl_no_secret!(RgaRun { start, origin, text, deleted_len });
+    impl_no_secret!(CharRange { start, len });
+    impl_no_secret!(CharId { clock, replica });
+    impl_no_secret!(Stamp { clock, replica });
+    impl_no_secret!(CanvasHit { canvas, excerpt });
+    impl_no_secret!(CanvasesOutput { hits, next });
+    impl_no_secret!(Canvases { query, zone, sort, after, limit });
+}
+
 use super::window::WorkspacePage;
 check_enum!(WorkspacePage { ChannelBrowser, PeopleDirectory, FileBrowser, Lists, Search { query }, Activity, Threads, Later { tab } });
 

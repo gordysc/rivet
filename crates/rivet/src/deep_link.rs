@@ -131,6 +131,9 @@ impl App {
 
     /// Executes safe read-only navigation for `link` once startup has settled.
     fn apply_rivet_link(&mut self, link: RivetLink, tx: Option<&mut Tx>) {
+        if self.canvases.dirty() && !self.leave_canvas_tx(move |s, tx| s.apply_rivet_link(link, Some(tx))) {
+            return;
+        }
         // Signed out: never contact a server; tell the person plainly.
         if self.account.is_none() && self.home.is_none() {
             self.close_overlays_for_link(tx);

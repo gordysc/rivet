@@ -503,6 +503,8 @@ impl Names for Home {
 
 /// The whole app.
 pub struct App {
+    /// Canvas text and presence stay in memory for this workspace only.
+    pub(crate) canvases: crate::canvases::Canvases,
     /// Workspace list navigation and drafts, separate from live server values.
     pub(crate) lists: crate::pages::lists::Lists,
     /// Where calls go.
@@ -665,6 +667,7 @@ impl App {
             updates: UpdateState::default(),
             pending_link: None,
             stray: TextEdit::default(),
+            canvases: Default::default(),
             stray_sort: SortableState::default(),
             stray_zoom: ImageZoom::new(),
             next_id: 0,
@@ -733,7 +736,8 @@ impl App {
 
     /// Another destination takes the place of Lists.
     fn other_utility_page(&self) -> bool {
-        self.search.is_page()
+        self.canvas_full(self.window_width)
+            || self.search.is_page()
             || self.browser.is_page()
             || self.directory.open
             || self.workspace_settings.is_some()
@@ -750,7 +754,8 @@ impl App {
     /// Whether any blocking modal dialog currently owns keyboard focus.
     #[must_use]
     pub fn has_blocking_dialog(&self) -> bool {
-        self.confirm.is_some()
+        self.canvases.dialog.is_some()
+            || self.confirm.is_some()
             || (self.account.is_some() && self.sign_in.invite.is_some())
             || self.lists.blocking()
             || self.settings_dialog_open()
@@ -905,6 +910,9 @@ impl App {
     /// Shows a workspace, drawing from the encrypted disk cache at once if available, or booting
     /// from the server without disrupting any open workspace until it succeeds.
     pub fn open_workspace(&mut self, id: WorkspaceId) {
+        if !self.leave_canvas(move |s| s.open_workspace(id)) {
+            return;
+        }
         crate::actions::workspaces::dispatch_open(self, id, true, None, |_, _| {});
     }
 
@@ -1124,6 +1132,9 @@ impl App {
 
     /// Takes in news from the gateway.
     pub fn apply(&mut self, update: Update) {
+        if let Update::Event { event, .. } = &update {
+            self.canvas_event(event);
+        }
         let now = self.now;
         let Some(home) = &mut self.home else { return };
         match update {
@@ -1365,6 +1376,9 @@ impl App {
 
     /// Shows the reader's workspaces, to choose or add one, flushing unsent drafts first.
     pub fn leave_workspace(&mut self) {
+        if !self.leave_canvas(Self::leave_workspace) {
+            return;
+        }
         self.pending_link = None;
         self.flush_all_drafts();
         self.save();
@@ -1386,6 +1400,7 @@ impl App {
     ///
     /// Call this before another workspace takes its place, so none of it stays on screen there.
     pub(crate) fn close_workspace_pages(&mut self) {
+        self.canvases = Default::default();
         self.leave_lists();
         if let Some(home) = &mut self.home {
             home.reset_bookmarks();
@@ -1445,6 +1460,15 @@ impl App {
 
     /// Asks before signing out.
     pub fn ask_to_sign_out(&mut self) {
+        if self.canvases.dirty() {
+            self.confirm = Some(Confirm::new(
+                "Sign out of Rivet?",
+                "You will lose unsaved canvas changes and unsent drafts.",
+                "Sign out",
+                Self::sign_out,
+            ));
+            return;
+        }
         self.confirm = Some(Confirm::new("Sign out of Rivet?", "Drafts you haven't sent are lost.", "Sign out", Self::sign_out));
     }
 
@@ -1612,6 +1636,9 @@ impl App {
 
     /// Opens `channel`, optionally moving keyboard focus into its composer.
     fn open_channel_with_focus(&mut self, channel: ChannelId, focus_composer: bool) {
+        if !self.leave_canvas(move |s| s.open_channel_with_focus(channel, focus_composer)) {
+            return;
+        }
         if self.search.is_page() {
             self.search.close();
         }
@@ -1892,6 +1919,9 @@ impl App {
 
     /// Opens a message's thread beside the conversation.
     pub fn open_thread(&mut self, message: MessageId) {
+        if !self.leave_canvas(move |s| s.open_thread(message)) {
+            return;
+        }
         if let Some(prev) = self.home.as_ref().and_then(|h| h.thread.as_ref()).and_then(Transcript::place)
             && prev.thread != Some(message)
         {
@@ -2808,6 +2838,10 @@ impl App {
         if crate::ui::blocks::escape(self) {
             return true;
         }
+        if self.canvases.dialog.is_some() {
+            self.canvases.dismiss(tx);
+            return true;
+        }
         if self.home.as_ref().is_some_and(|home| home.files.viewer.is_some()) {
             self.close_file_viewer(tx);
             return true;
@@ -2945,6 +2979,16 @@ impl App {
         }
         if self.home.as_ref().is_some_and(|home| home.editing.is_some()) {
             self.cancel_editing(tx);
+            return true;
+        }
+        if self.canvases.visible {
+            if self.canvases.preview.is_some() {
+                self.canvases.clear_preview();
+            } else if self.canvases.panel.is_some() {
+                self.canvases.close_panel();
+            } else {
+                self.close_canvas();
+            }
             return true;
         }
         // When a utility page was opened over an existing thread or profile, dismiss the visible

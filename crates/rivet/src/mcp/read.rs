@@ -53,6 +53,8 @@ const ROWS: &[&str] = &[
     "custom",
     "lists",
     "comments",
+    "canvases",
+    "versions",
 ];
 
 /// Lists without a server cursor use the same offset and page size.
@@ -126,6 +128,9 @@ impl Page {
                 | "lists.list"
                 | "lists.list_items"
                 | "lists.list_comments"
+                | "canvases.list"
+                | "canvases.list_versions"
+                | "search.canvases"
         ) {
             let limit = if args["limit"].is_null() { 10 } else { args["limit"].as_u64().ok_or_else(invalid)?.clamp(1, 25) };
             args["limit"] = json!(limit);

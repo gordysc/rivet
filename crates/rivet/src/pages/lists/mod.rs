@@ -176,6 +176,10 @@ impl Lists {
 impl App {
     /// Opens Lists and leaves the underlying conversation available for Escape.
     pub(crate) fn open_lists(&mut self, target: Open) {
+        let again = target.clone();
+        if !self.leave_canvas(move |s| s.open_lists(again.clone())) {
+            return;
+        }
         let Some(h) = &self.home else { return };
         let places = [h.transcript.place(), h.thread.as_ref().and_then(|t| t.place())];
         for place in places.into_iter().flatten() {

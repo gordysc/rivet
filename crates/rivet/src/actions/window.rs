@@ -217,6 +217,11 @@ impl Action for OpenPage {
     type Output = Empty;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        if app.canvases.dirty() {
+            done(Err(ActionError::invalid("Save or close the canvas first.")));
+            return;
+        }
+        app.canvases = Default::default();
         if let Err(error) = require_workspace(app) {
             done(Err(error));
             return;

@@ -185,9 +185,9 @@ impl Target {
 }
 
 /// Arguments that name a document with contents of its own.
-const DOCUMENTS: [&str; 1] = ["list"];
+const DOCUMENTS: [&str; 2] = ["list", "canvas"];
 /// Reads whose answer names the document's channel, so the answer itself can be checked.
-const DOCUMENT_READS: [&str; 1] = ["lists.get"];
+const DOCUMENT_READS: [&str; 2] = ["lists.get", "canvases.get"];
 /// Most documents to remember. After that, an agent must read a document again first.
 const MAX_OWNERS: usize = 4096;
 
@@ -333,6 +333,12 @@ impl Book {
         }
         for row in data["lists"].as_array().into_iter().flatten() {
             note(&row["list"]);
+        }
+        for row in data["canvases"].as_array().into_iter().flatten() {
+            note(row);
+        }
+        for row in data["hits"].as_array().into_iter().flatten() {
+            note(&row["canvas"]);
         }
     }
 
