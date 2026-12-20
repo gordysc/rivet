@@ -610,7 +610,9 @@ pub(super) struct Repeat {
     action: &'static str,
     /// The key from the agent.
     key: String,
-    /// The whole input. The same key with other input is a mistake.
+    /// The input as the agent sent it. Its names can stand for something else after the change.
+    given: Option<Value>,
+    /// The whole input, with IDs in place of names. The same key with other input is a mistake.
     arguments: Value,
     /// Where the change went.
     target: Target,
@@ -679,6 +681,14 @@ impl Agents {
         !self.connected.is_empty()
     }
 
+    /// The input with IDs of an earlier call that this one repeats word for word, or `None`.
+    ///
+    /// The first call can rename the item that its own input names, so a repeat must not look again.
+    pub(super) fn resolved(&self, agent: usize, job: &Job) -> Option<Value> {
+        let earlier = self.repeats.iter().find(|r| r.agent == agent && r.action == job.spec.name && Some(&r.key) == job.key.as_ref())?;
+        (earlier.given == job.given).then(|| earlier.arguments.clone())
+    }
+
     /// The answer to a call that repeats an earlier change, or `None` for a new change.
     pub(super) fn repeated(&self, app: &App, agent: usize, job: &Job) -> Option<Result<Value, ActionError>> {
         let key = job.key.as_ref()?;
@@ -713,6 +723,7 @@ impl Agents {
             agent,
             action: job.spec.name,
             key: key.clone(),
+            given: job.given.clone(),
             arguments: job.arguments.clone(),
             target,
             answer: None,

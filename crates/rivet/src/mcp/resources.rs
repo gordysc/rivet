@@ -249,7 +249,7 @@ mod tests {
             let ack = session.completed();
             let register = async {
                 let mcp::Request::Call(job) = window.recv().await.unwrap() else { panic!("Expected a subscription.") };
-                run(&mut app, job, None);
+                run(&mut app, *job, None);
                 assert!(app.agents.question.is_some());
                 mcp::answer(&mut app, true);
             };
@@ -302,7 +302,7 @@ mod tests {
                 assert!(session.receive(frame.clone(), &dispatch).is_none());
                 let register = async {
                     let mcp::Request::Call(job) = window.recv().await.unwrap() else { panic!("Expected a resource request.") };
-                    run(&mut app, job, None);
+                    run(&mut app, *job, None);
                     assert_eq!(app.agents.question.is_some(), state == "first");
                     if state == "first" {
                         mcp::answer(&mut app, true);

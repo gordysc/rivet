@@ -74,7 +74,11 @@ fn replace(app: &App, root: &Value, schema: &Value, value: &mut Value) -> Result
         }
     }
     match value {
-        Value::Object(fields) => fields.iter_mut().try_for_each(|(key, value)| replace(app, root, &schema["properties"][key], value)),
+        Value::Object(fields) => fields.iter_mut().try_for_each(|(key, value)| {
+            // A map, such as the cells of a list item, describes all its values in one place.
+            let schema = schema["properties"].get(key).unwrap_or(&schema["additionalProperties"]);
+            replace(app, root, schema, value)
+        }),
         Value::Array(items) => items.iter_mut().try_for_each(|item| replace(app, root, &schema["items"], item)),
         _ => Ok(()),
     }
