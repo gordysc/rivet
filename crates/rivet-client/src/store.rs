@@ -3483,6 +3483,8 @@ impl Store {
             groups,
             unread_threads: self.followed.unread_threads(),
             followed_threads: self.followed.snapshot(),
+            activity_last_read: self.activity.last_read(),
+            unread_activity: self.activity.unread_activity(),
             sections: self.sections.snapshot(),
             emoji,
             notifications: self.notifications.clone(),
