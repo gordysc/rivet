@@ -453,14 +453,21 @@ pub(crate) fn dispatch_download(
     app.backend.download_file(transfer_id, file, dest_dir, name, expected_size, on_progress, on_done);
 }
 
-/// Shared path for `files.rename`.
+/// Records the server's chosen filename before the caller can start a download.
 pub(crate) fn dispatch_rename(
     app: &mut App,
     file: FileId,
     name: String,
     on_done: impl FnOnce(&mut App, Result<File, ApiError>) + Send + 'static,
 ) {
-    app.backend.call(Rename { file, name }, on_done);
+    app.backend.call(Rename { file, name }, move |app, answer| {
+        if let Ok(file) = &answer
+            && let Some(home) = &mut app.home
+        {
+            home.files.record_file(file.clone());
+        }
+        on_done(app, answer);
+    });
 }
 
 /// Shared path for `files.delete`, evicting the deleted file from local caches on success or

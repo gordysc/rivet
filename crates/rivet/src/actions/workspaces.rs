@@ -372,7 +372,7 @@ fn dispatch_boot_workspace(
     on_done: impl FnOnce(&mut App, Result<OpenWorkspaceOutput, ActionError>) + Send + 'static,
 ) {
     app.backend.call_in(id, Boot {}, move |app, answer| {
-        if !app.finish_workspace_switch_attempt(attempt) {
+        if !app.is_active_switch(attempt) {
             on_done(app, Err(ActionError::workspace_changed()));
             return;
         }
@@ -380,9 +380,11 @@ fn dispatch_boot_workspace(
             Ok(store) => {
                 let output = OpenWorkspaceOutput { workspace: store.workspace().clone(), me: store.me().id };
                 app.activate_booted_workspace(id, store);
+                app.finish_workspace_switch_attempt(attempt);
                 on_done(app, Ok(output));
             }
             Err(error) => {
+                app.finish_workspace_switch_attempt(attempt);
                 if matches!(error.code, ErrorCode::Forbidden | ErrorCode::NotFound) {
                     app.removed_from_workspace(id, None);
                 }

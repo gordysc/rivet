@@ -1,16 +1,21 @@
-//! Message retention policies and legal holds.
+//! Message retention policies, legal holds, and workspace data exports.
 //!
 //! Retention removes messages once they are older than a workspace default or a channel-specific
 //! override. Legal holds let workspace owners preserve messages and files for a member or channel
 //! even when edited, deleted, or expired by retention, until the last covering hold is released.
+//! Workspace exports package conversations and optional files into a Slack-compatible ZIP archive.
 
 use jiff::Timestamp;
+use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
+use crate::account::Secret;
 use crate::channel::Channel;
 use crate::file::FileKind;
 use crate::message::MessageKind;
-use crate::{ApiError, ChannelId, EventSeq, FileId, LegalHoldId, MemberId, MessageId, PreservedFileId, PreservedMessageId, method};
+use crate::{
+    ApiError, ChannelId, Empty, EventSeq, ExportId, FileId, LegalHoldId, MemberId, MessageId, PreservedFileId, PreservedMessageId, method,
+};
 
 /// Shortest retention window allowed, in days.
 pub const MIN_RETENTION_DAYS: u32 = 1;
@@ -29,6 +34,15 @@ pub const DEFAULT_HOLD_ITEMS_PAGE: u16 = 50;
 
 /// Maximum number of preserved items returned on one page of `holds.items`.
 pub const MAX_HOLD_ITEMS_PAGE: u16 = 100;
+
+/// Default number of workspace exports returned on one page of `exports.list`.
+pub const DEFAULT_EXPORTS_PAGE: u16 = 50;
+
+/// Maximum number of workspace exports returned on one page of `exports.list`.
+pub const MAX_EXPORTS_PAGE: u16 = 100;
+
+/// Maximum explicit channel IDs accepted in one `exports.start` request.
+pub const MAX_EXPORT_CHANNELS: usize = 500;
 
 /// How long messages are kept before automatic removal.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -387,6 +401,205 @@ pub fn hold_file_path(hold: LegalHoldId, file: FileId) -> String {
     format!("/holds/{hold}/files/{file}")
 }
 
+/// Lifecycle state of a workspace data export job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
+pub enum ExportStatus {
+    /// Queued and waiting for a server worker to claim it.
+    Pending,
+    /// Currently being generated and streamed to object storage.
+    Running,
+    /// Completed and available for short-lived download until `expires_at`.
+    Ready,
+    /// Stopped because of a limit or server error; see `failure_reason`.
+    Failed,
+    /// Stopped by an administrator or owner before completion.
+    Cancelled,
+    /// Retention period elapsed and the stored archive was queued for removal.
+    Expired,
+}
+
+impl ExportStatus {
+    /// Whether the export is still waiting or actively running.
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Pending | Self::Running)
+    }
+}
+
+/// Live progress counters reported while an export runs and once it completes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportProgress {
+    /// Conversations completely written to the archive so far.
+    pub channels_done: u64,
+    /// Total conversations selected for this export (zero until the worker resolves them).
+    pub channels_total: u64,
+    /// Message entries written to day JSON files so far.
+    pub messages_written: u64,
+    /// File byte payloads streamed into the archive so far.
+    pub files_written: u64,
+    /// Compressed ZIP bytes written to storage so far.
+    pub bytes_written: u64,
+}
+
+/// Metadata and status for one workspace data export job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceExport {
+    /// Its ID, ordered newest first.
+    pub id: ExportId,
+    /// Admin or owner who requested the export.
+    pub requested_by: MemberId,
+    /// Current lifecycle state.
+    pub status: ExportStatus,
+    /// Inclusive UTC start date filter (`YYYY-MM-DD`), if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Date>,
+    /// Inclusive UTC end date filter (`YYYY-MM-DD`), if set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Date>,
+    /// Specific channels selected, or empty when all eligible channels are included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<ChannelId>,
+    /// Whether private channels, group messages, and direct messages are included (owners only).
+    pub include_private: bool,
+    /// Whether uploaded file bytes are bundled inside the ZIP instead of metadata alone.
+    pub include_files: bool,
+    /// Whether messages and files preserved under active legal holds are included (owners only).
+    pub include_held: bool,
+    /// Consistent workspace cutoff moment recorded when the export was requested.
+    pub snapshot_at: Timestamp,
+    /// Progress counters for client display.
+    pub progress: ExportProgress,
+    /// Final ZIP archive size in bytes once [`ExportStatus::Ready`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    /// Plain, actionable reason when [`ExportStatus::Failed`]; never contains internal details.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    /// When the export was requested.
+    pub created_at: Timestamp,
+    /// When the export record last changed.
+    pub updated_at: Timestamp,
+    /// When a worker first began generating the archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<Timestamp>,
+    /// When the export finished, failed, or was cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+    /// Member who cancelled the export, if cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_by: Option<MemberId>,
+    /// When the export was cancelled, if cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_at: Option<Timestamp>,
+    /// When a finished archive expires and becomes unavailable for download.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+}
+
+/// Starts a background Slack-format ZIP export of workspace data.
+///
+/// Admins and owners may export public channels. Setting [`include_private`](Self::include_private)
+/// or [`include_held`](Self::include_held) requires workspace owner privileges and is recorded in
+/// the audit log.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StartExport {
+    /// Inclusive UTC start date (`YYYY-MM-DD`). Omit for no lower bound.
+    #[serde(default)]
+    pub from: Option<Date>,
+    /// Inclusive UTC end date (`YYYY-MM-DD`). Omit for no upper bound.
+    #[serde(default)]
+    pub to: Option<Date>,
+    /// Optional explicit list of channels (up to [`MAX_EXPORT_CHANNELS`]). Empty exports all
+    /// eligible channels.
+    #[serde(default)]
+    pub channels: Vec<ChannelId>,
+    /// Include private channels, group messages, and direct messages. Owners only.
+    #[serde(default)]
+    pub include_private: bool,
+    /// Bundle file bytes inside `files/` in the ZIP. When `false`, exports only file metadata.
+    #[serde(default)]
+    pub include_files: bool,
+    /// Include messages and files preserved under active legal holds that members can no longer
+    /// see, marked clearly in the JSON. Owners only.
+    #[serde(default)]
+    pub include_held: bool,
+}
+method!(StartExport, "exports.start" => WorkspaceExport);
+
+/// Lists workspace exports visible to the caller, newest first.
+///
+/// Admins see public-only exports; owners see all workspace exports including private and held ones.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ListExports {
+    /// Cursor from the previous page's `next` field.
+    #[serde(default)]
+    pub after: Option<ExportId>,
+    /// Maximum exports to return (1 to [`MAX_EXPORTS_PAGE`], defaults to [`DEFAULT_EXPORTS_PAGE`]).
+    #[serde(default)]
+    pub limit: Option<u16>,
+}
+method!(ListExports, "exports.list" => ListExportsOutput);
+
+/// One page of workspace exports.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListExportsOutput {
+    /// Matching exports, newest first.
+    pub exports: Vec<WorkspaceExport>,
+    /// Cursor for the next (older) page, if more exports exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<ExportId>,
+}
+
+/// Fetches the current status and progress of one workspace export.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GetExport {
+    /// The export to inspect.
+    pub export: ExportId,
+}
+method!(GetExport, "exports.get" => WorkspaceExport);
+
+/// Cancels a pending or running workspace export.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CancelExport {
+    /// The export to cancel.
+    pub export: ExportId,
+}
+method!(CancelExport, "exports.cancel" => WorkspaceExport);
+
+/// Permanently deletes a finished, failed, cancelled, or expired export and removes its stored ZIP.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeleteExport {
+    /// The export to delete.
+    pub export: ExportId,
+}
+method!(DeleteExport, "exports.delete" => Empty);
+
+/// Creates a short-lived download link for a [`ExportStatus::Ready`] workspace export.
+///
+/// The returned path stays valid only until [`ExportDownload::expires_at`] and immediately stops
+/// working if the requesting member is deactivated, loses the required role, or signs out.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DownloadExport {
+    /// The ready export to download.
+    pub export: ExportId,
+}
+method!(DownloadExport, "exports.download" => ExportDownload);
+
+/// Short-lived download details returned by [`DownloadExport`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportDownload {
+    /// Relative HTTP path (carrying a short-lived token) to `GET` on this server.
+    pub path: Secret,
+    /// When this download link stops working.
+    pub expires_at: Timestamp,
+    /// ZIP archive size in bytes.
+    pub size_bytes: u64,
+    /// Suggested download filename, such as `acme-export-2026-12-19.zip`.
+    pub file_name: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,5 +624,17 @@ mod tests {
         assert_eq!(RetentionPolicy::effective(RetentionPolicy::Days(30), None), RetentionPolicy::Days(30));
         assert_eq!(RetentionPolicy::effective(RetentionPolicy::Days(30), Some(RetentionPolicy::Forever)), RetentionPolicy::Forever);
         assert_eq!(RetentionPolicy::effective(RetentionPolicy::Forever, Some(RetentionPolicy::Days(7))), RetentionPolicy::Days(7));
+    }
+
+    /// Confirms the sample workspace export and `ExportStatus::is_active` serialize cleanly.
+    #[cfg(feature = "samples")]
+    #[test]
+    fn workspace_export_sample_round_trips() {
+        let sample = WorkspaceExport { status: ExportStatus::Running, ..crate::samples::workspace_export() };
+        assert!(sample.status.is_active());
+        assert!(!ExportStatus::Ready.is_active());
+        let json = serde_json::to_string(&sample).unwrap();
+        let back: WorkspaceExport = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, sample);
     }
 }

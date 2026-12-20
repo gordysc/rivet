@@ -1,7 +1,7 @@
 //! Unified emoji picker state, catalog indexing, keyboard navigation, and recent-emoji history.
 //!
-//! One picker serves both message reactions and the message composer. Built-in emoji metadata is
-//! indexed once in a [`OnceLock`] so opening and searching stay fast, and the view splits entries
+//! One picker serves message reactions, the message composer, and the status dialog. Built-in emoji
+//! metadata is indexed once in a [`OnceLock`] so opening and searching stay fast, and the view splits entries
 //! into fixed-width [`PickerRow`]s so only visible rows are constructed on each frame.
 
 use std::collections::HashMap;
@@ -16,6 +16,7 @@ use rune::{ScrollPos, TextEdit, Tx};
 use crate::app::{App, Place};
 use crate::compose::ComposerTarget;
 use crate::preferences::EmojiSkinTone;
+use crate::status::{STATUS_EMOJI_BUTTON, STATUS_FIELD};
 use crate::ui::composer as ui_composer;
 use crate::ui::emoji;
 
@@ -55,6 +56,12 @@ pub enum PickerTarget {
     },
     /// Insert `:shortcode:` at the cursor in a channel, thread, or inline-edit composer.
     Composer(ComposerTarget),
+    /// Set the emoji of the status being written in the "Set a status" dialog.
+    Status {
+        /// The [`StatusDialog::session`](crate::status::StatusDialog::session) that opened the picker.
+        /// A later editor has another number, so it never receives this picker's choice.
+        session: u64,
+    },
 }
 
 /// Top-level category tabs in the emoji picker.
@@ -563,7 +570,7 @@ const INITIAL_VISIBLE_ROWS: usize = 12;
 pub struct EmojiPicker {
     /// Monotonic identifier distinguishing this open picker instance from earlier ones.
     pub id: u64,
-    /// Whether this picker adds a reaction or inserts into a composer.
+    /// Whether this picker adds a reaction, inserts into a composer, or sets a status emoji.
     pub target: PickerTarget,
     /// Key of the trigger button or element this popover anchors to.
     pub anchor_key: String,
@@ -665,7 +672,7 @@ impl EmojiPicker {
     pub const fn reaction_target(&self) -> Option<(Place, MessageId)> {
         match self.target {
             PickerTarget::Reaction { place, message } => Some((place, message)),
-            PickerTarget::Composer(_) => None,
+            PickerTarget::Composer(_) | PickerTarget::Status { .. } => None,
         }
     }
 
@@ -748,6 +755,48 @@ impl App {
         self.open_emoji_picker(PickerTarget::Composer(target), anchor_key, tx);
     }
 
+    /// Opens the unified emoji picker for the status being written in the "Set a status" dialog.
+    ///
+    /// Does nothing when the dialog is closed or shows the scheduled list.
+    pub fn open_status_emoji_picker(&mut self, tx: &mut Tx) {
+        let Some(dialog) = self.profile.status_dialog.as_mut().filter(|dialog| dialog.shows_form()) else { return };
+        // The picker's search field takes the keyboard, so the status text must stop showing a cursor.
+        dialog.text.focused = false;
+        let session = dialog.session;
+        self.open_emoji_picker(PickerTarget::Status { session }, STATUS_EMOJI_BUTTON.to_owned(), tx);
+    }
+
+    /// Whether the open emoji picker belongs to the status dialog.
+    #[must_use]
+    pub fn status_emoji_picker_open(&self) -> bool {
+        self.home
+            .as_ref()
+            .and_then(|home| home.emoji_picker.as_ref())
+            .is_some_and(|picker| matches!(picker.target, PickerTarget::Status { .. }))
+    }
+
+    /// Whether the status editor numbered `session` is still open and shows its form.
+    fn status_editor_open(&self, session: u64) -> bool {
+        self.profile.status_dialog.as_ref().is_some_and(|dialog| dialog.session == session && dialog.shows_form())
+    }
+
+    /// Closes the emoji picker if it belongs to the status dialog, and leaves any other picker open.
+    pub(crate) fn close_status_emoji_picker(&mut self) {
+        if self.status_emoji_picker_open() {
+            self.close_emoji_picker();
+        }
+    }
+
+    /// Takes the emoji off the status being written, closes the picker, and focuses its button.
+    pub fn remove_status_emoji(&mut self, tx: &mut Tx) {
+        if let Some(dialog) = &mut self.profile.status_dialog {
+            dialog.emoji.clear();
+        }
+        if self.status_emoji_picker_open() {
+            self.close_emoji_picker_with_focus(tx);
+        }
+    }
+
     /// Opens the unified emoji picker for `target`, closing any open message menu or floating card,
     /// clearing composer focus, and focusing the picker's search field so typing works immediately.
     fn open_emoji_picker(&mut self, target: PickerTarget, anchor_key: String, tx: &mut Tx) {
@@ -779,7 +828,7 @@ impl App {
     }
 
     /// Closes the open emoji picker and restores keyboard focus to the composer (preserving its
-    /// cursor) or reaction trigger button.
+    /// cursor), or to the button that opened it for a reaction or a status.
     pub fn close_emoji_picker_with_focus(&mut self, tx: &mut Tx) {
         let closed = self.home.as_mut().and_then(|home| home.emoji_picker.take());
         let Some(picker) = closed else { return };
@@ -788,7 +837,7 @@ impl App {
                 self.composer_edit_mut(composer_target).focused = true;
                 tx.focus(ui_composer::field_key(composer_target), false);
             }
-            PickerTarget::Reaction { .. } => {
+            PickerTarget::Reaction { .. } | PickerTarget::Status { .. } => {
                 tx.focus(picker.anchor_key, false);
             }
         }
@@ -806,8 +855,17 @@ impl App {
 
     /// Re-syncs the open emoji picker layout after store emoji events or preference changes,
     /// preserving query, scroll window, and selection where the entry still exists.
+    ///
+    /// Also closes a picker whose status editor has gone, such as when the server's answer closes the
+    /// dialog while the picker is open.
     pub(crate) fn sync_open_emoji_picker(&mut self) {
-        if self.home.as_ref().is_none_or(|home| home.emoji_picker.is_none()) {
+        let Some(target) = self.home.as_ref().and_then(|home| home.emoji_picker.as_ref()).map(|picker| picker.target) else {
+            return;
+        };
+        if let PickerTarget::Status { session } = target
+            && !self.status_editor_open(session)
+        {
+            self.close_emoji_picker();
             return;
         }
         let recent = self.recent_emoji().to_vec();
@@ -958,8 +1016,9 @@ impl App {
         }
     }
 
-    /// Applies `shortcode` to the open emoji picker's target (toggling a reaction or inserting
-    /// `:shortcode:` into the composer), records it in recent history, and closes the picker.
+    /// Applies `shortcode` to the open emoji picker's target (toggling a reaction, inserting
+    /// `:shortcode:` into the composer, or setting the status emoji), records it in recent history,
+    /// and closes the picker.
     pub fn emoji_picker_choose(&mut self, shortcode: &str, tx: &mut Tx) {
         let target = self.home.as_ref().and_then(|home| home.emoji_picker.as_ref()).map(|p| p.target);
         let Some(target) = target else { return };
@@ -975,6 +1034,18 @@ impl App {
             PickerTarget::Composer(composer_target) => {
                 self.close_emoji_picker();
                 self.composer_insert_emoji(composer_target, shortcode, tx);
+            }
+            PickerTarget::Status { session } => {
+                self.close_emoji_picker();
+                if let Some(dialog) = self.profile.status_dialog.as_mut().filter(|dialog| dialog.session == session) {
+                    shortcode.clone_into(&mut dialog.emoji);
+                    dialog.text_error = None;
+                    dialog.error = None;
+                    // The note usually comes next, so typing goes straight into it.
+                    tx.focus(STATUS_FIELD, false);
+                }
+                // A custom emoji's picture may not be loaded yet, and the dialog now shows it.
+                self.pump_emoji_images();
             }
         }
     }

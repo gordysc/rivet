@@ -16,7 +16,7 @@
 /// Pure IP address checks blocking private, loopback, metadata, and special-purpose ranges.
 pub mod addr;
 /// Safe HTTP/1.1 + rustls outbound fetcher with DNS pinning, redirect caps, and bounded decoding.
-mod fetch;
+pub(crate) mod fetch;
 /// HTML5 `<meta>` and `<title>` metadata extractor with entity decoding and length clamping.
 mod html;
 

@@ -451,6 +451,11 @@ pub(crate) enum PasswordAction {
 /// 5. **Workspace row(s)** (`workspaces ... for no key update`, ordered strictly by ascending `id`
 ///    via [`Change`] and [`Change::advance_workspace`]), which serialize workspace-scoped tables
 ///    (`members`, `user_groups`, `scim_groups`, `group_members`, `invites`, `events`, `audit_logs`).
+/// 6. **App event delivery rows** (`app_event_subscriptions` -> `app_event_deliveries` ->
+///    `app_event_secrets`). Both workspace-change handlers (`apps.setEvents`,
+///    `apps.setEventsPaused`, `apps.removeEvents`) and background workers (`ingest_one_subscription`,
+///    `finish_delivery`) lock `app_event_subscriptions` before `app_event_deliveries` before
+///    `app_event_secrets` so cascade deletes never deadlock with delivery completion.
 #[must_use]
 pub(crate) fn domain_lock_key(domain: &str) -> i64 {
     let mut hasher = Sha256::new();

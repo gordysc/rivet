@@ -204,14 +204,8 @@ impl Action for SetPreferences {
     type Output = Preferences;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        let mut changed = false;
+        let mut changed = self.appearance.is_some_and(|appearance| app.apply_appearance(appearance, None));
         let mut previews_changed = false;
-        if let Some(appearance) = self.appearance
-            && app.preferences.appearance != appearance
-        {
-            app.preferences.appearance = appearance;
-            changed = true;
-        }
         if let Some(theme) = self.theme
             && app.preferences.theme != theme
         {

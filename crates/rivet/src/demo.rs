@@ -989,6 +989,32 @@ pub fn composer_long_scene(app: &mut App) {
     }
 }
 
+/// The message box dragged taller than its short draft.
+pub fn composer_resized_scene(app: &mut App) {
+    composer_toolbar_scene(app);
+    app.preferences.composer_height = Some(240);
+}
+
+/// The message box dragged shorter than its long draft, which scrolls.
+pub fn composer_resized_small_scene(app: &mut App) {
+    composer_long_scene(app);
+    app.preferences.composer_height = Some(56);
+}
+
+/// The message box dragged as tall as it goes, with more attached files than fit on one row.
+pub fn composer_resized_files_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    if let Some(home) = &mut app.home {
+        for n in 1..=12 {
+            let name = format!("bench-log-{n}.csv");
+            let file = demo_file(20 + u128::from(n), &name, 48_120, "text/csv", FileKind::Text, MAYA);
+            home.attach.push_demo(place, Attachment::demo(n, &name, 48_120, FileKind::Text, UploadState::Ready(file), None));
+        }
+        *home.draft(place) = TextEdit::new("Every log from the burn-in batch.");
+    }
+    app.preferences.composer_height = Some(u16::MAX);
+}
+
 /// Editing your own message in place with the inline composer.
 pub fn editing_scene(app: &mut App) {
     let place = Place { channel: channel_id(GENERAL), thread: None };
@@ -1622,6 +1648,22 @@ pub fn set_status_scene(app: &mut App) {
         clear_after: profile::ClearAfter::OneHour,
         ..profile::StatusDialog::default()
     });
+}
+
+/// "Set a status" dialog with the emoji picker open over it, showing every category.
+pub fn set_status_emoji_scene(app: &mut App) {
+    set_status_scene(app);
+    let mut tx = Tx::default();
+    app.open_status_emoji_picker(&mut tx);
+}
+
+/// "Set a status" dialog with the emoji picker filtered by a search.
+pub fn set_status_emoji_search_scene(app: &mut App) {
+    set_status_emoji_scene(app);
+    let mut query = TextEdit::new("beach");
+    query.focused = true;
+    *app.reaction_picker_query_mut() = query;
+    app.emoji_picker_query_changed();
 }
 
 /// The "Edit profile" dialog pre-filled with Maya's profile details.
