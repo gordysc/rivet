@@ -1818,6 +1818,24 @@ fn app_command_preserves_edits_and_threads() {
     assert!(app.draft(place).text == "/who");
 }
 
+/// A reload keeps drafts. It must also keep a running command from being sent twice.
+#[test]
+fn reload_keeps_a_running_command_locked() {
+    let mut app = demo::app(Backend::null());
+    demo::slash_filtered_scene(&mut app);
+    let place = app.home.as_ref().unwrap().transcript.place().unwrap();
+    *app.draft(place) = TextEdit::new("/build ");
+    app.send(place);
+    let call = app.backend.take_call("commands.run").unwrap();
+    let store = app.home.as_ref().unwrap().store.clone();
+    app.show(store);
+    assert!(app.draft(place).text == "/build ");
+    app.send(place);
+    assert_eq!(app.backend.pending_count("commands.run"), 0);
+    call.deliver(&mut app, Ok(rivet_core::commands::RunOutput::default()));
+    assert!(app.draft(place).text.is_empty());
+}
+
 /// Only the start of a draft opens the command menu. Arguments can still trigger other menus.
 #[test]
 fn slash_is_positional() {
