@@ -509,7 +509,7 @@ pub fn run() {
             None => handle.open(),
         }
         if let Some(link) = incoming.link {
-            handle.update(move |s, tx| s.open_rivet_link(link, tx));
+            handle.update(move |s, tx| s.open_desktop_link(link, Some(tx)));
         }
     }));
     runtime.spawn(async move {
