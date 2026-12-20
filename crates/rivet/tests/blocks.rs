@@ -5,11 +5,15 @@ use rivet::backend::Backend;
 use rivet::demo;
 use rivet::launch::{MIN_SIZE, spec};
 use rivet_client::gateway::Update;
-use rivet_core::blocks::{ActionValue, Block, InputElement, PlainTextInputElement, TextObject};
+use rivet_client::store::{Item, Timeline};
+use rivet_core::blocks::{
+    ActionElement, ActionValue, Block, BlockImage, CheckboxesElement, InputElement, PlainTextInputElement, SelectOption, TextObject,
+};
 use rivet_core::commands::{Act, ActOutput, EphemeralMessage, ModalView, Run, RunOutput, SubmitModalOutput};
 use rivet_core::event::Signal;
-use rivet_core::{BotAppId, EphemeralMessageId, MessageId, ModalId};
-use rune::{App, Env, Key, KeyEvent, Mods, Runtime};
+use rivet_core::message::Message;
+use rivet_core::{BotAppId, EphemeralMessageId, Event, EventSeq, MessageId, ModalId};
+use rune::{App, Env, Key, KeyEvent, Mods, Pixels, Runtime};
 
 /// Returns a private answer with no message body to expose on failure.
 fn reply(app: &rivet::App) -> EphemeralMessage {
@@ -211,4 +215,101 @@ fn confirming_a_control_sends_one_request() {
     press(&mut rt, "app-confirm");
     assert!(rt.state.backend.take_call("interactions.act").is_some());
     assert!(rt.state.backend.take_call("interactions.act").is_none());
+}
+
+/// Returns the newest message in the open channel of the demo workspace.
+fn newest(app: &rivet::App) -> Message {
+    let home = app.home.as_ref().expect("demo workspace");
+    let channel = home.channel().expect("demo channel").id;
+    confirmed(home.store.timeline(channel).expect("loaded channel")).last().expect("a message").clone()
+}
+
+/// The messages that the server has accepted, oldest first.
+fn confirmed(timeline: &Timeline) -> impl Iterator<Item = &Message> {
+    timeline.items().iter().filter_map(|item| if let Item::Message(message) = item { Some(message) } else { None })
+}
+
+/// Replaces a message through the gateway, as an app does.
+fn replace(app: &mut rivet::App, message: Message) {
+    let seq = EventSeq(app.home.as_ref().expect("demo workspace").store.seq().0 + 1);
+    app.apply(Update::Event { seq, event: Event::MessageUpdated { message } });
+    app.changed();
+}
+
+/// Two checkboxes with the given ones checked.
+fn checks(initial: &[&str]) -> Vec<Block> {
+    vec![Block::Actions {
+        block_id: Some("picks".into()),
+        elements: vec![ActionElement::Checkboxes(CheckboxesElement {
+            action_id: "parts".into(),
+            options: ["one", "two"]
+                .map(|value| SelectOption { text: TextObject::plain(value), value: value.into(), description: None })
+                .into(),
+            initial_options: initial.iter().map(|&value| value.to_owned()).collect(),
+            confirm: None,
+        })],
+    }]
+}
+
+/// An app that replaces its message chooses the new selection, even if the IDs stay the same.
+#[test]
+fn replaced_controls_forget_old_choices() {
+    let mut rt = App::new(spec()).headless_runtime(MIN_SIZE, Env::new(true, 1.));
+    let message = newest(&rt.state);
+    rt.update(|app, _| replace(app, Message { blocks: checks(&[]), ..message.clone() }));
+    press(&mut rt, "check-0");
+    let call = rt.state.backend.take_call("interactions.act").expect("first press");
+    assert_eq!(call.request["value"]["selected"], serde_json::json!(["one"]));
+    rt.update(|app, _| call.deliver(app, Ok(ActOutput::default())));
+    // The same definition keeps the selection, so this press clears it.
+    rt.update(|app, _| replace(app, Message { blocks: checks(&[]), ..message.clone() }));
+    press(&mut rt, "check-0");
+    let call = rt.state.backend.take_call("interactions.act").expect("second press");
+    assert_eq!(call.request["value"]["selected"], serde_json::json!([]));
+
+    // The app replaces the message before it answers. The late answer must not win either.
+    rt.update(|app, _| replace(app, Message { blocks: checks(&["two"]), ..message }));
+    rt.update(|app, _| call.deliver(app, Ok(ActOutput::default())));
+    press(&mut rt, "check-0");
+    let call = rt.state.backend.take_call("interactions.act").expect("third press");
+    assert_eq!(call.request["value"]["selected"], serde_json::json!(["two", "one"]));
+}
+
+/// A picture that the server keeps for an app.
+fn app_picture(path: &str) -> Block {
+    Block::Image {
+        block_id: None,
+        title: None,
+        image: BlockImage { image: Some(path.into()), file_id: None, image_url: None, alt_text: String::new() },
+    }
+}
+
+/// A long run of private answers off screen leaves room for the pictures on screen.
+#[test]
+fn visible_pictures_load_before_hidden_private_ones() {
+    let path = || format!("/apps/images/{}", uuid::Uuid::new_v4());
+    let mut rt = App::new(spec()).headless_runtime(MIN_SIZE, Env::new(true, 1.));
+    let seen = path();
+    let message = newest(&rt.state);
+    rt.update(|app, _| {
+        app.preferences.show_link_previews = true;
+        app.preferences.show_link_preview_images = true;
+        replace(app, Message { blocks: vec![app_picture(&seen)], ..message });
+        let first = app.home.as_ref().expect("demo workspace").store.timeline(reply(app).channel).expect("loaded channel");
+        let before = confirmed(first).next().expect("a message").created_at - jiff::SignedDuration::from_hours(1);
+        // These answers sort above the whole history, so none of them is on screen.
+        for _ in 0..20 {
+            let answer = EphemeralMessage { blocks: vec![app_picture(&path())], created_at: before, ..reply(app) };
+            app.apply(Update::Signal(Signal::EphemeralMessage { message: Box::new(answer) }));
+        }
+    });
+    rt.frame(0.);
+    rt.settle_all();
+    let mut loaded = Vec::new();
+    while let Some(request) = rt.state.backend.take_image() {
+        loaded.push(request.path.clone());
+        rt.update(|app, _| request.deliver(app, Ok(Pixels::from_rgba(4, 4, vec![40; 64]))));
+        rt.update(|app, _| app.changed());
+    }
+    assert!(loaded.contains(&seen), "the picture on screen must load");
 }

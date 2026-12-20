@@ -50,6 +50,15 @@ enum Row {
     },
 }
 
+/// A row on screen that can hold pictures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shown {
+    /// Index in [`Timeline::items`].
+    Item(usize),
+    /// Index in the private replies for this conversation.
+    Private(usize),
+}
+
 /// What a conversation on show remembers.
 #[derive(Debug, Default)]
 pub struct Transcript {
@@ -315,6 +324,18 @@ impl Transcript {
         }
         self.visible_rows = Some(range);
         true
+    }
+
+    /// The messages and private replies on screen, from the bottom up. Empty before the first layout.
+    pub(crate) fn shown(&self) -> impl Iterator<Item = Shown> {
+        let range = self.visible_rows.clone().unwrap_or_default();
+        // The list can shrink between a layout and this call.
+        let end = range.end.min(self.rows.len());
+        self.rows[range.start.min(end)..end].iter().rev().filter_map(|row| match *row {
+            Row::Item { index, .. } => Some(Shown::Item(index)),
+            Row::Private(index) => Some(Shown::Private(index)),
+            Row::Top | Row::Day(_) | Row::New => None,
+        })
     }
 
     /// Maps the currently visible display-row slice to the corresponding [`Timeline::items`]
