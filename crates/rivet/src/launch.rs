@@ -29,6 +29,16 @@ const FONTS: &[&[u8]] = &[include_bytes!("../assets/fonts/Geist.ttf"), include_b
 /// States worth a snapshot, for `--scene` and the tests.
 pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("channel", demo::channel_scene),
+    ("canvases", demo::canvases_scene),
+    ("canvases-empty", demo::canvases_empty_scene),
+    ("canvas", demo::canvas_scene),
+    ("canvas-beside", demo::canvas_beside_scene),
+    ("canvas-cursors", demo::canvas_cursors_scene),
+    ("canvas-comments", demo::canvas_comments_scene),
+    ("canvas-history", demo::canvas_history_scene),
+    ("canvas-share", demo::canvas_share_scene),
+    ("canvas-read-only", demo::canvas_read_only_scene),
+    ("canvas-unsaved", demo::canvas_unsaved_scene),
     ("bookmarks", demo::bookmarks_scene),
     ("bookmarks-add", demo::bookmarks_add_scene),
     ("bookmarks-preview", demo::bookmarks_preview_scene),
@@ -499,6 +509,14 @@ pub fn run() {
             s.sync_title(tx);
         })
         .on_open_url(|s, url, tx| s.open_external_url(url, tx))
+        .on_quit_request(|s, _| {
+            if s.canvases.dirty() {
+                s.canvases.ask(crate::canvases::Dialog::Quit);
+                rune::QuitResponse::Defer
+            } else {
+                rune::QuitResponse::Quit
+            }
+        })
         .on_quit(|s, _| s.flush_save());
     if start_in_background {
         // Start quietly in the system tray when launched at login with `--background`.

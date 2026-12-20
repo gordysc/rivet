@@ -45,6 +45,7 @@ pub const MAX_CLOCK_LEAD: u64 = 1_000_000;
 const MAX_SERVER_CLOCK: u64 = u64::MAX / 2;
 
 /// Lamport timestamp paired with a replica UUID, giving a strict total order over operations.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Stamp {
     /// Logical clock; strictly greater than every clock observed before this operation.
@@ -65,6 +66,7 @@ impl Stamp {
 }
 
 /// Globally unique identifier for one character in a block's RGA text tree.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CharId {
     /// Lamport clock assigned to this character (always `>= 1`).
@@ -88,6 +90,7 @@ impl CharId {
 }
 
 /// Compact run of contiguous [`CharId`]s from one replica, used in delete operations and snapshots.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CharRange {
     /// First character ID in the run (inclusive).
@@ -120,6 +123,7 @@ impl CharRange {
 ///
 /// Keys consist of ASCII base-62 characters (`0-9`, `A-Z`, `a-z`), are at most [`MAX_POSITION_KEY`]
 /// bytes long, and never end in `'0'` so a key strictly smaller than any given key always exists.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PositionKey(String);
@@ -132,6 +136,13 @@ impl Default for PositionKey {
 }
 
 impl PositionKey {
+    /// Borrows the single field for exhaustive schema and secret checks.
+    #[must_use]
+    pub fn as_inner(&self) -> &String {
+        let Self(value) = self;
+        value
+    }
+
     /// Validates and wraps a raw string as a [`PositionKey`].
     ///
     /// # Errors
@@ -256,6 +267,7 @@ struct RgaNode {
 ///
 /// A live run stores its UTF-8 characters in `text` with `deleted_len == 0`. A deleted run stores
 /// `deleted_len > 0` with empty `text`, so deleted text never sits in database snapshots.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RgaRun {
     /// Character ID of the first element in this run.
@@ -277,6 +289,7 @@ fn is_zero_u32(v: &u32) -> bool {
 }
 
 /// Serializable snapshot of one block's RGA text state.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RgaSnapshot {
     /// Run-length-encoded character tree nodes in DFS order.
@@ -525,6 +538,7 @@ impl RgaText {
 }
 
 /// Serializable snapshot of one block's CRDT state.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockSnapshot {
     /// Stable block identifier.
@@ -676,6 +690,7 @@ impl BlockState {
 }
 
 /// Serializable full CRDT state of a canvas, stored in Postgres and sent on initial load or reload.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanvasSnapshot {
     /// Snapshot schema version (currently `1`).
@@ -695,6 +710,7 @@ fn default_snapshot_version() -> u32 {
 }
 
 /// One atomic CRDT operation on a canvas.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum CanvasOp {
@@ -792,6 +808,7 @@ pub enum CanvasOp {
 }
 
 /// One committed batch in a canvas's operation log (`canvas_ops`).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanvasLogEntry {
     /// Per-canvas sequence position assigned by the server.
@@ -803,6 +820,7 @@ pub struct CanvasLogEntry {
     /// Operations applied in this batch.
     pub ops: Vec<CanvasOp>,
     /// When the server committed this batch.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
 }
 

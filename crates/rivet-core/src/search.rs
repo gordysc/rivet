@@ -643,6 +643,7 @@ pub struct QuickChannel {
 }
 
 /// Finds canvases the caller may read by title and block text.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Canvases {
     /// The search query, read by [`Query::parse`]. Up to [`MAX_QUERY`] characters.
@@ -664,6 +665,7 @@ pub struct Canvases {
 method!(Canvases, "search.canvases" => CanvasesOutput);
 
 /// A page of matching canvases.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanvasesOutput {
     /// The matching canvases on this page.
@@ -673,6 +675,7 @@ pub struct CanvasesOutput {
 }
 
 /// One matching canvas, with a plain-text excerpt around the match.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanvasHit {
     /// The canvas metadata.

@@ -3600,3 +3600,188 @@ pub fn bookmarks_preview_scene(app: &mut App) {
     }
     seed_bookmarks(app, 4);
 }
+
+/// Creates synthetic metadata for the canvas scenes without reading any saved document.
+fn canvas_summary(index: u128, name: &str) -> rivet_core::canvas::CanvasSummary {
+    rivet_core::canvas::CanvasSummary {
+        id: rivet_core::CanvasId(id(30, index)),
+        channel: None,
+        owner: member_id(MAYA),
+        title: name.into(),
+        seq: rivet_core::CanvasSeq::ZERO,
+        created_at: ago(360),
+        updated_at: ago(18),
+        updated_by: member_id(TOMAS),
+    }
+}
+
+/// A collection with both channel and standalone canvases.
+pub fn canvases_scene(app: &mut App) {
+    app.canvases.visible = true;
+    app.canvases.list =
+        vec![canvas_summary(1, "Launch field guide"), canvas_summary(2, "Design review"), canvas_summary(3, "Team handbook")];
+    app.canvases.list[1].channel = Some(channel_id(LAUNCH));
+    app.canvases.list[2].owner = member_id(YUKI);
+}
+
+/// The first visit before anyone has shared a document.
+pub fn canvases_empty_scene(app: &mut App) {
+    app.canvases.visible = true;
+}
+
+/// Demonstrates every block kind using synthetic copy generated entirely in memory.
+pub fn canvas_scene(app: &mut App) {
+    use rivet_core::canvas::{BlockKind as Kind, CanvasAccess, CanvasView, EmbedTarget, ResolvedEmbed};
+    let mut doc = rivet_client::CanvasDocument::new(id(33, 0));
+    for (index, (kind, line)) in [
+        (Kind::Heading1, "Flight plan"),
+        (Kind::Paragraph, "Bring the team together for a *quiet launch* on Friday."),
+        (Kind::Quote, "Make the first ten minutes count."),
+        (Kind::Heading2, "Before the release"),
+        (Kind::Checklist, "Review the _welcome_ screen"),
+        (Kind::Checklist, "Confirm the support rotation"),
+        (Kind::Bullet, "Keep the previous build ready"),
+        (Kind::Heading3, "On launch day"),
+        (Kind::Number, "Open the dashboard"),
+        (Kind::Number, "Start the rollout"),
+        (Kind::Code, "release --preview"),
+        (Kind::Divider, ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (block, _) = doc.insert_block(index, kind);
+        doc.insert_text(block, 0, line);
+        if index == 4 {
+            doc.set_block_checked(block, true);
+        }
+    }
+    let url = "https://example.com/guide".to_owned();
+    let target = EmbedTarget::Link { url: url.clone(), title: None };
+    doc.insert_embed_block(12, target.clone());
+    doc.insert_embed_block(13, EmbedTarget::Message { message: MessageId(id(34, 0)) });
+    app.install_canvas(CanvasView {
+        canvas: canvas_summary(1, "Launch field guide"),
+        access: CanvasAccess::Manage,
+        snapshot: doc.to_snapshot(),
+        blocks: vec![],
+        shares: vec![],
+    });
+    if let Some(o) = &mut app.canvases.open {
+        o.status = "";
+        o.cards.insert(target, ResolvedEmbed::Link { url, title: Some("Release checklist".into()) });
+    }
+}
+
+/// The same writing surface in the conversation inspector.
+pub fn canvas_beside_scene(app: &mut App) {
+    canvas_scene(app);
+    app.canvases.beside = true;
+    app.canvases.channel = Some(channel_id(LAUNCH));
+    app.pane.set_open(true);
+    if let Some(o) = &mut app.canvases.open {
+        o.summary.channel = app.canvases.channel;
+    }
+}
+
+/// Two readers with independent, character-anchored selections.
+pub fn canvas_cursors_scene(app: &mut App) {
+    canvas_scene(app);
+    if let Some(o) = &mut app.canvases.open {
+        let ids = o.editor.ids();
+        for (member, index, a, b) in [(TOMAS, 1, 6, 14), (YUKI, 2, 9, 9)] {
+            if let Some(&block) = ids.get(index) {
+                o.viewers.insert(member_id(member), o.editor.doc.cursor_at(block, a, b));
+            }
+        }
+    }
+}
+
+/// An open thread and one reply beside their paragraph.
+pub fn canvas_comments_scene(app: &mut App) {
+    use rivet_core::{
+        CanvasCommentId,
+        canvas::{CanvasComment, CanvasCommentThread},
+    };
+    canvas_scene(app);
+    if let Some(o) = &app.canvases.open
+        && let Some(&block) = o.editor.ids().get(1)
+    {
+        app.canvases.panel = Some(crate::canvases::Panel::Comments(block));
+        let root = CanvasComment {
+            id: CanvasCommentId(id(31, 0)),
+            canvas: o.summary.id,
+            block,
+            parent: None,
+            author: member_id(TOMAS),
+            text: "Which time zone?".into(),
+            resolved_at: None,
+            resolved_by: None,
+            created_at: ago(27),
+            updated_at: ago(27),
+        };
+        let reply = CanvasComment {
+            id: CanvasCommentId(id(31, 1)),
+            parent: Some(root.id),
+            author: member_id(YUKI),
+            text: "Central time.".into(),
+            created_at: ago(18),
+            ..root.clone()
+        };
+        app.canvases.comments.push(CanvasCommentThread { root, replies: vec![reply] });
+    }
+}
+
+/// Manual and automatic versions, with author and local time.
+pub fn canvas_history_scene(app: &mut App) {
+    canvas_scene(app);
+    app.canvases.panel = Some(crate::canvases::Panel::History);
+    if let Some(o) = &app.canvases.open {
+        for (n, label) in [(1, "Ready for review"), (2, ""), (3, "First draft")] {
+            app.canvases.versions.push(rivet_core::canvas::CanvasVersionSummary {
+                id: rivet_core::CanvasVersionId(id(32, n)),
+                canvas: o.summary.id,
+                author: member_id(n),
+                seq: o.summary.seq,
+                title: o.summary.title.clone(),
+                label: label.into(),
+                created_at: ago(30 * n as i64),
+            });
+        }
+    }
+}
+
+/// Share picker with an existing grant.
+pub fn canvas_share_scene(app: &mut App) {
+    use rivet_core::canvas::{CanvasShare, ShareAccess, ShareTarget};
+    canvas_scene(app);
+    if let Some(o) = &mut app.canvases.open {
+        o.shares.push(CanvasShare {
+            target: ShareTarget::Member { member: member_id(YUKI) },
+            access: ShareAccess::Edit,
+            shared_by: o.summary.owner,
+            updated_at: ago(42),
+        });
+    }
+    app.canvases.ask(crate::canvases::Dialog::Share);
+}
+
+/// A reader without write permission.
+pub fn canvas_read_only_scene(app: &mut App) {
+    canvas_scene(app);
+    if let Some(o) = &mut app.canvases.open {
+        o.access = rivet_core::canvas::CanvasAccess::View;
+    }
+}
+
+/// An offline edit awaiting an acknowledgement.
+pub fn canvas_unsaved_scene(app: &mut App) {
+    canvas_scene(app);
+    if let Some(o) = &mut app.canvases.open {
+        o.status = "Offline";
+        if let Some(&block) = o.editor.ids().get(5) {
+            o.editor.check(block, true);
+            o.editor.finish();
+        }
+    }
+}

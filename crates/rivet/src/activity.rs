@@ -134,6 +134,9 @@ impl App {
 
     /// Opens the Activity page from the window or an action without a Rune focus request.
     pub(crate) fn open_activity_page(&mut self) {
+        if !self.leave_canvas(Self::open_activity_page) {
+            return;
+        }
         let open_places: Vec<Place> = self
             .home
             .as_ref()

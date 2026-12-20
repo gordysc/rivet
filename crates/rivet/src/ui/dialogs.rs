@@ -12,6 +12,9 @@ use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog};
 use super::{Ui, widgets};
 use crate::app::App;
 
+/// A confirmation can resume a navigation and move keyboard focus in the same transaction.
+type ConfirmAction = dyn Fn(&mut App, &mut Tx);
+
 /// A question, and what to do when the answer is yes.
 #[derive(Clone)]
 pub struct Confirm {
@@ -23,7 +26,7 @@ pub struct Confirm {
     verb: &'static str,
     /// Callback run on confirmation. `Rc` lets `Confirm` stay `Clone` on the UI thread, and
     /// `dyn Fn` erases the closure's concrete type.
-    action: Rc<dyn Fn(&mut App)>,
+    action: Rc<ConfirmAction>,
 }
 
 // Manual `Debug` because `dyn Fn` cannot derive `Debug`.
@@ -37,6 +40,16 @@ impl Confirm {
     /// Asks `title`. `body` says plainly what will be lost, and `verb` names the button for what it
     /// does: `Delete`, not `OK`.
     pub fn new(title: impl Into<String>, body: impl Into<String>, verb: &'static str, action: impl Fn(&mut App) + 'static) -> Self {
+        Self::with_tx(title, body, verb, move |s, _| action(s))
+    }
+
+    /// Keeps the window transaction available for commands that restore focus.
+    pub(crate) fn with_tx(
+        title: impl Into<String>,
+        body: impl Into<String>,
+        verb: &'static str,
+        action: impl Fn(&mut App, &mut Tx) + 'static,
+    ) -> Self {
         Self { title: title.into(), body: body.into(), verb, action: Rc::new(action) }
     }
 }
@@ -46,10 +59,10 @@ pub fn confirm(app: &App, ui: &mut Ui<'_>) {
     let Some(confirm) = &app.confirm else { return };
     let k = ui.k;
     let cancel = Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut App| s.confirm = None);
-    let act = Button::new(confirm.verb).variant(ButtonVariant::Danger).on_press(|s: &mut App| {
-        // `take()` moves `Confirm` out of `s.confirm` so `(confirm.action)(s)` can borrow `&mut App`.
+    let act = Button::new(confirm.verb).variant(ButtonVariant::Danger).on_press(|s: &mut App, tx: &mut Tx| {
+        // `take()` moves `Confirm` out of `s.confirm` so `(confirm.action)(s,tx)` can borrow `&mut App`.
         if let Some(confirm) = s.confirm.take() {
-            (confirm.action)(s);
+            (confirm.action)(s, tx);
             s.changed();
         }
     });

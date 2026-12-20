@@ -11,6 +11,7 @@ pub mod attach;
 pub mod autostart;
 pub mod backend;
 pub mod cache;
+mod canvases;
 pub mod compose;
 pub mod deep_link;
 pub mod demo;

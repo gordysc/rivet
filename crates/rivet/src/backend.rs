@@ -641,6 +641,43 @@ impl Backend {
         }
     }
 
+    /// Delivers a canvas update on the window thread before releasing the transport receipt.
+    pub(crate) fn canvas_live(
+        &self,
+        canvas: rivet_core::CanvasId,
+        doc: &rivet_client::CanvasDocument,
+        generation: uuid::Uuid,
+    ) -> Option<rivet_client::canvas_live::Handle> {
+        let Self::Live(live) = self else { return None };
+        let window = Arc::clone(&live.window);
+        let guard = live.runtime.enter();
+        let (handle, mut updates) = rivet_client::canvas_live::connect(live.api.clone()?, canvas, doc);
+        drop(guard);
+        live.runtime.spawn(async move {
+            while let Some(delivery) = updates.recv().await {
+                let Some(window) = window.get() else { return };
+                // Capture the entire delivery. Its receipt must outlive the window callback.
+                window.update(move |app, tx| {
+                    if app.canvases.generation != generation {
+                        return;
+                    }
+                    let before = app.canvases.open.as_ref().and_then(|o| o.editor.active);
+                    delivery.consume(|update| app.canvas_update(update));
+                    if let Some(o) = &app.canvases.open
+                        && let Some(id) = o.editor.active
+                        && before != Some(id)
+                        && o.editor.fields.get(&id).is_some_and(|f| f.focused)
+                        && !app.has_blocking_dialog()
+                        && app.canvases.panel.is_none()
+                    {
+                        tx.focus_when_shown(crate::canvases::editor::key(id), false);
+                    }
+                });
+            }
+        });
+        Some(handle)
+    }
+
     /// Follows the workspace's log after `from`, in place of whatever was being followed.
     pub fn follow(&mut self, from: EventSeq) {
         match self {

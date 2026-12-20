@@ -325,6 +325,9 @@ impl Settings {
 impl App {
     /// Opens the page from the workspace menu or the quick switcher.
     pub fn open_workspace_settings(&mut self, tx: &mut Tx) {
+        if !self.leave_canvas_tx(Self::open_workspace_settings) {
+            return;
+        }
         let Some(home) = self.home.as_mut().filter(|h| allowed(h, self.now)) else { return };
         home.later.open = false;
         home.later.schedule_menu = None;

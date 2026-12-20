@@ -11,6 +11,7 @@
 
 pub mod activity;
 pub mod apps;
+pub mod canvases;
 pub mod channels;
 pub mod emoji;
 pub mod files;
@@ -530,6 +531,28 @@ pub const ACTIONS: &[ActionSpec] = &[
     spec::<threads::FollowThread>(),
     spec::<threads::UnfollowThread>(),
     spec::<threads::MarkThreadRead>(),
+    // Canvases
+    spec::<canvases::Open>(),
+    spec::<canvases::Layout>(),
+    spec::<canvases::List>(),
+    spec::<canvases::Get>(),
+    spec::<canvases::GetForChannel>(),
+    spec::<canvases::Canvases>(),
+    spec::<canvases::Create>(),
+    spec::<canvases::Rename>(),
+    spec::<canvases::Duplicate>(),
+    spec::<canvases::Delete>(),
+    spec::<canvases::Share>(),
+    spec::<canvases::Apply>(),
+    spec::<canvases::Sync>(),
+    spec::<canvases::ResolveEmbeds>(),
+    spec::<canvases::Comments>(),
+    spec::<canvases::CommentAdd>(),
+    spec::<canvases::CommentResolve>(),
+    spec::<canvases::Versions>(),
+    spec::<canvases::GetVersion>(),
+    spec::<canvases::SaveVersion>(),
+    spec::<canvases::RestoreVersion>(),
     // Files
     spec::<files::ListFiles>(),
     spec::<files::UploadFile>(),

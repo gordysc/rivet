@@ -24,6 +24,9 @@ pub const LIST_KEY: &str = "directory-list";
 impl App {
     /// Opens the People directory page (`Ctrl+Shift+E` / `Cmd+Shift+E`).
     pub fn open_directory(&mut self, tx: &mut Tx) {
+        if !self.leave_canvas_tx(Self::open_directory) {
+            return;
+        }
         if self.home.is_none() {
             return;
         }

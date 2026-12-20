@@ -10,6 +10,7 @@
 mod activity;
 pub mod api;
 pub mod canvas;
+pub mod canvas_live;
 pub mod download;
 pub mod gateway;
 pub mod lists;
