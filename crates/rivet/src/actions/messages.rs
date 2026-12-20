@@ -6,13 +6,13 @@ use rivet_core::links::{MessageLink, RemovePreview};
 use rivet_core::message::{Anchor, Delete, Edit, Forward, History, HistoryOutput, MAX_PAGE, MAX_TEXT, Message, Post, React};
 use rivet_core::pins::{self, Pin};
 use rivet_core::saved::{self, DueChange, SavedItem, SavedState};
-use rivet_core::{ApiError, ChannelId, Empty, EventSeq, FileId, MessageId, WorkspaceId};
+use rivet_core::{ApiError, ChannelId, Empty, ErrorCode, EventSeq, FileId, MessageId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::actions::no_secret::impl_no_secret;
 use crate::actions::{Action, ActionError, Effect, require_workspace};
-use crate::app::{App, Home};
+use crate::app::{App, Connection, Home};
 
 /// Default page size when [`GetMessageHistory::limit`] is omitted.
 const DEFAULT_HISTORY_PAGE: u16 = 60;
@@ -726,22 +726,57 @@ pub(crate) fn dispatch_history(
     });
 }
 
-/// Shared path for `messages.post`: settles or fails the pending send entry in [`rivet_client::store::Store`]
-/// and records file origins on success.
+/// Shared path for `messages.post`: settles or fails the pending send entry in
+/// [`rivet_client::store::Store`] and records file origins on success.
 pub(crate) fn dispatch_post(app: &mut App, post: Post, on_done: impl FnOnce(&mut App, Result<Message, ApiError>) + Send + 'static) {
+    dispatch_post_inner(app, post, false, on_done);
+}
+
+/// Ordered-outbox variant of [`dispatch_post`] used by the composer and offline outbox flush.
+pub(crate) fn dispatch_post_outbox(app: &mut App, post: Post) {
+    dispatch_post_inner(app, post, true, |_, _| {});
+}
+
+/// Unified `messages.post` dispatch helper shared between [`SendMessage`], notification replies,
+/// and the ordered offline outbox.
+fn dispatch_post_inner(
+    app: &mut App,
+    post: Post,
+    outbox: bool,
+    on_done: impl FnOnce(&mut App, Result<Message, ApiError>) + Send + 'static,
+) {
     let workspace = app.home.as_ref().map(|home| home.store.workspace().id);
     let nonce = post.nonce;
     app.backend.call(post, move |app, answer| {
         if let Some(home) = &mut app.home
             && Some(home.store.workspace().id) == workspace
         {
+            if outbox && home.outbox_in_flight == Some(nonce) {
+                home.outbox_in_flight = None;
+            }
             match &answer {
                 Ok(message) => {
                     home.attach.finish_pending(nonce);
                     home.files.record_message_origins(message);
                     home.store.post_finished(nonce, message.clone());
+                    if outbox {
+                        app.cache_remove_pending(nonce);
+                        app.flush_outbox();
+                    }
                 }
-                Err(error) => home.store.post_failed(nonce, error.clone()),
+                Err(error) => {
+                    if outbox && error.code == ErrorCode::Unreachable && home.connection != Connection::Online {
+                        on_done(app, answer);
+                        return;
+                    }
+                    home.store.post_failed(nonce, error.clone());
+                    if outbox {
+                        app.cache_pending_send(nonce);
+                        if app.home.as_ref().is_some_and(|home| home.connection == Connection::Online) {
+                            app.flush_outbox();
+                        }
+                    }
+                }
             }
         }
         on_done(app, answer);

@@ -2,9 +2,11 @@
 
 use std::path::PathBuf;
 
+use rivet_client::download::DownloadProgress;
 use rivet_client::upload::UploadSource;
 use rivet_core::file::{Delete, File, FileKind, List, ListOutput, Rename, clean_name};
-use rivet_core::{ApiError, ChannelId, Empty, FileId, MemberId};
+use rivet_core::{ApiError, ChannelId, Empty, ErrorCode, FileId, MemberId};
+use rune::Tx;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::no_secret::impl_no_secret;
@@ -238,8 +240,14 @@ impl Action for DownloadFile {
                 return;
             }
         };
-        let known = app.home.as_ref().and_then(|home| find_known_file(home, app, self.file));
-        let raw_name = self.name.or_else(|| known.as_ref().map(|f| f.name.clone())).unwrap_or_else(|| self.file.to_string());
+        if app.home.as_ref().is_some_and(|home| home.files.is_deleted(self.file)) {
+            done(Err(ActionError::not_found("That file isn't available any more.")));
+            return;
+        }
+        let file_id = self.file;
+        app.sync_known_origins_for(file_id);
+        let known = app.home.as_ref().and_then(|home| find_known_file(home, app, file_id));
+        let raw_name = self.name.or_else(|| known.as_ref().map(|f| f.name.clone())).unwrap_or_else(|| file_id.to_string());
         let name = match clean_name(&raw_name) {
             Ok(clean) => clean,
             Err(error) => {
@@ -250,10 +258,10 @@ impl Action for DownloadFile {
         let dest_dir = self.dest_dir.as_deref().map(str::trim).filter(|dir| !dir.is_empty()).map_or_else(downloads_dir, PathBuf::from);
         let expected_size = self.expected_size.or_else(|| known.as_ref().and_then(|f| u64::try_from(f.size).ok()));
 
-        let file_id = self.file;
         let transfer_id = app.actions.next_transfer_id();
-        let (id, completion) = app.actions.register(Some(workspace), done);
-        app.backend.download_file(
+        let (id, completion) = app.actions.register_file_download(workspace, file_id, transfer_id, done);
+        dispatch_download(
+            app,
             transfer_id,
             file_id,
             dest_dir,
@@ -262,6 +270,12 @@ impl Action for DownloadFile {
             |_, _| {},
             move |app, answer, _| {
                 app.actions.finish(id);
+                if let Err(error) = &answer
+                    && matches!(error.code, ErrorCode::NotFound | ErrorCode::Forbidden)
+                    && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+                {
+                    app.evict_lost_file(file_id, error.code == ErrorCode::NotFound);
+                }
                 let mapped = answer
                     .map(|path| DownloadFileOutput { file: file_id, path: path.to_string_lossy().into_owned() })
                     .map_err(ActionError::from);
@@ -295,6 +309,10 @@ impl Action for RenameFile {
                 return;
             }
         };
+        if app.home.as_ref().is_some_and(|home| home.files.is_deleted(self.file)) {
+            done(Err(ActionError::not_found("That file was already deleted.")));
+            return;
+        }
         let name = match clean_name(&self.name) {
             Ok(clean) => clean,
             Err(error) => {
@@ -302,9 +320,16 @@ impl Action for RenameFile {
                 return;
             }
         };
+        let file = self.file;
         let (id, completion) = app.actions.register(Some(workspace), done);
-        dispatch_rename(app, self.file, name, move |app, answer| {
+        dispatch_rename(app, file, name, move |app, answer| {
             app.actions.finish(id);
+            if let Err(error) = &answer
+                && error.code == ErrorCode::NotFound
+                && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+            {
+                app.evict_lost_file(file, true);
+            }
             completion.resolve(answer.map_err(ActionError::from));
         });
     }
@@ -332,6 +357,10 @@ impl Action for DeleteFile {
                 return;
             }
         };
+        if app.home.as_ref().is_some_and(|home| home.files.is_deleted(self.file)) {
+            done(Err(ActionError::not_found("That file was already deleted.")));
+            return;
+        }
         let file = self.file;
         let (id, completion) = app.actions.register(Some(workspace), done);
         dispatch_delete(app, file, move |app, answer| {
@@ -409,6 +438,21 @@ pub(crate) fn dispatch_list(
     });
 }
 
+/// Shared streaming download path used by both [`DownloadFile`] and UI download buttons.
+#[expect(clippy::too_many_arguments, reason = "forwards the backend download parameters alongside progress and completion callbacks")]
+pub(crate) fn dispatch_download(
+    app: &mut App,
+    transfer_id: u64,
+    file: FileId,
+    dest_dir: PathBuf,
+    name: String,
+    expected_size: Option<u64>,
+    on_progress: impl Fn(&mut App, DownloadProgress) + Send + Sync + 'static,
+    on_done: impl FnOnce(&mut App, Result<PathBuf, ApiError>, Option<&mut Tx>) + Send + 'static,
+) {
+    app.backend.download_file(transfer_id, file, dest_dir, name, expected_size, on_progress, on_done);
+}
+
 /// Shared path for `files.rename`.
 pub(crate) fn dispatch_rename(
     app: &mut App,
@@ -419,10 +463,14 @@ pub(crate) fn dispatch_rename(
     app.backend.call(Rename { file, name }, on_done);
 }
 
-/// Shared path for `files.delete`, evicting the deleted file from local caches on success.
+/// Shared path for `files.delete`, evicting the deleted file from local caches on success or
+/// `NotFound`.
 pub(crate) fn dispatch_delete(app: &mut App, file: FileId, on_done: impl FnOnce(&mut App, Result<Empty, ApiError>) + Send + 'static) {
+    let workspace = app.home.as_ref().map(|home| home.store.workspace().id);
     app.backend.call(Delete { file }, move |app, answer| {
-        if answer.is_ok() {
+        if (answer.is_ok() || answer.as_ref().is_err_and(|e| e.code == ErrorCode::NotFound))
+            && app.home.as_ref().is_some_and(|home| Some(home.store.workspace().id) == workspace)
+        {
             app.evict_lost_file(file, true);
         }
         on_done(app, answer);

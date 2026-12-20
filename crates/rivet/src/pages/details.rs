@@ -642,20 +642,24 @@ impl App {
                     if let Some(pending_id) = pending_id {
                         let needs_reconcile = app.home.as_ref().is_some_and(|home| !home.store.is_pending_superseded(pending_id));
                         if needs_reconcile && let Some(name) = channel_name {
-                            app.backend.call(Browse { query: name, ..Browse::default() }, move |app, browse_answer| {
-                                if app.home.as_ref().map(|h| h.store.workspace().id) != workspace {
-                                    return;
-                                }
-                                if let Some(home) = &mut app.home {
-                                    let count = browse_answer.ok().and_then(|page| {
-                                        page.channels
-                                            .into_iter()
-                                            .find(|entry| entry.channel.id == channel)
-                                            .map(|entry| entry.channel.member_count)
-                                    });
-                                    home.store.finish_channel_member_count(pending_id, count);
-                                }
-                            });
+                            crate::actions::channels::dispatch_browse(
+                                app,
+                                Browse { query: name, ..Browse::default() },
+                                move |app, browse_answer| {
+                                    if app.home.as_ref().map(|h| h.store.workspace().id) != workspace {
+                                        return;
+                                    }
+                                    if let Some(home) = &mut app.home {
+                                        let count = browse_answer.ok().and_then(|page| {
+                                            page.channels
+                                                .into_iter()
+                                                .find(|entry| entry.channel.id == channel)
+                                                .map(|entry| entry.channel.member_count)
+                                        });
+                                        home.store.finish_channel_member_count(pending_id, count);
+                                    }
+                                },
+                            );
                         } else if let Some(home) = &mut app.home {
                             home.store.finish_channel_member_count(pending_id, None);
                         }

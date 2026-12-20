@@ -819,14 +819,9 @@ impl App {
             {
                 home.store.post_started(&post, now);
             }
-            self.backend.call(post, move |app, answer| {
-                let Some(home) = &mut app.home else { return };
-                match answer {
-                    Ok(message) => home.store.post_finished(nonce, message),
-                    Err(error) => {
-                        home.store.post_failed(nonce, error.clone());
-                        app.toast_error(error.message);
-                    }
+            crate::actions::messages::dispatch_post(self, post, move |app, answer| {
+                if let Err(error) = answer {
+                    app.toast_error(error.message);
                 }
             });
             self.changed();

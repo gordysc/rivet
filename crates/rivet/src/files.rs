@@ -1975,7 +1975,9 @@ impl App {
 
     /// Records every known [`FileOrigin`] for `file_id` from loaded timelines, threads, pins,
     /// Later saved items, the viewer, the file browser, channel details, and search results.
-    fn sync_known_origins_for(&mut self, file_id: FileId) {
+    /// Scans already-loaded workspace state (store timelines, pins, saved items, details, file
+    /// browser, search) and records any origins for `file_id` into [`FilesState`].
+    pub(crate) fn sync_known_origins_for(&mut self, file_id: FileId) {
         let mut found: Vec<FileOrigin> = Vec::new();
         for item in &self.file_browser.items {
             if item.file.id == file_id
@@ -2087,7 +2089,8 @@ impl App {
         };
 
         let dest_dir = if open_after { open_cache_dir() } else { downloads_dir() };
-        self.backend.download_file(
+        crate::actions::files::dispatch_download(
+            self,
             download_id,
             file_id,
             dest_dir,
@@ -2475,11 +2478,19 @@ impl App {
     }
 
     /// Removes one deleted or unreadable `file_id` from the viewer, the file browser, details,
-    /// search results, and all caches, cancelling any running download.
+    /// search results, and all caches, cancelling any running UI or action download.
     pub(crate) fn evict_lost_file(&mut self, file_id: FileId, mark_deleted: bool) {
         let cancel_id = self.home.as_mut().and_then(|home| home.files.revoke_file(file_id, mark_deleted));
         if let Some(id) = cancel_id {
             self.backend.cancel_download(id);
+        }
+        let reason = if mark_deleted {
+            crate::actions::ActionError::not_found("That file isn't available any more.")
+        } else {
+            crate::actions::ActionError::from(ApiError::forbidden("You no longer have access to that file."))
+        };
+        for transfer_id in self.actions.fail_file_downloads(file_id, reason) {
+            self.backend.cancel_download(transfer_id);
         }
         self.file_browser.remove_file(file_id);
         self.details.files.files.retain(|f| f.id != file_id);

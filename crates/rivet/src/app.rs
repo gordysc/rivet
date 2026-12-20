@@ -977,7 +977,9 @@ impl App {
             self.backend.cancel_download(id);
         }
         if switching_workspace {
-            self.actions.fail_workspace_actions(ActionError::workspace_changed());
+            for transfer_id in self.actions.fail_workspace_actions(ActionError::workspace_changed()) {
+                self.backend.cancel_download(transfer_id);
+            }
             self.close_invite();
             self.close_workspace_pages();
         }
@@ -1178,7 +1180,9 @@ impl App {
         self.sign_in.busy = false;
         self.backend.unfollow();
         self.backend.set_workspace(None);
-        self.actions.fail_workspace_actions(ActionError::workspace_changed());
+        for transfer_id in self.actions.fail_workspace_actions(ActionError::workspace_changed()) {
+            self.backend.cancel_download(transfer_id);
+        }
         if let Some(home) = &mut self.home {
             home.apps.clear_secrets();
         }
@@ -1299,7 +1303,9 @@ impl App {
         self.save();
         self.backend.unfollow();
         self.backend.set_api(None);
-        self.actions.fail_all(ActionError::signed_out());
+        for transfer_id in self.actions.fail_all(ActionError::signed_out()) {
+            self.backend.cancel_download(transfer_id);
+        }
         self.workspaces.clear();
         // `mem::take` moves the typed server field out and leaves a default `TextEdit` in place.
         let server = std::mem::take(&mut self.sign_in.server);

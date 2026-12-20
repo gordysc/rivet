@@ -1467,7 +1467,7 @@ impl App {
         let filter =
             if self.home.as_ref().is_some_and(|home| home.store.me().role >= Role::Admin) { BrowseFilter::All } else { BrowseFilter::Mine };
         let append = after.is_some();
-        self.backend.call(Browse { query, after, include_archived: false, filter }, move |app, answer| {
+        crate::actions::channels::dispatch_browse(self, Browse { query, after, include_archived: false, filter }, move |app, answer| {
             app.apply_webhook_channels(browse_request, append, answer);
         });
     }
@@ -1532,7 +1532,7 @@ impl App {
 
     /// Walks pages of `channels.browse` until every ID in `missing` is resolved or no pages remain.
     fn fetch_missing_webhook_channel_names(&mut self, mut missing: HashSet<ChannelId>, request: u64, after: Option<String>) {
-        self.backend.call(Browse { after, ..Browse::default() }, move |app, answer| {
+        crate::actions::channels::dispatch_browse(self, Browse { after, ..Browse::default() }, move |app, answer| {
             let next = {
                 let Some(home) = &mut app.home else { return };
                 let Ok(output) = answer else { return };

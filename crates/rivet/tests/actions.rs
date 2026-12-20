@@ -7,10 +7,13 @@
 //! drafts, and open dialogs untouched, and that no input or answer type can carry a secret.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use jiff::SignedDuration;
 use jiff::civil::Time;
+use jiff::tz::TimeZone;
 use rivet::actions::apps::*;
 use rivet::actions::channels::*;
 use rivet::actions::emoji::*;
@@ -28,11 +31,15 @@ use rivet::actions::workspaces::*;
 use rivet::actions::{ACTIONS, Action, ActionError, ActionErrorCode, Effect, find, run, run_json};
 use rivet::app::{App, Place};
 use rivet::backend::Backend;
+use rivet::cache::{CacheStore, KeyProvider};
 use rivet::demo;
 use rivet::pages::details;
 use rivet::preferences::{Appearance, Density, EmojiSkinTone, Section as PrefSection, ThemeId};
+use rivet_cache::CacheLimits;
+use rivet_client::api::Api;
 use rivet_client::gateway::Update as GatewayUpdate;
 use rivet_client::session::SavedState as AppSavedState;
+use rivet_core::account::{Account, Secret};
 use rivet_core::apps::{BotScope, ListOutput as AppsListOutput, TokenList, WebhookList};
 use rivet_core::channel::{BrowseFilter, BrowseOutput, MembersOutput as ChannelMembersOutput};
 use rivet_core::drafts::{ClearOutput, ListOutput as DraftsListOutput, SetOutput};
@@ -46,7 +53,7 @@ use rivet_core::pins::{ListOutput as PinsListOutput, Pin};
 use rivet_core::reminders::{ListOutput as RemindersListOutput, Reminder};
 use rivet_core::saved::{DueChange, ListOutput as SavedListOutput, SavedItem, SavedState};
 use rivet_core::scheduled::{ListOutput as ScheduledListOutput, ScheduledMessage, ScheduledStatus as ScheduledMsgStatus};
-use rivet_core::search::{FilesOutput, MessagesOutput, QuickOutput, Sort};
+use rivet_core::search::{Excerpt, FileHit, FilesOutput, MessagesOutput, QuickOutput, Sort};
 use rivet_core::sections::{
     BuiltInGroup, BuiltInSection, BuiltInSectionOutput, MoveChannelOutput, ReorderOutput, Section as CoreSection, SectionOutput,
     SectionSort,
@@ -54,10 +61,12 @@ use rivet_core::sections::{
 use rivet_core::thread::{GetOutput as ThreadGetOutput, ListOutput as ThreadsListOutput, ThreadState};
 use rivet_core::workspace::{Role, WorkspaceEntry};
 use rivet_core::{
-    ApiError, BotAppId, BotTokenId, ChannelId, EmojiId, Empty, ErrorCode, EventSeq, FileId, GroupId, MessageId, ReminderId,
-    ScheduledMessageId, ScheduledStatusId, SectionId, WebhookId, WorkspaceId, samples,
+    AccountId, ApiError, BotAppId, BotTokenId, ChannelId, EmojiId, Empty, ErrorCode, Event, EventSeq, FileId, GroupId, MessageId,
+    ReminderId, ScheduledMessageId, ScheduledStatusId, SectionId, WebhookId, WorkspaceId, samples,
 };
 use rune::TextEdit;
+use url::Url;
+use uuid::Uuid;
 
 /// Shared slot capturing an action's completion result in tests.
 type Slot<T> = Arc<Mutex<Option<Result<T, ActionError>>>>;
@@ -301,7 +310,7 @@ fn workspaces_channels_messages_and_threads_call_expected_apis() {
         let home = app.home.as_ref().expect("demo workspace open");
         let me = home.store.me().id;
         let ch = home.channel().expect("open channel").id;
-        let other = home.store.members().find(|m| m.id != me && !m.bot).expect("teammate").id;
+        let other = home.store.members().filter(|m| m.id != me && !m.bot).min_by_key(|m| m.id).expect("teammate").id;
         (ch, me, other)
     };
 
@@ -1077,7 +1086,7 @@ fn background_actions_leave_focus_draft_and_dialog_untouched() {
     let (open_ch, other_ch) = {
         let home = app.home.as_ref().expect("home");
         let open = home.channel().expect("open channel").id;
-        let other = home.store.channels().map(|e| e.channel.id).find(|&id| id != open).expect("second channel in demo workspace");
+        let other = home.store.channels().map(|e| e.channel.id).filter(|&id| id != open).min().expect("second channel in demo workspace");
         (open, other)
     };
     let open_place = Place { channel: open_ch, thread: None };
@@ -1153,4 +1162,277 @@ fn signed_out_and_no_workspace_preconditions_return_errors() {
     assert!(take_result(&start(&mut choosing, ListWorkspaces {})).is_ok());
     let err = take_result(&start(&mut choosing, ListChannels::default())).expect_err("no workspace");
     assert_eq!(err.code, ActionErrorCode::NoWorkspace);
+}
+
+/// Runs every queued [`Backend::Null`] background job until none remain.
+fn drain_background(app: &mut App) {
+    while let Some(job) = app.backend.take_background() {
+        job(app);
+    }
+}
+
+/// Verifies `workspaces.open` draws from the encrypted disk cache without calling
+/// `workspaces.boot`, answers exactly once, and leaves no switching or busy flags set.
+#[test]
+fn open_workspace_action_opens_from_disk_cache_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = CacheStore::custom(dir.path().to_path_buf(), KeyProvider::memory(), CacheLimits::default(), Duration::ZERO);
+    let server = Url::parse("https://chat.example.com").expect("valid URL");
+    let account = Account {
+        id: AccountId(Uuid::from_u128(42_000)),
+        email: "ada@example.com".into(),
+        name: "Ada Lovelace".into(),
+        email_verified: true,
+        totp_enabled: false,
+        created_at: jiff::Timestamp::UNIX_EPOCH,
+    };
+    let now: jiff::Timestamp = "2026-06-10T14:05:00Z".parse().expect("valid timestamp");
+
+    let make_app = |store_cfg: CacheStore| {
+        let mut app = App::new(Backend::null(), AppSavedState::new(), now, TimeZone::UTC);
+        app.configure_cache_store(store_cfg);
+        app.saved.last_server = Some(server.clone());
+        app.account = Some(account.clone());
+        let api = Api::new(server.clone()).expect("valid server").with_token(Secret::new("rvs_test_token"));
+        app.backend.set_api(Some(api));
+        app
+    };
+
+    let mut boot = samples::boot();
+    boot.workspace.id = WorkspaceId::new();
+    boot.channels[0].channel.id = ChannelId::new();
+    boot.seq = EventSeq(5);
+    let ws_id = boot.workspace.id;
+
+    // Session 1: open via action, boot from server, attach cache, and flush to disk.
+    let mut app1 = make_app(cfg.clone());
+    let first_slot = start(&mut app1, OpenWorkspace { workspace: ws_id });
+    drain_background(&mut app1);
+    app1.backend.take_call("workspaces.boot").expect("boot called on cache miss").deliver(&mut app1, Ok(boot));
+    assert_eq!(take_result(&first_slot).expect("booted ok").workspace.id, ws_id);
+    drain_background(&mut app1);
+    app1.flush_save();
+    assert!(!app1.is_switching());
+    assert!(!app1.sign_in.busy);
+    drop(app1);
+
+    // Session 2: `workspaces.open` hits the encrypted copy on disk and resolves exactly once.
+    let mut app2 = make_app(cfg);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let slot: Slot<OpenWorkspaceOutput> = Arc::new(Mutex::new(None));
+    let calls_cb = Arc::clone(&calls);
+    let slot_cb = Arc::clone(&slot);
+    run(&mut app2, OpenWorkspace { workspace: ws_id }, move |answer| {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        *slot_cb.lock().expect("slot lock") = Some(answer);
+    });
+    drain_background(&mut app2);
+
+    assert!(app2.backend.take_call("workspaces.boot").is_none(), "disk cache hit must not call workspaces.boot");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "completion must run exactly once");
+    assert_eq!(take_result(&slot).expect("opened from disk").workspace.id, ws_id);
+    assert!(app2.home.as_ref().expect("home open").showing_cached);
+    assert!(!app2.is_switching());
+    assert!(!app2.sign_in.busy);
+}
+
+/// Verifies replacing an in-flight `workspaces.open` with a newer switch fails the first caller
+/// once with `WorkspaceChanged`, ignores the stale boot reply, and clears switching/busy flags on
+/// `Forbidden`.
+#[test]
+fn open_workspace_replaced_by_newer_switch_and_forbidden_clears_flags() {
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+
+    let mut boot_a = samples::boot();
+    boot_a.workspace.id = WorkspaceId::new();
+    boot_a.channels[0].channel.id = ChannelId::new();
+    let ws_a = boot_a.workspace.id;
+
+    let mut boot_b = samples::boot();
+    boot_b.workspace.id = WorkspaceId::new();
+    boot_b.channels[0].channel.id = ChannelId::new();
+    let ws_b = boot_b.workspace.id;
+
+    let count_a = Arc::new(AtomicUsize::new(0));
+    let slot_a: Slot<OpenWorkspaceOutput> = Arc::new(Mutex::new(None));
+    let ca = Arc::clone(&count_a);
+    let sa = Arc::clone(&slot_a);
+    run(&mut app, OpenWorkspace { workspace: ws_a }, move |answer| {
+        ca.fetch_add(1, Ordering::SeqCst);
+        *sa.lock().expect("slot lock") = Some(answer);
+    });
+    let call_a = app.backend.take_call("workspaces.boot").expect("boot A queued");
+    assert_eq!(call_a.workspace, Some(ws_a));
+    assert!(app.is_switching());
+
+    // Start a newer switch before A answers: A must fail immediately and only once.
+    let slot_b = start(&mut app, OpenWorkspace { workspace: ws_b });
+    let call_b = app.backend.take_call("workspaces.boot").expect("boot B queued");
+    assert_eq!(call_b.workspace, Some(ws_b));
+    assert_eq!(count_a.load(Ordering::SeqCst), 1);
+    assert_eq!(take_result(&slot_a).expect_err("A superseded").code, ActionErrorCode::WorkspaceChanged);
+
+    call_b.deliver(&mut app, Ok(boot_b));
+    assert_eq!(take_result(&slot_b).expect("B opened").workspace.id, ws_b);
+    assert!(!app.is_switching());
+    assert!(!app.sign_in.busy);
+
+    // Late answer from A must not switch back or invoke A's callback a second time.
+    call_a.deliver(&mut app, Ok(boot_a));
+    assert_eq!(count_a.load(Ordering::SeqCst), 1, "superseded switch must never answer twice");
+    assert_eq!(app.home.as_ref().expect("home open").store.workspace().id, ws_b);
+
+    // Forbidden on boot from the workspace chooser removes the workspace and clears flags.
+    let mut forbidden_ws = samples::workspace();
+    forbidden_ws.id = WorkspaceId::new();
+    let ws_c = forbidden_ws.id;
+    let me_id = app.home.as_ref().expect("home").store.me().id;
+    app.workspaces.push(WorkspaceEntry { workspace: forbidden_ws, org_name: "Northwind".into(), member_id: me_id, role: Role::Member });
+    app.leave_workspace();
+    let slot_c = start(&mut app, OpenWorkspace { workspace: ws_c });
+    assert!(app.is_switching());
+    app.backend
+        .take_call("workspaces.boot")
+        .expect("boot C queued")
+        .deliver_err(&mut app, ApiError::forbidden("You aren't a member of that workspace any more."));
+    let err = take_result(&slot_c).expect_err("forbidden reaches caller");
+    assert_eq!(err.code, ActionErrorCode::Api(ErrorCode::Forbidden));
+    assert!(!app.is_switching(), "Forbidden must clear switching");
+    assert!(!app.sign_in.busy, "Forbidden must clear sign_in.busy");
+    assert!(app.workspaces.iter().all(|entry| entry.workspace.id != ws_c), "Forbidden must remove workspace");
+}
+
+/// Verifies a stale open-only `reminders.list` answer never overwrites completed reminders loaded
+/// by a newer fetch, even when the older response arrives later with a higher event sequence.
+#[test]
+fn stale_reminders_answer_does_not_overwrite_newer_completed_reminders() {
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+
+    let base_seq = app.home.as_ref().expect("home").store.seq().0;
+    let future = app.now.checked_add(SignedDuration::from_hours(3)).expect("future");
+    let open_reminder = Reminder {
+        id: ReminderId::new(),
+        text: "Open task".into(),
+        channel: None,
+        message: None,
+        due_at: future,
+        fired_at: None,
+        completed_at: None,
+        created_at: app.now,
+        updated_at: app.now,
+    };
+    let done_reminder = Reminder {
+        id: ReminderId::new(),
+        text: "Finished task".into(),
+        channel: None,
+        message: None,
+        due_at: app.now,
+        fired_at: Some(app.now),
+        completed_at: Some(app.now),
+        created_at: app.now,
+        updated_at: app.now,
+    };
+
+    let slot_old = start(&mut app, ListReminders { include_completed: false });
+    let call_old = app.backend.take_call("reminders.list").expect("old open-only reminders.list");
+
+    let slot_new = start(&mut app, ListReminders { include_completed: true });
+    let call_new = app.backend.take_call("reminders.list").expect("newer include_completed reminders.list");
+
+    // Newer completed-inclusive answer lands first.
+    call_new.deliver(
+        &mut app,
+        Ok(RemindersListOutput { reminders: vec![open_reminder.clone(), done_reminder.clone()], seq: EventSeq(base_seq + 1) }),
+    );
+    assert_eq!(take_result(&slot_new).expect("new reminders ok").reminders.len(), 2);
+    assert!(app.home.as_ref().expect("home").store.reminders().iter().any(|r| r.id == done_reminder.id), "completed reminder stored",);
+
+    // Stale open-only answer arrives later: caller gets its reply, but store keeps completed item.
+    call_old.deliver(&mut app, Ok(RemindersListOutput { reminders: vec![open_reminder], seq: EventSeq(base_seq + 2) }));
+    assert_eq!(take_result(&slot_old).expect("old caller still gets answer").reminders.len(), 1);
+    assert!(
+        app.home.as_ref().expect("home").store.reminders().iter().any(|r| r.id == done_reminder.id),
+        "stale open-only answer must not overwrite completed reminders in the store",
+    );
+}
+
+/// Verifies a file discovered only through `search.files` can be downloaded with its recorded name
+/// and size, that losing access to its channel cancels an in-flight action download, and that a
+/// refused `files.list` leaves file state unchanged.
+#[test]
+fn download_file_found_through_search_files_and_cancel_on_lost_channel() {
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+
+    let (channel, next_seq) = {
+        let home = app.home.as_ref().expect("home");
+        (home.channel().expect("open channel").clone(), EventSeq(home.store.seq().0 + 1))
+    };
+
+    let mut found_file = samples::file();
+    found_file.id = FileId::new();
+    found_file.name = "quarterly-plan.pdf".into();
+    found_file.size = 4096;
+
+    // Discover the file via background `search.files` (never opening the Search page).
+    let search_slot =
+        start(&mut app, SearchFiles { query: "quarterly".into(), zone: None, sort: Sort::Relevance, after: None, limit: Some(10) });
+    app.backend.take_call("search.files").expect("search.files").deliver(
+        &mut app,
+        Ok(FilesOutput {
+            hits: vec![FileHit {
+                file: found_file.clone(),
+                channel: channel.clone(),
+                message: MessageId::new(),
+                thread: None,
+                seq: Some(EventSeq(50)),
+                excerpt: Excerpt { text: "quarterly-plan.pdf".into(), highlights: vec![] },
+            }],
+            next: None,
+        }),
+    );
+    assert_eq!(take_result(&search_slot).expect("search.files ok").hits.len(), 1);
+    assert!(!app.search.is_open(), "background search.files must not open the Search page");
+
+    // Download by ID alone: uses metadata recorded by `search.files`.
+    let dest_dir = tempfile::tempdir().expect("temp dir");
+    let saved_path = dest_dir.path().join("quarterly-plan.pdf");
+    let dl_slot = start(
+        &mut app,
+        DownloadFile {
+            file: found_file.id,
+            name: None,
+            dest_dir: Some(dest_dir.path().to_string_lossy().into_owned()),
+            expected_size: None,
+        },
+    );
+    let pending_dl = app.backend.take_download_for(found_file.id).expect("download started");
+    assert_eq!(pending_dl.name, "quarterly-plan.pdf");
+    assert_eq!(pending_dl.expected_size, Some(4096));
+    pending_dl.finish(&mut app, Ok(saved_path.clone()), None);
+    assert_eq!(take_result(&dl_slot).expect("download ok").path, saved_path.to_string_lossy());
+
+    // Losing the channel that shared the file stops an in-flight download and fails its caller.
+    let dl_slot2 = start(
+        &mut app,
+        DownloadFile {
+            file: found_file.id,
+            name: None,
+            dest_dir: Some(dest_dir.path().to_string_lossy().into_owned()),
+            expected_size: None,
+        },
+    );
+    let pending_dl2 = app.backend.take_download_for(found_file.id).expect("second download started");
+    app.apply(GatewayUpdate::Event { seq: next_seq, event: Event::ChannelDeleted { channel: channel.id } });
+    assert!(pending_dl2.is_cancelled(), "losing the file's channel must cancel its backend download");
+    assert_eq!(take_result(&dl_slot2).expect_err("lost channel fails download").code, ActionErrorCode::Api(ErrorCode::Forbidden),);
+
+    // Refused `files.list` changes nothing in local file state.
+    let origins_before = app.home.as_ref().expect("home").files.origin_for(found_file.id);
+    let list_slot = start(&mut app, ListFiles::default());
+    app.backend.take_call("files.list").expect("files.list").deliver_err(&mut app, ApiError::forbidden("You can't list files here."));
+    assert_eq!(take_result(&list_slot).expect_err("refused files.list").code, ActionErrorCode::Api(ErrorCode::Forbidden));
+    assert_eq!(app.home.as_ref().expect("home").files.origin_for(found_file.id), origins_before);
 }

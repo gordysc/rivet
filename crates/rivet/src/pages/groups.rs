@@ -576,7 +576,7 @@ impl App {
     /// picker, ignoring answers that arrive after a newer search started.
     fn fetch_form_public_channels(&mut self, browse_request: u64, query: String, after: Option<String>) {
         let append = after.is_some();
-        self.backend.call(Browse { query, after, ..Browse::default() }, move |app, answer| {
+        crate::actions::channels::dispatch_browse(self, Browse { query, after, ..Browse::default() }, move |app, answer| {
             app.apply_form_public_channels(browse_request, append, answer);
         });
     }
@@ -641,7 +641,7 @@ impl App {
 
     /// Walks pages of `channels.browse` until every ID in `missing` is resolved or no pages remain.
     fn fetch_missing_channel_names(&mut self, mut missing: HashSet<ChannelId>, request: u64, after: Option<String>) {
-        self.backend.call(Browse { after, ..Browse::default() }, move |app, answer| {
+        crate::actions::channels::dispatch_browse(self, Browse { after, ..Browse::default() }, move |app, answer| {
             let next = {
                 let Some(home) = &mut app.home else { return };
                 let Ok(output) = answer else { return };

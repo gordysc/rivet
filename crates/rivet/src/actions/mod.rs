@@ -28,7 +28,7 @@ pub mod workspaces;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use rivet_core::{ApiError, ErrorCode, Method, WorkspaceId};
+use rivet_core::{ApiError, ErrorCode, FileId, Method, WorkspaceId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -274,6 +274,9 @@ struct PendingAction {
     id: u64,
     /// Workspace that owned this action when it started, or `None` for account-scoped actions.
     workspace: Option<WorkspaceId>,
+    /// Optional `(file, transfer_id)` for an in-flight `files.download` action so losing access to
+    /// `file` cancels its transfer and fails the waiting caller immediately.
+    file_download: Option<(FileId, u64)>,
     /// Cancels the shared completion callback with the given reason if still unresolved.
     abort: Box<dyn FnOnce(ActionError) + Send>,
 }
@@ -299,7 +302,7 @@ impl Default for ActionTracker {
 
 impl Drop for ActionTracker {
     fn drop(&mut self) {
-        self.fail_all(ActionError::window_closed());
+        let _ = self.fail_all(ActionError::window_closed());
     }
 }
 
@@ -317,6 +320,28 @@ impl ActionTracker {
         workspace: Option<WorkspaceId>,
         done: impl FnOnce(Result<T, ActionError>) + Send + 'static,
     ) -> (u64, Completion<T>) {
+        self.register_inner(workspace, None, done)
+    }
+
+    /// Registers an in-flight `files.download` completion for `(file, transfer_id)` so access loss
+    /// cancels the backend transfer and resolves the waiting caller immediately.
+    pub(crate) fn register_file_download<T: Send + 'static>(
+        &mut self,
+        workspace: WorkspaceId,
+        file: FileId,
+        transfer_id: u64,
+        done: impl FnOnce(Result<T, ActionError>) + Send + 'static,
+    ) -> (u64, Completion<T>) {
+        self.register_inner(Some(workspace), Some((file, transfer_id)), done)
+    }
+
+    /// Shared registration helper creating one [`PendingAction`] and its [`Completion`] handle.
+    fn register_inner<T: Send + 'static>(
+        &mut self,
+        workspace: Option<WorkspaceId>,
+        file_download: Option<(FileId, u64)>,
+        done: impl FnOnce(Result<T, ActionError>) + Send + 'static,
+    ) -> (u64, Completion<T>) {
         self.next_id = self.next_id.wrapping_add(1);
         let id = self.next_id;
         // Share the `FnOnce` callback between the normal completion handle and the tracker's abort
@@ -326,6 +351,7 @@ impl ActionTracker {
         self.pending.push(PendingAction {
             id,
             workspace,
+            file_download,
             abort: Box::new(move |reason| {
                 // Take the closure out and release the mutex before invoking it so callbacks can
                 // never deadlock if they re-enter or drop state.
@@ -353,12 +379,17 @@ impl ActionTracker {
         }
     }
 
-    /// Fails every pending workspace-scoped action with `reason` on the current thread.
-    pub(crate) fn fail_workspace_actions(&mut self, reason: ActionError) {
+    /// Fails every pending `files.download` action targeting `file` and returns their backend
+    /// transfer IDs so the caller can cancel them on [`crate::backend::Backend`].
+    pub(crate) fn fail_file_downloads(&mut self, file: FileId, reason: ActionError) -> Vec<u64> {
         let mut to_fail = Vec::new();
+        let mut transfers = Vec::new();
         let mut i = 0;
         while i < self.pending.len() {
-            if self.pending[i].workspace.is_some() {
+            if let Some((pending_file, transfer_id)) = self.pending[i].file_download
+                && pending_file == file
+            {
+                transfers.push(transfer_id);
                 to_fail.push(self.pending.swap_remove(i));
             } else {
                 i += 1;
@@ -367,14 +398,43 @@ impl ActionTracker {
         for entry in to_fail {
             (entry.abort)(reason.clone());
         }
+        transfers
     }
 
-    /// Fails every pending action (both account-scoped and workspace-scoped) with `reason`.
-    pub(crate) fn fail_all(&mut self, reason: ActionError) {
-        let to_fail: Vec<PendingAction> = std::mem::take(&mut self.pending);
+    /// Fails every pending workspace-scoped action with `reason` on the current thread, returning
+    /// any download transfer IDs to cancel on [`crate::backend::Backend`].
+    pub(crate) fn fail_workspace_actions(&mut self, reason: ActionError) -> Vec<u64> {
+        let mut to_fail = Vec::new();
+        let mut transfers = Vec::new();
+        let mut i = 0;
+        while i < self.pending.len() {
+            if self.pending[i].workspace.is_some() {
+                if let Some((_, transfer_id)) = self.pending[i].file_download {
+                    transfers.push(transfer_id);
+                }
+                to_fail.push(self.pending.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
         for entry in to_fail {
             (entry.abort)(reason.clone());
         }
+        transfers
+    }
+
+    /// Fails every pending action (both account-scoped and workspace-scoped) with `reason`,
+    /// returning any download transfer IDs to cancel on [`crate::backend::Backend`].
+    pub(crate) fn fail_all(&mut self, reason: ActionError) -> Vec<u64> {
+        let to_fail: Vec<PendingAction> = std::mem::take(&mut self.pending);
+        let mut transfers = Vec::new();
+        for entry in to_fail {
+            if let Some((_, transfer_id)) = entry.file_download {
+                transfers.push(transfer_id);
+            }
+            (entry.abort)(reason.clone());
+        }
+        transfers
     }
 }
 
