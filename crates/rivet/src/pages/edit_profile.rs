@@ -240,20 +240,23 @@ impl EditProfileDialog {
         if value.is_empty() && !self.tried { None } else { field.problem(value) }
     }
 
-    /// `me` with the edits applied, for the preview. An empty required name keeps its old value.
+    /// `me` with only the changed fields replaced, as a save would leave it. For the preview.
+    ///
+    /// `me` is the live profile, so a change made elsewhere shows here too.
     fn applied_to(&self, me: &Member) -> Member {
-        // Shows a name while its field is empty, so the preview never draws a blank person.
-        let name = |field: ProfileField| {
+        let shown = |field: ProfileField| {
             let value = self.value(field);
-            if value.is_empty() { field.of(&self.before) } else { value }.to_owned()
+            // An empty name can't be saved, so the preview never draws a person without one.
+            let savable = !(field.required() && value.is_empty());
+            if self.field_changed(field) && savable { value } else { field.of(me) }.to_owned()
         };
         Member {
-            display_name: name(ProfileField::DisplayName),
-            full_name: name(ProfileField::FullName),
-            title: self.value(ProfileField::Title).to_owned(),
-            pronouns: self.value(ProfileField::Pronouns).to_owned(),
-            phone: self.value(ProfileField::Phone).to_owned(),
-            time_zone: self.time_zone.clone(),
+            display_name: shown(ProfileField::DisplayName),
+            full_name: shown(ProfileField::FullName),
+            title: shown(ProfileField::Title),
+            pronouns: shown(ProfileField::Pronouns),
+            phone: shown(ProfileField::Phone),
+            time_zone: if self.time_zone == self.before.time_zone { me.time_zone.clone() } else { self.time_zone.clone() },
             // `..` fills the fields not named here from a copy of `me`.
             ..me.clone()
         }
@@ -677,5 +680,18 @@ mod tests {
         dialog.title = TextEdit::new(" Product lead ");
         let shown = dialog.applied_to(&dialog.before);
         assert_eq!((shown.display_name.as_str(), shown.title.as_str()), ("Maya", "Product lead"));
+    }
+
+    /// Checks that fields the reader didn't edit follow a change made on another device.
+    #[test]
+    fn the_preview_keeps_changes_made_elsewhere() {
+        let mut dialog = dialog();
+        dialog.pronouns = TextEdit::new("they/them");
+        let mut live = dialog.before.clone();
+        live.title = "Head of product".into();
+        live.time_zone = Some("Asia/Tokyo".into());
+        let shown = dialog.applied_to(&live);
+        assert_eq!((shown.title.as_str(), shown.pronouns.as_str()), ("Head of product", "they/them"));
+        assert_eq!(shown.time_zone.as_deref(), Some("Asia/Tokyo"));
     }
 }

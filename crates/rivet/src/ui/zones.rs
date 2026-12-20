@@ -3,7 +3,7 @@
 //! Builds the rows of a time zone picker and ranks them against what someone types. The rows carry
 //! IANA names as their IDs, so a choice can go to the server as it is.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use jiff::Timestamp;
@@ -38,9 +38,13 @@ const RETIRED: [&str; 16] = [
     "Europe/Nicosia",
 ];
 
-/// Other words that find a zone: countries, large cities without a zone of their own, everyday
-/// names and abbreviations.
-const ALIASES: [(&str, &str); 38] = [
+/// The country of each zone, from the time zone database. It's part of the app because Windows has
+/// no copy. Each line is an IANA name, a tab and a country. Lines that start with `#` are comments.
+const COUNTRIES: &str = include_str!("zone_countries.tsv");
+
+/// Words that find a zone besides its city and [`COUNTRIES`]: large cities without a zone of their
+/// own, other names for a country, spellings without accents, everyday names and abbreviations.
+const ALIASES: [(&str, &str); 40] = [
     ("America/New_York", "Eastern Time EST EDT ET USA Boston Washington Miami Atlanta Philadelphia"),
     ("America/Chicago", "Central Time CST CDT CT USA Dallas Houston Austin Minneapolis"),
     ("America/Denver", "Mountain Time MST MDT MT USA Salt Lake City"),
@@ -67,6 +71,8 @@ const ALIASES: [(&str, &str); 38] = [
     ("Europe/Kyiv", "Kiev Ukraine EET EEST"),
     ("Europe/Istanbul", "Turkey Türkiye"),
     ("Africa/Johannesburg", "South Africa SAST Cape Town"),
+    ("Africa/Abidjan", "Ivory Coast Cote d'Ivoire"),
+    ("Europe/Mariehamn", "Aland"),
     ("Africa/Lagos", "Nigeria WAT Abuja"),
     ("Asia/Dubai", "UAE Emirates GST Abu Dhabi"),
     ("Asia/Kolkata", "India IST Calcutta Mumbai Delhi Bangalore Bengaluru Chennai Hyderabad Pune"),
@@ -106,6 +112,13 @@ pub fn offset(zone: &TimeZone, now: Timestamp) -> String {
     }
 }
 
+/// Reads [`COUNTRIES`] into a map from a zone's IANA name to its country.
+///
+/// The map borrows its text from the app itself, which is what `'static` means here.
+fn countries() -> HashMap<&'static str, &'static str> {
+    COUNTRIES.lines().filter(|line| !line.starts_with('#')).filter_map(|line| line.split_once('\t')).collect()
+}
+
 /// The rows of a time zone picker: no zone, then `system` (this computer's), then every place by
 /// name.
 ///
@@ -135,10 +148,12 @@ fn options_from<'a>(names: impl Iterator<Item = &'a str>, current: Option<&'a st
             *place = name;
         }
     }
+    let countries = countries();
     let option = |name: &str| {
+        let country = countries.get(name).copied().unwrap_or_default();
         let aliases = ALIASES.iter().find(|(zone, _)| *zone == name).map_or("", |(_, words)| words);
         // The picker draws its own rows, so `detail` only holds the words that search looks in.
-        ComboboxOption::new(name, city(name)).detail(format!("{} {aliases}", region(name)))
+        ComboboxOption::new(name, city(name)).detail(format!("{} {country} {aliases}", region(name)))
     };
     let none = ComboboxOption::new(NONE, "No time zone").detail("None Not set Clear");
     let rest = places.values().copied().filter(|&name| Some(name) != system);
@@ -278,6 +293,21 @@ mod tests {
         assert_eq!(find("indiana"), ["America/Indiana/Indianapolis"]);
         assert_eq!(find("zzz"), Vec::<String>::new());
         assert_eq!(find(" ").len(), 10);
+    }
+
+    /// Checks that every zone in the country table is found by its country, not only those with
+    /// hand-picked words.
+    #[test]
+    fn every_country_finds_its_zones() {
+        let countries = countries();
+        assert!(countries.len() > 400, "the table has every zone with a country");
+        assert_eq!(countries.get("Asia/Karachi"), Some(&"Pakistan"));
+        let options = options_from(countries.keys().copied(), None, None);
+        for option in options.iter().filter(|option| option.id != NONE) {
+            let country = countries[option.id.as_str()];
+            let found = search(&options, country);
+            assert!(found.iter().any(|&index| options[index].id == option.id), "{country:?} finds {}", option.id);
+        }
     }
 
     /// Checks whole-hour, part-hour and zero offsets.
