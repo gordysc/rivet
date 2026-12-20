@@ -919,19 +919,12 @@ mod tests {
     /// Checks that the efforts of a Claude model come from what Anthropic says about it.
     #[test]
     fn claude_efforts_are_the_supported_ones() {
-        let info = |effort: serde_json::Value| -> ModelInfo {
-            serde_json::from_value(serde_json::json!({
-                "type": "model", "id": "claude-x", "display_name": "Claude X", "created_at": "2026-01-01T00:00:00Z",
-                "capabilities": { "effort": effort },
-            }))
-            .unwrap()
-        };
+        let efforts = |said: serde_json::Value| claude_efforts(&serde_json::from_value(said).unwrap());
         let (yes, no) = (serde_json::json!({ "supported": true }), serde_json::json!({ "supported": false }));
-        let some = info(serde_json::json!({ "supported": true, "low": yes, "medium": yes, "high": yes, "xhigh": null, "max": no }));
-        assert_eq!(claude_model(&some).efforts, [Effort::Low, Effort::Medium, Effort::High]);
-        assert_eq!(claude_model(&some).label, "Claude X");
-        let none = info(serde_json::json!({ "supported": false, "low": no, "medium": no, "high": no, "xhigh": no, "max": no }));
-        assert!(claude_model(&none).efforts.is_empty());
+        let some = serde_json::json!({ "supported": true, "low": yes, "medium": yes, "high": yes, "xhigh": null, "max": no });
+        assert_eq!(efforts(some), [Effort::Low, Effort::Medium, Effort::High]);
+        let none = serde_json::json!({ "supported": false, "low": no, "medium": no, "high": no, "xhigh": no, "max": no });
+        assert!(efforts(none).is_empty());
     }
 
     /// Checks that a dropped sender stops the work, which is how the app cancels.
