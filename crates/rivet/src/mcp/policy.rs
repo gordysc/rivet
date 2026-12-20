@@ -192,7 +192,8 @@ impl Target {
 /// Arguments that name a document with contents of its own.
 const DOCUMENTS: [&str; 2] = ["list", "canvas"];
 /// Arguments that name one item of the open workspace.
-const ITEMS: [&str; 9] = ["channel", "message", "file", "files", "group", "scheduled", "reminder", "list", "canvas"];
+const ITEMS: [&str; 12] =
+    ["channel", "message", "file", "files", "group", "scheduled", "reminder", "list", "canvas", "bookmark", "member", "invite"];
 /// Reads whose answer names the document's channel, so the answer itself can be checked.
 const DOCUMENT_READS: [&str; 2] = ["lists.get", "canvases.get"];
 /// Most documents to remember. After that, an agent must read a document again first.
