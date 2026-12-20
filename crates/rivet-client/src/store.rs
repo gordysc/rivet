@@ -1548,6 +1548,11 @@ impl Store {
         self.emoji_version
     }
 
+    /// Keeps all loaded pages for one foreground list. Pass `None` when the reader leaves it.
+    pub fn focus_list(&mut self, list: Option<ListId>) {
+        self.lists.focus(list);
+    }
+
     /// Cached work-tracking lists ordered newest first.
     #[must_use]
     pub fn lists(&self) -> Vec<&WorkList> {

@@ -1115,6 +1115,13 @@ fn about_tab(app: &App, home: &Home, channel: &Channel, perms: Permissions, k: &
         );
     }
 
+    let id = channel.id;
+    sections = sections.child(
+        widgets::secondary(k, "Channel lists", move |app: &mut App| {
+            app.open_lists(crate::actions::lists::Open { channel: Some(id), ..Default::default() })
+        })
+        .key("channel-lists"),
+    );
     let retention = crate::workspace_settings::retention_label(home, channel);
     sections = sections.child(
         col()

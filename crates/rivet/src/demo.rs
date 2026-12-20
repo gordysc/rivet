@@ -3600,3 +3600,8 @@ pub fn bookmarks_preview_scene(app: &mut App) {
     }
     seed_bookmarks(app, 4);
 }
+
+/// Shows list navigation and editing with fixed workspace members and no network requests.
+pub(crate) fn lists_scene(app: &mut App, scene: &str) {
+    crate::pages::lists::scenes::show(app, scene, [MAYA, TOMAS, INGRID, DEV].map(member_id));
+}

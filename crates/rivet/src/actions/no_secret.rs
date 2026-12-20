@@ -441,3 +441,126 @@ impl_no_secret!(Preferences {
     composer_height,
     mcp
 });
+
+use super::window::WorkspacePage;
+check_enum!(WorkspacePage { ChannelBrowser, PeopleDirectory, FileBrowser, Lists, Search { query }, Activity, Threads, Later { tab } });
+
+/// Checks list requests, replies and all nested values, including nullable cell updates.
+mod lists {
+    use super::{NoSecret, check};
+    use crate::actions::lists::Open;
+    use rivet_core::lists::{
+        AddComment, AddField, AddOption, Archive, ChoiceOption, Create, CreateItem, CreateView, Delete, DeleteComment, DeleteField,
+        DeleteItem, DeleteOption, DeleteView, Duplicate, EditComment, Field, FieldKind, FieldValue, Get, GetItem, GroupFilter, ItemFilter,
+        ItemSort, LinkValue, List, ListAccess, ListComment, ListComments, ListCommentsOutput, ListDetail, ListItem, ListItems,
+        ListItemsOutput, ListOutput, ListShare, ListShares, ListSharesOutput, ListSummary, ListTemplate, ListTemplateKind, ListTemplates,
+        ListTemplatesOutput, ListView, MoveItem, NewOption, OptionColor, OptionalChange, ParentChange, ReorderFields, ReorderOptions,
+        Share, ShareAccess, ShareTarget, SortDirection, SortTarget, TemplateField, TemplateView, Unarchive, Unshare, Update, UpdateField,
+        UpdateItem, UpdateOption, UpdateView, ViewKind, WorkList,
+    };
+    use rivet_core::{FieldId, ListCommentId, ListId, ListItemId, ListViewId, OptionId};
+    impl_no_secret!(Open { channel, list, view, item });
+    check_wrappers!(ListId, ListItemId, ListViewId, ListCommentId, OptionId, FieldId);
+    impl NoSecret for f64 {}
+    impl NoSecret for jiff::civil::Date {}
+    impl<T: NoSecret> NoSecret for OptionalChange<T> {}
+    /// Check all operations separately from the generic value bound.
+    const _: fn(&OptionalChange<()>) = |change| match change {
+        OptionalChange::Keep | OptionalChange::Clear => {}
+        OptionalChange::Set(value) => check(value),
+    };
+    impl_no_secret!(WorkList { id, name, emoji, description, owner, channel, archived, created_at, updated_at });
+    check_enum!(ListAccess { View, Edit, Manage });
+    check_enum!(ShareAccess { View, Edit });
+    check_enum!(ShareTarget { Member(value), Channel(value), });
+    impl_no_secret!(ListShare { list, target, access, shared_by, created_at, updated_at });
+    impl_no_secret!(ListSummary { list, access });
+    impl_no_secret!(ListDetail { list, access, fields, views, seq });
+    check_enum!(FieldKind { Text, LongText, Number, Checkbox, Date, Person, SingleChoice, MultiChoice, Link, File });
+    check_enum!(OptionColor { Gray, Red, Orange, Yellow, Green, Teal, Blue, Indigo, Purple, Pink });
+    impl_no_secret!(ChoiceOption { id, name, color, position });
+    impl_no_secret!(NewOption { name, color });
+    impl_no_secret!(Field { id, list, name, kind, allow_multiple, position, options });
+    impl_no_secret!(LinkValue { url, label });
+    check_enum!(FieldValue { Text(value), LongText(value), Number(value), Checkbox(value), Date(value), Person(value), SingleChoice(value), MultiChoice(value), Link(value), File(value), });
+    impl_no_secret!(ListItem {
+        id,
+        list,
+        parent,
+        title,
+        position,
+        completed,
+        completed_at,
+        completed_by,
+        values,
+        subitem_count,
+        comment_count,
+        created_by,
+        created_at,
+        updated_at
+    });
+    impl_no_secret!(ListComment { id, list, item, author, seq, text, created_at, edited_at });
+    check_enum!(ViewKind { Table, Board });
+    check_enum!(ItemFilter { Completed { value }, IsEmpty { field, empty }, TextContains { field, query }, Checkbox { field, value }, NumberRange { field, min, max }, DateRange { field, from, to }, HasPerson { field, member }, HasOption { field, options }, });
+    check_enum!(SortTarget { Position, Title, CreatedAt, UpdatedAt, Completed, Field { field }, });
+    check_enum!(SortDirection { Asc, Desc });
+    impl_no_secret!(ItemSort { target, direction });
+    check_enum!(GroupFilter { Unassigned, Option { option }, Person { member }, });
+    impl_no_secret!(ListView {
+        id,
+        list,
+        name,
+        kind,
+        group_by,
+        filters,
+        sort,
+        visible_fields,
+        position,
+        created_by,
+        created_at,
+        updated_at
+    });
+    check_enum!(ParentChange { Keep, TopLevel, Under(value), });
+    check_enum!(ListTemplateKind { ProjectTracker, BugTriage, Onboarding });
+    impl_no_secret!(TemplateField { name, kind, allow_multiple, options });
+    impl_no_secret!(TemplateView { name, kind, group_by_field_index });
+    impl_no_secret!(ListTemplate { kind, name, emoji, description, fields, views });
+    impl_no_secret!(ListTemplates {});
+    impl_no_secret!(ListTemplatesOutput { templates });
+    impl_no_secret!(Create { name, emoji, description, channel, template });
+    impl_no_secret!(Get { list });
+    impl_no_secret!(List { channel, include_archived, after, limit });
+    impl_no_secret!(ListOutput { lists, next, seq });
+    impl_no_secret!(Update { list, name, emoji, description });
+    impl_no_secret!(Archive { list });
+    impl_no_secret!(Unarchive { list });
+    impl_no_secret!(Delete { list });
+    impl_no_secret!(Duplicate { list, name, channel, include_items });
+    impl_no_secret!(Share { list, target, access });
+    impl_no_secret!(Unshare { list, target });
+    impl_no_secret!(ListShares { list });
+    impl_no_secret!(ListSharesOutput { shares });
+    impl_no_secret!(AddField { list, name, kind, allow_multiple, options });
+    impl_no_secret!(UpdateField { list, field, name });
+    impl_no_secret!(ReorderFields { list, order });
+    impl_no_secret!(DeleteField { list, field });
+    impl_no_secret!(AddOption { list, field, name, color });
+    impl_no_secret!(UpdateOption { list, field, option, name, color });
+    impl_no_secret!(ReorderOptions { list, field, order });
+    impl_no_secret!(DeleteOption { list, field, option });
+    impl_no_secret!(CreateView { list, name, kind, group_by, filters, sort, visible_fields });
+    impl_no_secret!(UpdateView { list, view, name, kind, group_by, filters, sort, visible_fields });
+    impl_no_secret!(DeleteView { list, view });
+    impl_no_secret!(CreateItem { list, parent, title, values, after, before });
+    impl_no_secret!(GetItem { list, item });
+    impl_no_secret!(UpdateItem { list, item, title, completed, values });
+    impl_no_secret!(MoveItem { list, item, parent, after, before });
+    impl_no_secret!(DeleteItem { list, item });
+    impl_no_secret!(ListItems { list, parent, view, filters, sort, group, after, limit });
+    impl_no_secret!(ListItemsOutput { items, next, seq });
+    impl_no_secret!(AddComment { list, item, text });
+    impl_no_secret!(EditComment { list, item, comment, text });
+    impl_no_secret!(DeleteComment { list, item, comment });
+    impl_no_secret!(ListComments { list, item, after, limit });
+    impl_no_secret!(ListCommentsOutput { comments, next, seq });
+}

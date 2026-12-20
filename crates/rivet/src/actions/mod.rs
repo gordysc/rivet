@@ -16,6 +16,7 @@ pub mod emoji;
 pub mod files;
 pub mod groups;
 pub mod later;
+pub mod lists;
 pub mod messages;
 pub mod no_secret;
 pub mod preferences;
@@ -536,6 +537,41 @@ pub const ACTIONS: &[ActionSpec] = &[
     spec::<files::DownloadFile>(),
     spec::<files::RenameFile>(),
     spec::<files::DeleteFile>(),
+    // Lists, saved views, items and discussions
+    spec::<lists::Open>(),
+    spec::<lists::ListTemplates>(),
+    spec::<lists::Create>(),
+    spec::<lists::Get>(),
+    spec::<lists::List>(),
+    spec::<lists::Update>(),
+    spec::<lists::Archive>(),
+    spec::<lists::Unarchive>(),
+    spec::<lists::Delete>(),
+    spec::<lists::Duplicate>(),
+    spec::<lists::Share>(),
+    spec::<lists::Unshare>(),
+    spec::<lists::ListShares>(),
+    spec::<lists::AddField>(),
+    spec::<lists::UpdateField>(),
+    spec::<lists::ReorderFields>(),
+    spec::<lists::DeleteField>(),
+    spec::<lists::AddOption>(),
+    spec::<lists::UpdateOption>(),
+    spec::<lists::ReorderOptions>(),
+    spec::<lists::DeleteOption>(),
+    spec::<lists::CreateView>(),
+    spec::<lists::UpdateView>(),
+    spec::<lists::DeleteView>(),
+    spec::<lists::CreateItem>(),
+    spec::<lists::GetItem>(),
+    spec::<lists::UpdateItem>(),
+    spec::<lists::MoveItem>(),
+    spec::<lists::DeleteItem>(),
+    spec::<lists::ListItems>(),
+    spec::<lists::AddComment>(),
+    spec::<lists::EditComment>(),
+    spec::<lists::DeleteComment>(),
+    spec::<lists::ListComments>(),
     // Reminders, scheduled messages, drafts, and sent messages
     spec::<later::ListReminders>(),
     spec::<later::CreateReminder>(),

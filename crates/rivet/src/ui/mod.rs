@@ -78,6 +78,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     groups::manager_view(app, &mut ui);
     emoji_manager::view(app, &mut ui);
     apps::view(app, &mut ui);
+    crate::pages::lists::dialog(app, &mut ui);
     crate::pages::workspace_settings::dialog(app, &mut ui);
     preferences::view(app, &mut ui, cx);
     profile::dialogs(app, &mut ui);
@@ -106,6 +107,8 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
         crate::pages::workspace_settings::page(app, home, settings, ui)
     } else if app.file_browser.open {
         (files_page::toolbar(app, home, ui), files_page::view(app, home, ui))
+    } else if app.lists.open {
+        crate::pages::lists::page(app, home, ui)
     } else if home.activity.open {
         (activity::toolbar(app, home, ui), activity::view(app, home, ui))
     } else if home.threads_page.open {

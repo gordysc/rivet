@@ -152,6 +152,41 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("files.download", Effect::Write),
     ("files.rename", Effect::Write),
     ("files.delete", Effect::Destroy),
+    // Lists, saved views, items and discussions
+    ("lists.open", Effect::Window),
+    ("lists.list_templates", Effect::Read),
+    ("lists.create", Effect::Write),
+    ("lists.get", Effect::Read),
+    ("lists.list", Effect::Read),
+    ("lists.update", Effect::Write),
+    ("lists.archive", Effect::Write),
+    ("lists.unarchive", Effect::Write),
+    ("lists.delete", Effect::Destroy),
+    ("lists.duplicate", Effect::Write),
+    ("lists.share", Effect::Write),
+    ("lists.unshare", Effect::Destroy),
+    ("lists.list_shares", Effect::Read),
+    ("lists.add_field", Effect::Write),
+    ("lists.update_field", Effect::Write),
+    ("lists.reorder_fields", Effect::Write),
+    ("lists.delete_field", Effect::Destroy),
+    ("lists.add_option", Effect::Write),
+    ("lists.update_option", Effect::Write),
+    ("lists.reorder_options", Effect::Write),
+    ("lists.delete_option", Effect::Destroy),
+    ("lists.create_view", Effect::Write),
+    ("lists.update_view", Effect::Write),
+    ("lists.delete_view", Effect::Destroy),
+    ("lists.create_item", Effect::Write),
+    ("lists.get_item", Effect::Read),
+    ("lists.update_item", Effect::Write),
+    ("lists.move_item", Effect::Write),
+    ("lists.delete_item", Effect::Destroy),
+    ("lists.list_items", Effect::Read),
+    ("lists.add_comment", Effect::Send),
+    ("lists.edit_comment", Effect::Send),
+    ("lists.delete_comment", Effect::Destroy),
+    ("lists.list_comments", Effect::Read),
     // Reminders, scheduled messages, drafts, and sent messages
     ("reminders.list", Effect::Read),
     ("reminders.create", Effect::Write),
@@ -1820,4 +1855,20 @@ fn workspace_switch_resolves_pending_creation() {
     assert_eq!(take_result(&create).expect_err("switch ends creation").code, ActionErrorCode::WorkspaceChanged);
     pending.deliver_err(&mut app, ApiError::forbidden("You cannot create a workspace."));
     assert!(create.lock().expect("slot lock").is_none());
+}
+
+/// A background list read returns its answer without navigating. The window action opens the directory.
+#[test]
+fn list_queries_and_window_navigation_are_independent() {
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+    let slot = start(&mut app, rivet::actions::lists::ListTemplates {});
+    let pending = app.backend.take_call("lists.listTemplates").expect("request templates");
+    let templates = rivet_core::lists::builtin_templates();
+    pending.deliver(&mut app, Ok(rivet_core::lists::ListTemplatesOutput { templates: templates.clone() }));
+    assert_eq!(take_result(&slot).expect("templates").templates, templates);
+    assert!(!app.showing_utility_page());
+    take_result(&start(&mut app, OpenPage { page: WorkspacePage::Lists })).expect("open lists");
+    assert!(app.showing_utility_page());
+    assert_eq!(app.backend.pending_count("lists.list"), 1);
 }
