@@ -457,8 +457,9 @@ fn own_profile_adds_a_fact_where_the_keyboard_is() {
     ] {
         let mut runtime = window("self-profile-new", DEFAULT_SIZE);
         press(&mut runtime, add);
-        let focused = runtime.elements().into_iter().find(|el| el.focused).and_then(|el| el.key);
-        assert_eq!(focused.as_deref(), Some(field), "{add}");
+        // A text field's focus is on an element inside it. Its path names everything around it.
+        let focused = runtime.elements().into_iter().find(|el| el.focused).map(|el| el.path).expect("something has focus");
+        assert!(focused.contains(field), "{add} focuses {focused}");
     }
 }
 
