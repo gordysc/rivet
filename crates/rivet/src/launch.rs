@@ -12,7 +12,7 @@ use crate::app::App;
 use crate::autostart::{BACKGROUND_ARG, SystemLoginStart};
 use crate::backend::Backend;
 use crate::instance::{self, Acquire, IncomingLaunch, SingleInstance};
-use crate::link::{RivetLink, SCHEME};
+use crate::link::{DesktopLink, SCHEME};
 use crate::notifier::SystemNotifier;
 use crate::updater::{InstallKind, UpdateConfig};
 use crate::{demo, demo_files, providers, saved, ui};
@@ -48,6 +48,8 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("new-message-search", demo::people_search_scene),
     ("new-message-many", demo::people_many_scene),
     ("invite", demo::invite_scene),
+    ("join-invite", demo::join_invite_scene),
+    ("invite-sign-in", demo::invite_sign_in_scene),
     ("confirm", demo::confirm_scene),
     ("notices", demo::notices_scene),
     ("sign-in", demo::sign_in_scene),
@@ -176,6 +178,19 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("link-preview-loading", demo::link_preview_loading_scene),
     ("link-preview-failed", demo::link_preview_failed_scene),
     ("link-expansion", demo::link_expansion_scene),
+    ("settings-general", |app| demo::settings_scene(app, "general")),
+    ("settings-members", |app| demo::settings_scene(app, "members")),
+    ("settings-invites", |app| demo::settings_scene(app, "invites")),
+    ("settings-sign-in", |app| demo::settings_scene(app, "sign-in")),
+    ("settings-data", |app| demo::settings_scene(app, "data")),
+    ("settings-audit", |app| demo::settings_scene(app, "audit")),
+    ("settings-empty", |app| demo::settings_scene(app, "empty")),
+    ("settings-loading", |app| demo::settings_scene(app, "loading")),
+    ("settings-error", |app| demo::settings_scene(app, "error")),
+    ("settings-admin", |app| demo::settings_scene(app, "admin")),
+    ("settings-secret", |app| demo::settings_scene(app, "secret")),
+    ("settings-retention", |app| demo::settings_scene(app, "retention")),
+    ("settings-large", |app| demo::settings_scene(app, "large")),
     ("files-gallery", demo_files::files_gallery_scene),
     ("files-messages", demo_files::files_messages_scene),
     ("files-states", demo_files::files_states_scene),
@@ -285,8 +300,8 @@ struct LaunchOptions {
     /// Optional validated profile name (`--profile <name>` or `RIVET_PROFILE`).
     profile: Option<String>,
     /// Validated `rivet://` link passed on the command line, if any.
-    initial_link: Option<RivetLink>,
-    /// `true` when a `rivet://` argument was passed but rejected by [`RivetLink::parse`].
+    initial_link: Option<DesktopLink>,
+    /// `true` when a `rivet://` argument was passed but rejected by [`DesktopLink::parse`].
     invalid_link: bool,
 }
 
@@ -319,7 +334,7 @@ impl LaunchOptions {
                 && opts.initial_link.is_none()
                 && !opts.invalid_link
             {
-                match RivetLink::parse(&arg) {
+                match DesktopLink::parse(&arg) {
                     Some(link) => opts.initial_link = Some(link),
                     None => opts.invalid_link = true,
                 }
@@ -380,7 +395,7 @@ pub fn run() {
         && let Some(profile_dir) = folder.as_deref()
     {
         let ipc_dir = instance::instance_folder(profile_dir);
-        let launch_payload = IncomingLaunch { link: opts.initial_link, activation_token: instance::env_activation_token() };
+        let launch_payload = IncomingLaunch { link: opts.initial_link.clone(), activation_token: instance::env_activation_token() };
         match instance::acquire_in(&ipc_dir, launch_payload, move |incoming| {
             let _ = incoming_tx.send(incoming);
         }) {
@@ -453,7 +468,7 @@ pub fn run() {
                 }));
             }
             if let Some(link) = initial_link {
-                app.open_rivet_link_opt(link, None);
+                app.open_desktop_link(link, None);
             } else if invalid_link {
                 app.toast_error("That Rivet link isn't valid.");
             }
@@ -510,7 +525,7 @@ pub fn run() {
             None => handle.open(),
         }
         if let Some(link) = incoming.link {
-            handle.update(move |s, tx| s.open_rivet_link(link, tx));
+            handle.update(move |s, tx| s.open_desktop_link(link, Some(tx)));
         }
     }));
     runtime.spawn(async move {
@@ -548,8 +563,8 @@ mod tests {
     #[tokio::test]
     async fn handoffs_wait_for_the_window_in_order() {
         let (send, receive) = tokio::sync::mpsc::unbounded_channel();
-        let link = RivetLink::Workspace { workspace: rivet_core::WorkspaceId::new() };
-        send.send(IncomingLaunch { link: Some(link), activation_token: None }).unwrap();
+        let link = DesktopLink::Workspace(rivet_core::links::RivetLink::Workspace { workspace: rivet_core::WorkspaceId::new() });
+        send.send(IncomingLaunch { link: Some(link.clone()), activation_token: None }).unwrap();
         send.send(IncomingLaunch { link: None, activation_token: None }).unwrap();
         drop(send);
         let mut seen = Vec::new();

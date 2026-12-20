@@ -1196,7 +1196,7 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         .expanded(app.workspace_menu)
         .focusable(true)
         .on_press(|s: &mut App| s.workspace_menu = !s.workspace_menu)
-        .child(avatar::tile(k, shown.id.0, &shown.name, tile_size))
+        .child(crate::pages::workspace_settings::workspace_tile(k, home, shown.icon_file, &shown.name, tile_size))
         .child(text(shown.name.clone()).font(k.text(TextStyle::new(15.0, 650.0))).color(k.c.text_base).truncate().grow(1.0).min_w(0.0))
         .child(icon(&icons::CHEVRONS, k.text_size(14.0)).color(k.c.icon_muted).a11y_hidden());
     let mut menu = Menu::new("workspace-menu")
@@ -1215,16 +1215,17 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
             },
         ));
     }
-    menu = menu
-        .separator()
-        .item(MenuItem::new("Add a workspace…").key("add-workspace").on_select(|s: &mut App| {
-            s.workspace_menu = false;
-            s.leave_workspace();
-        }))
-        .item(MenuItem::new("Invite people…").key("invite").on_select(|s: &mut App| {
+    menu = menu.separator().item(MenuItem::new("Add a workspace…").key("add-workspace").on_select(|s: &mut App| {
+        s.workspace_menu = false;
+        s.leave_workspace();
+    }));
+    if home.store.can_invite_members() {
+        menu = menu.item(MenuItem::new("Invite people…").key("invite").on_select(|s: &mut App| {
             s.workspace_menu = false;
             s.invite();
-        }))
+        }));
+    }
+    menu = menu
         .item(MenuItem::new("User groups…").key("user-groups").on_select(|s: &mut App| {
             s.open_groups();
         }))
@@ -1237,6 +1238,9 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         .item(MenuItem::new("Custom emoji…").key("custom-emoji").on_select_tx(|s: &mut App, tx: &mut Tx| {
             s.open_emoji_manager(tx);
         }));
+    if crate::workspace_settings::allowed(home, app.now) {
+        menu = menu.item(MenuItem::new("Workspace settings").key("workspace-settings").on_select_tx(App::open_workspace_settings));
+    }
     if home.store.can_manage_apps() {
         menu = menu.item(MenuItem::new("Apps…").key("workspace-apps").on_select_tx(|s: &mut App, tx: &mut Tx| {
             s.open_apps(tx);

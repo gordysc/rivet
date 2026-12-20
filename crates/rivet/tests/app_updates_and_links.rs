@@ -271,13 +271,27 @@ fn single_instance_hands_off_links_and_recovers_after_crash_in_temp_dir() {
         thread: None,
         seq: Some(EventSeq(55)),
     });
-    let second = acquire_in(&profile_dir, IncomingLaunch { link: Some(link), activation_token: Some("wayland-token-9".into()) }, |_| {})
-        .expect("second copy hands off");
+    let second = acquire_in(
+        &profile_dir,
+        IncomingLaunch { link: Some(rivet::link::DesktopLink::Workspace(link)), activation_token: Some("wayland-token-9".into()) },
+        |_| {},
+    )
+    .expect("second copy hands off");
     assert!(matches!(second, Acquire::HandedOff));
 
     let received = rx.recv_timeout(Duration::from_secs(2)).expect("primary receives link");
-    assert_eq!(received.link, Some(link));
+    assert_eq!(received.link, Some(rivet::link::DesktopLink::Workspace(link)));
     assert_eq!(received.activation_token.as_deref(), Some("wayland-token-9"));
+
+    // The private handoff retains an invite without printing the credential.
+    let code = rivet_core::account::Secret::new(uuid::Uuid::new_v4().to_string());
+    let raw = rivet_core::account::Secret::new(format!("rivet://invite?server=https%3A%2F%2Fchat.example%2Fteam#{}", code.expose()));
+    let invite = rivet::link::DesktopLink::parse(raw.expose()).unwrap();
+    assert!(!format!("{invite:?}").contains(code.expose()));
+    let launch = IncomingLaunch { link: Some(invite.clone()), activation_token: None };
+    assert!(matches!(acquire_in(&profile_dir, launch, |_| {}).unwrap(), Acquire::HandedOff));
+    let received = rx.recv_timeout(Duration::from_secs(2)).expect("primary receives invitation");
+    assert_eq!(received.link, Some(invite));
 
     // Simulate a crash: release primary and leave a dead socket file in place.
     drop(primary);

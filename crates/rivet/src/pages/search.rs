@@ -51,6 +51,7 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        self.workspace_settings = None;
         if self.file_browser.open {
             self.file_browser.close();
         }
@@ -86,6 +87,7 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        self.workspace_settings = None;
         if self.file_browser.open {
             self.file_browser.close();
         }
@@ -109,6 +111,7 @@ impl App {
     /// Expands docked search results back into the full search page.
     pub fn expand_search_page(&mut self, tx: &mut Tx) {
         if self.search.is_open() {
+            self.workspace_settings = None;
             self.inspector_over_utility = false;
             if self.file_browser.open {
                 self.file_browser.close();

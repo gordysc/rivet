@@ -529,6 +529,8 @@ pub struct App {
     pub directory: DirectoryState,
     /// Workspace file browser page (`Ctrl+Shift+F` / `Cmd+Shift+F`).
     pub file_browser: FileBrowserState,
+    /// Administration forms and one-time credentials live only while this page is open.
+    pub workspace_settings: Option<crate::workspace_settings::Settings>,
     /// `true` when the open thread or profile pane was opened on top of an active utility page
     /// (such as opening a colleague's profile from the People directory), so it stays above the
     /// utility page in narrow windows and closes first on Escape.
@@ -617,6 +619,7 @@ impl App {
             search: SearchState::default(),
             directory: DirectoryState::default(),
             file_browser: FileBrowserState::default(),
+            workspace_settings: None,
             inspector_over_utility: false,
             sidebar: PaneState::new(304.0).range(240.0, 420.0),
             pane: PaneState::new(400.0).range(320.0, 640.0),
@@ -702,6 +705,7 @@ impl App {
         self.search.is_page()
             || self.browser.is_page()
             || self.directory.open
+            || self.workspace_settings.is_some()
             || self.file_browser.open
             || self.home.as_ref().is_some_and(|home| home.later.open || home.activity.open || home.threads_page.open)
     }
@@ -716,6 +720,8 @@ impl App {
     #[must_use]
     pub fn has_blocking_dialog(&self) -> bool {
         self.confirm.is_some()
+            || (self.account.is_some() && self.sign_in.invite.is_some())
+            || self.settings_dialog_open()
             || self.invite.is_some()
             || self.preferences_open.is_some()
             || self.quick_switcher.open
@@ -874,6 +880,8 @@ impl App {
         if let Some(prev) = self.switch_action.take() {
             self.actions.fail_one(prev, ActionError::workspace_changed());
         }
+        // A switch closes the settings page, which belongs to the workspace it leaves.
+        self.workspace_settings = None;
         self.switch_id += 1;
         let attempt = self.switch_id;
         self.switching = Some(attempt);
@@ -1042,6 +1050,7 @@ impl App {
         if !switching_workspace {
             self.on_workspace_reloaded_status();
             self.on_workspace_reloaded_files();
+            self.refresh_settings_access();
         }
         if had_cache {
             // A fresh `workspaces.boot` may have jumped over missed events; clear stale cached
@@ -1166,6 +1175,7 @@ impl App {
                     self.cache_event(seq, &event, &applied);
                 }
                 self.react_to(applied.clone());
+                self.settings_event(&notify_event);
                 self.on_files_gateway_event(&notify_event, prev_message_files);
                 // An access change can cancel the first search before the tab has any results.
                 if sent_loading
@@ -1295,6 +1305,7 @@ impl App {
         self.quick_switcher.close();
         self.search.close();
         self.directory.close();
+        self.workspace_settings = None;
         self.file_browser.reset();
         self.inspector_over_utility = false;
     }
@@ -1517,6 +1528,7 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        self.workspace_settings = None;
         if self.file_browser.open {
             self.file_browser.close();
         }
@@ -1623,6 +1635,7 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        self.workspace_settings = None;
         if self.file_browser.open {
             self.file_browser.close();
         }
@@ -2646,7 +2659,7 @@ impl App {
     /// 9. Create-channel, add-people, or direct-message dialog (`browser` dialogs)
     /// 10. Channel details inner editor or add-people picker (`details` inner)
     /// 11. Channel details dialog (`details`)
-    /// 12. User groups dialog, or a group card opened over it (`home.groups.manager`)
+    /// 12. Workspace settings confirmation or one-time secret, then user groups dialog, or a group card opened over it (`home.groups.manager`)
     /// 13. Forward, Remind, Schedule, or Edit-scheduled dialog (`home.later` dialogs)
     /// 14. Workspace apps dialog, stepping back one inner layer at a time (`home.apps.manager`)
     /// 15. Custom emoji management dialog, or its inner form/rename (`home.emoji_manager`)
@@ -2671,7 +2684,7 @@ impl App {
     /// 34. Full search page (`search.is_page()`)
     /// 35. Channel browser page (`browser.is_page()`)
     /// 36. People directory page (`directory.open`)
-    /// 37. File browser page (`file_browser.open`)
+    /// 37. Workspace settings editor or page, or file browser page (`file_browser.open`)
     /// 38. Activity page (`home.activity.open`)
     /// 39. Threads page (`home.threads_page.open`)
     /// 40. Later page (`home.later.open`)
@@ -2680,6 +2693,10 @@ impl App {
     ///
     /// Restores keyboard focus cleanly on close. Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
+        if self.account.is_some() && self.sign_in.invite.is_some() {
+            self.cancel_join();
+            return true;
+        }
         if self.confirm.take().is_some() {
             return true;
         }
@@ -2729,6 +2746,10 @@ impl App {
         }
         if self.details.is_open() {
             self.details.close_with_focus(tx);
+            return true;
+        }
+        if self.settings_dialog_open() {
+            self.close_settings_layer(tx);
             return true;
         }
         if self.close_groups_manager_top(tx) {
@@ -2789,6 +2810,10 @@ impl App {
             return true;
         }
         if self.close_standalone_group_card() {
+            return true;
+        }
+        if self.workspace_settings.is_some() && !self.inspector_visible() {
+            self.close_settings_layer(tx);
             return true;
         }
         if self.close_composer_overlays(tx) {

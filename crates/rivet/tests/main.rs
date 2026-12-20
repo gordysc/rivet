@@ -42,6 +42,7 @@ register_test_modules!(
     scenes,
     sidebar,
     status,
+    workspace_settings,
 );
 
 /// Verifies that every `.rs` file in `crates/rivet/tests/` (other than `main.rs`) is registered

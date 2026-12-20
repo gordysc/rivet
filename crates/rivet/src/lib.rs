@@ -44,5 +44,6 @@ pub mod theme;
 pub mod threads_page;
 pub mod ui;
 pub mod updater;
+pub mod workspace_settings;
 
 pub use app::App;
