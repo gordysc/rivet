@@ -221,6 +221,22 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("apps.revoke_token", Effect::Destroy),
     ("apps.list_webhooks", Effect::Read),
     ("apps.revoke_webhook", Effect::Destroy),
+    // Interactive messages and app dialogs
+    ("interactions.act", Effect::Send),
+    ("modals.act", Effect::Send),
+    ("modals.submit", Effect::Send),
+    ("modals.close", Effect::Write),
+    ("modals.get", Effect::Read),
+    ("messages.dismiss_ephemeral", Effect::Window),
+    ("commands.list", Effect::Read),
+    ("commands.run", Effect::Send),
+    ("window.open_app_commands", Effect::Window),
+    ("apps.list_commands", Effect::Read),
+    ("apps.create_command", Effect::Write),
+    ("apps.update_command", Effect::Write),
+    ("apps.delete_command", Effect::Destroy),
+    ("apps.get_interactions", Effect::Read),
+    ("apps.set_interactions", Effect::Write),
     // Window navigation
     ("window.open_channel", Effect::Window),
     ("window.open_thread", Effect::Window),
@@ -430,8 +446,18 @@ fn workspaces_channels_messages_and_threads_call_expected_apis() {
     );
     assert_eq!(take_result(&slot).expect("history ok").messages.len(), 1);
 
-    let slot =
-        start(&mut app, SendMessage { channel: ch_id, text: "Ping".into(), thread: None, broadcast: false, files: vec![], nonce: None });
+    let slot = start(
+        &mut app,
+        SendMessage {
+            kind: Default::default(),
+            channel: ch_id,
+            text: "Ping".into(),
+            thread: None,
+            broadcast: false,
+            files: vec![],
+            nonce: None,
+        },
+    );
     app.backend.take_call("messages.post").expect("messages.post").deliver(&mut app, Ok(msg.clone()));
     assert_eq!(take_result(&slot).expect("send ok").id, msg_id);
 
@@ -1035,7 +1061,15 @@ fn errors_workspace_switch_sign_out_and_window_close_reach_caller() {
     //    from landing in the new workspace.
     let in_flight = start(
         &mut app,
-        SendMessage { channel: ch_id, text: "Old workspace message".into(), thread: None, broadcast: false, files: vec![], nonce: None },
+        SendMessage {
+            kind: Default::default(),
+            channel: ch_id,
+            text: "Old workspace message".into(),
+            thread: None,
+            broadcast: false,
+            files: vec![],
+            nonce: None,
+        },
     );
     let old_post = app.backend.take_call("messages.post").expect("messages.post queued in workspace 1");
 
@@ -1116,7 +1150,15 @@ fn background_actions_leave_focus_draft_and_dialog_untouched() {
     // Run background send, channel create, channel join, channel update, status set, and search.
     let send_slot = start(
         &mut app,
-        SendMessage { channel: other_ch, text: "Background notice".into(), thread: None, broadcast: false, files: vec![], nonce: None },
+        SendMessage {
+            kind: Default::default(),
+            channel: other_ch,
+            text: "Background notice".into(),
+            thread: None,
+            broadcast: false,
+            files: vec![],
+            nonce: None,
+        },
     );
     let mut posted = samples::message("Background notice");
     posted.channel = other_ch;
@@ -1822,4 +1864,26 @@ fn workspace_switch_resolves_pending_creation() {
     assert_eq!(take_result(&create).expect_err("switch ends creation").code, ActionErrorCode::WorkspaceChanged);
     pending.deliver_err(&mut app, ApiError::forbidden("You cannot create a workspace."));
     assert!(create.lock().expect("slot lock").is_none());
+}
+
+/// Even a reply that creates a signing secret returns only the public settings.
+#[test]
+fn command_actions_omit_the_signing_secret() {
+    use rivet_core::commands::{SetInteractions, SetInteractionsOutput};
+    let mut app = demo::app(Backend::null());
+    demo::apps_commands_scene(&mut app);
+    let id = app.home.as_ref().unwrap().apps.apps[0].id;
+    let url = Some("https://build.example.com/interactions".to_owned());
+    let slot = start(&mut app, SetInteractions { app: id, url: url.clone() });
+    app.backend.take_call("apps.setInteractions").unwrap().deliver(
+        &mut app,
+        Ok(SetInteractionsOutput {
+            app: id,
+            url,
+            signing_secret: Some(rivet_core::account::Secret::new(uuid::Uuid::new_v4().to_string())),
+        }),
+    );
+    let public = serde_json::to_value(take_result(&slot).unwrap()).unwrap();
+    assert!(public.get("signing_secret").is_none());
+    assert_eq!(public["app"], serde_json::to_value(id).unwrap());
 }

@@ -315,6 +315,7 @@ pub(crate) fn dispatch_create(app: &mut App, request: Create, on_done: impl FnOn
             && let Some(home) = &mut app.home
         {
             home.apps.upsert_app(bot_app.clone());
+            app.refresh_commands();
         }
         on_done(app, answer);
     });
@@ -327,6 +328,7 @@ pub(crate) fn dispatch_update(app: &mut App, request: Update, on_done: impl FnOn
             && let Some(home) = &mut app.home
         {
             home.apps.upsert_app(bot_app.clone());
+            app.refresh_commands();
         }
         on_done(app, answer);
     });
@@ -344,6 +346,7 @@ pub(crate) fn dispatch_set_enabled(
             && let Some(home) = &mut app.home
         {
             home.apps.upsert_app(updated.clone());
+            app.refresh_commands();
         }
         on_done(app, answer);
     });

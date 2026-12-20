@@ -1659,3 +1659,96 @@ fn sending_during_a_drag_keeps_the_drag() {
     key(&mut runtime, Key::Escape);
     assert_eq!(runtime.state.preferences.composer_height, None);
 }
+
+/// Arrow keys, Tab and pointer selection complete the command without sending it.
+#[test]
+fn slash_completion_uses_the_composer_menu() {
+    let mut rt = window("slash-menu", DEFAULT_SIZE);
+    let place = rt.state.home.as_ref().unwrap().transcript.place().unwrap();
+    press(&mut rt, "message-field");
+    key(&mut rt, Key::Down);
+    key(&mut rt, Key::Tab);
+    assert!(rt.state.draft(place).text == "/away ");
+    assert_eq!(rt.state.backend.pending_count("presence.set"), 0);
+    let mut filtered = window("slash-filtered", DEFAULT_SIZE);
+    press(&mut filtered, "suggestions-option-command-build");
+    assert!(filtered.state.draft(place).text == "/build ");
+    assert_eq!(filtered.state.backend.pending_count("commands.run"), 0);
+}
+
+/// Cancellation preserves an unknown command. Only explicit confirmation sends it as text.
+#[test]
+fn paths_need_confirmation() {
+    let mut rt = window("channel", DEFAULT_SIZE);
+    let place = rt.state.home.as_ref().unwrap().transcript.place().unwrap();
+    rt.update(|s, _| {
+        *s.draft(place) = TextEdit::new("/usr/bin");
+        s.send(place);
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.backend.pending_count(Post::NAME), 0);
+    press(&mut rt, "confirm-cancel");
+    assert!(rt.state.draft(place).text == "/usr/bin");
+    rt.update(|s, _| s.send(place));
+    settle(&mut rt);
+    press(&mut rt, "confirm-yes");
+    assert!(rt.state.draft(place).text.is_empty());
+    assert!(rt.state.backend.take_call(Post::NAME).unwrap().request["text"] == "/usr/bin");
+}
+
+/// Only a single app request runs per thread. Failure and late answers preserve the draft.
+#[test]
+fn app_command_preserves_edits_and_threads() {
+    let mut app = demo::app(Backend::null());
+    demo::slash_filtered_scene(&mut app);
+    demo::thread_scene(&mut app);
+    let place = app.home.as_ref().unwrap().thread.as_ref().unwrap().place().unwrap();
+    *app.draft(place) = TextEdit::new("/build ");
+    app.send(place);
+    app.send(place);
+    assert_eq!(app.backend.pending_count("commands.run"), 1);
+    let call = app.backend.take_call("commands.run").unwrap();
+    assert_eq!(call.request["thread"], serde_json::to_value(place.thread).unwrap());
+    call.deliver_err(&mut app, ApiError::invalid("Try again."));
+    assert!(app.draft(place).text == "/build ");
+    app.send(place);
+    *app.draft(place) = TextEdit::new("/who");
+    app.backend.take_call("commands.run").unwrap().deliver(&mut app, Ok(rivet_core::commands::RunOutput::default()));
+    assert!(app.draft(place).text == "/who");
+}
+
+/// Only the start of a draft opens the command menu. Arguments can still trigger other menus.
+#[test]
+fn slash_is_positional() {
+    use rivet::compose::{TriggerKind, detect_trigger};
+    for (input, kind) in [
+        ("/", Some(TriggerKind::Command)),
+        (" /", None),
+        ("a/b", None),
+        ("/usr/bin", None),
+        ("/dm @", Some(TriggerKind::Mention)),
+        ("/search #", Some(TriggerKind::Channel)),
+    ] {
+        assert_eq!(detect_trigger(&TextEdit::new(input)).map(|t| t.kind), kind);
+    }
+}
+
+/// A denied archive cannot open a confirmation. A failed write must leave the draft available.
+#[test]
+fn builtins_check_permissions_and_keep_failed_drafts() {
+    let mut app = demo::app(Backend::null());
+    let home = app.home.as_mut().unwrap();
+    let place = home.transcript.place().unwrap();
+    let mut me = home.store.me().clone();
+    me.role = rivet_core::workspace::Role::Guest;
+    home.store.apply(EventSeq(1001), Event::MemberUpdated { member: me });
+    *app.draft(place) = TextEdit::new("/archive");
+    app.send(place);
+    assert!(app.confirm.is_none());
+    assert_eq!(app.backend.pending_count("channels.archive"), 0);
+    assert!(app.draft(place).text == "/archive");
+    *app.draft(place) = TextEdit::new("/away");
+    app.send(place);
+    app.backend.take_call("presence.set").unwrap().deliver_err(&mut app, ApiError::invalid("Try again."));
+    assert!(app.draft(place).text == "/away");
+}

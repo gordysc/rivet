@@ -1,5 +1,7 @@
 //! Workspace apps, bot tokens, and incoming webhooks management dialog.
 
+mod commands;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rivet_core::account::Secret;
@@ -60,7 +62,7 @@ impl AppsState {
         self.manager.is_some()
     }
 
-    /// Clears every one-time token or webhook URL secret currently held in memory.
+    /// Clears every one-time secret currently held in memory.
     pub fn clear_secrets(&mut self) {
         if let Some(manager) = &mut self.manager {
             manager.clear_secrets();
@@ -215,7 +217,9 @@ impl AppsManager {
     #[must_use]
     fn has_revealed_secret(&self) -> bool {
         match &self.mode {
-            AppsMode::Detail(detail) => detail.revealed_token.is_some() || detail.revealed_webhook.is_some(),
+            AppsMode::Detail(detail) => {
+                detail.revealed_token.is_some() || detail.revealed_webhook.is_some() || detail.commands.secret.is_some()
+            }
             AppsMode::List | AppsMode::Form(_) => false,
         }
     }
@@ -238,6 +242,8 @@ pub enum DetailTab {
     Tokens,
     /// Incoming webhooks belonging to this app.
     Webhooks,
+    /// Slash commands and the interaction URL.
+    Commands,
 }
 
 /// One newly created bot token shown once until the user dismisses or leaves the view.
@@ -465,11 +471,13 @@ impl WebhookForm {
 
 /// Detail screen state for one workspace app, owning its tokens, webhooks, and one-time secrets.
 pub struct AppDetail {
+    /// Callback settings for the current tab visit.
+    commands: commands::Settings,
     /// Unique identifier for this opened detail instance so late answers never touch another app.
     editor_id: u64,
     /// App currently being managed.
     pub app_id: BotAppId,
-    /// Active tab: Tokens or Webhooks.
+    /// Active tab for this app.
     pub tab: DetailTab,
     /// Active tokens for this app, newest first.
     pub tokens: Vec<BotTokenInfo>,
@@ -514,6 +522,7 @@ impl AppDetail {
     /// Builds a fresh detail state for `app_id` starting on `tab`.
     fn new(editor_id: u64, app_id: BotAppId, tab: DetailTab) -> Self {
         Self {
+            commands: Default::default(),
             editor_id,
             app_id,
             tab,
@@ -537,10 +546,11 @@ impl AppDetail {
         }
     }
 
-    /// Clears every one-time token or webhook URL secret from memory.
+    /// Clears every one-time secret from memory.
     fn clear_secrets(&mut self) {
         self.revealed_token = None;
         self.revealed_webhook = None;
+        self.commands.secret = None;
     }
 }
 
@@ -702,6 +712,11 @@ impl App {
                 true
             }
             AppsMode::Detail(detail) => {
+                if detail.commands.secret.take().is_some() || detail.commands.form.take().is_some() {
+                    detail.commands.error = None;
+                    tx.focus_when_shown("app-tab-commands", false);
+                    return true;
+                }
                 if detail.creating_webhook.take().is_some() {
                     tx.focus_when_shown("app-webhooks-new", false);
                     return true;
@@ -850,11 +865,24 @@ impl App {
     /// Opens the detail screen for `app_id` on `tab`, clearing any previous secrets and loading
     /// the latest app metadata, tokens, and webhooks from the server.
     pub fn open_app_detail(&mut self, app_id: BotAppId, tab: DetailTab, tx: &mut Tx) {
+        if !self.show_app_detail(app_id, tab) {
+            return;
+        }
+        let focus_target = match tab {
+            DetailTab::Tokens => "app-tab-tokens",
+            DetailTab::Webhooks => "app-tab-webhooks",
+            DetailTab::Commands => "app-tab-commands",
+        };
+        tx.focus_when_shown(focus_target, false);
+    }
+
+    /// Opens the same authorized detail screen for window actions and pointer presses.
+    pub(crate) fn show_app_detail(&mut self, app_id: BotAppId, tab: DetailTab) -> bool {
         let (tokens_req, webhooks_req) = {
-            let Some(home) = &mut self.home else { return };
-            let Some(app) = home.apps.apps.iter().find(|a| a.id == app_id) else { return };
+            let Some(home) = &mut self.home else { return false };
+            let Some(app) = home.apps.apps.iter().find(|a| a.id == app_id) else { return false };
             if !can_manage_app(home, app) {
-                return;
+                return false;
             }
             home.apps.clear_secrets();
             let editor_id = home.apps.alloc_id();
@@ -873,17 +901,16 @@ impl App {
             manager.mode = AppsMode::Detail(Box::new(detail));
             (tokens_req, webhooks_req)
         };
-        let focus_target = match tab {
-            DetailTab::Tokens => "app-tab-tokens",
-            DetailTab::Webhooks => "app-tab-webhooks",
-        };
-        tx.focus_when_shown(focus_target, false);
         self.load_apps_list();
         self.fetch_app_tokens(app_id, tokens_req);
         self.fetch_app_webhooks(app_id, webhooks_req);
+        if tab == DetailTab::Commands {
+            self.load_app_commands();
+        }
+        true
     }
 
-    /// Switches between Tokens and Webhooks tabs in [`AppDetail`], clearing any shown secret and
+    /// Switches tabs in [`AppDetail`], clearing any shown secret and
     /// invalidating in-flight webhook rotation reveals started on the previous tab visit.
     pub fn select_app_detail_tab(&mut self, tab: DetailTab) {
         if let Some(home) = &mut self.home
@@ -896,6 +923,10 @@ impl App {
             detail.creating_webhook = None;
             detail.webhooks_tab_epoch = detail.webhooks_tab_epoch.wrapping_add(1);
             detail.tab = tab;
+            detail.commands = Default::default();
+            if tab == DetailTab::Commands {
+                self.load_app_commands();
+            }
         }
     }
 
@@ -2578,16 +2609,22 @@ fn detail_view(app: &App, home: &Home, detail: &AppDetail, ui: &mut Ui<'_>) -> E
     let selected_idx = match detail.tab {
         DetailTab::Tokens => 0,
         DetailTab::Webhooks => 1,
+        DetailTab::Commands => 2,
     };
-    let tabs = SegmentedControl::new(&["Tokens", "Webhooks"], Some(selected_idx))
+    let tabs = SegmentedControl::new(&["Tokens", "Webhooks", "Commands"], Some(selected_idx))
         .key("app-detail-tabs")
         .label("App sections")
         .as_tabs()
         .fit()
         .segment_key(0, "app-tab-tokens")
         .segment_key(1, "app-tab-webhooks")
+        .segment_key(2, "app-tab-commands")
         .on_pick(|s: &mut App, idx: usize, _| {
-            let tab = if idx == 0 { DetailTab::Tokens } else { DetailTab::Webhooks };
+            let tab = match idx {
+                0 => DetailTab::Tokens,
+                1 => DetailTab::Webhooks,
+                _ => DetailTab::Commands,
+            };
             s.select_app_detail_tab(tab);
         })
         .build(k);
@@ -2597,6 +2634,7 @@ fn detail_view(app: &App, home: &Home, detail: &AppDetail, ui: &mut Ui<'_>) -> E
     let tab_body = match detail.tab {
         DetailTab::Tokens => tokens_tab_view(app, bot_app, detail, ui),
         DetailTab::Webhooks => webhooks_tab_view(app, home, bot_app, detail, ui),
+        DetailTab::Commands => commands::view(ui.k, bot_app, &detail.commands),
     };
 
     col()
@@ -2714,12 +2752,25 @@ fn tokens_tab_view(app: &App, bot_app: &BotApp, detail: &AppDetail, ui: &mut Ui<
 
 /// Draws the one-time revealed bot token banner with Copy and Done buttons.
 fn revealed_token_card(k: &Kit, revealed: &RevealedToken) -> El {
-    let secret_box = row().w_full().px(12.0).py(10.0).radius(k.radius.sm).fill(k.c.bg_base).border(1.0, k.c.border_base).child(
-        text(revealed.token.expose().to_owned()).font(k.ty.mono).color(k.c.text_base).selectable(true).wrap_anywhere().grow(1.0).min_w(0.0),
-    );
+    let buttons = row()
+        .w_full()
+        .gap(8.0)
+        .justify_end()
+        .flex_wrap()
+        .child(widgets::quiet(k, "Done", |s: &mut App, tx: &mut Tx| s.dismiss_revealed_token(tx)).key("app-token-dismiss"))
+        .child(widgets::primary(k, "Copy token", |s: &mut App, tx: &mut Tx| s.copy_revealed_token(tx)).key("app-token-copy"));
+    secret_card(k, &revealed.token, format!("Copy “{}” now", revealed.info.name), "You can only see this token once.", buttons)
+        .key("app-token-revealed")
+}
+
+/// Keeps the secret selectable and offers explicit copy and dismissal controls.
+fn secret_card(k: &Kit, secret: &Secret, title: String, detail: &str, buttons: El) -> El {
+    let secret_box =
+        row().w_full().px(12.0).py(10.0).radius(k.radius.sm).fill(k.c.bg_base).border(1.0, k.c.border_base).child(
+            text(secret.expose().to_owned()).font(k.ty.mono).color(k.c.text_base).selectable(true).wrap_anywhere().grow(1.0).min_w(0.0),
+        );
 
     col()
-        .key("app-token-revealed")
         .w_full()
         .padding(12.0)
         .gap(8.0)
@@ -2727,22 +2778,9 @@ fn revealed_token_card(k: &Kit, revealed: &RevealedToken) -> El {
         .fill(k.c.layer_01)
         .border(1.0, k.c.text_accent.alpha(0.55))
         .role("status")
-        .child(
-            Callout::warning()
-                .title(format!("Copy “{}” now", revealed.info.name))
-                .description("This token is shown once and can't be viewed again after you close this view.")
-                .build(k),
-        )
+        .child(Callout::warning().title(title).description(detail.to_owned()).build(k))
         .child(secret_box)
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .justify_end()
-                .flex_wrap()
-                .child(widgets::quiet(k, "Done", |s: &mut App, tx: &mut Tx| s.dismiss_revealed_token(tx)).key("app-token-dismiss"))
-                .child(widgets::primary(k, "Copy token", |s: &mut App, tx: &mut Tx| s.copy_revealed_token(tx)).key("app-token-copy")),
-        )
+        .child(buttons)
 }
 
 /// Draws the inline form for naming and issuing a new bot token.

@@ -253,7 +253,7 @@ pub(crate) fn hydrate_store(cached: CachedWorkspace) -> Option<(Store, Timestamp
             broadcast: send.broadcast,
             nonce: send.nonce,
             files: send.files,
-            kind: Default::default(),
+            kind: send.kind,
             blocks: Vec::new(),
         };
         store.restore_pending(&post, send.created_at, send.failed, send.missing_files, send.order, send.started_seq);
@@ -268,6 +268,7 @@ fn to_cached_pending(record: PendingSendRecord) -> Option<CachedPendingSend> {
         return None;
     }
     Some(CachedPendingSend {
+        kind: record.kind,
         nonce: record.nonce,
         channel: record.channel,
         thread: record.thread,
@@ -695,7 +696,11 @@ impl App {
                         UploadState::Uploading { .. } | UploadState::Failed(_) => None,
                     })
                     .collect();
-                let text = home.drafts.remove(&place).map(|edit| compose::to_markup(&edit).trim().to_owned()).unwrap_or_default();
+                let raw = home.drafts.remove(&place).map(|edit| compose::to_markup(&edit)).unwrap_or_default();
+                let (kind, text) = match rivet_core::commands::parse_command(&raw) {
+                    Some(cmd) if matches!(cmd.name.as_str(), "me" | "shrug") => crate::slash::message_body(&cmd.name, &cmd.args),
+                    _ => (Default::default(), raw.trim().to_owned()),
+                };
                 home.drafts_dirty = true;
                 let broadcast = place.thread.is_some() && home.broadcast_places.remove(&place);
                 let nonce = Uuid::new_v4();
@@ -706,7 +711,7 @@ impl App {
                     broadcast,
                     nonce,
                     files: ready_ids,
-                    kind: Default::default(),
+                    kind,
                     blocks: Vec::new(),
                 };
                 let error = ApiError::invalid(
@@ -760,7 +765,7 @@ impl App {
                 broadcast: record.broadcast,
                 nonce: record.nonce,
                 files,
-                kind: Default::default(),
+                kind: record.kind,
                 blocks: Vec::new(),
             }
         };
