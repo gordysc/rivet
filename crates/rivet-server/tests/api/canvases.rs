@@ -16,6 +16,7 @@ use rivet_core::canvas::{
 };
 use rivet_core::canvas_crdt::{CanvasOp, CanvasState, CharId, CharRange, PositionKey, Stamp};
 use rivet_core::channel::{Archive, Create as CreateChannel, Invite as InviteChannel, Join, OpenDirect, Remove as RemoveMember};
+use rivet_core::event::ServerFrame;
 use rivet_core::message::Post;
 use rivet_core::method::WORKSPACE_HEADER;
 use rivet_core::search::{Canvases as SearchCanvases, Sort};
@@ -31,7 +32,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 
-use crate::harness::{PATIENCE, Person, serve, serve_temp, serve_with};
+use crate::harness::{PATIENCE, Person, serve, serve_temp, serve_with, wait_for_xact_lock_waiter};
 
 /// Open WebSocket handle to `/canvases/{id}/live` for one test user.
 #[derive(Debug)]
@@ -661,21 +662,25 @@ async fn hidden_embeds_never_leak_to_unauthorized_readers(db: PgPool) {
 
     ada.call(rivet_core::message::Delete { message: source.id }).await.unwrap();
     assert_eq!(bob.get_file(sec_file.id, false, &[]).await.status(), 200);
-    // Reattach the upload. Removing its original channel must also preserve the canvas grant.
+    // Removing the channel that still holds a file must also preserve the canvas grant.
+    let held_file = ada.upload("held-budget.txt", b"held".to_vec()).await;
     ada.call(Post {
         channel: secret,
         text: String::new(),
         thread: None,
         broadcast: false,
         nonce: Uuid::new_v4(),
-        files: vec![sec_file.id],
+        files: vec![held_file.id],
         kind: rivet_core::message::PostKind::default(),
         blocks: Vec::new(),
     })
     .await
     .unwrap();
+    let embed = NewBlock { kind: BlockKind::Embed, embed: Some(EmbedTarget::File { file: held_file.id }), ..NewBlock::default() };
+    ada.call(Create { channel: None, title: "Held file".into(), blocks: vec![embed] }).await.unwrap();
     ada.call(rivet_core::channel::Delete { channel: secret }).await.unwrap();
     assert_eq!(bob.get_file(sec_file.id, false, &[]).await.status(), 200);
+    assert_eq!(ada.get_file(held_file.id, false, &[]).await.status(), 200);
 
     // Duplicating by Bob strips unreadable embeds so private target IDs do not copy over.
     let bob_copy = bob.call(Duplicate { canvas: canvas_id, title: None }).await.unwrap();
@@ -1055,4 +1060,72 @@ async fn retired_block_cannot_return_on_retry(db: PgPool) {
     assert!(ada.call(Apply { canvas, op_id: Uuid::now_v7(), ops: vec![delete] }).await.unwrap().compacted);
     assert_eq!(ada.call(create).await.unwrap().seq, first.seq);
     assert!(ada.call(Get { canvas }).await.unwrap().snapshot.blocks.is_empty());
+}
+
+/// Someone who joins a channel after a share ended never sees the canvas in earlier events.
+#[sqlx::test]
+async fn replay_hides_canvases_whose_share_ended(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let plans = ada.call(CreateChannel { name: "plans".into(), purpose: String::new(), private: true }).await.unwrap().channel.id;
+    let start = bob.boot().await.seq;
+
+    let mut canvases = Vec::new();
+    for title in ["Withdrawn", "Still shared"] {
+        let canvas = ada.call(Create { channel: None, title: title.into(), blocks: Vec::new() }).await.unwrap().canvas.id;
+        ada.call(Share { canvas, target: ShareTarget::Channel { channel: plans }, access: Some(ShareAccess::View) }).await.unwrap();
+        canvases.push(canvas);
+    }
+    ada.call(Share { canvas: canvases[0], target: ShareTarget::Channel { channel: plans }, access: None }).await.unwrap();
+    ada.call(InviteChannel { channel: plans, members: vec![bob.member()] }).await.unwrap();
+    assert_eq!(bob.refused(Get { canvas: canvases[0] }).await, ErrorCode::NotFound);
+
+    let mut replay = bob.connect(start).await;
+    let mut seen = Vec::new();
+    loop {
+        match replay.next().await {
+            ServerFrame::Event { event: Event::CanvasUpdated { canvas }, .. } => seen.push(canvas.id),
+            ServerFrame::Ready { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(seen.contains(&canvases[1]), "a canvas that is still shared must arrive");
+    assert!(!seen.contains(&canvases[0]), "an old event showed a canvas whose share ended");
+}
+
+/// Deleting a channel waits for an edit of its canvas before it locks any file of the channel.
+#[sqlx::test]
+async fn channel_deletion_locks_the_canvas_before_its_files(db: PgPool) {
+    let address = serve(db.clone(), Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let plans = ada.channel("plans").await;
+    let file = ada.upload("plan.txt", b"plan".to_vec()).await;
+    ada.call(Post {
+        channel: plans,
+        text: String::new(),
+        thread: None,
+        broadcast: false,
+        nonce: Uuid::new_v4(),
+        files: vec![file.id],
+        kind: rivet_core::message::PostKind::default(),
+        blocks: Vec::new(),
+    })
+    .await
+    .unwrap();
+    let canvas = ada.call(Create { channel: Some(plans), title: "Plan".into(), blocks: Vec::new() }).await.unwrap().canvas.id;
+
+    // Stand in for a live edit that holds its canvas and has not reached the file yet.
+    let mut edit = db.begin().await.unwrap();
+    sqlx::query("select id from canvases where id = $1 for no key update").bind(canvas).execute(&mut *edit).await.unwrap();
+    let xid: String = sqlx::query_scalar("select pg_current_xact_id()::text").fetch_one(&mut *edit).await.unwrap();
+    let finish = async {
+        wait_for_xact_lock_waiter(&db, &xid).await;
+        // `nowait` fails at once if the waiting deletion already holds the file.
+        sqlx::query("select id from files where id = $1 for update nowait").bind(file.id).execute(&mut *edit).await.unwrap();
+        edit.commit().await.unwrap();
+    };
+    let (deleted, ()) = tokio::join!(ada.call(rivet_core::channel::Delete { channel: plans }), finish);
+    deleted.unwrap();
+    assert_eq!(ada.refused(Get { canvas }).await, ErrorCode::NotFound);
 }

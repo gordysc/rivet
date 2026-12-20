@@ -21,7 +21,9 @@ use jiff::Timestamp;
 use rivet_core::apps::{BotScope, BotScopes};
 use rivet_core::event::{ClientFrame, Presence, ServerFrame, Signal};
 use rivet_core::workspace::Role;
-use rivet_core::{ApiError, BotAppId, BotTokenId, ChannelId, ErrorCode, Event, EventSeq, ListId, MemberId, SessionId, WorkspaceId};
+use rivet_core::{
+    ApiError, BotAppId, BotTokenId, CanvasId, ChannelId, ErrorCode, Event, EventSeq, ListId, MemberId, SessionId, WorkspaceId,
+};
 use sqlx::PgPool;
 use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::AbortHandle;
@@ -32,7 +34,7 @@ use crate::auth::{Actor, ActorAuth, BotAuth};
 use crate::bus::{Bus, Notice, SignalAudience};
 use crate::change::Audience;
 use crate::metrics::Metrics;
-use crate::{App, Error, Result, lists, members, rpc};
+use crate::{App, Error, Result, canvases, lists, members, rpc};
 
 /// Events a connection may fall behind by before it reads them from the database instead.
 const BACKLOG: usize = 1024;
@@ -1011,12 +1013,16 @@ impl Connection {
         .bind(&visible_list_vec)
         .fetch_all(&mut *tx)
         .await?;
-        // Release the database connection before awaiting WebSocket writes to the client.
-        tx.commit().await?;
-
         if missed.len() > MAX_REPLAY as usize {
             return Err(Ended::Reload);
         }
+        // A channel share can end before a new member joins that channel. Check the canvases named
+        // in old events against today's shares, in the same snapshot as the events.
+        let named: Vec<CanvasId> = missed.iter().filter_map(updated_canvas).collect();
+        let readable_canvases = canvases::readable_ids(&mut tx, &self.actor, &named).await?;
+        // Release the database connection before awaiting WebSocket writes to the client.
+        tx.commit().await?;
+
         for event in missed {
             if self.is_expired(app.now()) {
                 return Err(member_ended().into());
@@ -1037,6 +1043,9 @@ impl Connection {
             if event_tag(&event.payload) == Some("list_updated")
                 && !matches!(effect(&event.payload), Effect::ListGained(id) if self.lists.contains(&id))
             {
+                continue;
+            }
+            if updated_canvas(&event).is_some_and(|canvas| !readable_canvases.contains(&canvas)) {
                 continue;
             }
             // Suppress broad `regulars`/`outsiders` `ListRemoved` frames when the member still has
@@ -1420,6 +1429,19 @@ fn is_suppressed_list_removed(event: &Logged, visible_lists: &HashSet<ListId>) -
         return false;
     }
     matches!(serde_json::from_str::<Event>(&event.payload), Ok(Event::ListRemoved { list }) if visible_lists.contains(&list))
+}
+
+/// Returns the canvas whose title and owner a [`Event::CanvasUpdated`] shows, or `None` for any
+/// other event.
+fn updated_canvas(event: &Logged) -> Option<CanvasId> {
+    // Read the tag first, so replay decodes only the few events that need it.
+    if event_tag(&event.payload) != Some("canvas_updated") {
+        return None;
+    }
+    match serde_json::from_str(&event.payload) {
+        Ok(Event::CanvasUpdated { canvas }) => Some(canvas.id),
+        _ => None,
+    }
 }
 
 /// Serialises a [`ServerFrame`] to a WebSocket UTF-8 text payload.
