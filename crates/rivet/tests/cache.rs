@@ -601,13 +601,32 @@ fn purged_messages_do_not_come_back_from_disk() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = CacheStore::custom(dir.path().to_path_buf(), KeyProvider::memory(), CacheLimits::default(), Duration::ZERO);
     let ch = make_channel(82, "general", 5);
-    let boot = BootOutput { channels: vec![ch.clone()], seq: EventSeq(5), ..samples::boot() };
+    let boot = BootOutput { unread_activity: 1, channels: vec![ch.clone()], seq: EventSeq(5), ..samples::boot() };
     let ws = boot.workspace.id;
     let expired = make_message(821, ch.channel.id, 4, "Expired");
     let kept = make_message(822, ch.channel.id, 5, "Kept");
 
     let mut app1 = signed_in_app(cfg.clone(), ts(0));
     boot_and_cache(&mut app1, boot, vec![expired.clone(), kept.clone()]);
+    // The saved boot count must also lose a row that only Activity knows is unread.
+    let row = rivet_core::activity::ActivityItem {
+        kind: rivet_core::activity::ActivityKind::Mention,
+        seq: expired.seq,
+        message_seq: Some(expired.seq),
+        channel: ch.channel.clone(),
+        message: expired.id,
+        thread: None,
+        actor: expired.author,
+        created_at: expired.created_at,
+        excerpt: String::new(),
+        unread: true,
+        mention: None,
+        reactions: Vec::new(),
+        file_count: 0,
+    };
+    let page =
+        rivet_core::activity::ListOutput { items: vec![row], next: None, last_read: EventSeq::ZERO, unread_activity: 1, seq: EventSeq(5) };
+    app1.home.as_mut().unwrap().store.add_activity_page(&page, true);
     app1.apply(Update::Event {
         seq: EventSeq(6),
         event: Event::MessagesPurged { channel: ch.channel.id, messages: vec![expired.id], last_seq: EventSeq(5) },
@@ -620,6 +639,7 @@ fn purged_messages_do_not_come_back_from_disk() {
     drain_background(&mut app2);
     // The app resumes after the purge, so the server never sends that event again.
     assert_eq!(app2.backend.following(), Some((Some(ws), EventSeq(6))));
+    assert_eq!(app2.home.as_ref().unwrap().store.unread_activity(), 0);
     let shown: Vec<MessageId> = app2
         .home
         .as_ref()

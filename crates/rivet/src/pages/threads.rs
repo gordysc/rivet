@@ -10,6 +10,7 @@ use rune_kit::shell::{SidebarRow, Toolbar};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, ScrollBar, TextInput};
 
 use crate::app::{App, Home, Place};
+use crate::compose::ComposerTarget;
 use crate::preferences::Density;
 use crate::shortcuts::{self, ShortcutId};
 use crate::ui::{Ui, avatar, markup, time, widgets};
@@ -353,6 +354,7 @@ fn thread_card(app: &App, home: &Home, entry: &ThreadEntry, selected: bool, comp
             .placeholder("Reply…")
             .width(None)
             .on_edit(move |s: &mut App| s.draft(place))
+            .on_change(move |s: &mut App, _| s.composer_changed(ComposerTarget::Place(place)))
             .on_submit(move |s: &mut App, _| s.send(place))
             .build(k)
             .key(format!("thread-reply-input-{root_id}"))

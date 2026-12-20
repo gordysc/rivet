@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 
-use rivet_core::channel::{ChannelKind, OpenDirect, Permissions};
+use rivet_core::channel::{ChannelKind, Permissions};
 use rivet_core::message::{Forward, Forwarded, MAX_TEXT, Message};
 use rivet_core::{ApiError, ChannelId, MemberId, MessageId};
 use rune::{El, Key, Mods, ScrollSpec, TextEdit, Tx, col, el, icon, row, text};
@@ -631,7 +631,7 @@ impl App {
                     self.send_forward_request(dialog_id, message_id, channel, note, dest_name);
                     return;
                 }
-                self.backend.call(OpenDirect { members: vec![member] }, move |app, answer| {
+                crate::actions::channels::dispatch_open_direct(self, vec![member], move |app, answer| {
                     // Ignore late answers if the Forward dialog was closed or reopened.
                     let still_same = app.home.as_ref().and_then(|h| h.later.forward.as_ref()).is_some_and(|d| d.id == dialog_id);
                     if !still_same {
@@ -657,21 +657,20 @@ impl App {
     fn send_forward_request(&mut self, dialog_id: u64, message: MessageId, channel: ChannelId, text: String, dest_name: String) {
         let nonce = Uuid::new_v4();
         let req = Forward { message, channel, thread: None, broadcast: false, text, nonce };
-        self.backend.call(req, move |app, answer| {
-            app.forward_finished(dialog_id, nonce, dest_name, answer);
+        crate::actions::messages::dispatch_forward(self, req, move |app, answer| {
+            app.forward_finished(dialog_id, dest_name, answer);
         });
     }
 
     /// Handles the server's answer to `messages.forward`.
-    fn forward_finished(&mut self, dialog_id: u64, nonce: Uuid, dest_name: String, answer: Result<Message, ApiError>) {
+    fn forward_finished(&mut self, dialog_id: u64, dest_name: String, answer: Result<Message, ApiError>) {
         let matches_dialog = self.home.as_ref().and_then(|h| h.later.forward.as_ref()).is_some_and(|d| d.id == dialog_id);
         match answer {
-            Ok(posted) => {
-                if let Some(home) = &mut self.home {
-                    home.store.post_finished(nonce, posted);
-                    if matches_dialog {
-                        home.later.forward = None;
-                    }
+            Ok(_) => {
+                if let Some(home) = &mut self.home
+                    && matches_dialog
+                {
+                    home.later.forward = None;
                 }
                 self.toast(format!("Forwarded to {dest_name}."));
             }
