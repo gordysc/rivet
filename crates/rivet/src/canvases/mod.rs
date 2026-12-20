@@ -853,13 +853,7 @@ mod tests {
 
     /// Opens a demo workspace on a fresh offline app and installs one editable canvas.
     fn open_demo_canvas() -> (App, CanvasId, CanvasBlockId, MemberId) {
-        let mut app = App::new(
-            crate::backend::Backend::null(),
-            rivet_client::session::SavedState::default(),
-            jiff::Timestamp::UNIX_EPOCH,
-            jiff::tz::TimeZone::UTC,
-        );
-        crate::demo::channel_scene(&mut app);
+        let mut app = crate::demo::app(crate::backend::Backend::null());
         let owner = app.home.as_ref().expect("demo opens a workspace").store.me().id;
         let mut doc = CanvasDocument::new(Uuid::new_v4());
         let (block, _) = doc.insert_block(0, BlockKind::Paragraph);
