@@ -5,17 +5,23 @@
 use jiff::Timestamp;
 use uuid::Uuid;
 
+use crate::apps::{BotApp, BotScope, BotTokenInfo, WebhookInfo};
 use crate::channel::{Channel, ChannelEntry, ChannelKind, Membership};
+use crate::file::{File, FileKind};
 use crate::group::Group;
 use crate::member::Member;
 use crate::message::{Message, MessageKind};
 use crate::workspace::{BootOutput, Role, Workspace, WorkspaceSettings};
-use crate::{ChannelId, EventSeq, GroupId, MemberId, MessageId, OrgId, WorkspaceId};
+use crate::{BotAppId, BotTokenId, ChannelId, EventSeq, FileId, GroupId, MemberId, MessageId, OrgId, WebhookId, WorkspaceId};
 
 /// The caller in the sample workspace and the author of the sample message.
 const MEMBER: MemberId = MemberId(Uuid::from_u128(1));
 /// The channel that holds the sample message.
 const CHANNEL: ChannelId = ChannelId(Uuid::from_u128(2));
+/// The sample workspace app ID.
+const BOT_APP: BotAppId = BotAppId(Uuid::from_u128(7));
+/// The sample app's bot member ID.
+const BOT_MEMBER: MemberId = MemberId(Uuid::from_u128(8));
 
 /// An active member with no special permissions.
 #[must_use]
@@ -126,6 +132,69 @@ pub fn group() -> Group {
         created_at: Timestamp::UNIX_EPOCH,
         updated_at: Timestamp::UNIX_EPOCH,
         disabled: false,
+    }
+}
+
+/// A sample uploaded text file from the sample member.
+#[must_use]
+pub fn file() -> File {
+    File {
+        id: FileId(Uuid::from_u128(7)),
+        name: "notes.txt".into(),
+        size: 128,
+        media_type: "text/plain".into(),
+        kind: FileKind::Text,
+        width: None,
+        height: None,
+        has_thumbnail: false,
+        uploaded_by: MEMBER,
+        created_at: Timestamp::UNIX_EPOCH,
+    }
+}
+
+/// An active workspace app with read/write message scopes.
+#[must_use]
+pub fn bot_app() -> BotApp {
+    BotApp {
+        id: BOT_APP,
+        name: "Build Bot".into(),
+        description: String::new(),
+        bot_member: BOT_MEMBER,
+        created_by: MEMBER,
+        scopes: vec![BotScope::ChannelsRead, BotScope::MessagesWrite],
+        enabled: true,
+        created_at: Timestamp::UNIX_EPOCH,
+        updated_at: Timestamp::UNIX_EPOCH,
+    }
+}
+
+/// Metadata for an active bot token belonging to the sample app.
+#[must_use]
+pub fn bot_token_info() -> BotTokenInfo {
+    BotTokenInfo {
+        id: BotTokenId(Uuid::from_u128(9)),
+        app: BOT_APP,
+        name: "CI runner".into(),
+        created_by: MEMBER,
+        created_at: Timestamp::UNIX_EPOCH,
+        last_used_at: None,
+        revoked_at: None,
+    }
+}
+
+/// Metadata for an active incoming webhook belonging to the sample app in the sample channel.
+#[must_use]
+pub fn webhook_info() -> WebhookInfo {
+    WebhookInfo {
+        id: WebhookId(Uuid::from_u128(10)),
+        app: BOT_APP,
+        channel: CHANNEL,
+        name: "Deploy alerts".into(),
+        created_by: MEMBER,
+        created_at: Timestamp::UNIX_EPOCH,
+        rotated_at: None,
+        last_used_at: None,
+        revoked_at: None,
     }
 }
 

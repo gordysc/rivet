@@ -5,9 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::{env, fs, io, thread};
 
+use rivet_cache::CacheKey;
 use rivet_client::session::SavedState;
-use rivet_core::AccountId;
 use rivet_core::account::Secret;
+use rivet_core::{AccountId, WorkspaceId};
 use rune::credentials::{CredentialError, Credentials};
 use url::Url;
 
@@ -26,6 +27,12 @@ pub fn folder() -> Option<PathBuf> {
     } else {
         var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|d| d.join(".config"))).map(|d| d.join("rivet"))
     }
+}
+
+/// Folder holding encrypted per-workspace SQLite cache files under [`folder`].
+#[must_use]
+pub fn cache_folder() -> Option<PathBuf> {
+    folder().map(|dir| dir.join("cache"))
 }
 
 /// What was saved, or nothing when there is no file or it can't be read.
@@ -288,6 +295,47 @@ pub fn anthropic_key() -> Result<Option<Secret>, CredentialError> {
 /// When the system has no keychain, or the person refuses.
 pub fn forget_anthropic_key() -> Result<(), CredentialError> {
     Credentials::system().delete_account(PROVIDER_SERVICE, ANTHROPIC_ACCOUNT).map(drop)
+}
+
+/// Keychain entry name for one workspace's local cache encryption key, stored beside the account's
+/// session token under [`service`].
+fn cache_key_account(account: AccountId, workspace: WorkspaceId) -> String {
+    format!("cache:{account}:{workspace}")
+}
+
+/// Stores the random encryption key for one workspace's on-disk cache in the system keychain.
+///
+/// Never call this on the UI thread: accessing the keychain can wait for the person to unlock it.
+///
+/// # Errors
+///
+/// When the system has no keychain, or the person refuses.
+pub fn keep_cache_key(server: &Url, account: AccountId, workspace: WorkspaceId, key: &CacheKey) -> Result<(), CredentialError> {
+    Credentials::system().write_account(&service(server), &cache_key_account(account, workspace), key.encode().as_bytes())
+}
+
+/// Reads the encryption key for one workspace's on-disk cache from the system keychain.
+///
+/// Returns `Ok(None)` when no key is stored yet or the stored bytes cannot be decoded as a valid
+/// 256-bit key. Never call this on the UI thread.
+///
+/// # Errors
+///
+/// When the system has no keychain, or the person refuses.
+pub fn cache_key(server: &Url, account: AccountId, workspace: WorkspaceId) -> Result<Option<CacheKey>, CredentialError> {
+    let found = Credentials::system().read_account(&service(server), &cache_key_account(account, workspace))?;
+    Ok(found.and_then(|found| CacheKey::decode(found.secret())))
+}
+
+/// Deletes one workspace's cache encryption key from the system keychain.
+///
+/// Never call this on the UI thread.
+///
+/// # Errors
+///
+/// When the system has no keychain, or the person refuses.
+pub fn forget_cache_key(server: &Url, account: AccountId, workspace: WorkspaceId) -> Result<(), CredentialError> {
+    Credentials::system().delete_account(&service(server), &cache_key_account(account, workspace)).map(drop)
 }
 
 #[cfg(test)]

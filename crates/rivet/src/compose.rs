@@ -6,17 +6,19 @@
 
 use std::ops::Range;
 
-use rivet_client::store::Store;
+use rivet_client::store::{ResolvedEmoji, Store};
 use rivet_core::channel::ChannelKind;
 use rivet_core::markup::Reach;
-use rivet_core::{ChannelId, GroupId, MemberId, MessageId};
+use rivet_core::{ChannelId, EmojiId, GroupId, MemberId, MessageId};
 use rune::{Chord, Color, KeyEvent, KeyPlatform, Span, TextEdit, Tx};
 use tokio::sync::oneshot;
 
 use crate::app::Place;
 use crate::link;
+use crate::preferences::EmojiSkinTone;
 use crate::providers::Provider;
 use crate::refine::Masked;
+use crate::ui::emoji;
 use crate::ui::markup::Names;
 
 /// Maximum number of suggestions shown in the popup at once.
@@ -352,6 +354,8 @@ pub enum Suggestion {
         detail: String,
         /// Whether the member is currently active.
         active: bool,
+        /// Whether this member is a workspace app's bot user.
+        bot: bool,
     },
     /// An enabled user group mentioned with `@`.
     Group {
@@ -384,12 +388,16 @@ pub enum Suggestion {
         /// Channel topic or purpose, if any.
         detail: String,
     },
-    /// A Unicode emoji inserted as `:shortcode:`.
+    /// A built-in or workspace custom emoji inserted as `:shortcode:`.
     Emoji {
-        /// Canonical shortcode without colons.
+        /// Canonical shortcode without colons (including any skin-tone suffix).
         shortcode: String,
-        /// Unicode emoji glyph.
-        glyph: &'static str,
+        /// Unicode emoji glyph when built-in (or alias to built-in), or `None` for custom images.
+        glyph: Option<&'static str>,
+        /// Backing custom emoji ID when resolved to a workspace picture.
+        custom_id: Option<EmojiId>,
+        /// Secondary label for custom emoji or aliases, when applicable.
+        detail: Option<String>,
     },
 }
 
@@ -1511,10 +1519,17 @@ pub fn match_rank(candidate: &str, query: &str) -> Option<u8> {
 /// Builds the ranked suggestion list for `trigger` from `store` and the bundled emoji catalog.
 #[must_use]
 pub fn suggestions_for(store: &Store, trigger: &Trigger) -> Vec<Suggestion> {
+    suggestions_for_with_recent(store, trigger, &[], EmojiSkinTone::Default)
+}
+
+/// Builds the ranked suggestion list for `trigger`, placing matching recently used emoji first
+/// and applying `tone` to skin-tone-capable built-in emoji.
+#[must_use]
+pub fn suggestions_for_with_recent(store: &Store, trigger: &Trigger, recent: &[String], tone: EmojiSkinTone) -> Vec<Suggestion> {
     match trigger.kind {
         TriggerKind::Mention => mention_suggestions(store, &trigger.query),
         TriggerKind::Channel => channel_suggestions(store, &trigger.query),
-        TriggerKind::Emoji => emoji_suggestions(&trigger.query),
+        TriggerKind::Emoji => emoji_suggestions(store, &trigger.query, recent, tone),
     }
 }
 
@@ -1538,7 +1553,7 @@ fn mention_suggestions(store: &Store, query: &str) -> Vec<Suggestion> {
             // When query is empty, show active members first, then groups, then @channel/@here, then away members.
             if empty_query { if active { 0 } else { 3 } } else { 0 },
             sort_name,
-            Suggestion::Member { id: member.id, display_name: member.display_name.clone(), detail, active },
+            Suggestion::Member { id: member.id, display_name: member.display_name.clone(), detail, active, bot: member.bot },
         ));
     }
 
@@ -1582,17 +1597,66 @@ fn channel_suggestions(store: &Store, query: &str) -> Vec<Suggestion> {
     ranked.into_iter().take(MAX_SUGGESTIONS).map(|(_, _, s)| s).collect()
 }
 
-/// Collects and ranks `:` emoji suggestions from the `emojis` catalog.
-fn emoji_suggestions(query: &str) -> Vec<Suggestion> {
-    let mut ranked: Vec<(u8, usize, String, &'static str)> = Vec::new();
-    for emoji in emojis::iter() {
-        let best = emoji.shortcodes().filter_map(|code| match_rank(code, query).map(|rank| (rank, code.len(), code))).min();
-        if let Some((rank, len, code)) = best {
-            ranked.push((rank, len, code.to_owned(), emoji.as_str()));
-        }
+/// Collects and ranks `:` emoji suggestions across workspace custom emoji and the built-in
+/// `emojis` catalog, placing recently used matches first.
+fn emoji_suggestions(store: &Store, query: &str, recent: &[String], tone: EmojiSkinTone) -> Vec<Suggestion> {
+    // Map each recent shortcode (and its untoned base) to its recency rank (0 = most recent).
+    let recent_rank = |code: &str| -> Option<usize> {
+        recent.iter().position(|entry| {
+            let base = entry.split_once("::skin-tone-").map_or(entry.as_str(), |(b, _)| b);
+            entry == code || base == code
+        })
+    };
+
+    // Tuple order: (not_recent, recent_idx, match_rank, is_builtin, len, shortcode, suggestion).
+    let mut ranked: Vec<(bool, usize, u8, u8, usize, String, Suggestion)> = Vec::new();
+
+    for custom in store.custom_emojis() {
+        let Some(rank) = match_rank(&custom.name, query) else { continue };
+        let (glyph, custom_id, detail) = match store.resolve_emoji(&custom.name) {
+            Some(ResolvedEmoji::Custom(backing)) => {
+                let note = custom.alias_target().map_or_else(|| "Custom".to_owned(), |target| format!("Alias for :{target}:"));
+                (None, Some(backing.id), Some(note))
+            }
+            Some(ResolvedEmoji::Builtin(builtin)) => {
+                let note = custom.alias_target().map(|target| format!("Alias for :{target}:"));
+                (emoji::glyph(builtin), None, note)
+            }
+            None => continue,
+        };
+        let rec = recent_rank(&custom.name);
+        let shortcode = custom.name.clone();
+        let len = shortcode.len();
+        ranked.push((
+            rec.is_none(),
+            rec.unwrap_or(usize::MAX),
+            rank,
+            0,
+            len,
+            shortcode.clone(),
+            Suggestion::Emoji { shortcode, glyph, custom_id, detail },
+        ));
     }
-    ranked.sort_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)));
-    ranked.into_iter().take(MAX_SUGGESTIONS).map(|(_, _, shortcode, glyph)| Suggestion::Emoji { shortcode, glyph }).collect()
+
+    for item in emojis::iter() {
+        let best = item.shortcodes().filter_map(|code| match_rank(code, query).map(|rank| (rank, code.len(), code))).min();
+        let Some((rank, len, code)) = best else { continue };
+        let rec = item.shortcodes().filter_map(&recent_rank).min();
+        let shortcode = tone.format_shortcode(code, item);
+        let glyph = Some(tone.glyph_for(item));
+        ranked.push((
+            rec.is_none(),
+            rec.unwrap_or(usize::MAX),
+            rank,
+            1,
+            len,
+            shortcode.clone(),
+            Suggestion::Emoji { shortcode, glyph, custom_id: None, detail: None },
+        ));
+    }
+
+    ranked.sort_by(|a, b| (a.0, a.1, a.2, a.3, a.4, &a.5).cmp(&(b.0, b.1, b.2, b.3, b.4, &b.5)));
+    ranked.into_iter().take(MAX_SUGGESTIONS).map(|(_, _, _, _, _, _, s)| s).collect()
 }
 
 /// Replaces `trigger.range` in `edit` with the accepted `suggestion`.
@@ -2675,7 +2739,11 @@ mod tests {
         let mut rev = TextEdit::new("🎉 café");
         let (stale_start, stale_end) = (6, 2);
         let trigger = Trigger { kind: TriggerKind::Emoji, range: stale_start..stale_end, query: "tada".into() };
-        accept_suggestion(&mut rev, &trigger, &Suggestion::Emoji { shortcode: "tada".into(), glyph: "🎉" });
+        accept_suggestion(
+            &mut rev,
+            &trigger,
+            &Suggestion::Emoji { shortcode: "tada".into(), glyph: Some("🎉"), custom_id: None, detail: None },
+        );
         assert!(rev.text.contains(":tada:"));
     }
 

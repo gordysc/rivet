@@ -324,6 +324,13 @@ impl App {
             self.search.close();
         }
         self.directory.close();
+        if self.file_browser.open {
+            self.file_browser.close();
+        }
+        if let Some(home) = &mut self.home {
+            home.later.open = false;
+            home.later.schedule_menu = None;
+        }
         let return_focus = self.browser.return_focus.take().or_else(|| self.default_return_focus());
         self.browser.find(tx);
         self.browser.return_focus = return_focus;
@@ -1263,59 +1270,61 @@ fn add_people(app: &App, home: &Home, ui: &Ui<'_>) -> El {
     let list = if matching.is_empty() {
         widgets::empty(k, &icons::USERS, "Nobody found", "Try another name.", None)
     } else {
-        let rows = matching.iter().take(PEOPLE_SHOWN).fold(
-            col().w_full().gap(1.0).px(12.0).pb(12.0).role("list").label("People to add").focus_group(),
-            |list, member| {
-                let id = member.id;
-                let chosen = browser.chosen.contains(&id);
-                let full_name = Some(member.full_name.as_str()).filter(|name| *name != member.display_name);
-                let detail =
-                    [full_name, Some(member.title.as_str())].into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>();
-                let detail = detail.join(" · ");
-                let mark_size = k.text_size(16.0).min(22.0);
-                let mark = if chosen {
-                    icon(&icons::CHECK, mark_size).color(k.c.text_accent).a11y_hidden()
-                } else {
-                    el().size(mark_size, mark_size)
-                };
-                list.child(
-                    row()
-                        .key(format!("add-person-{id}"))
-                        .w_full()
-                        .px(8.0)
-                        .py(if compact { 4.0 } else { 6.0 })
-                        .gap(12.0)
+        let rows =
+            matching.iter().take(PEOPLE_SHOWN).fold(
+                col().w_full().gap(1.0).px(12.0).pb(12.0).role("list").label("People to add").focus_group(),
+                |list, member| {
+                    let id = member.id;
+                    let chosen = browser.chosen.contains(&id);
+                    let full_name = Some(member.full_name.as_str()).filter(|name| *name != member.display_name);
+                    let detail =
+                        [full_name, Some(member.title.as_str())].into_iter().flatten().filter(|part| !part.is_empty()).collect::<Vec<_>>();
+                    let detail = detail.join(" · ");
+                    let mark_size = k.text_size(16.0).min(22.0);
+                    let mark = if chosen {
+                        icon(&icons::CHECK, mark_size).color(k.c.text_accent).a11y_hidden()
+                    } else {
+                        el().size(mark_size, mark_size)
+                    };
+                    let name_row = row()
+                        .gap(6.0)
                         .center_y()
-                        .radius(k.radius.md)
-                        .hover_fill(k.c.hover)
-                        .role("checkbox")
-                        .label(member.display_name.clone())
-                        .focusable(true)
-                        .checked(chosen)
-                        .on_press(move |s: &mut App, tx: &mut Tx| {
-                            if !tx.focus_visible() {
-                                tx.focus(FIRST_FIELD, false);
-                            }
-                            let chosen = &mut s.browser.chosen;
-                            match chosen.iter().position(|other| *other == id) {
-                                Some(at) => drop(chosen.remove(at)),
-                                None => chosen.push(id),
-                            }
-                        })
-                        .child(avatar::member(k, member, k.text_size(28.0).min(36.0)))
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .child(text(member.display_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
-                                .children(
-                                    (!detail.is_empty()).then(|| text(detail).font(k.ty.text_small).color(k.c.text_muted).truncate()),
-                                ),
-                        )
-                        .child(mark),
-                )
-            },
-        );
+                        .min_w(0.0)
+                        .child(text(member.display_name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+                        .children(member.bot.then(|| widgets::app_badge(k)));
+                    let checkbox_label = if member.bot { format!("{}, App", member.display_name) } else { member.display_name.clone() };
+                    list.child(
+                        row()
+                            .key(format!("add-person-{id}"))
+                            .w_full()
+                            .px(8.0)
+                            .py(if compact { 4.0 } else { 6.0 })
+                            .gap(12.0)
+                            .center_y()
+                            .radius(k.radius.md)
+                            .hover_fill(k.c.hover)
+                            .role("checkbox")
+                            .label(checkbox_label)
+                            .focusable(true)
+                            .checked(chosen)
+                            .on_press(move |s: &mut App, tx: &mut Tx| {
+                                if !tx.focus_visible() {
+                                    tx.focus(FIRST_FIELD, false);
+                                }
+                                let chosen = &mut s.browser.chosen;
+                                match chosen.iter().position(|other| *other == id) {
+                                    Some(at) => drop(chosen.remove(at)),
+                                    None => chosen.push(id),
+                                }
+                            })
+                            .child(avatar::member(k, member, k.text_size(28.0).min(36.0)))
+                            .child(col().grow(1.0).min_w(0.0).child(name_row).children(
+                                (!detail.is_empty()).then(|| text(detail).font(k.ty.text_small).color(k.c.text_muted).truncate()),
+                            ))
+                            .child(mark),
+                    )
+                },
+            );
         widgets::scroll(k, "add-people", rows)
     };
 
@@ -1353,7 +1362,7 @@ fn people(app: &App, home: &Home, ui: &Ui<'_>) -> El {
     let mut matching: Vec<_> = home
         .store
         .members()
-        .filter(|member| !member.deactivated)
+        .filter(|member| !member.deactivated && !member.bot)
         .filter(|member| member.display_name.to_lowercase().contains(&query) || member.full_name.to_lowercase().contains(&query))
         .collect();
     // `sort_by_cached_key` lowercases each display name once rather than on every comparison.

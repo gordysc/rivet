@@ -19,6 +19,7 @@ use rivet_server::App;
 use rivet_server::app::AppOptions;
 use rivet_server::bus::Bus;
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::timeout;
@@ -36,11 +37,26 @@ async fn serve(db: PgPool) -> SocketAddr {
 }
 
 /// Starts a server with its own options, such as limits that a long test would otherwise reach.
-async fn serve_with(db: PgPool, options: AppOptions) -> SocketAddr {
+async fn serve_with(test_db: PgPool, options: AppOptions) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = App::with_options(db, Bus::local(), options);
-    tokio::spawn(async move { axum::serve(listener, app.router()).await.unwrap() });
+    // Workers can outlive the test. A clone of the test pool would keep the permits
+    // that sqlx needs to drop the database. The close event keeps no such clone.
+    let closed = test_db.close_event();
+    let server_db = PgPoolOptions::new()
+        .max_connections(5)
+        .idle_timeout(Duration::from_secs(1))
+        .connect_lazy_with((*test_db.connect_options()).clone());
+    let app = App::with_options(server_db.clone(), Bus::local(), options);
+    tokio::spawn(async move {
+        axum::serve(listener, app.router())
+            .with_graceful_shutdown(async move {
+                closed.await;
+                server_db.close().await;
+            })
+            .await
+            .unwrap();
+    });
     addr
 }
 

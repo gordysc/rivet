@@ -628,23 +628,23 @@ async fn forward_file_name_snapshot_search_and_files_list(db: PgPool) {
 
     // `files.list`: includes forwarded files with their snapshot name, deduplicated when readable
     // in multiple places.
-    let bob_general_files = bob.call(ListFiles { channel: Some(general), from: None, kind: None, after: None }).await.unwrap().files;
+    let bob_general_files = bob.call(ListFiles { channel: Some(general), ..Default::default() }).await.unwrap().files;
     assert_eq!(bob_general_files.len(), 1);
     assert_eq!((bob_general_files[0].id, bob_general_files[0].name.as_str()), (plan.id, "roadmap-plan.txt"));
 
-    let bob_all_files = bob.call(ListFiles { channel: None, from: None, kind: None, after: None }).await.unwrap().files;
+    let bob_all_files = bob.call(ListFiles::default()).await.unwrap().files;
     assert_eq!(bob_all_files.len(), 1, "file forwarded to both #general and #random must appear once");
     assert_eq!((bob_all_files[0].id, bob_all_files[0].name.as_str()), (plan.id, "roadmap-plan.txt"));
 
-    let ada_all_files = ada.call(ListFiles { channel: None, from: None, kind: None, after: None }).await.unwrap().files;
+    let ada_all_files = ada.call(ListFiles::default()).await.unwrap().files;
     assert_eq!(ada_all_files.len(), 1, "reader of both original and forwarded channels must see file once");
-    let ada_general_files = ada.call(ListFiles { channel: Some(general), from: None, kind: None, after: None }).await.unwrap().files;
+    let ada_general_files = ada.call(ListFiles { channel: Some(general), ..Default::default() }).await.unwrap().files;
     assert_eq!(ada_general_files.len(), 1);
     assert_eq!(ada_general_files[0].name, "roadmap-plan.txt");
-    let ada_vault_files = ada.call(ListFiles { channel: Some(vault), from: None, kind: None, after: None }).await.unwrap().files;
+    let ada_vault_files = ada.call(ListFiles { channel: Some(vault), ..Default::default() }).await.unwrap().files;
     assert_eq!(ada_vault_files.len(), 1);
     assert_eq!(ada_vault_files[0].name, "roadmap-final.txt");
-    assert!(gus.call(ListFiles { channel: None, from: None, kind: None, after: None }).await.unwrap().files.is_empty());
+    assert!(gus.call(ListFiles::default()).await.unwrap().files.is_empty());
 
     // `search.files`: finds forwarded files by their snapshot name, never leaks renames from
     // unreadable channels, and deduplicates across original + forwarded channels.
@@ -664,7 +664,7 @@ async fn forward_file_name_snapshot_search_and_files_list(db: PgPool) {
 
     // Deleting #vault keeps the forwarded file visible in #general's `files.list` and `search.files`.
     ada.call(DeleteChannel { channel: vault }).await.unwrap();
-    let after_vault_delete = bob.call(ListFiles { channel: Some(general), from: None, kind: None, after: None }).await.unwrap().files;
+    let after_vault_delete = bob.call(ListFiles { channel: Some(general), ..Default::default() }).await.unwrap().files;
     assert_eq!(after_vault_delete.len(), 1);
     assert_eq!(after_vault_delete[0].name, "roadmap-plan.txt");
     let search_after_delete = bob
