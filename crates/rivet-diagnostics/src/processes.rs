@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 
-use crate::capture::{Monitor, Record, Sample, Source, Usage};
+use crate::capture::{Details, Frame, Monitor, Record, Sample, Source, Usage};
 use crate::labels::{LOGS, METHODS, known};
 use crate::launch::Settings;
 
@@ -21,7 +21,7 @@ pub async fn launch(settings: Settings, monitor: &Monitor) -> Result<[Child; 2]>
     let mut server = program("rivet-server")?
         .env("RIVET_LISTEN", settings.server.to_string())
         .env("RIVET_LOG_JSON", "true")
-        .env("RIVET_LOG", "warn,rivet_server=debug,tower_http::trace=debug")
+        .env("RIVET_LOG", "warn,rivet_server=debug,rivet_probe=debug")
         .spawn()
         .context("Cannot start the server. Build rivet-server first.")?;
     if let Some(stdout) = server.stdout.take() {
@@ -62,10 +62,62 @@ fn log_record(line: &[u8], source: Source) -> Option<Record> {
     let name = known(LOGS, fields["message"].as_str()?).unwrap_or("Other log message");
     let status = fields["status"].as_u64().and_then(|s| u16::try_from(s).ok()).filter(|s| (100..600).contains(s));
     let mut row = Record { source, name, kind, status, problem: matches!(kind, "WARN" | "ERROR"), ..Record::default() };
-    if matches!(name, "sending request" | "received response") {
+    let request_id = |span: &Value| span["request_id"].as_str().and_then(crate::labels::trace_id);
+    row.trace =
+        fields["trace"].as_u64().or_else(|| request_id(&value["span"])).or_else(|| value["spans"].as_array()?.iter().find_map(request_id));
+    row.seq = fields["seq"].as_u64();
+    row.first_seq = fields["first_seq"].as_u64();
+    row.frame_id = fields["frame_id"].as_u64();
+    row.scope = fields["scope"].as_u64();
+    row.elapsed_us = fields["elapsed_us"].as_u64();
+    if value["target"] == "sqlx::query" && fields["slow_threshold"].is_string() {
+        row.name = "Slow query";
+        row.elapsed_us = fields["elapsed_secs"].as_f64().map(|v| (v * 1_000_000.0) as u64);
+    }
+    match name {
+        "request completed" if source == Source::Server => {
+            row.name = crate::proxy::route(fields["http.route"].as_str().unwrap_or_default());
+            row.kind = "Answer";
+            row.status = fields["http.status"].as_u64().and_then(|s| u16::try_from(s).ok()).filter(|s| (100..600).contains(s));
+            row.problem |= row.status.is_some_and(|v| v >= 400);
+            row.elapsed_us = fields["latency_ms"].as_u64()?.checked_mul(1000);
+        }
+        "render frame" => {
+            let frame: Frame = serde_json::from_value(fields.clone()).ok()?;
+            row.name = known(&["Account", "Workspace", "Thread", "Canvas"], fields["view"].as_str()?).unwrap_or("Unknown");
+            row.kind = "Frame";
+            row.problem = frame.skipped || row.elapsed_us.is_some_and(|us| us > frame.budget_us);
+            row.details = Some(Details::Frame(frame));
+        }
+        "frame deadline missed" | "presentation unavailable" => {
+            row.kind = "Presentation";
+            row.problem = name == "frame deadline missed";
+        }
+        "frame link" => row.kind = "Link",
+        "cache counts" => {
+            row.kind = "Cache";
+            row.details = Some(Details::Cache(
+                ["channels", "threads", "messages", "lists", "canvases"].map(|key| fields[key].as_u64().unwrap_or_default()),
+            ));
+        }
+        "server health" => {
+            row.kind = "Health";
+            row.details = Some(Details::Health(serde_json::from_value(fields.clone()).ok()?));
+        }
+        _ => {}
+    }
+    if matches!(name, "sending request" | "received response" | "desktop dispatch" | "desktop action") {
         row.name = fields["method"].as_str().and_then(|method| known(METHODS, method)).unwrap_or("Unknown method");
-        row.kind = if status.is_some() { "Answer" } else { "Call" };
-        row.problem = status.is_some_and(|s| s >= 400);
+        row.kind = if name == "desktop action" {
+            "Action"
+        } else if name == "desktop dispatch" {
+            "Dispatch"
+        } else if status.is_some() {
+            "Answer"
+        } else {
+            "Call"
+        };
+        row.problem = status.is_some_and(|s| s >= 400) || fields["failed"] == true;
     }
     if source == Source::Server && matches!(name, "started processing request" | "finished processing request" | "end of stream") {
         if let Some(uri) = value["span"]["uri"].as_str() {
@@ -79,9 +131,6 @@ fn log_record(line: &[u8], source: Source) -> Option<Record> {
         row.elapsed_us =
             fields["latency"].as_str().and_then(|v| v.strip_suffix(" ms")).and_then(|ms| ms.parse::<u64>().ok()?.checked_mul(1000));
         row.problem |= status.is_some_and(|s| s >= 400);
-    }
-    if source == Source::Client {
-        row.elapsed_us = fields["elapsed_us"].as_u64();
     }
     Some(row)
 }
@@ -179,6 +228,34 @@ fn usage(system: &mut System, ids: [Option<u32>; 3]) -> [Option<Usage>; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rejected body keeps its successful header status and appears in Problems.
+    #[test]
+    fn failed_download_is_a_problem_even_with_successful_headers() {
+        let line = br#"{"level":"DEBUG","fields":{"message":"received response","method":"messages.history","trace":7,"status":200,"elapsed_us":32,"failed":true}}"#;
+        let row = log_record(line, Source::Client).unwrap();
+        assert_eq!((row.kind, row.trace, row.status, row.elapsed_us), ("Answer", Some(7), Some(200), Some(32)));
+        assert!(row.problem);
+    }
+
+    /// The server emits route templates and whole milliseconds.
+    #[test]
+    fn current_server_trace_keeps_status_route_and_latency() {
+        let row = log_record(br#"{"level":"INFO","fields":{"message":"request completed","http.route":"/api/canvases.apply","http.status":409,"latency_ms":7}}"#,Source::Server).unwrap();
+        assert_eq!((row.name, row.elapsed_us, row.status, row.problem), ("canvases.apply", Some(7000), Some(409), true));
+    }
+
+    /// Only the numeric suffix on a diagnostics request can cross the capture boundary.
+    #[test]
+    fn nested_spans_keep_local_ids_and_discard_statement_text() {
+        let row=log_record(br#"{"target":"sqlx::query","level":"WARN","fields":{"message":"unlisted","slow_threshold":"1s","elapsed_secs":1.5,"statement":"unlisted"},"spans":[{"request_id":"rivet-diag-45"}]}"#,Source::Server).unwrap();
+        assert_eq!((row.name, row.trace, row.elapsed_us), ("Slow query", Some(45), Some(1_500_000)));
+        assert!(!serde_json::to_string(&row).unwrap().contains("unlisted"));
+        let row=log_record(br#"{"level":"DEBUG","fields":{"message":"server health","failing":"unlisted","delayed":"files_sweep"},"span":{"request_id":"unlisted"}}"#,Source::Server).unwrap();
+        assert_eq!(row.trace, None);
+        let Some(Details::Health(h)) = row.details else { panic!("Missing server health") };
+        assert_eq!((h.failing, h.delayed), ("Unknown", "files_sweep"));
+    }
 
     #[test]
     fn unknown_log_text_and_fields_never_reach_exports() {

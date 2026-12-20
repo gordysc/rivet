@@ -78,8 +78,9 @@ impl Groups {
 }
 
 /// Finds an action that an agent can call, by its name on the wire.
-pub(super) fn find(name: &str, groups: &Groups) -> Option<&'static ActionSpec> {
-    actions::find(name).filter(|spec| allowed(spec) && groups.offers(spec))
+/// `None` for `groups` offers every group.
+pub(super) fn find(name: &str, groups: Option<&Groups>) -> Option<&'static ActionSpec> {
+    actions::find(name).filter(|spec| allowed(spec) && groups.is_none_or(|groups| groups.offers(spec)))
 }
 
 #[cfg(test)]
@@ -114,11 +115,11 @@ mod tests {
     fn groups_narrow_the_list() {
         let groups = Groups::parse("messages, files").unwrap();
         assert_eq!(groups.text().as_deref(), Some("messages,files"));
-        assert!(find("messages.send", &groups).is_some());
-        assert!(find("files.list", &groups).is_some());
-        assert!(find("channels.create", &groups).is_none());
-        assert!(find("channels.create", &Groups::default()).is_some());
-        assert!(find("agents.set_permission", &Groups::default()).is_none());
+        assert!(find("messages.send", Some(&groups)).is_some());
+        assert!(find("files.list", Some(&groups)).is_some());
+        assert!(find("channels.create", Some(&groups)).is_none());
+        assert!(find("channels.create", Some(&Groups::default())).is_some());
+        assert!(find("agents.set_permission", Some(&Groups::default())).is_none());
         for wrong in ["", "everything", "messages,"] {
             assert!(Groups::parse(wrong).unwrap_err().contains("messages, channels"), "{wrong}");
         }

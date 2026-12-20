@@ -97,3 +97,123 @@ pub fn nearby(s: &mut Console) {
     s.query = rune::TextEdit::new("@87043");
     s.frozen = true;
 }
+
+/// A request, its server stages and a Rune frame in a shared operation.
+pub fn trace(s: &mut Console) {
+    traffic(s);
+    for (source, kind, name, at_ms, elapsed_us) in [
+        (Source::Client, "Dispatch", "messages.post", 89050, None),
+        (Source::Client, "Call", "messages.post", 89051, None),
+        (Source::Server, "DEBUG", "database begin", 89054, Some(2100)),
+        (Source::Server, "DEBUG", "workspace lock", 89093, Some(38750)),
+        (Source::Server, "DEBUG", "database commit", 89098, Some(2325)),
+        (Source::Server, "Answer", "messages.post", 89099, Some(47000)),
+        (Source::Http, "POST", "messages.post", 89101, Some(49520)),
+        (Source::Client, "Answer", "messages.post", 89102, Some(50720)),
+        (Source::Client, "DEBUG", "desktop callback", 89104, Some(1300)),
+        (Source::Client, "Action", "messages.post", 89104, Some(54000)),
+        (Source::Client, "Link", "frame link", 89125, None),
+    ] {
+        s.data.push(Record {
+            trace: Some(47),
+            source,
+            kind,
+            name,
+            at_ms,
+            elapsed_us,
+            frame_id: (kind == "Link").then_some(7),
+            ..Record::default()
+        });
+    }
+    s.data.push(Record {
+        source: Source::Client,
+        kind: "Frame",
+        name: "Thread",
+        elapsed_us: Some(21200),
+        problem: true,
+        at_ms: 89125,
+        frame_id: Some(7),
+        details: Some(crate::capture::Details::Frame(crate::capture::Frame {
+            input_us: 930,
+            view_us: 4170,
+            layout_us: 10840,
+            paint_us: 2190,
+            encode_us: 1680,
+            budget_us: 16667,
+            nodes: 2105,
+            rebuilds: 204,
+            skipped: false,
+        })),
+        ..Record::default()
+    });
+    s.trace = Some(47);
+    s.frozen = true;
+    s.select("Trace");
+}
+
+/// A frame that went over budget.
+pub fn rendering(s: &mut Console) {
+    trace(s);
+    s.select("Rendering");
+    s.selected = s.data.records.back().copied();
+}
+
+/// The preset and custom network controls.
+pub fn conditions(s: &mut Console) {
+    traffic(s);
+    s.select("Conditions");
+}
+
+/// One outstanding upload, still waiting for headers.
+pub fn pending(s: &mut Console) {
+    traffic(s);
+    s.data.active = 1;
+    s.data.pending.insert(102, Record { at_ms: 88000, connection: Some(102), name: "files.upload", up: 42000, ..Record::default() });
+    s.select("In flight");
+}
+
+/// A worker and pool report with a running gateway.
+pub fn health(s: &mut Console) {
+    trace(s);
+    s.data.push(Record {
+        at_ms: 89126,
+        source: Source::Server,
+        kind: "Health",
+        name: "server health",
+        details: Some(crate::capture::Details::Health(crate::capture::Health {
+            busy: 3,
+            idle: 7,
+            capacity: 20,
+            acquisitions: 400,
+            wait_us: 120000,
+            oldest: 250,
+            ..Default::default()
+        })),
+        ..Record::default()
+    });
+    s.select("Health");
+}
+
+/// Two adjacent intervals from the same recording.
+pub fn compare(s: &mut Console) {
+    traffic(s);
+    s.baseline = Some(s.data.range(0, 44000));
+    s.range = Some((45000, 89000));
+    s.frozen = true;
+    s.select("Compare");
+}
+
+/// A stall saved independently of live history.
+pub fn incidents(s: &mut Console) {
+    traffic(s);
+    s.data.push(Record { at_ms: 89100, source: Source::Client, kind: "WARN", name: "window stalled", problem: true, ..Record::default() });
+    s.select("Incidents");
+}
+
+/// A bookmark name is local to this window.
+pub fn bookmarks(s: &mut Console) {
+    traffic(s);
+    s.data.push(Record { at_ms: 89100, source: Source::Proxy, kind: "Bookmark", name: "Bookmark", ..Record::default() });
+    s.names.insert(s.data.count, "Before".into());
+    s.select("Bookmarks");
+}

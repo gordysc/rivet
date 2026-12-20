@@ -16,8 +16,15 @@ use crate::labels::{TAGS, known};
 const MAX_INSPECT: u64 = 128 * 1024;
 
 /// Keeps control frames, masks, fragmentation and close codes intact in both directions.
-pub async fn tunnel(client: OnUpgrade, server: OnUpgrade, monitor: Monitor, id: u64) {
-    let row = Record { source: Source::Gateway, connection: Some(id), kind: "WS", ..Record::default() };
+pub async fn tunnel(
+    client: OnUpgrade,
+    server: OnUpgrade,
+    monitor: Monitor,
+    id: u64,
+    scope: Option<u64>,
+    mut cuts: tokio::sync::watch::Receiver<u64>,
+) {
+    let row = Record { scope, source: Source::Gateway, connection: Some(id), kind: "WS", ..Record::default() };
     let Ok((client, server)) = tokio::try_join!(client, server) else {
         monitor.record(Record { name: "Upgrade failed", problem: true, ..row });
         return;
@@ -25,7 +32,13 @@ pub async fn tunnel(client: OnUpgrade, server: OnUpgrade, monitor: Monitor, id: 
     monitor.lock().sockets += 1;
     let (cr, cw) = tokio::io::split(TokioIo::new(client));
     let (sr, sw) = tokio::io::split(TokioIo::new(server));
-    let result = tokio::try_join!(copy(cr, sw, &monitor, row, true), copy(sr, cw, &monitor, row, false));
+    let result = tokio::select! {
+        result = async { tokio::try_join!(copy(cr, sw, &monitor, row, true), copy(sr, cw, &monitor, row, false)) } => result,
+        _ = cuts.changed() => {
+            monitor.log(Source::Proxy, "Condition", "Gateway cut");
+            Err(io::Error::from(io::ErrorKind::ConnectionAborted))
+        }
+    };
     monitor.lock().sockets -= 1;
     monitor.record(Record { name: if result.is_err() { "Tunnel failed" } else { "Disconnected" }, problem: result.is_err(), ..row });
 }
@@ -44,6 +57,13 @@ async fn copy(
         let n = reader.read(&mut buf).await?;
         if n == 0 {
             return writer.shutdown().await;
+        }
+        let rule = monitor.conditions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rule;
+        if rule.target.is_none() {
+            let delay = rule.pace(n) + std::time::Duration::from_millis(rule.delay / 2);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
         }
         writer.write_all(&buf[..n]).await?;
         decoder.feed(&buf[..n], monitor, row, up);

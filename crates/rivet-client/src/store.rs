@@ -1376,6 +1376,12 @@ pub struct Store {
 }
 
 impl Store {
+    /// Counts retained timelines, threads, confirmed messages and loaded lists without exposing their contents.
+    #[must_use]
+    pub fn cache_counts(&self) -> [usize; 4] {
+        [self.timelines.len(), self.threads.len(), self.confirmed_messages.len(), self.loaded_list_body_count()]
+    }
+
     /// Builds a store from a `workspaces.boot` answer.
     ///
     /// # Errors

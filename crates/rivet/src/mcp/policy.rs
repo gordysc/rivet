@@ -191,6 +191,8 @@ impl Target {
 
 /// Arguments that name a document with contents of its own.
 const DOCUMENTS: [&str; 2] = ["list", "canvas"];
+/// Arguments that name one item of the open workspace.
+const ITEMS: [&str; 9] = ["channel", "message", "file", "files", "group", "scheduled", "reminder", "list", "canvas"];
 /// Reads whose answer names the document's channel, so the answer itself can be checked.
 const DOCUMENT_READS: [&str; 2] = ["lists.get", "canvases.get"];
 /// Most documents to remember. After that, an agent must read a document again first.
@@ -284,12 +286,16 @@ impl Book {
             app.home.as_ref()?.store.channel(target.channel?)?;
         }
         if spec.effect != Effect::Read {
-            let home = app.home.as_ref()?;
             // One scan covers every field that can name a conversation, also inside lists, links and
             // objects, so a new action needs no line here.
             if self.names_hidden(args) {
                 return None;
             }
+            let Some(home) = &app.home else {
+                // Without an open workspace, only changes to the account or the app can work, such as
+                // opening a workspace. Nobody can check an item of a workspace here.
+                return ITEMS.iter().all(|key| args[*key].is_null()).then_some(target);
+            };
             if let Some(channels) = field::<Vec<ChannelId>>(args, "default_channels")
                 && channels.iter().any(|c| self.channels.contains(c))
             {
@@ -415,6 +421,9 @@ impl Book {
     /// The name of an item that this window or an agent has seen. The window is right more often,
     /// because events keep it up to date.
     fn name(&self, app: &App, id: Uuid) -> Option<String> {
+        if let Some(entry) = app.workspaces.iter().find(|entry| entry.workspace.id.0 == id) {
+            return Some(entry.workspace.name.clone());
+        }
         let home = app.home.as_ref()?;
         let shown = home.store.member(rivet_core::MemberId(id)).map(|member| member.display_name.clone());
         let shown = shown.or_else(|| home.store.channel(ChannelId(id)).map(|entry| home.channel_title(&entry.channel)));
@@ -587,6 +596,8 @@ pub(super) fn refused(level: Level) -> ActionError {
     ActionError::new(ActionErrorCode::NotAllowed, advice)
 }
 
+/// Most texts to remember for one draft while its saves keep failing.
+const MAX_DRAFT_TEXTS: usize = 8;
 /// Most changes with a key to remember, from all agents.
 const MAX_REPEATS: usize = 64;
 
@@ -641,8 +652,9 @@ pub(crate) struct Agents {
     pub(super) prompts: super::protocol::Rate,
     /// Select the history view in Preferences.
     pub history_open: bool,
-    /// The last text that an agent saved as a draft in each place. Other unsent text is the person's.
-    pub(crate) drafts: HashMap<Place, String>,
+    /// The texts that agents saved or tried to save as a draft in each place, oldest first. Other
+    /// unsent text is the person's.
+    pub(crate) drafts: HashMap<Place, Vec<String>>,
     /// Recent changes with a key, oldest first. Their results stay in memory only.
     repeats: VecDeque<Repeat>,
 }
@@ -719,6 +731,33 @@ impl Agents {
         }
     }
 
+    /// Notes that an agent starts to save `text` as the draft in `place`. The earlier texts stay,
+    /// because the save can fail. Returns whether `text` is new there, for [`Self::draft_saved`].
+    pub(crate) fn draft_started(&mut self, place: Place, text: &str) -> bool {
+        let texts = self.drafts.entry(place).or_default();
+        if texts.iter().any(|known| known == text) {
+            return false;
+        }
+        // A forgotten text counts as the person's, so the limit can only protect more.
+        if texts.len() >= MAX_DRAFT_TEXTS {
+            texts.remove(0);
+        }
+        texts.push(text.to_owned());
+        true
+    }
+
+    /// Keeps the text of a saved draft and forgets the ones before it. Forgets a `new` text whose
+    /// save certainly failed. When nobody knows the result, every text stays.
+    pub(crate) fn draft_saved(&mut self, place: Place, text: &str, new: bool, result: Result<(), &ActionError>) {
+        let Some(texts) = self.drafts.get_mut(&place) else { return };
+        let Some(index) = texts.iter().position(|known| known == text) else { return };
+        match result {
+            Ok(()) => drop(texts.drain(..index)),
+            Err(error) if new && !unsure(error) => drop(texts.remove(index)),
+            Err(_) => {}
+        }
+    }
+
     /// Bound disk use even during a long session.
     pub(super) fn record(&mut self, entry: Entry) {
         self.book.history.push_front(entry);
@@ -731,7 +770,7 @@ impl Agents {
 const SERVER_KEYS: [&str; 2] = ["messages.send", "messages.forward"];
 
 /// Whether a failed change can still have reached the server.
-fn unsure(error: &ActionError) -> bool {
+pub(super) fn unsure(error: &ActionError) -> bool {
     matches!(
         error.code,
         ActionErrorCode::Api(ErrorCode::Unreachable | ErrorCode::Internal | ErrorCode::Unknown)
@@ -763,13 +802,12 @@ pub(super) fn server_key(job: &mut Job) {
 /// Returns `None` when the person could not judge the change from the text. JSON escapes control
 /// characters. Refuse direction marks and never truncate a change.
 pub(super) fn describe(app: &App, target: Target, job: &Job) -> Option<String> {
-    let home = app.home.as_ref()?;
     let book = &app.agents.book;
     let mut args = serde_json::to_string_pretty(&job.arguments).ok()?;
     // A scheduled send or forward can reference a whole message by ID alone.
     // Rebuild this text on approval so a changed source invalidates the question.
     if let Some(id) = field(&job.arguments, "scheduled") {
-        let scheduled = home.store.scheduled_message(id)?;
+        let scheduled = app.home.as_ref()?.store.scheduled_message(id)?;
         args.push_str(&format!("\nScheduled message\n{}", serde_json::to_string_pretty(scheduled).ok()?));
     }
     if let Some(id) = field(&job.arguments, "message") {
@@ -792,7 +830,10 @@ pub(super) fn describe(app: &App, target: Target, job: &Job) -> Option<String> {
     if args.chars().count() > 32_000 || args.chars().any(|c| c != '\n' && unsafe_char(c)) {
         return None;
     }
-    let mut place = home.store.workspace().name.clone();
+    let mut place = match &app.home {
+        Some(home) => home.store.workspace().name.clone(),
+        None => "No workspace is open".to_owned(),
+    };
     if let Some(id) = target.channel {
         place.push_str(" / ");
         place.push_str(&book.channel_title(app, id)?);

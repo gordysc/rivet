@@ -21,6 +21,16 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let app = App::start(&config).await?;
+    if std::env::var("RIVET_DIAGNOSTICS_LAUNCH").as_deref() == Ok("1") {
+        let metrics = app.metrics.clone();
+        let pool = app.db.clone();
+        tokio::spawn(async move {
+            loop {
+                metrics.report_diagnostics(&pool);
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
+    }
     let listener = TcpListener::bind(config.listen).await.with_context(|| format!("couldn't listen on {}", config.listen))?;
     let metrics_listener = match config.metrics_listen {
         Some(address) => {

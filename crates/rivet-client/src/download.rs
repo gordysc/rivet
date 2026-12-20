@@ -106,7 +106,7 @@ impl Destination {
 }
 
 /// Opens each component relative to its parent. Never reopen this path to write or clean up.
-fn open_folder(path: &Path) -> io::Result<Dir> {
+pub(crate) fn open_folder(path: &Path) -> io::Result<Dir> {
     use std::path::Component;
     if !path.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());

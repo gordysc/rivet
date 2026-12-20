@@ -1,6 +1,7 @@
 //! Rivet's local developer diagnostics console.
 
 mod capture;
+mod conditions;
 mod demo;
 mod gateway;
 mod labels;
@@ -8,6 +9,7 @@ mod launch;
 mod mcp;
 mod processes;
 mod proxy;
+mod report;
 mod ui;
 
 /// Returns startup failures to the developer's terminal.

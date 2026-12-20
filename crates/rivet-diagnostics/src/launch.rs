@@ -27,6 +27,22 @@ const SCENES: &[(&str, fn(&mut Console))] = &[
     ("methods", demo::methods),
     ("gateway", demo::gateway),
     ("nearby", demo::nearby),
+    ("trace", demo::trace),
+    ("rendering", demo::rendering),
+    ("conditions", demo::conditions),
+    ("pending", demo::pending),
+    ("health", demo::health),
+    ("compare", demo::compare),
+    ("incidents", demo::incidents),
+    ("bookmarks", demo::bookmarks),
+    ("actions", |s| {
+        demo::trace(s);
+        s.select("Actions");
+    }),
+    ("slowest", |s| {
+        demo::traffic(s);
+        s.select("Slowest");
+    }),
 ];
 
 /// Both ends of the proxy are strictly local.
@@ -118,7 +134,8 @@ pub fn run() -> Result<()> {
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let watcher = runtime.spawn(processes::watch(monitor.clone(), ids, children, stopped));
     rune::set_app_id("dev.rivet.Diagnostics");
-    let app = spec().with_init(move || Console { settings, ..Console::default() }).tab_visits_controls(true);
+    let control = monitor.clone();
+    let app = spec().with_init(move || Console { settings, monitor: Some(control), ..Console::default() }).tab_visits_controls(true);
     let quit = app.handle();
     runtime.spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -132,7 +149,7 @@ pub fn run() -> Result<()> {
         loop {
             if !pending.swap(true, Ordering::Relaxed) {
                 let done = pending.clone();
-                let snapshot = monitor.lock().clone();
+                let snapshot = monitor.snapshot();
                 window.update_if(move |s, _| {
                     let changed = s.refresh(snapshot);
                     done.store(false, Ordering::Relaxed);
@@ -197,6 +214,49 @@ mod tests {
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(saved["records"].as_array().unwrap().len(), 90);
         assert_eq!(saved["samples"].as_array().unwrap().len(), 90);
+    }
+
+    /// A real drag freezes a range. The same controls restore the full chart and switch conditions.
+    #[test]
+    fn zoom_and_apply_conditions() {
+        let mut rt = rune::App::new(spec()).headless_runtime(SIZE, rune::Env::new(true, 1.0));
+        rt.update(|s, _| {
+            demo::traffic(s);
+            s.monitor = Some(Monitor::new());
+        });
+        rt.frame(0.0);
+        let (x, y) = rt.find("range-0").unwrap();
+        rt.pointer_move(x - 70.0, y);
+        rt.frame(0.0);
+        assert!(rt.state.hover.is_some());
+        rt.pointer_down(x - 70.0, y);
+        rt.pointer_move(x + 70.0, y);
+        rt.pointer_up(x + 70.0, y);
+        rt.frame(0.0);
+        rt.settle_all();
+        assert!(rt.state.range.is_some());
+        assert!(rt.state.frozen);
+        assert!(rt.state.visible().samples.len() < 90);
+        press(&mut rt, "reset-range");
+        press(&mut rt, "conditions");
+        press(&mut rt, "preset-Offline");
+        assert_eq!(rt.state.condition, "Offline");
+        press(&mut rt, "preset-Normal");
+        assert_eq!(rt.state.condition, "Normal");
+    }
+
+    /// Opening a separate incident snapshot preserves the events preceding the trigger.
+    #[test]
+    fn incident_can_be_inspected_after_eviction() {
+        let mut rt = rune::App::new(spec()).headless_runtime(SIZE, rune::Env::new(true, 1.0));
+        rt.update(|s, _| {
+            demo::incidents(s);
+            s.data.records.clear();
+        });
+        rt.frame(0.0);
+        press(&mut rt, "open-incident");
+        assert!(rt.state.frozen);
+        assert_eq!(rt.state.data.records.len(), 91);
     }
 
     #[test]
