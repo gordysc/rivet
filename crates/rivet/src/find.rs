@@ -1309,21 +1309,13 @@ impl ChannelSort {
     }
 }
 
-/// Applies `filter`, local text matching for `query`, and `sort` to `entries`, reflecting live
-/// membership from `joined_ids`.
+/// Filters and sorts the browser rows after the caller updates their membership.
 #[must_use]
-pub fn filter_and_sort_channels(
-    entries: &[BrowseEntry],
-    joined_ids: &HashSet<ChannelId>,
-    filter: ChannelFilter,
-    sort: ChannelSort,
-    query: &str,
-) -> Vec<BrowseEntry> {
+pub fn filter_and_sort_channels(entries: Vec<BrowseEntry>, filter: ChannelFilter, sort: ChannelSort, query: &str) -> Vec<BrowseEntry> {
     let q = fold_text(query.trim().trim_start_matches('#'));
     let mut out: Vec<BrowseEntry> = entries
-        .iter()
+        .into_iter()
         .filter(|entry| !entry.channel.kind.is_direct())
-        .map(|entry| BrowseEntry { channel: entry.channel.clone(), joined: entry.joined || joined_ids.contains(&entry.channel.id) })
         .filter(|entry| match filter {
             ChannelFilter::All => !entry.channel.archived,
             ChannelFilter::Mine => !entry.channel.archived && entry.joined,
@@ -1561,10 +1553,9 @@ mod tests {
             make("secret", ChannelKind::Private, false, 4, 90, "2026-06-08T00:00:00Z", true),
             make("old-launch", ChannelKind::Public, true, 20, 5, "2025-01-01T00:00:00Z", false),
         ];
-        let joined = HashSet::new();
 
         let names = |f: ChannelFilter, s: ChannelSort| -> Vec<String> {
-            filter_and_sort_channels(&entries, &joined, f, s, "").into_iter().map(|e| e.channel.name).collect()
+            filter_and_sort_channels(entries.clone(), f, s, "").into_iter().map(|e| e.channel.name).collect()
         };
         assert_eq!(names(ChannelFilter::All, ChannelSort::NameAsc), ["alpha", "secret", "zebra"]);
         assert_eq!(names(ChannelFilter::All, ChannelSort::NameDesc), ["zebra", "secret", "alpha"]);
