@@ -36,5 +36,6 @@ pub mod sound;
 pub mod status;
 pub mod theme;
 pub mod ui;
+pub mod workspace_settings;
 
 pub use app::App;

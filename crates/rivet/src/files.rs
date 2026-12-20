@@ -2232,6 +2232,17 @@ impl App {
                 origins: Vec::new(),
             };
 
+            // Workspace icons are visible even when no transcript is on screen.
+            if let Some(id) = home.store.workspace().icon_file {
+                plan.seen_thumbs.insert(id);
+                plan.thumbs.push(id);
+            }
+            if let Some(page) = &self.workspace_settings
+                && let rivet_core::member::Update::Set(id) = page.general.icon
+                && plan.seen_thumbs.insert(id)
+            {
+                plan.thumbs.push(id);
+            }
             let browser_focus = browser_selected.and_then(|sel| browser_items.iter().position(|item| item.file.id == sel));
             let browser_vis_indices = visible_window_indices(browser_items.len(), browser_visible.clone());
             let browser_near_indices = nearby_window_indices(browser_items.len(), browser_visible, browser_focus, false);
@@ -2628,6 +2639,7 @@ impl App {
         if self.file_browser.return_focus.is_none() {
             self.file_browser.return_focus = self.default_return_focus();
         }
+        self.workspace_settings = None;
         self.file_browser.open = true;
         self.file_browser.menu = None;
         self.file_browser.selected = None;

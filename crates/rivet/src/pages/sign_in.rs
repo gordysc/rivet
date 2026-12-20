@@ -363,7 +363,9 @@ impl App {
 
     /// Submits the invite-code form when its code is non-empty and no request is in flight.
     fn accept_invite(&mut self) {
-        let code = self.sign_in.code.text.trim().to_owned();
+        // A link carries the code in its fragment. Accept old, bare codes too.
+        let input = self.sign_in.code.text.trim();
+        let code = input.strip_prefix("rivet://invite#").unwrap_or(input).to_owned();
         if self.sign_in.busy || code.is_empty() {
             return;
         }
@@ -551,7 +553,7 @@ fn choose(app: &App, account: &Account, ui: &Ui<'_>) -> El {
             .gap(8.0)
             .items_end()
             .child(
-                widgets::field(k, &form.code, "Invite code", "Paste the code", |s| &mut s.sign_in.code, |s, _| s.accept_invite())
+                widgets::field(k, &form.code, "Invite code", "Paste the code or link", |s| &mut s.sign_in.code, |s, _| s.accept_invite())
                     .grow(1.0)
                     .min_w(0.0),
             )

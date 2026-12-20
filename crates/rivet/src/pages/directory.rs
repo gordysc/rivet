@@ -36,6 +36,7 @@ impl App {
         if self.browser.is_page() {
             self.browser.close();
         }
+        self.workspace_settings = None;
         if self.file_browser.open {
             self.file_browser.close();
         }

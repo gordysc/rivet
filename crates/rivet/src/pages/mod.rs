@@ -24,4 +24,5 @@ pub mod sidebar;
 pub mod sign_in;
 pub mod status;
 pub mod transcript;
+pub mod workspace_settings;
 pub mod writing_help;

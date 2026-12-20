@@ -355,6 +355,10 @@ pub fn view(app: &App, ui: &mut Ui<'_>) {
                         s.open_file_browser(tx);
                     })
                     .key("quick-open-files"),
+                )
+                .children(
+                    crate::workspace_settings::allowed(home, app.now)
+                        .then(|| widgets::quiet(k, "Workspace settings", App::open_workspace_settings).key("quick-open-settings")),
                 ),
         )
         .child(

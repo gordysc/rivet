@@ -74,6 +74,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     groups::manager_view(app, &mut ui);
     emoji_manager::view(app, &mut ui);
     apps::view(app, &mut ui);
+    crate::pages::workspace_settings::dialog(app, &mut ui);
     preferences::view(app, &mut ui, cx);
     profile::dialogs(app, &mut ui);
     dialogs::invite(app, &mut ui);
@@ -96,6 +97,8 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
         (browse::toolbar(app, home, ui), browse::page(app, home, ui))
     } else if app.directory.open {
         (directory::toolbar(app, home, ui), directory::view(app, home, ui))
+    } else if let Some(settings) = &app.workspace_settings {
+        crate::pages::workspace_settings::page(app, home, settings, ui)
     } else if app.file_browser.open {
         (files_page::toolbar(app, home, ui), files_page::view(app, home, ui))
     } else if home.later.open {

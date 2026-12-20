@@ -2978,3 +2978,8 @@ pub fn bot_profile_scene(app: &mut App) {
     }
     app.open_profile(bot_id);
 }
+
+/// Draws an offline administration example without a live credential.
+pub(crate) fn settings_scene(app: &mut App, example: &str) {
+    crate::workspace_settings::scenes::show(app, example);
+}
