@@ -413,18 +413,18 @@ impl Action for ListDrafts {
     }
 }
 
-/// Checks that `place` holds no unsent text or files, or only the last text that an agent saved there.
+/// Checks that `place` holds no unsent text or files, or only text that an agent saved there.
 ///
 /// # Errors
 /// Returns an error when the person has something unsent in `place`.
 fn agent_draft(app: &App, place: Place) -> Result<(), ActionError> {
     let Some(home) = &app.home else { return Ok(()) };
-    let ours = app.agents.drafts.get(&place).map(String::as_str);
+    let ours = app.agents.drafts.get(&place).map_or(&[][..], Vec::as_slice);
     // The composer holds what the person typed last. The synced draft can be older, or come from
     // another computer.
     let local = home.drafts.get(&place).map(|edit| edit.text.trim());
     let synced = home.store.draft(place.channel, place.thread).map(|draft| draft.text.trim());
-    let free = |text: Option<&str>| text.is_none_or(|text| text.is_empty() || Some(text) == ours);
+    let free = |text: Option<&str>| text.is_none_or(|text| text.is_empty() || ours.iter().any(|known| known == text));
     if free(local) && free(synced) && !home.attach.has_files(place) {
         return Ok(());
     }
@@ -463,11 +463,17 @@ impl Action for SetDraft {
         if let Err(error) = agent_draft(app, place) {
             return done(Err(error));
         }
-        app.agents.drafts.insert(place, self.text.trim().to_owned());
-        self.execute(app, done);
+        self.save(app, true, done);
     }
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        self.save(app, false, done);
+    }
+}
+
+impl SetDraft {
+    /// Saves the draft. With `by_agent`, remembers whose text it is, so that an agent can change it later.
+    fn save(self, app: &mut App, by_agent: bool, done: impl FnOnce(Result<SetOutput, ActionError>) + Send + 'static) {
         let workspace = match require_workspace(app) {
             Ok(id) => id,
             Err(error) => {
@@ -486,11 +492,17 @@ impl Action for SetDraft {
         }
         let base_version =
             self.base_version.or_else(|| app.home.as_ref().and_then(|home| home.store.draft_version(self.channel, self.thread)));
+        let place = Place { channel: self.channel, thread: self.thread };
+        let claim = by_agent.then(|| (app.agents.draft_started(place, &text), text.clone()));
         let req = DraftSet { channel: self.channel, thread: self.thread, text, base_version };
         let (id, completion) = app.actions.register(Some(workspace), done);
         dispatch_set_draft(app, req, move |app, answer| {
             app.actions.finish(id);
-            completion.resolve(answer.map(|(output, _)| output).map_err(ActionError::from));
+            let answer = answer.map(|(output, _)| output).map_err(ActionError::from);
+            if let Some((new, text)) = claim {
+                app.agents.draft_saved(place, &text, new, answer.as_ref().map(|_| ()));
+            }
+            completion.resolve(answer);
         });
     }
 }

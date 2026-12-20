@@ -220,9 +220,53 @@ fn a_draft_of_the_person_stays() {
     assert_eq!(app.home.as_mut().unwrap().draft(place).text, "mine");
 
     app.home.as_mut().unwrap().draft(place).text = "from an agent".into();
-    app.agents.drafts.insert(place, "from an agent".into());
+    app.agents.drafts.insert(place, vec!["from an agent".into()]);
     let _saved = call(&mut app, &wait, "drafts.set", json!({"channel":channel,"text":"a better one"}));
     assert_eq!(app.backend.pending_count("drafts.set"), 1);
+}
+
+/// A save that fails leaves the earlier draft to the agent, so that it can try again.
+#[test]
+fn a_failed_save_keeps_the_draft_of_the_agent() {
+    let (mut app, wait, channel) = window(Level::Act);
+    let place = Place { channel, thread: None };
+    app.home.as_mut().unwrap().drafts.clear();
+    app.home.as_mut().unwrap().draft(place).text = "first".into();
+    app.agents.drafts.insert(place, vec!["first".into()]);
+    let set = |text: &str| json!({"channel":channel,"text":text});
+
+    let mut refused = call(&mut app, &wait, "drafts.set", set("second"));
+    let request = app.backend.take_call("drafts.set").unwrap();
+    request.deliver(&mut app, Err::<Value, _>(rivet_core::ApiError::invalid("Use a shorter text.")));
+    poll(&mut app, &mut rune::Tx::default());
+    assert_eq!(error(&mut refused).message, "Use a shorter text.");
+    assert_eq!(app.agents.drafts[&place], ["first"]);
+
+    // Nobody knows which text the server has now, so the agent can change either one.
+    let _lost = call(&mut app, &wait, "drafts.set", set("third"));
+    let lost = rivet_core::ApiError::new(rivet_core::ErrorCode::Unreachable, "The connection was lost.");
+    app.backend.take_call("drafts.set").unwrap().deliver(&mut app, Err::<Value, _>(lost));
+    poll(&mut app, &mut rune::Tx::default());
+    assert_eq!(app.agents.drafts[&place], ["first", "third"]);
+    let _again = call(&mut app, &wait, "drafts.set", set("fourth"));
+    assert_eq!(app.backend.pending_count("drafts.set"), 1);
+}
+
+/// An agent can open a workspace from the chooser. An item of a closed workspace stays out of reach.
+#[test]
+fn an_agent_opens_a_workspace_from_the_chooser() {
+    let (mut app, wait, channel) = window(Level::Ask);
+    let entry = app.workspaces[0].workspace.clone();
+    app.home = None;
+    assert_eq!(error(&mut call(&mut app, &wait, "messages.send", json!({"channel":channel,"text":"a"}))), missing());
+    let arguments = json!({"workspace":entry.id});
+    let mut opened = call(&mut app, &wait, "workspaces.open", arguments.clone());
+    assert!(app.agents.question.as_ref().unwrap().detail.contains(&entry.name));
+    answer(&mut app, true);
+    assert!(opened.try_recv().is_err(), "the call waits for the workspace");
+
+    app.agents.book.workspaces.insert(entry.id);
+    assert_eq!(error(&mut call(&mut app, &wait, "workspaces.open", arguments)), missing());
 }
 
 /// An upload always asks, with the path. A link to another file is refused after the question.
