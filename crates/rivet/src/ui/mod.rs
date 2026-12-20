@@ -92,6 +92,8 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     dialogs::confirm(app, &mut ui);
     sign_in::join_dialog(app, &mut ui);
     toasts::view(app, &mut ui);
+    let body = if app.agents.connected() { crate::pages::agents::connected(body, &k) } else { body };
+    crate::pages::agents::question(app, &mut ui);
     rune_kit::root(body, ui.layer).chain_on_layout_tx(|s: &mut App, [_, _, width, _], tx| {
         if !s.set_window_width(width) {
             tx.live_only();
@@ -192,6 +194,9 @@ fn on_workspace_key_preview(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> boo
 
 /// Shortcuts that work wherever focus is. `true` when the key was one.
 pub fn on_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if app.agents.question.is_some() {
+        return event.key == rune::Key::Escape && app.close_top(tx);
+    }
     if app.home.is_some() && shell::is_sidebar_toggle(event) {
         app.sidebar.toggle();
         app.changed();

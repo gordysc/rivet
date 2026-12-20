@@ -15,6 +15,7 @@ use jiff::SignedDuration;
 use jiff::civil::Time;
 use jiff::tz::TimeZone;
 use rivet::actions::activity::*;
+use rivet::actions::agents::{Agent, ClearDownloadFolder, Level as AgentLevel, SetChannelHidden, SetPermission, SetWorkspaceHidden};
 use rivet::actions::apps::*;
 use rivet::actions::channels::*;
 use rivet::actions::emoji::*;
@@ -94,6 +95,8 @@ fn take_result<T>(slot: &Slot<T>) -> Result<T, ActionError> {
 /// Any rename, removal, addition, or effect change fails [`saved_action_list_and_unique_names`].
 const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     // Workspaces and members
+    ("window.location", Effect::Read),
+    ("news.wait", Effect::Read),
     ("workspaces.list", Effect::Read),
     ("workspaces.current", Effect::Read),
     ("workspaces.create", Effect::Write),
@@ -104,18 +107,18 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     // Channels and channel members
     ("channels.list", Effect::Read),
     ("channels.browse", Effect::Read),
-    ("channels.create", Effect::Write),
-    ("channels.join", Effect::Write),
-    ("channels.leave", Effect::Write),
-    ("channels.open_direct", Effect::Write),
+    ("channels.create", Effect::Access),
+    ("channels.join", Effect::Access),
+    ("channels.leave", Effect::Access),
+    ("channels.open_direct", Effect::Access),
     ("channels.update", Effect::Write),
-    ("channels.archive", Effect::Write),
-    ("channels.unarchive", Effect::Write),
+    ("channels.archive", Effect::Access),
+    ("channels.unarchive", Effect::Access),
     ("channels.make_private", Effect::Destroy),
     ("channels.delete", Effect::Destroy),
     ("channels.members", Effect::Read),
-    ("channels.invite", Effect::Write),
-    ("channels.remove_member", Effect::Write),
+    ("channels.invite", Effect::Access),
+    ("channels.remove_member", Effect::Access),
     ("channels.mark_read", Effect::Write),
     ("channels.set_preferences", Effect::Write),
     // Messages, pins, saved items, and link previews
@@ -124,17 +127,17 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("messages.edit", Effect::Send),
     ("messages.delete", Effect::Destroy),
     ("messages.react", Effect::Write),
-    ("messages.forward", Effect::Send),
+    ("messages.forward", Effect::Access),
     ("messages.link", Effect::Read),
     ("messages.mark_unread", Effect::Write),
     ("pins.list", Effect::Read),
     ("pins.add", Effect::Write),
-    ("pins.remove", Effect::Write),
+    ("pins.remove", Effect::Destroy),
     ("saved.list", Effect::Read),
     ("saved.save", Effect::Write),
     ("saved.update", Effect::Write),
-    ("saved.remove", Effect::Write),
-    ("links.remove_preview", Effect::Write),
+    ("saved.remove", Effect::Destroy),
+    ("links.remove_preview", Effect::Destroy),
     // Activity
     ("activity.list", Effect::Read),
     ("activity.mark_read", Effect::Write),
@@ -148,7 +151,7 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("threads.mark_read", Effect::Write),
     // Files
     ("files.list", Effect::Read),
-    ("files.upload", Effect::Write),
+    ("files.upload", Effect::Local),
     ("files.download", Effect::Write),
     ("files.rename", Effect::Write),
     ("files.delete", Effect::Destroy),
@@ -160,11 +163,11 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("scheduled.list", Effect::Read),
     ("scheduled.create", Effect::Write),
     ("scheduled.edit", Effect::Write),
-    ("scheduled.send_now", Effect::Send),
+    ("scheduled.send_now", Effect::Access),
     ("scheduled.cancel", Effect::Destroy),
     ("drafts.list", Effect::Read),
     ("drafts.set", Effect::Write),
-    ("drafts.clear", Effect::Write),
+    ("drafts.clear", Effect::Destroy),
     ("messages.sent", Effect::Read),
     // Search
     ("search.messages", Effect::Read),
@@ -181,11 +184,11 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     // User groups
     ("groups.list", Effect::Read),
     ("groups.members", Effect::Read),
-    ("groups.create", Effect::Write),
-    ("groups.update", Effect::Write),
-    ("groups.set_members", Effect::Write),
-    ("groups.disable", Effect::Write),
-    ("groups.enable", Effect::Write),
+    ("groups.create", Effect::Access),
+    ("groups.update", Effect::Access),
+    ("groups.set_members", Effect::Access),
+    ("groups.disable", Effect::Access),
+    ("groups.enable", Effect::Access),
     // Custom emoji
     ("emoji.list", Effect::Read),
     ("emoji.add", Effect::Write),
@@ -208,13 +211,18 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("notifications.set", Effect::Write),
     ("notifications.set_channel", Effect::Write),
     ("preferences.get", Effect::Read),
-    ("preferences.set", Effect::Window),
-    ("preferences.set_mcp", Effect::Window),
+    ("preferences.set", Effect::Local),
+    ("preferences.set_mcp", Effect::Local),
+    // Local agent permissions and exclusions
+    ("agents.set_permission", Effect::Local),
+    ("agents.clear_download_folder", Effect::Local),
+    ("agents.set_workspace_hidden", Effect::Local),
+    ("agents.set_channel_hidden", Effect::Local),
     // Workspace apps, bot tokens, and incoming webhooks
     ("apps.list", Effect::Read),
-    ("apps.create", Effect::Write),
-    ("apps.update", Effect::Write),
-    ("apps.set_enabled", Effect::Write),
+    ("apps.create", Effect::Access),
+    ("apps.update", Effect::Access),
+    ("apps.set_enabled", Effect::Access),
     ("apps.list_tokens", Effect::Read),
     ("apps.revoke_token", Effect::Destroy),
     ("apps.list_webhooks", Effect::Read),
@@ -1884,4 +1892,43 @@ fn command_actions_omit_the_signing_secret() {
     let public = serde_json::to_value(take_result(&slot).unwrap()).unwrap();
     assert!(public.get("signing_secret").is_none());
     assert_eq!(public["app"], serde_json::to_value(id).unwrap());
+}
+
+/// Local agent settings actions reject unknown targets and stay absent from download path inputs.
+#[test]
+fn agent_settings_actions_validate_targets() {
+    let mut app = demo::app(Backend::null());
+    let workspace = app.home.as_ref().expect("demo workspace").store.workspace().id;
+    let channel = app.home.as_ref().expect("demo workspace").channel().expect("open channel").id;
+
+    let unknown_agent = Agent { name: "Unknown".into(), program: "/usr/local/bin/unknown".into() };
+    assert_eq!(
+        take_result(&start(&mut app, SetPermission { agent: unknown_agent, level: AgentLevel::Ask })).unwrap_err().code,
+        ActionErrorCode::NotFound
+    );
+    assert!(find("agents.set_download_folder").is_none());
+    assert!(take_result(&start(&mut app, ClearDownloadFolder {})).is_ok());
+
+    let unknown_ws = WorkspaceId::new();
+    for hidden in [true, false] {
+        assert_eq!(
+            take_result(&start(&mut app, SetWorkspaceHidden { workspace: unknown_ws, hidden })).unwrap_err().code,
+            ActionErrorCode::NotFound
+        );
+    }
+    assert!(take_result(&start(&mut app, SetWorkspaceHidden { workspace, hidden: true })).is_ok());
+    assert!(take_result(&start(&mut app, SetWorkspaceHidden { workspace, hidden: false })).is_ok());
+
+    let unknown_ch = ChannelId::new();
+    for hidden in [true, false] {
+        assert_eq!(
+            take_result(&start(&mut app, SetChannelHidden { channel: unknown_ch, hidden })).unwrap_err().code,
+            ActionErrorCode::NotFound
+        );
+    }
+    assert!(take_result(&start(&mut app, SetChannelHidden { channel, hidden: true })).is_ok());
+    assert!(take_result(&start(&mut app, SetChannelHidden { channel, hidden: false })).is_ok());
+
+    app.leave_workspace();
+    assert_eq!(take_result(&start(&mut app, SetChannelHidden { channel, hidden: true })).unwrap_err().code, ActionErrorCode::NoWorkspace);
 }

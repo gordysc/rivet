@@ -90,17 +90,43 @@ computer and the provider. The server takes no part and doesn't know.
 ## Local agents
 
 MCP is off by default. Preferences > Agents controls access on this computer.
-Any program under the same OS account can use the read tools, including tools for messages and drafts.
-A client name proves nothing. The window checks each action's effect before it runs the action.
-Other people can put instructions in messages. Both result formats mark workspace text as untrusted data.
+The window asks before the first read. It pairs the name the client gives with the full path of the program that started the bridge.
+Rivet gets the process ID from the socket and checks the executable and parent through the OS.
+For a direct connection Rivet uses the client's own executable. An unknown program gets no access.
+The name proves nothing. Two scripts that use the same interpreter and name can share a decision.
+
+The tool catalog offers reads and one write, `files.download`. Each registered action declares an effect.
+The registry test checks every name and effect. Tools, resource requests and subscriptions share one permission check.
+
+- A blocked agent cannot use any of them. The first grant permits reads only.
+- Read only refuses every change without a question.
+- Ask first requires approval for each change. Act without asking allows ordinary writes and sends.
+- Both levels require confirmation for deletion or a change of audience. Sharing an attachment changes the audience.
+- Agents cannot control the window, change local settings, upload local paths or install updates.
+- Sign-in, passwords, recovery and two-step codes have no tools.
+
+The window holds one question and admits at most four questions per minute.
+The person can see the complete arguments and destination before a change.
+Escape, closing the question, disconnecting and a 45-second deadline all refuse the request.
+The window checks the connection, grant, account and destination again before it releases an answer.
+It removes hidden and unreadable records before it calculates local offsets. It then adds names and links.
+The final check covers the whole answer, including nested links, forwards and file shares.
+Rivet withholds the server cursor if filtering removes rows. A cursor can identify a hidden item.
+When the person hides channels, thread and Activity counts cover only visible items on the page.
+Tool failures use fixed messages. Both result formats identify workspace text as untrusted content that other people can write.
+
+Each profile keeps grants, exclusions, a download folder and up to 100 successful actions in `agents.json`.
+Each activity entry holds a grant index, a registered action name, a time and identifiers to reopen the result.
+It holds no arguments, result text, credentials or URLs. The preferences tool cannot read this file.
 
 Linux uses a private directory under the login runtime directory. macOS uses a short private path under
 `/private/tmp`. Both ends check peer credentials. The directory has mode `0700` and the socket has
-mode `0600`. Windows checks the account SID through a protected pipe access list and rejects remote clients.
-Rivet opens no TCP port for MCP.
+mode `0600`. Windows grants pipe access only to the current SID and refuses remote clients.
+The Windows bridge checks the connected pipe owner and the server account, token restrictions and integrity before sending data.
+The small `rivet-pipe` crate isolates these Windows calls. Rivet opens no TCP port for MCP.
 
-`rivet mcp` answers discovery on standard streams, even when the app is closed.
-Each call opens a new local connection. A cancellation closes only that connection.
+`rivet mcp` keeps one connection open while the app is available. This lets the window show an idle agent.
+If the bridge starts offline, it answers discovery itself and tries a fresh connection for each later call.
 A restart cannot replay a call. The bridge saves nothing and never opens the keychain.
 The app uses its existing session and server permissions.
 
@@ -114,5 +140,55 @@ and the 2025-11-25 and 2025-06-18 handshakes.
 Tokio handles streams, deadlines and JSON-RPC. Each agent gets four concurrent calls and 60 calls per minute.
 The app accepts 32 connections, queues 16 calls and admits at most 240 calls per minute across connections.
 Rune takes at most two calls per frame and calls `actions::run_json` without a queue lock.
-A dropped receiver stops the wait and signals the window to cancel any download.
-The switch closes the queue, listener and connections. A new listener gets a new queue.
+A dropped receiver wakes the window to cancel the call.
+Stop all agents closes the queue, listener and connections. It drops questions, cancels HTTP requests and discards late replies.
+A new listener gets a new queue.
+
+### Reading and following a workspace
+
+`window.location` reports the signed-in account, workspace, conversation, selection and gateway state.
+`workspaces.list` also works at the workspace chooser. The search actions use the app's query parser,
+time zone, sort order and server cursors. History uses the first or last message sequence for the next anchor.
+For lists without a server cursor, pass `next_offset` as `offset` with the same filters.
+These pages default to ten items and accept up to 25. The order can change when people edit the list.
+Each result includes app links for navigation. A file links to the message that shared it.
+
+The sidebar knows whether a channel has unread messages. Event positions also count unrelated changes.
+`channels.unreadCounts` counts other people's unread posts and mentions for one page of joined channels.
+It checks the caller's current memberships and read positions in one database snapshot.
+
+The window checks `mcp::visible` for reads, returned objects, resource filters and live updates.
+The server still checks each API call. `Backend::read` delivers replies without calling `App::changed`.
+Background reads leave the transcript, selection, drafts and read positions alone.
+Opening a view and marking a channel or thread read are separate actions.
+`activity.list` includes the actor name, conversation name and a link to the message.
+For reactions the link uses the original message position.
+
+[Resources](https://modelcontextprotocol.io/specification/2026-07-28/server/resources)
+point to recent live posts. The workspace holds up to 64 pointers without message bodies.
+`resources/list` lists feeds for messages, mentions and replies. `resources/templates/list` gives channel and thread patterns.
+Read the latest matching pointer with `resources/read`. Use `messages.history` to fetch the message.
+
+Each [subscription](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions)
+belongs to the connection that requested it. The window checks the grant and every filter on each event.
+A workspace-wide feed skips hidden posts. A permission edit ends pending waits and subscriptions.
+Send `subscriptions/listen` with `notifications.resourceSubscriptions`.
+Rivet acknowledges the filters before sending `notifications/resources/updated` with the URI and subscription ID.
+Each client can open two streams of eight resources each. A full queue of 16 updates ends the stream.
+Send `notifications/cancelled` with the original request ID to stop listening.
+
+Clients without subscriptions can call `news.wait` for the next matching post.
+Use `mentions` for mentions and `replies` for thread replies. Combine both filters for replies that mention you.
+The live reply feed covers joined channels. Use Activity for older replies in followed threads.
+The default deadline is 30 seconds. The maximum is 50 seconds.
+A zero-second request reads recent news. A null post means no match.
+Gateway events and a single timer drive the wait. Disconnecting, closing the workspace or turning off MCP ends it.
+
+### Agent downloads
+
+`files.download` requires write access and a visible file share. Downloads start disabled.
+Choose an existing folder in Preferences > Agents with the system folder picker. Clear the choice to disable downloads.
+Rivet rejects symbolic links. An agent can suggest a file name. It cannot choose or read the folder.
+A successful call returns only the file ID.
+Rivet opens each folder relative to its parent and uses the final handle for creation, placement and cleanup.
+A hard link publishes the completed file. If the name exists or the filesystem lacks hard links, the download fails.

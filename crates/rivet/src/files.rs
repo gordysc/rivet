@@ -1209,6 +1209,11 @@ impl FilesState {
         self.origins.get(&file).and_then(|set| set.iter().find(|o| !self.lost_channels.contains(&o.channel)).copied())
     }
 
+    /// Lists known share channels so a caller can choose one that its own policy permits.
+    pub(crate) fn share_channels(&self, file: FileId) -> impl Iterator<Item = ChannelId> + '_ {
+        self.origins.get(&file).into_iter().flatten().map(|origin| origin.channel)
+    }
+
     /// Whether `file` was already observed as deleted in this workspace.
     #[must_use]
     pub fn is_deleted(&self, file: FileId) -> bool {

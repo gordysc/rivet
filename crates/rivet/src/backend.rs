@@ -148,6 +148,8 @@ impl PendingUpload {
 /// One delayed callback queued by [`Backend::delay`] on [`Backend::Null`] so tests can fire
 /// timer callbacks alongside [`App::tick`] without wall-clock sleeps.
 pub struct DelayedTask {
+    /// Whether the callback can change what the window shows.
+    refresh: bool,
     /// Session generation captured when the timer was scheduled.
     session: u64,
     /// Callback to run on the UI thread when the timer fires.
@@ -159,7 +161,9 @@ impl DelayedTask {
     pub fn run(self, app: &mut App) {
         if app.backend.is_session(self.session) {
             (self.run)(app);
-            app.changed();
+            if self.refresh {
+                app.changed();
+            }
         }
     }
 }
@@ -447,6 +451,8 @@ pub struct Live {
     gateway_generation: u64,
     /// Which account and workspace session is current, so late HTTP answers are ignored.
     session: u64,
+    /// Only present while an agent starts an API request. Closing its sender cancels that request.
+    pub(crate) agent: Option<tokio::sync::watch::Receiver<()>>,
     /// Running file uploads keyed by local attachment ID; dropping a handle stops its transfer.
     uploads: HashMap<u64, (UploadHandle, Arc<AtomicBool>)>,
     /// Running file downloads keyed by local download ID; dropping a handle stops its transfer.
@@ -478,6 +484,7 @@ impl Backend {
             api: None,
             gateway: None,
             gateway_generation: 0,
+            agent: None,
             session: 0,
             uploads: HashMap::new(),
             downloads: HashMap::new(),
@@ -567,7 +574,7 @@ impl Backend {
     }
 
     /// Delivers a background query without a window update that could mark the visible channel read.
-    pub(crate) fn query<M: Method>(&mut self, request: M, done: impl FnOnce(&mut App, Result<M::Output, ApiError>) + Send + 'static) {
+    pub(crate) fn read<M: Method>(&mut self, request: M, done: impl FnOnce(&mut App, Result<M::Output, ApiError>) + Send + 'static) {
         self.call_with(None, request, false, done);
     }
 
@@ -636,13 +643,25 @@ impl Backend {
                 let session = live.session;
                 // Clone the `Arc` pointer so the spawned task shares the `OnceLock` handle.
                 let window = Arc::clone(&live.window);
+                let mut agent = live.agent.clone();
                 live.runtime.spawn(async move {
-                    let answer = api.call(request).await;
+                    let answer = if let Some(cancel) = &mut agent {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.changed() => return,
+                            result = api.call(request) => result,
+                        }
+                    } else {
+                        api.call(request).await
+                    };
                     if let Some(window) = window.get() {
                         window.update(move |app, tx| {
-                            if app.backend.is_session(session) {
+                            // Stop can race with a reply that is already in the window queue.
+                            if app.backend.is_session(session) && agent.is_none_or(|rx| rx.has_changed().is_ok()) {
                                 deliver(app, answer);
-                                app.sync_title(tx);
+                                if refresh_window {
+                                    app.sync_title(tx);
+                                }
                             }
                         });
                     }
@@ -1092,12 +1111,13 @@ impl Backend {
         &mut self,
         id: u64,
         file: FileId,
-        dest_dir: PathBuf,
+        dest_dir: impl Into<download::Destination>,
         name: String,
         expected_size: Option<u64>,
         on_progress: impl Fn(&mut App, DownloadProgress) + Send + Sync + 'static,
         on_done: impl FnOnce(&mut App, Result<PathBuf, ApiError>, Option<&mut Tx>) + Send + 'static,
     ) {
+        let dest_dir = dest_dir.into();
         self.cancel_download(id);
         let cancelled = Arc::new(AtomicBool::new(false));
         match self {
@@ -1106,7 +1126,7 @@ impl Backend {
                 null.downloads.push(PendingDownload {
                     id,
                     file,
-                    dest_dir,
+                    dest_dir: dest_dir.path().to_owned(),
                     name,
                     expected_size,
                     workspace: null.workspace,
@@ -1293,24 +1313,38 @@ impl Backend {
     /// [`Backend::Null`] holds the callback for deterministic test execution via
     /// [`Backend::take_delayed`].
     pub fn delay(&mut self, delay: std::time::Duration, done: impl FnOnce(&mut App) + Send + 'static) {
+        let _ = self.timer(delay, true, done);
+    }
+
+    /// A read deadline must leave the read position and the window alone.
+    pub(crate) fn timer(
+        &mut self,
+        delay: std::time::Duration,
+        refresh: bool,
+        done: impl FnOnce(&mut App) + Send + 'static,
+    ) -> Option<tokio::task::AbortHandle> {
         match self {
             Self::Null(null) => {
-                null.delayed.push(DelayedTask { session: null.session, run: Box::new(done) });
+                null.delayed.push(DelayedTask { refresh, session: null.session, run: Box::new(done) });
+                None
             }
             Self::Live(live) => {
                 let session = live.session;
                 let window = Arc::clone(&live.window);
-                live.runtime.spawn(async move {
+                let task = live.runtime.spawn(async move {
                     tokio::time::sleep(delay).await;
                     if let Some(window) = window.get() {
                         window.update(move |app, _| {
                             if app.backend.is_session(session) {
                                 done(app);
-                                app.changed();
+                                if refresh {
+                                    app.changed();
+                                }
                             }
                         });
                     }
                 });
+                Some(task.abort_handle())
             }
         }
     }

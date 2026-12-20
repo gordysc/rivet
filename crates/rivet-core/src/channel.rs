@@ -290,6 +290,28 @@ pub struct MarkRead {
 }
 method!(MarkRead, "channels.markRead" => Membership);
 
+/// Counts unread messages for one page of joined conversations.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UnreadCounts {
+    /// At most 25 IDs. The server omits conversations the caller has left.
+    pub channels: Vec<ChannelId>,
+}
+method!(UnreadCounts, "channels.unreadCounts" => Vec<UnreadCount>);
+
+/// A read position and both counts from the same snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "sqlx", derive(sqlx::FromRow))]
+pub struct UnreadCount {
+    /// Joined conversation.
+    pub channel: ChannelId,
+    /// The last position the caller has read.
+    pub last_read: EventSeq,
+    /// Other people's visible text messages after that position in the main timeline.
+    pub unread: i64,
+    /// Unread mentions, including direct messages.
+    pub mentions: i64,
+}
+
 /// Marks a channel unread starting from `message`, moving the caller's read position to just
 /// before it on all their devices.
 #[derive(Clone, Debug, Serialize, Deserialize)]

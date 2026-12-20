@@ -1,0 +1,18 @@
+# Isolate the Windows ABI here. The desktop crate still forbids unsafe code.
+[package]
+name = "rivet-pipe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+# Foundation frees handles. Security and Authorization read tokens and the pipe owner.
+# Pipes identifies the server. Threading opens that process for a limited query.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+# The Windows ABI needs unsafe calls. Keep the desktop's stricter lint policy unchanged.
+[lints.rust]
+missing_docs = "deny"
+unsafe_op_in_unsafe_fn = "deny"

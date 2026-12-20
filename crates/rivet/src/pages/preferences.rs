@@ -34,7 +34,7 @@ pub fn view(app: &App, ui: &mut Ui<'_>, cx: &Cx<App>) {
         Section::Shortcuts => shortcuts_section(k),
         // Its columns need more room than the other sections do, so large text stacks them sooner.
         Section::Writing => writing_help::view(app, k, stacked || k.text_scale() > 1.1, &mut menus),
-        Section::Agents => agents_section(app, k),
+        Section::Agents => super::agents::settings(app, k),
         Section::General => updates::view(app, k),
     };
     let pane = el()
@@ -426,25 +426,6 @@ fn accessibility_section(app: &App, k: &Kit, system_reduced_motion: bool) -> El 
             "Always underline links in messages so they don't rely on color alone.",
             underline_switch,
         ))
-}
-
-/// Shows the scope of local access beside the switch.
-fn agents_section(app: &App, k: &Kit) -> El {
-    let switch = Switch::new(app.preferences.mcp)
-        .key("pref-mcp")
-        .label("Allow local agents to read Rivet")
-        .hide_label()
-        .on_toggle(|app: &mut App| {
-            let action = crate::actions::preferences::SetMcp { enabled: !app.preferences.mcp };
-            crate::actions::run(app, action, |_| {});
-        })
-        .build(k);
-    col().w_full().padding(20.0).child(settings::setting_row(
-        k,
-        "Allow local agents to read Rivet",
-        "Any program under your computer account can use MCP to read messages, files and drafts while Rivet is open.",
-        switch,
-    ))
 }
 
 /// Draws the Keyboard shortcuts section directly from [`SHORTCUTS`].

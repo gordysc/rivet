@@ -3715,6 +3715,42 @@ pub fn bookmarks_preview_scene(app: &mut App) {
     seed_bookmarks(app, 4);
 }
 
+/// A first connection requests read access.
+pub fn agent_question_scene(app: &mut App) {
+    crate::mcp::example(app, true);
+}
+
+/// An idle agent can be stopped from the conversation.
+pub fn agent_connected_scene(app: &mut App) {
+    crate::mcp::example(app, false);
+}
+
+/// Local choices include one hidden conversation.
+pub fn agent_settings_scene(app: &mut App) {
+    agent_connected_scene(app);
+    app.agents.book.download_folder = Some("/home/maya/Downloads/Rivet".into());
+    app.agents.book.channels.insert(channel_id(LAUNCH));
+    agents_scene(app);
+}
+
+/// Recent actions link to their results by ID.
+pub fn agent_activity_scene(app: &mut App) {
+    agent_settings_scene(app);
+    app.agents.history_open = true;
+    for (index, action) in ["channels.list", "messages.history", "files.list"].iter().enumerate() {
+        let mut target = crate::mcp::Target::current(app);
+        if *action == "messages.history" {
+            target.channel = Some(channel_id(LAUNCH));
+        }
+        app.agents.book.history.push_back(crate::mcp::Entry {
+            agent: 0,
+            action: (*action).into(),
+            at: app.now - jiff::SignedDuration::from_secs(index as i64 * 180),
+            target,
+        });
+    }
+}
+
 /// The workspace app behind the build and release scenes.
 fn build_bot() -> Member {
     Member {

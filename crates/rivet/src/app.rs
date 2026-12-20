@@ -169,6 +169,8 @@ impl ManualUnread {
 pub struct Home {
     /// Bookmark controls and requests for the current channel.
     pub(crate) bookmarks: bookmarks::Bookmarks,
+    /// Dropping the workspace ends all live subscriptions.
+    pub(crate) news: crate::actions::news::News,
     /// App controls and the current form live only in this workspace session.
     pub(crate) blocks: crate::ui::blocks::State,
     /// What the server has told us.
@@ -265,6 +267,7 @@ impl Home {
         Self {
             store,
             bookmarks: bookmarks::Bookmarks::default(),
+            news: Default::default(),
             connection: Connection::Connecting,
             showing_cached: false,
             synced_at: None,
@@ -564,6 +567,8 @@ pub struct App {
     pub preferences: Preferences,
     /// Local agent access. Demo and diagnostic windows never listen.
     pub(crate) mcp: Option<crate::mcp::Service>,
+    /// Local decisions, activity and the pending question. These never enter an action output.
+    pub(crate) agents: crate::mcp::Agents,
     /// Background thread that writes `preferences` in order off the UI thread.
     preferences_saver: Option<Arc<saved::Saver<Preferences>>>,
     /// The active Preferences section while the Preferences dialog is open.
@@ -643,6 +648,7 @@ impl App {
             workspace_menu: false,
             preferences: Preferences::default(),
             mcp: None,
+            agents: Default::default(),
             preferences_saver: None,
             preferences_open: None,
             composer_layouts: ComposerLayouts::default(),
@@ -1011,6 +1017,7 @@ impl App {
     /// stay when it's the same workspace.
     pub fn show(&mut self, mut store: Store) {
         let workspace = store.workspace().id;
+        crate::actions::news::close(self);
         let old = self.home.take().filter(|old| old.store.workspace().id == workspace);
         let last = match &old {
             Some(old) => old.heading_to.or_else(|| old.transcript.place().map(|place| place.channel)),
@@ -1241,6 +1248,9 @@ impl App {
                 }
                 if let Some(message) = expand_candidate {
                     self.request_expansions_for(&message);
+                }
+                if applied.applied {
+                    crate::actions::news::publish(self, &notify_event);
                 }
                 self.on_gateway_event_notify(&notify_event, &applied, during_catch_up);
                 self.on_gateway_event_status(seq, &notify_event);
@@ -2700,7 +2710,7 @@ impl App {
         }
     }
 
-    /// Closes the topmost open overlay in one consistent Escape order:
+    /// Escape first refuses an agent question, then cancels a pending join, then closes the first open item below.
     /// 1. Confirmation dialog (`confirm`), then the app prompt, picker, or form (`home.blocks`)
     /// 2. Full-window file viewer (`home.files.viewer`)
     /// 3. Workspace invite dialog (`invite`)
@@ -2748,6 +2758,10 @@ impl App {
     ///
     /// Restores keyboard focus cleanly on close. Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
+        if self.agents.question.is_some() {
+            crate::mcp::answer(self, false);
+            return true;
+        }
         if self.account.is_some() && self.sign_in.invite.is_some() {
             self.cancel_join();
             return true;

@@ -80,7 +80,7 @@ impl_no_secret!(CreateGroup { name, handle, description, default_channels, membe
 impl Action for CreateGroup {
     const NAME: &'static str = "groups.create";
     const DESCRIPTION: &'static str = "Create a workspace user group.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = Group;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -142,7 +142,7 @@ impl_no_secret!(UpdateGroup { group, name, handle, description, default_channels
 impl Action for UpdateGroup {
     const NAME: &'static str = "groups.update";
     const DESCRIPTION: &'static str = "Update a user group's name, handle, description, or default channels.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = Group;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -202,7 +202,7 @@ impl_no_secret!(SetGroupMembers { group, members });
 impl Action for SetGroupMembers {
     const NAME: &'static str = "groups.set_members";
     const DESCRIPTION: &'static str = "Replace the member list of a user group.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = Group;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -233,7 +233,7 @@ impl_no_secret!(DisableGroup { group });
 impl Action for DisableGroup {
     const NAME: &'static str = "groups.disable";
     const DESCRIPTION: &'static str = "Disable a user group.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = Group;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -263,7 +263,7 @@ impl_no_secret!(EnableGroup { group });
 impl Action for EnableGroup {
     const NAME: &'static str = "groups.enable";
     const DESCRIPTION: &'static str = "Re-enable a disabled user group.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = Group;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {

@@ -276,7 +276,7 @@ impl_no_secret!(ForwardMessage { message, channel, thread, broadcast, text, nonc
 impl Action for ForwardMessage {
     const NAME: &'static str = "messages.forward";
     const DESCRIPTION: &'static str = "Forward a message to another channel or thread.";
-    const EFFECT: Effect = Effect::Send;
+    const EFFECT: Effect = Effect::Access;
     type Output = Message;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -417,18 +417,7 @@ impl Action for ListPins {
     type Output = pins::ListOutput;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        let workspace = match require_workspace(app) {
-            Ok(id) => id,
-            Err(error) => {
-                done(Err(error));
-                return;
-            }
-        };
-        let (id, completion) = app.actions.register(Some(workspace), done);
-        dispatch_pins_list(app, self.channel, move |app, answer| {
-            app.actions.finish(id);
-            completion.resolve(answer.map(|(output, _)| output).map_err(ActionError::from));
-        });
+        super::read_workspace(app, pins::List { channel: self.channel }, done);
     }
 }
 
@@ -477,7 +466,7 @@ impl_no_secret!(RemovePin { message, channel });
 impl Action for RemovePin {
     const NAME: &'static str = "pins.remove";
     const DESCRIPTION: &'static str = "Unpin a message from its channel.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Destroy;
     type Output = Empty;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -519,19 +508,11 @@ impl Action for ListSaved {
     type Output = saved::ListOutput;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        let workspace = match require_workspace(app) {
-            Ok(id) => id,
-            Err(error) => {
-                done(Err(error));
-                return;
-            }
-        };
-        let limit = self.limit.unwrap_or(saved::MAX_PAGE).clamp(1, saved::MAX_PAGE);
-        let (id, completion) = app.actions.register(Some(workspace), done);
-        dispatch_saved_list(app, saved::List { state: self.state, after: self.after, limit }, move |app, answer| {
-            app.actions.finish(id);
-            completion.resolve(answer.map(|(output, _)| output).map_err(ActionError::from));
-        });
+        super::read_workspace(
+            app,
+            saved::List { state: self.state, after: self.after, limit: self.limit.unwrap_or(saved::MAX_PAGE).clamp(1, saved::MAX_PAGE) },
+            done,
+        );
     }
 }
 
@@ -617,7 +598,7 @@ impl_no_secret!(RemoveSaved { message });
 impl Action for RemoveSaved {
     const NAME: &'static str = "saved.remove";
     const DESCRIPTION: &'static str = "Remove a message from saved items.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Destroy;
     type Output = Empty;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -653,7 +634,7 @@ impl_no_secret!(RemoveLinkPreview { message, url, channel });
 impl Action for RemoveLinkPreview {
     const NAME: &'static str = "links.remove_preview";
     const DESCRIPTION: &'static str = "Remove one or all link previews from a message.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Destroy;
     type Output = Empty;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
