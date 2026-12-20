@@ -415,6 +415,6 @@ impl Action for SetMcp {
             service.set_enabled(self.enabled);
         }
         app.save_preferences();
-        done(Ok(app.preferences));
+        done(Ok(app.preferences.clone()));
     }
 }
