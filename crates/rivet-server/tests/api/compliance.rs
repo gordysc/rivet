@@ -43,7 +43,7 @@ const DAY_SECS: u64 = 24 * 60 * 60;
 
 /// Starts a test server with a controlled clock and local file storage, returning the address,
 /// shared [`App`] handle (for deterministic worker passes), temp folder, and [`Storage`].
-async fn serve_compliance(db: PgPool, clock: Clock, compliance: ComplianceOptions) -> (String, App, TempDir, Storage) {
+pub(super) async fn serve_compliance(db: PgPool, clock: Clock, compliance: ComplianceOptions) -> (String, App, TempDir, Storage) {
     let dir = tempfile::tempdir().unwrap();
     let storage = Storage::local(dir.path()).unwrap();
     let options = AppOptions {

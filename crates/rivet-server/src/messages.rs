@@ -1266,12 +1266,12 @@ async fn apply_delete(
     // any rows, so `files_queue_deletions` sees the preserved keys and keeps the stored bytes intact.
     compliance::preserve_message_on_delete(change, before, now).await?;
 
-    // Delete files attached only to this message; detach files still shown by forwarded messages so
-    // readers of those forwards keep access and the sweep never removes them.
+    // Detach files still visible in forwards, lists or other message blocks.
     let mut removed_files: Vec<(String, Option<String>)> = sqlx::query_as(
         "delete from files f
           where f.message_id = $1
             and not exists (select from forwarded_files ff where ff.file_id = f.id)
+            and not exists (select from list_item_values v where v.file_id = f.id)
             and not exists (select from message_block_files mbf where mbf.file_id = f.id and mbf.message_id <> $1)
          returning storage_key, thumbnail_key",
     )
@@ -1294,6 +1294,7 @@ async fn apply_delete(
               where f.id = any($1)
                 and f.message_id is null
                 and not exists (select from forwarded_files ff where ff.file_id = f.id)
+                and not exists (select from list_item_values v where v.file_id = f.id)
                 and not exists (select from message_block_files mbf where mbf.file_id = f.id)
                 and not exists (select from scheduled_message_files smf where smf.file_id = f.id)
                 and not exists (select from workspaces w where w.icon_file_id = f.id)

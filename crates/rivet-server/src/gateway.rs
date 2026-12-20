@@ -608,7 +608,7 @@ fn effect(payload: &str) -> Effect {
         Ok(Event::ChannelJoined { entry }) => Effect::Joined(entry.channel.id),
         Ok(Event::ChannelLeft { channel }) => Effect::Left(channel),
         Ok(Event::ChannelDeleted { channel }) => Effect::Deleted(channel),
-        Ok(Event::ListUpdated { list }) => Effect::ListGained(list.id),
+        Ok(Event::ListUpdated { list, .. }) => Effect::ListGained(list.id),
         Ok(Event::ListRemoved { list }) => Effect::ListLost(list),
         Ok(Event::WorkspaceImported) => Effect::Reload,
         Ok(Event::MemberUpdated { member }) => {
@@ -1019,6 +1019,13 @@ impl Connection {
             }
             if let Some(peers) = &visible_peers
                 && is_hidden_member_update(&event, peers)
+            {
+                continue;
+            }
+            // Grants can target a member or channel. Content events already pass the list
+            // audience check in the query above. Both checks use the same snapshot.
+            if event_tag(&event.payload) == Some("list_updated")
+                && !matches!(effect(&event.payload), Effect::ListGained(id) if self.lists.contains(&id))
             {
                 continue;
             }

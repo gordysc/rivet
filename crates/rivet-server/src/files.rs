@@ -833,6 +833,15 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
             .bind(file.id)
             .fetch_all(change.db())
             .await?;
+    // A single file can appear in several cells on the same item.
+    let affected_items = sqlx::query_as(
+        "select distinct list_id, item_id from list_item_values
+          where workspace_id = $1 and file_id = $2 order by list_id, item_id",
+    )
+    .bind(actor.workspace)
+    .bind(file.id)
+    .fetch_all(change.db())
+    .await?;
     // Read keys from the deleted row so a concurrent thumbnail update can't be missed.
     let (storage_key, thumbnail_key): (String, Option<String>) =
         sqlx::query_as("delete from files where id = $1 returning storage_key, thumbnail_key").bind(file.id).fetch_one(change.db()).await?;
@@ -844,6 +853,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     let keys = compliance::unheld_storage_keys(change.db(), keys).await?;
 
     notify_file_messages(&mut change, file.message_id, &forwarded_msgs).await?;
+    crate::lists::announce_file_deleted(&mut change, &affected_items).await?;
     if !affected_scheduled.is_empty() {
         let now = reminders::pg_timestamp(app.now())?;
         scheduled::on_file_deleted(&mut change, &affected_scheduled, now).await?;

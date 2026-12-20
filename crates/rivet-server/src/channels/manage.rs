@@ -123,6 +123,7 @@ pub(super) async fn archive(app: App, actor: Actor, req: Archive) -> Result<Chan
     let updated = fetch(change.db(), channel.id).await?;
     announce_tagged(&mut change, updated.clone(), Some("channel.archived")).await?;
     messages::record(&mut change, &actor, channel.id, MessageKind::Notice, "archived the channel.").await?;
+    lists::on_channel_archive_changed(&mut change, channel.id).await?;
     change.commit().await?;
     Ok(updated)
 }
@@ -146,6 +147,7 @@ pub(super) async fn unarchive(app: App, actor: Actor, req: Unarchive) -> Result<
     let updated = fetch(change.db(), channel.id).await?;
     announce(&mut change, updated.clone()).await?;
     messages::record(&mut change, &actor, channel.id, MessageKind::Notice, "unarchived the channel.").await?;
+    lists::on_channel_archive_changed(&mut change, channel.id).await?;
     change.commit().await?;
     Ok(updated)
 }

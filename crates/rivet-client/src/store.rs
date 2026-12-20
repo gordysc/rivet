@@ -3157,9 +3157,9 @@ impl Store {
                 self.reconcile_emoji();
                 applied.emoji = true;
             }
-            Event::ListUpdated { list } => {
+            Event::ListUpdated { list, access } => {
                 let id = list.id;
-                self.lists.on_list_updated(seq, list);
+                self.lists.on_list_updated(seq, list, access);
                 applied.list = Some(id);
             }
             Event::ListRemoved { list } => {
@@ -3172,6 +3172,10 @@ impl Store {
             }
             Event::ListViewsUpdated { list, views } => {
                 self.lists.on_views_updated(seq, list, views);
+                applied.list = Some(list);
+            }
+            Event::ListPositionsUpdated { list, positions } => {
+                self.lists.on_positions_updated(seq, list, positions);
                 applied.list = Some(list);
             }
             Event::ListItemUpdated { item } => {

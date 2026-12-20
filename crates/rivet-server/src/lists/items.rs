@@ -23,8 +23,12 @@ use crate::change::{Audience, Change};
 use crate::lists::{FieldIdMap, OptionIdMap, fields, member_can_read, require_edit_content, require_view, views};
 use crate::{App, Error, Result, channels, messages};
 
-/// Maximum byte length of an encoded item pagination cursor.
-const MAX_CURSOR_BYTES: usize = 512;
+/// Long text can use four UTF-8 bytes per character. Two base64 passes grow it by less
+/// than a factor of two, with extra space for the sort tag, item ID and separators.
+const MAX_CURSOR_BYTES: usize = 8 * rivet_core::lists::MAX_LONG_TEXT_VALUE + 256;
+
+/// Limits each rank update to 100 IDs and keys, regardless of sibling count.
+const RANK_BATCH: usize = 100;
 
 /// Static SQL predicate evaluating a bound JSONB array (`$4::jsonb`) of [`SqlFilter`] clauses
 /// against item alias `i`. Uses only bound parameters and never interpolates text into SQL.
@@ -260,6 +264,44 @@ async fn fetch_item(
     Ok(row.into_item(values.remove(&id).unwrap_or_default()))
 }
 
+/// Publishes each affected item once after the file deletion cascades to its cells.
+///
+/// # Errors
+///
+/// Returns an error if the database cannot load the items or save their events.
+pub(crate) async fn announce_file_deleted(change: &mut Change, affected: &[(ListId, ListItemId)]) -> Result<()> {
+    let workspace = change.workspace();
+    // The caller orders rows by list so each group shares one schema lookup.
+    for group in affected.chunk_by(|a, b| a.0 == b.0) {
+        let list = group[0].0;
+        let schema = fields::fetch_fields(change.db(), workspace, list).await?;
+        for batch in group.chunks(MAX_ITEM_PAGE as usize) {
+            let ids: Vec<_> = batch.iter().map(|&(_, item)| item).collect();
+            let rows: Vec<ItemRow> = sqlx::query_as(
+                "select id, list_id, parent_id, title, position, completed_at, completed_by,
+                        subitem_count, comment_count, created_by, created_at, updated_at
+                   from list_items
+                  where workspace_id = $1 and list_id = $2 and id = any($3) order by id",
+            )
+            .bind(workspace)
+            .bind(list)
+            .bind(&ids)
+            .fetch_all(change.db())
+            .await?;
+            let mut values = fetch_values_map(change.db(), workspace, list, &schema, &ids).await?;
+            let events: Vec<_> = rows
+                .into_iter()
+                .map(|row| {
+                    let cells = values.remove(&row.id).unwrap_or_default();
+                    (Audience::List(list), Event::ListItemUpdated { item: row.into_item(cells) })
+                })
+                .collect();
+            change.log_many(&events).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Applies a partial map of validated field changes to `item_id` without touching omitted fields.
 async fn apply_value_changes(
     db: &mut PgConnection,
@@ -373,8 +415,7 @@ async fn notify_newly_assigned(
 ///
 /// Only rebalances the single sibling group if the computed key would exceed [`MAX_RANK_LEN`].
 async fn compute_position(
-    db: &mut PgConnection,
-    workspace: WorkspaceId,
+    change: &mut Change,
     list_id: ListId,
     parent_id: Option<ListItemId>,
     exclude: Option<ListItemId>,
@@ -390,15 +431,22 @@ async fn compute_position(
         return Err(ApiError::invalid("An item can't be placed relative to itself.").into());
     }
 
+    let workspace = change.workspace();
     for attempt in 0..2 {
-        let (lo, hi) = resolve_bounds(db, workspace, list_id, parent_id, exclude, after, before).await?;
+        let (lo, hi) = resolve_bounds(change.db(), workspace, list_id, parent_id, exclude, after, before).await?;
         if let Some(pos) = rank_between(lo.as_deref(), hi.as_deref())
             && pos.len() <= MAX_RANK_LEN
         {
             return Ok(pos);
         }
         if attempt == 0 {
-            rebalance_siblings(db, workspace, list_id, parent_id).await?;
+            let mut changed = rebalance_siblings(change.db(), workspace, list_id, parent_id).await?;
+            // The moved item gets its final rank in the full item event below.
+            changed.retain(|(id, _)| Some(*id) != exclude);
+            for batch in changed.chunks(RANK_BATCH) {
+                let event = Event::ListPositionsUpdated { list: list_id, positions: batch.to_vec() };
+                change.log(Audience::List(list_id), &event).await?;
+            }
         }
     }
     Err(ApiError::invalid("Couldn't place the item there. Try again.").into())
@@ -519,9 +567,14 @@ async fn resolve_bounds(
 
 /// Reassigns evenly spaced rank keys within one sibling group (preserving current order) in the
 /// rare event a single key grows past [`MAX_RANK_LEN`].
-async fn rebalance_siblings(db: &mut PgConnection, workspace: WorkspaceId, list_id: ListId, parent_id: Option<ListItemId>) -> Result<()> {
-    let ids: Vec<ListItemId> = sqlx::query_scalar(
-        "select id from list_items
+async fn rebalance_siblings(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    list_id: ListId,
+    parent_id: Option<ListItemId>,
+) -> Result<Vec<(ListItemId, String)>> {
+    let rows: Vec<(ListItemId, String)> = sqlx::query_as(
+        "select id, position from list_items
           where workspace_id = $1 and list_id = $2 and parent_id is not distinct from $3
           order by position collate \"C\" asc, id asc",
     )
@@ -530,25 +583,31 @@ async fn rebalance_siblings(db: &mut PgConnection, workspace: WorkspaceId, list_
     .bind(parent_id)
     .fetch_all(&mut *db)
     .await?;
-    if ids.is_empty() {
-        return Ok(());
-    }
-    // Use a temporary `!` prefix (outside `RANK_ALPHABET`) first so the unique position index
-    // cannot collide while writing fresh ranks.
+    let fresh = even_ranks(rows.len());
+    let (ids, ranks): (Vec<_>, Vec<_>) =
+        rows.into_iter().zip(fresh).filter_map(|((id, old), rank)| (old != rank).then_some((id, rank))).unzip();
+    // Move changed keys outside the rank alphabet first to avoid unique index collisions.
     sqlx::query(
         "update list_items set position = '!' || id::text
-          where workspace_id = $1 and list_id = $2 and parent_id is not distinct from $3",
+          where workspace_id = $1 and list_id = $2 and id = any($3)",
     )
     .bind(workspace)
     .bind(list_id)
-    .bind(parent_id)
+    .bind(&ids)
     .execute(&mut *db)
     .await?;
-    let fresh = even_ranks(ids.len());
-    for (id, pos) in ids.into_iter().zip(fresh) {
-        sqlx::query("update list_items set position = $2 where id = $1").bind(id).bind(pos).execute(&mut *db).await?;
-    }
-    Ok(())
+    sqlx::query(
+        "update list_items i set position = r.rank
+           from unnest($3::uuid[], $4::text[]) as r(id, rank)
+          where i.workspace_id = $1 and i.list_id = $2 and i.id = r.id",
+    )
+    .bind(workspace)
+    .bind(list_id)
+    .bind(&ids)
+    .bind(&ranks)
+    .execute(db)
+    .await?;
+    Ok(ids.into_iter().zip(ranks).collect())
 }
 
 /// Copies all top-level items, subitems and field values from `source_list` into `dest_list`
@@ -702,7 +761,7 @@ pub(super) async fn create_item(app: App, actor: Actor, req: CreateItem) -> Resu
     let list_fields = fields::fetch_fields(change.db(), actor.workspace, req.list).await?;
     let wrapped: BTreeMap<FieldId, Option<FieldValue>> = req.values.into_iter().map(|(k, v)| (k, Some(v))).collect();
     let normalized = fields::validate_values(change.db(), &actor, &list_fields, wrapped, now).await?;
-    let position = compute_position(change.db(), actor.workspace, req.list, req.parent, None, req.after, req.before).await?;
+    let position = compute_position(&mut change, req.list, req.parent, None, req.after, req.before).await?;
 
     let item_id = ListItemId::new();
     sqlx::query(
@@ -870,7 +929,7 @@ pub(super) async fn move_item(app: App, actor: Actor, req: MoveItem) -> Result<L
         }
     };
 
-    let new_pos = compute_position(change.db(), actor.workspace, req.list, target_parent, Some(before.id), req.after, req.before).await?;
+    let new_pos = compute_position(&mut change, req.list, target_parent, Some(before.id), req.after, req.before).await?;
 
     sqlx::query(
         "update list_items set parent_id = $4, position = $5, updated_at = $6

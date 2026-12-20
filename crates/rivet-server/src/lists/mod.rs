@@ -19,6 +19,8 @@ mod views;
 
 use std::collections::{HashMap, HashSet};
 
+pub(crate) use items::announce_file_deleted;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::Timestamp;
@@ -219,67 +221,113 @@ pub(super) async fn require_view(db: &mut PgConnection, actor: &Actor, list_id: 
         return Ok(ResolvedList { list, access, channel_archived: channel.archived, unjoined_channel_edit });
     }
 
-    // Standalone list: private to owner unless shared directly or through a readable channel.
-    if list.owner == actor.member {
-        return Ok(ResolvedList { list, access: ListAccess::Manage, channel_archived: false, unjoined_channel_edit: false });
+    let grant = standalone_grants(db, actor.workspace, list.id, &[actor.member]).await?.pop().ok_or_else(list_not_found)?;
+    let access = grant.access(list.owner).ok_or_else(list_not_found)?;
+    Ok(ResolvedList { list, access, channel_archived: false, unjoined_channel_edit: access == ListAccess::View && grant.can_join })
+}
+
+/// All routes by which one person can read or edit a standalone list.
+#[derive(sqlx::FromRow)]
+struct StandaloneGrant {
+    /// Recipient of a personal permission update.
+    member: MemberId,
+    /// Admins can manage lists only when they can already read them.
+    role: Role,
+    /// Access granted directly to the member.
+    direct: Option<ShareAccess>,
+    /// At least one readable channel shares the list.
+    via_channel: bool,
+    /// A joined channel allows editing and is active.
+    channel_edit: bool,
+    /// Joining an active public channel would grant edit access.
+    can_join: bool,
+}
+
+impl StandaloneGrant {
+    /// Combines all grants, keeping owner access even without any shares.
+    fn access(&self, owner: MemberId) -> Option<ListAccess> {
+        if self.member == owner {
+            Some(ListAccess::Manage)
+        } else if self.direct.is_none() && !self.via_channel {
+            None
+        } else if self.role >= Role::Admin {
+            Some(ListAccess::Manage)
+        } else if self.direct == Some(ShareAccess::Edit) || self.channel_edit {
+            Some(ListAccess::Edit)
+        } else {
+            Some(ListAccess::View)
+        }
     }
+}
 
-    let direct: Option<ShareAccess> =
-        sqlx::query_scalar("select access from list_member_shares where workspace_id = $1 and list_id = $2 and member_id = $3")
-            .bind(actor.workspace)
-            .bind(list.id)
-            .bind(actor.member)
-            .fetch_optional(&mut *db)
-            .await?;
-
-    let sees_public = actor.can_read_public_channels();
-    // Each matching channel share reports `(share_access, joined, channel_archived)`.
-    let channel_grants: Vec<(ShareAccess, bool, bool)> = sqlx::query_as(
-        "select lcs.access,
-                exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $3) as joined,
-                c.archived_at is not null as archived
-           from list_channel_shares lcs
-           join channels c on c.id = lcs.channel_id and c.workspace_id = lcs.workspace_id
-          where lcs.workspace_id = $1
-            and lcs.list_id = $2
-            and (exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $3)
-                 or (c.kind = 'public' and $4))",
+/// Resolves standalone access for each recipient in one query.
+/// Bots cannot use lists. Only regular members can see unjoined public channels.
+async fn standalone_grants(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    list: ListId,
+    members: &[MemberId],
+) -> Result<Vec<StandaloneGrant>> {
+    Ok(sqlx::query_as(
+        "select m.id as member, m.role, d.access as direct, g.via_channel, g.channel_edit, g.can_join
+           from members m
+           left join list_member_shares d on d.workspace_id = m.workspace_id and d.list_id = $2 and d.member_id = m.id
+           cross join lateral (
+               select count(*) > 0 as via_channel,
+                      count(*) filter (where s.access = 'edit' and c.archived_at is null and cm.member_id is not null) > 0 as channel_edit,
+                      count(*) filter (where s.access = 'edit' and c.archived_at is null and cm.member_id is null) > 0 as can_join
+                 from list_channel_shares s
+                 join channels c on c.id = s.channel_id and c.workspace_id = s.workspace_id
+                 left join channel_members cm on cm.channel_id = c.id and cm.member_id = m.id
+                where s.workspace_id = m.workspace_id and s.list_id = $2
+                  and (cm.member_id is not null or (c.kind = 'public' and m.role <> 'guest'))
+           ) g
+          where m.workspace_id = $1 and not m.is_bot
+            and m.id = any($3)
+          order by m.id",
     )
-    .bind(actor.workspace)
-    .bind(list.id)
-    .bind(actor.member)
-    .bind(sees_public)
-    .fetch_all(&mut *db)
-    .await?;
+    .bind(workspace)
+    .bind(list)
+    .bind(members)
+    .fetch_all(db)
+    .await?)
+}
 
-    let mut effective: Option<ListAccess> = direct.map(|a| match a {
-        ShareAccess::View => ListAccess::View,
-        ShareAccess::Edit => ListAccess::Edit,
-    });
-    let mut saw_unjoined_edit = false;
-    for (share_access, joined, ch_archived) in channel_grants {
-        let granted = match share_access {
-            ShareAccess::View => ListAccess::View,
-            ShareAccess::Edit if joined && !ch_archived => ListAccess::Edit,
-            ShareAccess::Edit => {
-                if !joined && !ch_archived {
-                    saw_unjoined_edit = true;
-                }
-                ListAccess::View
-            }
-        };
-        effective = Some(effective.map_or(granted, |prev| prev.max(granted)));
-    }
+/// Finds joined recipients before a channel or its share disappears.
+async fn share_members(db: &mut PgConnection, workspace: WorkspaceId, channel: ChannelId) -> Result<Vec<MemberId>> {
+    Ok(sqlx::query_scalar(
+        "select cm.member_id from channel_members cm join channels c on c.id = cm.channel_id
+          where c.workspace_id = $1 and c.id = $2 order by cm.member_id",
+    )
+    .bind(workspace)
+    .bind(channel)
+    .fetch_all(db)
+    .await?)
+}
 
-    let Some(mut access) = effective else {
-        return Err(list_not_found().into());
-    };
-    // Admins who already have visibility of a standalone list may manage (archive/delete) it,
-    // without ever bypassing visibility on unshared private lists.
-    if actor.role >= Role::Admin {
-        access = ListAccess::Manage;
+/// Reports effective permissions even when another route keeps the list visible.
+async fn announce_share(change: &mut Change, list: &WorkList, members: &[MemberId], revoke_public: bool) -> Result<()> {
+    let workspace = change.workspace();
+    if revoke_public {
+        // Include readers who joined or left after the revocation. The gateway skips those
+        // who retain access, and joined readers get their new permissions below.
+        change.log(Audience::Regulars, &Event::ListRemoved { list: list.id }).await?;
     }
-    Ok(ResolvedList { list, access, channel_archived: false, unjoined_channel_edit: access == ListAccess::View && saw_unjoined_edit })
+    let grants = standalone_grants(change.db(), workspace, list.id, members).await?;
+    // Bound the number of copies of the list description in each insert.
+    for batch in grants.chunks(100) {
+        let mut events = Vec::new();
+        for grant in batch {
+            let event = match grant.access(list.owner) {
+                Some(access) => Event::ListUpdated { list: list.clone(), access: Some(access) },
+                None if revoke_public && grant.role > Role::Guest => continue,
+                None => Event::ListRemoved { list: list.id },
+            };
+            events.push((Audience::Member(grant.member), event));
+        }
+        change.log_many(&events).await?;
+    }
+    Ok(())
 }
 
 /// Ensures `actor` may edit items and comments on `list_id` (requires `Edit` or `Manage`, and
@@ -463,10 +511,50 @@ pub(crate) async fn file_readable_via_list(db: &mut PgConnection, actor: &Actor,
 // Channel lifecycle hooks (keep gateway `lists` sets and clients in sync)
 // ---------------------------------------------------------------------------
 
-/// Announces newly accessible lists to `members` who just joined `channel`.
+/// Loads the lists that follow this channel or have a share through it.
+async fn channel_lists(db: &mut PgConnection, workspace: WorkspaceId, channel: ChannelId) -> Result<Vec<WorkList>> {
+    let rows: Vec<ListRow> = sqlx::query_as(
+        "select l.id, l.channel_id, l.owner_id, l.name, l.emoji, l.description, l.archived_at, l.created_at, l.updated_at
+           from lists l
+          where l.workspace_id = $1
+            and (l.channel_id = $2
+                 or exists(select from list_channel_shares lcs where lcs.list_id = l.id and lcs.channel_id = $2))
+          order by l.id",
+    )
+    .bind(workspace)
+    .bind(channel)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(Into::into).collect())
+}
+
+/// Refreshes standalone grants when archiving or reopening a channel changes edit access.
 ///
-/// For a private or direct channel, or for any guest joining any channel, every list owned by or
-/// shared with `channel` becomes newly readable and is sent via [`Event::ListUpdated`].
+/// # Errors
+///
+/// Returns an error if the database cannot read permissions or save events.
+pub(crate) async fn on_channel_archive_changed(change: &mut Change, channel: ChannelId) -> Result<()> {
+    let workspace = change.workspace();
+    let shared: Vec<ListRow> = sqlx::query_as(
+        "select l.id, l.channel_id, l.owner_id, l.name, l.emoji, l.description, l.archived_at, l.created_at, l.updated_at
+           from lists l join list_channel_shares s on l.id = s.list_id
+          where l.workspace_id = $1 and s.channel_id = $2 and s.access = 'edit'
+          order by l.id",
+    )
+    .bind(workspace)
+    .bind(channel)
+    .fetch_all(change.db())
+    .await?;
+    if !shared.is_empty() {
+        let members = share_members(change.db(), workspace, channel).await?;
+        for row in shared {
+            announce_share(change, &row.into(), &members, false).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Announces new lists and permission changes to members who joined the channel.
 ///
 /// # Errors
 ///
@@ -478,22 +566,18 @@ pub(crate) async fn on_channel_members_added(change: &mut Change, channel: Chann
     let workspace = change.workspace();
     let is_public: bool =
         sqlx::query_scalar("select kind = 'public' from channels where id = $1").bind(channel).fetch_one(change.db()).await?;
-    let rows: Vec<ListRow> = sqlx::query_as(
-        "select distinct l.id, l.channel_id, l.owner_id, l.name, l.emoji, l.description, l.archived_at, l.created_at, l.updated_at
-           from lists l
-          where l.workspace_id = $1
-            and (l.channel_id = $2
-                 or exists(select from list_channel_shares lcs where lcs.list_id = l.id and lcs.channel_id = $2))
-          order by l.id",
-    )
-    .bind(workspace)
-    .bind(channel)
-    .fetch_all(change.db())
-    .await?;
-    if rows.is_empty() {
+    let mut lists = Vec::new();
+    for list in channel_lists(change.db(), workspace, channel).await? {
+        if list.channel.is_none() {
+            // Joining a public channel can upgrade an existing view grant to edit.
+            announce_share(change, &list, added, false).await?;
+        } else {
+            lists.push(list);
+        }
+    }
+    if lists.is_empty() {
         return Ok(());
     }
-    let lists: Vec<WorkList> = rows.into_iter().map(Into::into).collect();
     let member_roles: Vec<(MemberId, Role)> =
         sqlx::query_as("select id, role from members where workspace_id = $1 and id = any($2) order by id")
             .bind(workspace)
@@ -507,14 +591,13 @@ pub(crate) async fn on_channel_members_added(change: &mut Change, channel: Chann
             continue;
         }
         for list in &lists {
-            change.log(Audience::Member(member), &Event::ListUpdated { list: list.clone() }).await?;
+            change.log(Audience::Member(member), &Event::ListUpdated { list: list.clone(), access: None }).await?;
         }
     }
     Ok(())
 }
 
-/// Announces [`Event::ListRemoved`] to `member` for any list they lost access to after leaving or
-/// being removed from `channel`.
+/// Announces lost or reduced list access after a member leaves the channel.
 ///
 /// # Errors
 ///
@@ -530,21 +613,11 @@ pub(crate) async fn on_channel_member_removed(change: &mut Change, channel: Chan
         return Ok(());
     };
     let is_regular = role > Role::Guest;
-    let candidate_ids: Vec<ListId> = sqlx::query_scalar(
-        "select distinct l.id
-           from lists l
-          where l.workspace_id = $1
-            and (l.channel_id = $2
-                 or exists(select from list_channel_shares lcs where lcs.list_id = l.id and lcs.channel_id = $2))
-          order by l.id",
-    )
-    .bind(workspace)
-    .bind(channel)
-    .fetch_all(change.db())
-    .await?;
-    for list_id in candidate_ids {
-        if !member_can_read(change.db(), workspace, member, is_regular, list_id).await? {
-            change.log(Audience::Member(member), &Event::ListRemoved { list: list_id }).await?;
+    for list in channel_lists(change.db(), workspace, channel).await? {
+        if list.channel.is_none() {
+            announce_share(change, &list, &[member], false).await?;
+        } else if !member_can_read(change.db(), workspace, member, is_regular, list.id).await? {
+            change.log(Audience::Member(member), &Event::ListRemoved { list: list.id }).await?;
         }
     }
     Ok(())
@@ -578,20 +651,25 @@ pub(crate) async fn on_channel_made_private(change: &mut Change, channel: Channe
     Ok(())
 }
 
-/// Pre-computed [`Event::ListRemoved`] notifications to emit after deleting a channel.
+/// Lists and recipients that the channel deletion will remove from the database.
 pub(crate) struct ChannelDeleteRemovals {
-    /// `(audience, list_id)` pairs to log once the channel row (and its cascades) are gone.
-    events: Vec<(Audience, ListId)>,
+    /// Lists deleted with the channel.
+    owned: Vec<ListId>,
+    /// Standalone lists that will lose one share.
+    shared: Vec<ListId>,
+    /// Joined members before deletion, including guests.
+    members: Vec<MemberId>,
+    /// Public lists also reach regular members outside the channel.
+    public: bool,
+    /// Guests need individual notices for deleted public lists.
+    guests: Vec<MemberId>,
 }
 
-/// Collects every list removal notification required before `channel` is deleted.
-///
-/// Must be called inside the delete [`Change`] before `delete from channels` cascades
-/// `channel_members`, channel-owned `lists`, and `list_channel_shares`.
+/// Collects list audiences before the channel deletion cascades.
 ///
 /// # Errors
 ///
-/// When the database fails.
+/// Returns an error if the database cannot read the lists or members.
 pub(crate) async fn plan_channel_deleted(
     db: &mut PgConnection,
     workspace: WorkspaceId,
@@ -608,118 +686,51 @@ pub(crate) async fn plan_channel_deleted(
             .bind(channel.id)
             .fetch_all(&mut *db)
             .await?;
-
-    let mut events = Vec::new();
-    if owned.is_empty() && shared.is_empty() {
-        return Ok(ChannelDeleteRemovals { events });
-    }
-
-    let channel_guests: Vec<MemberId> = sqlx::query_scalar(
-        "select cm.member_id from channel_members cm join members m on m.id = cm.member_id
-          where cm.channel_id = $1 and m.role = 'guest' order by cm.member_id",
-    )
-    .bind(channel.id)
-    .fetch_all(&mut *db)
-    .await?;
-
-    let channel_all: Vec<MemberId> = if channel.kind == ChannelKind::Public {
-        Vec::new()
+    let public = channel.kind == ChannelKind::Public;
+    let members =
+        if !shared.is_empty() || (!owned.is_empty() && !public) { share_members(db, workspace, channel.id).await? } else { Vec::new() };
+    let guests = if public && !owned.is_empty() {
+        sqlx::query_scalar(
+            "select cm.member_id from channel_members cm join members m on m.id = cm.member_id
+              where cm.channel_id = $1 and m.role = 'guest' order by cm.member_id",
+        )
+        .bind(channel.id)
+        .fetch_all(db)
+        .await?
     } else {
-        sqlx::query_scalar("select member_id from channel_members where channel_id = $1 order by member_id")
-            .bind(channel.id)
-            .fetch_all(&mut *db)
-            .await?
+        Vec::new()
     };
-
-    for list_id in owned {
-        if channel.kind == ChannelKind::Public {
-            events.push((Audience::Regulars, list_id));
-            for &guest in &channel_guests {
-                events.push((Audience::Member(guest), list_id));
-            }
-        } else {
-            for &member in &channel_all {
-                events.push((Audience::Member(member), list_id));
-            }
-        }
-    }
-
-    for list_id in shared {
-        if channel.kind == ChannelKind::Public {
-            // Gateway suppresses `Regulars` `ListRemoved` for anyone who retains another path.
-            events.push((Audience::Regulars, list_id));
-            for &guest in &channel_guests {
-                if !member_retains_without_channel(db, workspace, guest, false, list_id, channel.id).await? {
-                    events.push((Audience::Member(guest), list_id));
-                }
-            }
-        } else {
-            for &member in &channel_all {
-                let is_regular = !channel_guests.contains(&member);
-                if !member_retains_without_channel(db, workspace, member, is_regular, list_id, channel.id).await? {
-                    events.push((Audience::Member(member), list_id));
-                }
-            }
-        }
-    }
-
-    Ok(ChannelDeleteRemovals { events })
+    Ok(ChannelDeleteRemovals { owned, shared, members, public, guests })
 }
 
-/// Checks whether `member` still has read access to standalone `list_id` ignoring `excluded_channel`.
-async fn member_retains_without_channel(
-    db: &mut PgConnection,
-    workspace: WorkspaceId,
-    member: MemberId,
-    is_regular: bool,
-    list_id: ListId,
-    excluded_channel: ChannelId,
-) -> Result<bool> {
-    let retains: bool = sqlx::query_scalar(
-        "select exists (
-             select from lists l
-              where l.id = $4
-                and l.workspace_id = $1
-                and l.channel_id is null
-                and (
-                    l.owner_id = $2
-                    or exists(select from list_member_shares lms where lms.list_id = l.id and lms.member_id = $2)
-                    or exists(
-                        select from list_channel_shares lcs
-                        join channels c on c.id = lcs.channel_id
-                        where lcs.list_id = l.id
-                          and lcs.channel_id <> $5
-                          and (exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $2)
-                               or (c.kind = 'public' and $3))
-                    )
-                )
-         )",
-    )
-    .bind(workspace)
-    .bind(member)
-    .bind(is_regular)
-    .bind(list_id)
-    .bind(excluded_channel)
-    .fetch_one(db)
-    .await?;
-    Ok(retains)
-}
-
-/// Logs the planned [`Event::ListRemoved`] notifications after a channel has been deleted.
+/// Reports deleted lists and recalculates shared list access after the cascade.
 ///
 /// # Errors
 ///
-/// When the database fails.
+/// Returns an error if the database cannot read permissions or save events.
 pub(crate) async fn announce_channel_deleted(change: &mut Change, removals: ChannelDeleteRemovals) -> Result<()> {
-    for (audience, list) in removals.events {
-        change.log(audience, &Event::ListRemoved { list }).await?;
+    let workspace = change.workspace();
+    for list in removals.owned {
+        let recipients = if removals.public {
+            change.log(Audience::Regulars, &Event::ListRemoved { list }).await?;
+            &removals.guests
+        } else {
+            &removals.members
+        };
+        for &member in recipients {
+            change.log(Audience::Member(member), &Event::ListRemoved { list }).await?;
+        }
+    }
+    for id in removals.shared {
+        let list = fetch_list_row(change.db(), workspace, id).await?;
+        announce_share(change, &list, &removals.members, removals.public).await?;
     }
     Ok(())
 }
 
 /// Logs [`Event::ListUpdated`] to everyone who gained initial visibility of a newly created list.
 async fn announce_new_list(change: &mut Change, list: &WorkList, channel_kind: Option<ChannelKind>) -> Result<()> {
-    let event = Event::ListUpdated { list: list.clone() };
+    let event = Event::ListUpdated { list: list.clone(), access: None };
     match (list.channel, channel_kind) {
         (Some(ch), Some(ChannelKind::Public)) => {
             // `Channel(ch)` and `Outsiders(ch)` are disjoint and together cover every member who
@@ -979,7 +990,7 @@ async fn update(app: App, actor: Actor, req: Update) -> Result<WorkList> {
     .await?;
 
     let updated: WorkList = row.into();
-    change.log(Audience::List(updated.id), &Event::ListUpdated { list: updated.clone() }).await?;
+    change.log(Audience::List(updated.id), &Event::ListUpdated { list: updated.clone(), access: None }).await?;
     change.commit().await?;
     Ok(updated)
 }
@@ -1001,7 +1012,7 @@ async fn archive(app: App, actor: Actor, req: Archive) -> Result<WorkList> {
     .fetch_one(change.db())
     .await?;
     let updated: WorkList = row.into();
-    change.log(Audience::List(updated.id), &Event::ListUpdated { list: updated.clone() }).await?;
+    change.log(Audience::List(updated.id), &Event::ListUpdated { list: updated.clone(), access: None }).await?;
     change.commit().await?;
     Ok(updated)
 }
@@ -1026,7 +1037,7 @@ async fn unarchive(app: App, actor: Actor, req: Unarchive) -> Result<WorkList> {
     .fetch_one(change.db())
     .await?;
     let updated: WorkList = row.into();
-    change.log(Audience::List(updated.id), &Event::ListUpdated { list: updated.clone() }).await?;
+    change.log(Audience::List(updated.id), &Event::ListUpdated { list: updated.clone(), access: None }).await?;
     change.commit().await?;
     Ok(updated)
 }
@@ -1226,12 +1237,10 @@ async fn share(app: App, actor: Actor, req: Share) -> Result<ListShare> {
             .bind(now_sql)
             .fetch_optional(change.db())
             .await?;
-            let Some(target_role) = target_role else {
+            if target_role.is_none() {
                 return Err(ApiError::not_found("That person isn't an active member of this workspace.").into());
-            };
+            }
 
-            let had_access =
-                member_can_read(change.db(), actor.workspace, target_member, target_role > Role::Guest, resolved.list.id).await?;
             let existing_share: bool =
                 sqlx::query_scalar("select exists(select from list_member_shares where list_id = $1 and member_id = $2)")
                     .bind(resolved.list.id)
@@ -1258,9 +1267,7 @@ async fn share(app: App, actor: Actor, req: Share) -> Result<ListShare> {
             .fetch_one(change.db())
             .await?;
 
-            if !had_access {
-                change.log(Audience::Member(target_member), &Event::ListUpdated { list: resolved.list.clone() }).await?;
-            }
+            announce_share(&mut change, &resolved.list, &[target_member], false).await?;
             change.commit().await?;
             Ok(ListShare {
                 list: resolved.list.id,
@@ -1299,14 +1306,11 @@ async fn share(app: App, actor: Actor, req: Share) -> Result<ListShare> {
             .fetch_one(change.db())
             .await?;
 
-            if !existing_share {
-                let event = Event::ListUpdated { list: resolved.list.clone() };
-                if channel.kind == ChannelKind::Public {
-                    change.log(Audience::Channel(channel.id), &event).await?;
-                    change.log(Audience::Outsiders(channel.id), &event).await?;
-                } else {
-                    change.log(Audience::Channel(channel.id), &event).await?;
-                }
+            let recipients = share_members(change.db(), actor.workspace, channel.id).await?;
+            announce_share(&mut change, &resolved.list, &recipients, false).await?;
+            if !existing_share && channel.kind == ChannelKind::Public {
+                let event = Event::ListUpdated { list: resolved.list.clone(), access: None };
+                change.log(Audience::Outsiders(channel.id), &event).await?;
             }
             change.commit().await?;
             Ok(ListShare {
@@ -1357,15 +1361,7 @@ async fn unshare(app: App, actor: Actor, req: Unshare) -> Result<Empty> {
                 .execute(change.db())
                 .await?;
             if deleted.rows_affected() > 0 {
-                let role: Option<Role> = sqlx::query_scalar("select role from members where workspace_id = $1 and id = $2")
-                    .bind(actor.workspace)
-                    .bind(target_member)
-                    .fetch_optional(change.db())
-                    .await?;
-                let is_regular = role.is_some_and(|r| r > Role::Guest);
-                if !member_can_read(change.db(), actor.workspace, target_member, is_regular, resolved.list.id).await? {
-                    change.log(Audience::Member(target_member), &Event::ListRemoved { list: resolved.list.id }).await?;
-                }
+                announce_share(&mut change, &resolved.list, &[target_member], false).await?;
                 change.commit().await?;
             }
         }
@@ -1391,48 +1387,8 @@ async fn unshare(app: App, actor: Actor, req: Unshare) -> Result<Empty> {
                 .execute(change.db())
                 .await?;
 
-            if channel_kind == ChannelKind::Public {
-                let still_public: bool = sqlx::query_scalar(
-                    "select exists (
-                         select from list_channel_shares lcs
-                         join channels c on c.id = lcs.channel_id
-                        where lcs.workspace_id = $1 and lcs.list_id = $2 and c.kind = 'public'
-                     )",
-                )
-                .bind(actor.workspace)
-                .bind(resolved.list.id)
-                .fetch_one(change.db())
-                .await?;
-                if !still_public {
-                    // Gateway suppresses `Regulars` `ListRemoved` for anyone who retains access.
-                    change.log(Audience::Regulars, &Event::ListRemoved { list: resolved.list.id }).await?;
-                }
-                let guests: Vec<MemberId> = sqlx::query_scalar(
-                    "select cm.member_id from channel_members cm join members m on m.id = cm.member_id
-                      where cm.channel_id = $1 and m.role = 'guest' order by cm.member_id",
-                )
-                .bind(target_channel)
-                .fetch_all(change.db())
-                .await?;
-                for guest in guests {
-                    if !member_can_read(change.db(), actor.workspace, guest, false, resolved.list.id).await? {
-                        change.log(Audience::Member(guest), &Event::ListRemoved { list: resolved.list.id }).await?;
-                    }
-                }
-            } else {
-                let members_in_ch: Vec<(MemberId, Role)> = sqlx::query_as(
-                    "select cm.member_id, m.role from channel_members cm join members m on m.id = cm.member_id
-                      where cm.channel_id = $1 order by cm.member_id",
-                )
-                .bind(target_channel)
-                .fetch_all(change.db())
-                .await?;
-                for (member, role) in members_in_ch {
-                    if !member_can_read(change.db(), actor.workspace, member, role > Role::Guest, resolved.list.id).await? {
-                        change.log(Audience::Member(member), &Event::ListRemoved { list: resolved.list.id }).await?;
-                    }
-                }
-            }
+            let recipients = share_members(change.db(), actor.workspace, target_channel).await?;
+            announce_share(&mut change, &resolved.list, &recipients, channel_kind == ChannelKind::Public).await?;
             change.commit().await?;
         }
     }
