@@ -34,6 +34,7 @@ Use `make dev/down` to stop Postgres and Redis.
 
 **Problems** shows unsuccessful requests, interrupted responses, gateway failures, warnings and errors.
 A **Partial** response keeps the status from its headers, even if the body fails after an HTTP 200.
+The client also flags answers it cannot download or decode. These records keep the HTTP status and elapsed time.
 Select **Follow this socket** on a gateway frame to include its handshake and other frames.
 Search for a method, frame name, direction, severity or status. Use `#12` for exchange 12 or `@5000` for events within two seconds of startup time 5 s.
 

@@ -117,7 +117,7 @@ fn log_record(line: &[u8], source: Source) -> Option<Record> {
         } else {
             "Call"
         };
-        row.problem = status.is_some_and(|s| s >= 400);
+        row.problem = status.is_some_and(|s| s >= 400) || fields["failed"] == true;
     }
     if source == Source::Server && matches!(name, "started processing request" | "finished processing request" | "end of stream") {
         if let Some(uri) = value["span"]["uri"].as_str() {
@@ -228,6 +228,15 @@ fn usage(system: &mut System, ids: [Option<u32>; 3]) -> [Option<Usage>; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rejected body keeps its successful header status and appears in Problems.
+    #[test]
+    fn failed_download_is_a_problem_even_with_successful_headers() {
+        let line = br#"{"level":"DEBUG","fields":{"message":"received response","method":"messages.history","trace":7,"status":200,"elapsed_us":32,"failed":true}}"#;
+        let row = log_record(line, Source::Client).unwrap();
+        assert_eq!((row.kind, row.trace, row.status, row.elapsed_us), ("Answer", Some(7), Some(200), Some(32)));
+        assert!(row.problem);
+    }
 
     /// The server emits route templates and whole milliseconds.
     #[test]

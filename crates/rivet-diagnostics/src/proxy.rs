@@ -283,7 +283,18 @@ impl HttpBody for Meter {
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
+        let remaining = self.body.size_hint();
+        let Some(bytes) = self.waiting.as_ref().and_then(|(_, frame)| frame.data_ref()) else {
+            return remaining;
+        };
+        // The inner body has already consumed the frame. Its consumer still expects those bytes.
+        let buffered = bytes.len() as u64;
+        let mut hint = SizeHint::new();
+        hint.set_lower(remaining.lower().saturating_add(buffered));
+        if let Some(upper) = remaining.upper().and_then(|n| n.checked_add(buffered)) {
+            hint.set_upper(upper);
+        }
+        hint
     }
     fn is_end_stream(&self) -> bool {
         self.waiting.is_none() && self.body.is_end_stream()
@@ -311,6 +322,29 @@ mod tests {
 
     use super::*;
     use crate::capture::Source;
+
+    /// A paced final frame remains part of the body until the consumer receives it.
+    #[tokio::test]
+    async fn paced_body_keeps_its_exact_length_while_waiting() {
+        let mut meter = Meter {
+            id: 0,
+            rule: crate::conditions::Rule { rate: 1, ..Default::default() },
+            waiting: None,
+            body: Body::from(vec![0_u8; 32]),
+            monitor: Monitor::new(),
+            sent: Arc::default(),
+            response: None,
+        };
+        assert_eq!(meter.size_hint().exact(), Some(32));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(Pin::new(&mut meter).poll_frame(&mut cx).is_pending());
+        assert!(!meter.is_end_stream());
+        assert_eq!(meter.size_hint().exact(), Some(32));
+        let frame = std::future::poll_fn(|cx| Pin::new(&mut meter).poll_frame(cx)).await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap().len(), 32);
+        assert!(meter.is_end_stream());
+        assert_eq!(meter.size_hint().exact(), Some(0));
+    }
 
     /// A body can have no more frames left because the last frame was an error.
     struct BrokenDownload {

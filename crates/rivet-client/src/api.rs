@@ -247,18 +247,21 @@ impl Api {
         let lost = || ApiError::new(ErrorCode::Unreachable, "The connection to the server was lost before the answer arrived. Try again.");
 
         let result = if status.is_success() {
-            let body = read_bounded(
+            // Keep body errors in the result so the trace also completes for interrupted downloads.
+            read_bounded(
                 &mut response,
                 MAX_API_BODY_BYTES,
                 ApiError::new(ErrorCode::Unreachable, "The server sent an answer larger than this app can read. Try again in a moment."),
                 lost(),
             )
-            .await?;
-            serde_json::from_slice(&body).map_err(|_| {
-                ApiError::new(
-                    ErrorCode::Unreachable,
-                    "The server sent an answer this app couldn't read. Check the server address and try again.",
-                )
+            .await
+            .and_then(|body| {
+                serde_json::from_slice(&body).map_err(|_| {
+                    ApiError::new(
+                        ErrorCode::Unreachable,
+                        "The server sent an answer this app couldn't read. Check the server address and try again.",
+                    )
+                })
             })
         } else {
             let fallback =
@@ -271,6 +274,7 @@ impl Api {
             method = M::NAME,
             trace,
             status = status.as_u16(),
+            failed = result.is_err(),
             elapsed_us = start.elapsed().as_micros() as u64,
             "received response"
         );
@@ -744,6 +748,64 @@ mod tests {
             "/files/1",
         ] {
             assert_eq!(parse_preview_image_id(bad), None, "expected rejection for {bad}");
+        }
+    }
+
+    /// Receives the JSON log for one test on its local runtime thread.
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A failure after the headers still completes the original operation exactly once.
+    #[tokio::test]
+    async fn failed_download_keeps_its_completion_record() {
+        use rivet_core::account::Me;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let log = LogBuffer::default();
+        let writer = log.clone();
+        let subscriber =
+            tracing_subscriber::fmt().json().with_max_level(tracing::Level::DEBUG).with_writer(move || writer.clone()).finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for length in [MAX_API_BODY_BYTES + 1, 8] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
+                // Close with no body to exercise both the header limit and an interrupted read.
+                let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+                socket.write_all(headers.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            }
+        });
+        let api = Api::new(Url::parse(&format!("http://{addr}")).unwrap()).unwrap().with_token(Secret::new("tok"));
+        for trace in [11, 12] {
+            assert_eq!(api.call_traced(Me {}, Some(trace)).await.unwrap_err().code, ErrorCode::Unreachable);
+        }
+        server.await.unwrap();
+        let bytes = log.0.lock().unwrap();
+        let answers: Vec<_> = serde_json::Deserializer::from_slice(&bytes)
+            .into_iter::<serde_json::Value>()
+            .map(|entry| entry.unwrap()["fields"].take())
+            .filter(|fields| fields["message"] == "received response")
+            .collect();
+        assert_eq!(answers.len(), 2);
+        for (answer, trace) in answers.iter().zip([11, 12]) {
+            assert_eq!(answer["trace"], trace);
+            assert_eq!(answer["status"], 200);
+            assert!(answer["elapsed_us"].is_u64());
+            assert_eq!(answer["failed"], true);
         }
     }
 
