@@ -66,7 +66,7 @@ pub enum Effect {
     Destroy,
     /// Changes the audience, membership or access rights.
     Access,
-    /// Only a person at this window can change local controls or select files to upload.
+    /// Only a person at this window can change these local controls.
     Local,
 }
 
@@ -113,6 +113,14 @@ pub enum ActionErrorCode {
     DownloadFolder,
     /// A local file could not be inspected or read.
     Io,
+    /// The person or the permission level of the agent refused the call.
+    NotAllowed,
+    /// Another question is open, so the person can't answer this one yet.
+    Asking,
+    /// The change was made, but its result names something that the agent may not see.
+    ResultHidden,
+    /// An earlier call with the same key has no known result.
+    Unsure,
 }
 
 /// Error returned to an action caller when an action fails or is cancelled.
@@ -241,9 +249,14 @@ pub struct ActionSpec {
 }
 
 impl ActionSpec {
+    /// The effect of one call, which can be stronger than the effect of its action.
+    ///
     /// Sharing attachments expands the audience even on an otherwise ordinary send or schedule.
     pub(crate) fn effect_for(&self, arguments: &serde_json::Value) -> Effect {
-        if matches!(self.effect, Effect::Send | Effect::Write) && arguments["files"].as_array().is_some_and(|ids| !ids.is_empty()) {
+        // The provider that refines drafts receives their text, so only the person chooses it.
+        if self.name == "preferences.set" && arguments.get("refine_with").is_some() {
+            Effect::Local
+        } else if matches!(self.effect, Effect::Send | Effect::Write) && arguments["files"].as_array().is_some_and(|ids| !ids.is_empty()) {
             Effect::Access
         } else {
             self.effect

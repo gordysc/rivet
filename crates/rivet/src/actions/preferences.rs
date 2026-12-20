@@ -200,7 +200,7 @@ impl_no_secret!(SetPreferences {
 impl Action for SetPreferences {
     const NAME: &'static str = "preferences.set";
     const DESCRIPTION: &'static str = "Update local appearance, theme, text size, accessibility, and preview preferences.";
-    const EFFECT: Effect = Effect::Local;
+    const EFFECT: Effect = Effect::Window;
     type Output = Preferences;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {

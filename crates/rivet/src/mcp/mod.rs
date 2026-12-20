@@ -1,5 +1,6 @@
 //! Local tools for desktop agents. Only the window can run an action.
 
+mod catalog;
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod local;
@@ -10,10 +11,11 @@ mod peer;
 mod policy;
 mod protocol;
 mod read;
+use catalog::{Groups, allowed};
 use peer::Peer;
 pub use policy::{Agent, Level};
 pub(crate) use policy::{Agents, Entry, Question, Target};
-use policy::{Decision, missing};
+use policy::{Decision, missing, refused};
 pub(crate) use read::visible;
 
 use std::io;
@@ -27,7 +29,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
-use crate::actions::{self, Action, ActionError, ActionSpec, Effect};
+use crate::actions::{self, Action, ActionError, ActionErrorCode, ActionSpec, Effect};
 use crate::app::App;
 use crate::backend::Window;
 
@@ -46,19 +48,37 @@ pub(crate) fn schemas<A: Action>() -> (Schema, Schema) {
     let mut input = schemars::schema_for!(A);
     let mut result = output.root_schema_for::<Output<A::Output>>();
     read::schemas(A::NAME, &mut input, &mut result);
+    if A::EFFECT != Effect::Read {
+        input.ensure_object().entry("properties").or_insert_with(|| serde_json::json!({}))[catalog::KEY] = serde_json::json!({
+            "type":"string", "minLength":1, "maxLength":KEY_CHARS,
+            "description":"Use a new key for each change. Use the same key to repeat a call safely. A repeat returns the first result."
+        });
+    }
     (input, result)
 }
 
-/// The catalog offers reads and one confined write. The window checks each grant.
-fn allowed(spec: &ActionSpec) -> bool {
-    spec.effect == Effect::Read || spec.name == "files.download"
-}
+/// Enough for a UUID and a label before it.
+const KEY_CHARS: usize = 80;
 
 /// Time the bridge keeps copying replies after stdin closes. Must outlast the server drain.
 const BRIDGE_DRAIN_TIMEOUT: Duration = Duration::from_secs(protocol::DRAIN_TIMEOUT.as_secs() + 1);
 
 /// The bridge has no window, saved state or logging subscriber.
-pub(crate) fn bridge() {
+///
+/// `args` are the arguments after `mcp`. The only option is `--tools` with the groups to offer.
+pub(crate) fn bridge(mut args: impl Iterator<Item = String>) {
+    let groups = match (args.next().as_deref(), args.next(), args.next()) {
+        (None, ..) => Ok(Groups::default()),
+        (Some("--tools"), Some(names), None) => Groups::parse(&names),
+        _ => Err("Use \"rivet mcp\" or \"rivet mcp --tools messages,channels\".".to_owned()),
+    };
+    let groups = match groups {
+        Ok(groups) => groups,
+        Err(advice) => {
+            eprintln!("{advice}");
+            std::process::exit(2);
+        }
+    };
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
         eprintln!("Cannot start the MCP bridge. Restart Rivet and try again.");
         return;
@@ -67,6 +87,13 @@ pub(crate) fn bridge() {
         // Keep the stream for the lifetime of this bridge. Stop closes it, even between calls.
         if let Ok(stream) = local::connect().await {
             let (mut read, mut write) = tokio::io::split(stream);
+            // The app answers for this stream, so it must know the groups before the first request.
+            if let Some(line) = protocol::announce(&groups) {
+                use tokio::io::AsyncWriteExt;
+                if write.write_all(line.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
             let mut input = tokio::io::stdin();
             let mut output = tokio::io::stdout();
             // A pipeline may close stdin before reading the discovery response.
@@ -82,7 +109,7 @@ pub(crate) fn bridge() {
             }
         } else {
             // Offline discovery remains available. Each later attempt still needs window approval.
-            let _ = protocol::serve(tokio::io::stdin(), tokio::io::stdout(), None).await;
+            let _ = protocol::serve_offline(tokio::io::stdin(), tokio::io::stdout(), groups).await;
         }
     });
     // A blocked standard stream must not keep a closed session alive.
@@ -97,6 +124,8 @@ struct Job {
     spec: &'static ActionSpec,
     /// JSON object for the typed dispatcher.
     arguments: Value,
+    /// The key of a change, once the window has moved it out of the arguments.
+    key: Option<String>,
     /// The protocol creates this sender only for subscriptions.
     subscription: Option<actions::news::Subscription>,
     /// A single answer. A closed receiver means the agent left.
@@ -146,7 +175,15 @@ impl Dispatch {
     ) -> Result<Value, ActionError> {
         let wait = Arc::new(Wait { window: self.window.clone() });
         let (reply, answer) = oneshot::channel();
-        let job = Job { subscription, peer: self.peer(name).ok_or_else(missing)?, spec, arguments, reply, waiting: Arc::downgrade(&wait) };
+        let job = Job {
+            key: None,
+            subscription,
+            peer: self.peer(name).ok_or_else(missing)?,
+            spec,
+            arguments,
+            reply,
+            waiting: Arc::downgrade(&wait),
+        };
         self.jobs.try_send(Request::Call(job)).map_err(|_| ActionError::io("Rivet is busy. Try again later."))?;
         if let Some(window) = self.window.get() {
             window.wake();
@@ -324,8 +361,15 @@ fn live(job: &Job) -> bool {
 }
 
 /// One question at a time. Do not let repeated calls move or replace it.
+///
+/// An agent that already has a grant can ask more often, because each of its changes needs an answer.
 fn ask(app: &mut App, peer: Peer, job: Option<Job>, level: Option<Level>, target: Target, detail: String) {
-    if app.agents.question.is_some() || !app.agents.prompts.admit(4) {
+    let limit = if level.is_some() { 20 } else { 4 };
+    if app.agents.question.is_some() || !app.agents.prompts.admit(limit) {
+        if let Some(job) = job {
+            let wait = "The person cannot answer this question yet. Wait for the answer to the last one, then try again.";
+            let _ = job.reply.send(Err(ActionError::new(ActionErrorCode::Asking, wait)));
+        }
         return;
     }
     app.agents.question = Some(Question {
@@ -371,7 +415,7 @@ pub(crate) fn answer(app: &mut App, yes: bool) {
         if yes && valid {
             run(app, job, q.level.map(|level| (level, q.target, q.detail)));
         } else {
-            let _ = job.reply.send(Err(missing()));
+            let _ = job.reply.send(Err(q.level.map_or_else(missing, refused)));
         }
     }
 }
@@ -382,7 +426,7 @@ fn run(app: &mut App, mut job: Job, approval: Option<(Level, Target, String)>) {
         return;
     }
     connect(app, &job.peer);
-    let Some((_, level)) = app.agents.book.grant(&job.peer.agent) else {
+    let Some((agent, level)) = app.agents.book.grant(&job.peer.agent) else {
         if let Some(q) = &mut app.agents.question
             && q.peer.stream.ptr_eq(&job.peer.stream)
             && q.agent == job.peer.agent
@@ -395,9 +439,28 @@ fn run(app: &mut App, mut job: Job, approval: Option<(Level, Target, String)>) {
         }
         return;
     };
-    let decision = level.decide(job.spec.effect_for(&job.arguments));
+    let effect = job.spec.effect_for(&job.arguments);
+    let decision = level.decide(effect);
     if decision == Decision::Refuse {
-        let _ = job.reply.send(Err(missing()));
+        let error = if effect == Effect::Local && level != Level::Blocked {
+            ActionError::new(ActionErrorCode::NotAllowed, "Only the person can change this, at the window.")
+        } else {
+            refused(level)
+        };
+        let _ = job.reply.send(Err(error));
+        return;
+    }
+    if job.spec.effect != Effect::Read
+        && let Some(key) = job.arguments.as_object_mut().and_then(|fields| fields.remove(catalog::KEY))
+    {
+        job.key = key.as_str().filter(|key| policy::plain(key, KEY_CHARS)).map(str::to_owned);
+        if job.key.is_none() {
+            let _ = job.reply.send(Err(ActionError::invalid("Use a key with 1 to 80 plain characters.")));
+            return;
+        }
+    }
+    if let Some(answer) = app.agents.repeated(app, agent, &job) {
+        let _ = job.reply.send(answer);
         return;
     }
     if job.spec.name == "files.download"
@@ -435,6 +498,8 @@ fn run(app: &mut App, mut job: Job, approval: Option<(Level, Target, String)>) {
             return;
         }
     };
+    app.agents.started(agent, &job, target);
+    policy::server_key(&mut job);
     // Only a deferred action receives a tracker ID. Never cancel a previous window action.
     let before = app.actions.last_id();
     let (done, result) = oneshot::channel();
@@ -462,10 +527,15 @@ fn run(app: &mut App, mut job: Job, approval: Option<(Level, Target, String)>) {
 fn finish(app: &mut App, mut pending: Pending) {
     let job = &pending.job;
     let grant = app.agents.book.grant(&job.peer.agent);
+    let reads = job.spec.effect == Effect::Read;
     if !app.preferences.mcp
         || !live(job)
         || grant.map(|(_, level)| level) != Some(pending.level)
-        || !app.agents.book.target(app, job.spec, &job.arguments).is_some_and(|now| now.continues(pending.target))
+        || !(if reads {
+            app.agents.book.target(app, job.spec, &job.arguments).is_some_and(|now| now.continues(pending.target))
+        } else {
+            app.agents.book.still_open(app, pending.target)
+        })
     {
         if let Some(id) = pending.id {
             if let Some(transfer) = app.actions.cancel(id) {
@@ -488,18 +558,26 @@ fn finish(app: &mut App, mut pending: Pending) {
         }
         Err(_) => return,
     };
+    if let Some((agent, _)) = grant {
+        app.agents.ended(agent, job, &result);
+    }
     if let Ok(value) = &result {
         app.agents.book.learn(value);
+        app.agents.book.notice(value);
+        if job.spec.name == "files.upload" {
+            app.agents.book.uploaded(value);
+        }
     }
     let result = result.and_then(|value| {
+        if !reads {
+            return app.agents.book.result(value);
+        }
         // Re-check the target after learning any document owner from the answer so a first-use
         // `lists.get` cannot release a list whose channel was excluded or lost in flight.
         let resolved = app.agents.book.target(app, job.spec, &job.arguments).ok_or_else(missing)?;
         pending.target = resolved;
         let mut data = app.agents.book.visible(value)?;
-        if job.spec.effect == Effect::Read {
-            pending.page.present(app, resolved, job.spec.name, &mut data)?;
-        }
+        pending.page.present(app, resolved, job.spec.name, &mut data)?;
         app.agents.book.visible(data)
     });
     if let (Some((agent, _)), Ok(data)) = (grant, &result) {
@@ -563,3 +641,5 @@ pub(crate) fn example(app: &mut App, question: bool) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod write_tests;

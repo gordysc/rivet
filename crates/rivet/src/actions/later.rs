@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::actions::no_secret::impl_no_secret;
-use crate::actions::{Action, ActionError, Effect, ReadTarget, require_workspace, workspace_callback};
-use crate::app::App;
+use crate::actions::{Action, ActionError, ActionErrorCode, Effect, ReadTarget, require_workspace, workspace_callback};
+use crate::app::{App, Place};
 use crate::later;
 
 /// Lists reminders for the signed-in member via `reminders.list`.
@@ -413,6 +413,27 @@ impl Action for ListDrafts {
     }
 }
 
+/// Checks that `place` holds no unsent text or files, or only the last text that an agent saved there.
+///
+/// # Errors
+/// Returns an error when the person has something unsent in `place`.
+fn agent_draft(app: &App, place: Place) -> Result<(), ActionError> {
+    let Some(home) = &app.home else { return Ok(()) };
+    let ours = app.agents.drafts.get(&place).map(String::as_str);
+    // The composer holds what the person typed last. The synced draft can be older, or come from
+    // another computer.
+    let local = home.drafts.get(&place).map(|edit| edit.text.trim());
+    let synced = home.store.draft(place.channel, place.thread).map(|draft| draft.text.trim());
+    let free = |text: Option<&str>| text.is_none_or(|text| text.is_empty() || Some(text) == ours);
+    if free(local) && free(synced) && !home.attach.has_files(place) {
+        return Ok(());
+    }
+    Err(ActionError::new(
+        ActionErrorCode::NotAllowed,
+        "The person has an unsent message in that conversation. It stays as it is. Send a message, or ask the person.",
+    ))
+}
+
 /// Saves a synced draft for `(channel, thread)` via `drafts.set` without touching open composer UI
 /// fields or moving focus.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -435,6 +456,16 @@ impl Action for SetDraft {
     const DESCRIPTION: &'static str = "Save a synced draft for a channel or thread.";
     const EFFECT: Effect = Effect::Write;
     type Output = SetOutput;
+
+    /// Saves a draft from an agent, but never over text that the person wrote.
+    fn execute_external(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        let place = Place { channel: self.channel, thread: self.thread };
+        if let Err(error) = agent_draft(app, place) {
+            return done(Err(error));
+        }
+        app.agents.drafts.insert(place, self.text.trim().to_owned());
+        self.execute(app, done);
+    }
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
         let workspace = match require_workspace(app) {
@@ -480,6 +511,14 @@ impl Action for ClearDraft {
     const DESCRIPTION: &'static str = "Clear a synced draft for a channel or thread.";
     const EFFECT: Effect = Effect::Destroy;
     type Output = ClearOutput;
+
+    /// Clears only a draft that an agent wrote.
+    fn execute_external(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        match agent_draft(app, Place { channel: self.channel, thread: self.thread }) {
+            Ok(()) => self.execute(app, done),
+            Err(error) => done(Err(error)),
+        }
+    }
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
         let workspace = match require_workspace(app) {

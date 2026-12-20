@@ -440,7 +440,7 @@ async fn forward_launches(mut launches: tokio::sync::mpsc::UnboundedReceiver<Inc
 pub fn run() {
     // Decide before Rune, diagnostics, preferences, or the keychain can start.
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "mcp") {
-        return crate::mcp::bridge();
+        return crate::mcp::bridge(std::env::args().skip(2));
     }
     let filter = tracing_subscriber::EnvFilter::try_from_env("RIVET_LOG")
         .unwrap_or_else(|_| "warn,rivet=info".into())

@@ -9,12 +9,13 @@ use serde_json::json;
 fn refuse_at_window() {
     let (mut app, wait) = enabled();
     app.agents.book.grants.push((peer(&wait).agent, Level::Act));
-    for (enabled, name) in [(false, "preferences.get"), (true, "preferences.set_mcp"), (true, "messages.send")] {
+    for (enabled, name) in [(false, "preferences.get"), (true, "preferences.set_mcp"), (true, "imports.upload")] {
         app.preferences.mcp = enabled;
         let (reply, mut rx) = oneshot::channel();
         run(
             &mut app,
             Job {
+                key: None,
                 subscription: None,
                 peer: peer(&wait),
                 spec: actions::find(name).unwrap(),
@@ -46,6 +47,7 @@ fn frame_budget() {
         let (reply, rx) = oneshot::channel();
         answers.push(rx);
         let job = Job {
+            key: None,
             subscription: None,
             peer: peer(&wait),
             spec: actions::find("preferences.get").unwrap(),
@@ -98,7 +100,18 @@ pub(super) fn peer(wait: &Arc<Wait>) -> Peer {
 /// A request with a receiver that the test can drop to simulate cancellation.
 pub(super) fn job(wait: &Arc<Wait>, name: &str, arguments: Value) -> (Job, oneshot::Receiver<Result<Value, ActionError>>) {
     let (reply, rx) = oneshot::channel();
-    (Job { subscription: None, peer: peer(wait), spec: actions::find(name).unwrap(), arguments, reply, waiting: Arc::downgrade(wait) }, rx)
+    (
+        Job {
+            key: None,
+            subscription: None,
+            peer: peer(wait),
+            spec: actions::find(name).unwrap(),
+            arguments,
+            reply,
+            waiting: Arc::downgrade(wait),
+        },
+        rx,
+    )
 }
 
 /// Create a real bounded queue without starting a listener.
@@ -121,15 +134,13 @@ fn levels() {
         (Level::Act, Allow, Allow, Confirm),
     ] {
         assert_eq!(level.decide(Effect::Read), read);
-        for effect in [Effect::Send, Effect::Write] {
+        for effect in [Effect::Send, Effect::Write, Effect::Window] {
             assert_eq!(level.decide(effect), write);
         }
         for effect in [Effect::Destroy, Effect::Access] {
             assert_eq!(level.decide(effect), sensitive);
         }
-        for effect in [Effect::Local, Effect::Window] {
-            assert_eq!(level.decide(effect), Refuse);
-        }
+        assert_eq!(level.decide(Effect::Local), Refuse);
     }
     let spec = actions::find("messages.send").unwrap();
     assert_eq!(spec.effect_for(&json!({"files":[rivet_core::FileId::new()]})), Effect::Access);
@@ -140,8 +151,6 @@ fn levels() {
 fn private_controls() {
     for name in [
         "preferences.set_mcp",
-        "preferences.set",
-        "files.upload",
         "updates.check",
         "updates.download",
         "updates.install",
@@ -161,15 +170,11 @@ fn private_controls() {
         "accounts.confirmTwoFactor",
         "accounts.disableTwoFactor",
         "accounts.recoveryCodes",
-        "window.open_preferences",
     ] {
         assert!(actions::find(name).is_none_or(|spec| !allowed(spec) && Level::Act.decide(spec.effect) == Decision::Refuse), "{name}");
     }
     for action in actions::ACTIONS {
-        if (action.name.starts_with("window.") && action.name != "window.location")
-            || action.name.starts_with("updates.")
-            || action.name.starts_with("agents.")
-        {
+        if action.name.starts_with("updates.") || action.name.starts_with("agents.") {
             assert!(!allowed(action));
             assert_eq!(Level::Act.decide(action.effect), Decision::Refuse);
         }
@@ -341,7 +346,7 @@ fn hidden_workspace() {
     let (mut app, wait) = enabled();
     let workspace = app.home.as_ref().unwrap().store.workspace().id;
     app.agents.book.workspaces.insert(workspace);
-    app.agents.book.grants.push((peer(&wait).agent, Level::Read));
+    app.agents.book.grants.push((peer(&wait).agent, Level::Act));
     for spec in actions::ACTIONS.iter().filter(|spec| allowed(spec)) {
         let (request, mut rx) = job(&wait, spec.name, json!({}));
         run(&mut app, request, None);
@@ -648,7 +653,7 @@ fn confined_agent_download() {
         rx
     };
     app.agents.book.grants.push((peer(&wait).agent, Level::Read));
-    assert_eq!(download(&mut app, args.clone()).try_recv().unwrap(), Err(missing()));
+    assert_eq!(download(&mut app, args.clone()).try_recv().unwrap(), Err(refused(Level::Read)));
     assert!(app.agents.question.is_none());
     app.agents.book.grants[0].1 = Level::Act;
     assert_eq!(download(&mut app, args.clone()).try_recv().unwrap().unwrap_err().code, actions::ActionErrorCode::DownloadFolder);

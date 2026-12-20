@@ -1,6 +1,6 @@
 # Desktop app actions
 
-Rivet defines every desktop action in one table: `crates/rivet/src/actions/mod.rs`. Both UI controls and future local agents (such as the in-app MCP server) use this table.
+Rivet defines every desktop action in one table: `crates/rivet/src/actions/mod.rs`. Both UI controls and local agents use this table.
 
 ## Design rules
 
@@ -20,6 +20,8 @@ Rivet defines every desktop action in one table: `crates/rivet/src/actions/mod.r
 | `write` | Writes data for the signed-in member or workspace without messaging other people. |
 | `send` | Posts, edits, forwards, or immediately sends content visible to other people. |
 | `destroy` | Permanently deletes, revokes, or irreversibly narrows access to workspace data. |
+| `access` | Changes who can see something, who belongs to it, or what it may do. |
+| `local` | Changes a control that only the person at this window may change. |
 
 ## Action table
 
@@ -101,7 +103,7 @@ Rivet defines every desktop action in one table: `crates/rivet/src/actions/mod.r
 | Name | Effect | Description |
 | --- | --- | --- |
 | `files.list` | `read` | List shared files in readable channels, with optional filters. |
-| `files.upload` | `write` | Upload a file from a local path to the open workspace. |
+| `files.upload` | `access` | Upload a file from a local path to the open workspace. |
 | `files.download` | `write` | Download a workspace file to a folder on this computer. |
 | `files.rename` | `write` | Rename an uploaded workspace file. |
 | `files.delete` | `destroy` | Permanently delete a workspace file. |

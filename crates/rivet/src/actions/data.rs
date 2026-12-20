@@ -103,7 +103,7 @@ action!(imports::StopImport, "imports.stop", Write, Owner, "Pause a Slack import
 action!(imports::DeleteImport, "imports.delete", Destroy, Owner, "Delete an inactive import record and its ZIP.");
 action!(compliance::ListExports, "exports.list", Read, Admin, "List available workspace exports.");
 action!(compliance::GetExport, "exports.get", Read, Admin, "Read the progress of a workspace export.");
-action!(compliance::StartExport, "exports.start", Write, Admin, "Request a Slack-compatible workspace ZIP.");
+action!(compliance::StartExport, "exports.start", Access, Admin, "Request a Slack-compatible workspace ZIP.");
 action!(compliance::CancelExport, "exports.cancel", Destroy, Admin, "Cancel an export and discard its partial archive.");
 action!(compliance::DeleteExport, "exports.delete", Destroy, Admin, "Delete an export record and its ZIP.");
 action!(
@@ -199,7 +199,7 @@ pub(crate) fn dispatch_start_import(
 impl Action for StartImport {
     const NAME: &'static str = "imports.start";
     const DESCRIPTION: &'static str = "Import Slack people, conversations, messages and files into the workspace.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = WorkspaceImport;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -234,7 +234,7 @@ pub(crate) fn dispatch_continue_import(
 impl Action for ContinueImport {
     const NAME: &'static str = "imports.continue";
     const DESCRIPTION: &'static str = "Resume an import from its saved position.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = WorkspaceImport;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {

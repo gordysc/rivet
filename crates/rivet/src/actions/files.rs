@@ -1,6 +1,6 @@
 //! Actions for listing, uploading, downloading, renaming, and deleting workspace files.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use rivet_client::download::{Destination, DownloadProgress, safe_download_name};
 use rivet_client::upload::UploadSource;
@@ -91,10 +91,29 @@ enum InspectedUpload {
 impl Action for UploadFile {
     const NAME: &'static str = "files.upload";
     const DESCRIPTION: &'static str = "Upload a file from a local path to the open workspace.";
-    const EFFECT: Effect = Effect::Local;
+    const EFFECT: Effect = Effect::Access;
     type Output = File;
 
+    /// Uploads exactly the file that the person saw in the question.
+    fn execute_external(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        self.upload(app, direct_path, done);
+    }
+
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        self.upload(app, |_| Ok(()), done);
+    }
+}
+
+impl UploadFile {
+    /// Checks the path with `check` on a background thread, then uploads the file.
+    ///
+    /// `check` is `Send` because it runs on that thread.
+    fn upload(
+        self,
+        app: &mut App,
+        check: impl FnOnce(&Path) -> Result<(), ActionError> + Send + 'static,
+        done: impl FnOnce(Result<File, ActionError>) + Send + 'static,
+    ) {
         let workspace = match require_workspace(app) {
             Ok(id) => id,
             Err(error) => {
@@ -123,7 +142,10 @@ impl Action for UploadFile {
 
         // Inspect filesystem metadata off the UI thread so slow disks never stall the window.
         app.backend.background(
-            move || inspect_upload_path(path, chosen_name),
+            move || match check(&path) {
+                Ok(()) => inspect_upload_path(path, chosen_name),
+                Err(error) => InspectedUpload::Error(error),
+            },
             move |app, inspected| {
                 if completion.is_resolved() || app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
                     app.actions.finish(id);
@@ -168,6 +190,17 @@ impl Action for UploadFile {
             },
         );
     }
+}
+
+/// Refuses a path that can lead to another file than its text says.
+///
+/// The person approves the text of the path. A link in it, or `..`, would hide the real file.
+fn direct_path(path: &Path) -> Result<(), ActionError> {
+    let plain = path.is_absolute() && !path.components().any(|part| part == Component::ParentDir);
+    if !plain || path.ancestors().any(|part| part.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink())) {
+        return Err(ActionError::invalid("Use the full path of the file. The path can't contain a link or \"..\"."));
+    }
+    Ok(())
 }
 
 /// Inspects `path` on a background thread and resolves its display name and byte size.
