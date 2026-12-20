@@ -56,6 +56,9 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("suggest-channel", demo::suggest_channel_scene),
     ("suggest-emoji", demo::suggest_emoji_scene),
     ("composer-long", demo::composer_long_scene),
+    ("composer-resized", demo::composer_resized_scene),
+    ("composer-resized-files", demo::composer_resized_files_scene),
+    ("composer-resized-small", demo::composer_resized_small_scene),
     ("editing", demo::editing_scene),
     ("failed-edit", demo::failed_edit_scene),
     ("channel-draft", demo::channel_draft_scene),
@@ -112,12 +115,16 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("create-channel-filled", demo::create_filled_scene),
     ("create-add-people", demo::create_add_people_scene),
     ("profile", demo::profile_scene),
+    ("profile-paused", demo::profile_paused_scene),
     ("profile-deactivated", demo::profile_deactivated_scene),
     ("hover-card", demo::hover_card_scene),
     ("self-menu", demo::self_menu_scene),
     ("self-menu-scheduled", demo::self_menu_scheduled_scene),
     ("self-profile-scheduled", demo::self_profile_scheduled_scene),
+    ("self-profile-new", demo::self_profile_new_scene),
     ("set-status", demo::set_status_scene),
+    ("set-status-emoji", demo::set_status_emoji_scene),
+    ("set-status-emoji-search", demo::set_status_emoji_search_scene),
     ("set-status-schedule", demo::set_status_schedule_scene),
     ("set-status-error", demo::set_status_error_scene),
     ("set-status-scheduled", demo::set_status_scheduled_scene),
@@ -222,6 +229,7 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("bot-profile", demo::bot_profile_scene),
     ("update-ready", demo::update_ready_scene),
     ("update-downloading", demo::update_downloading_scene),
+    ("update-installing", demo::update_installing_scene),
     ("update-failed", demo::update_failed_scene),
     ("preferences-updates", demo::preferences_updates_scene),
 ];
@@ -318,6 +326,13 @@ impl LaunchOptions {
     }
 }
 
+/// Forwards handoffs in arrival order once the window can accept updates.
+async fn forward_launches(mut launches: tokio::sync::mpsc::UnboundedReceiver<IncomingLaunch>, mut deliver: impl FnMut(IncomingLaunch)) {
+    while let Some(launch) = launches.recv().await {
+        deliver(launch);
+    }
+}
+
 /// Opens the window, and returns when it's closed.
 ///
 /// # Panics
@@ -352,26 +367,19 @@ pub fn run() {
     // A diagnostic session starts signed out and never replaces the developer's saved workspace.
     let folder = if diagnostics.is_some() { None } else { saved::folder_for_profile(opts.profile.as_deref()) };
 
-    // `OnceLock` lets us create `Backend` and the single-instance listener before the window
-    // exists, then fill the handle once so incoming links wake the live UI thread.
+    // The backend and notifier need a shared slot before Rune creates the window handle.
     let window: crate::backend::Window = Arc::new(OnceLock::new());
+    // The listener can acknowledge a launch before Rune has a handle. One receiver keeps
+    // startup handoffs in order with later arrivals, without a race at window creation.
+    let (incoming_tx, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
     let single_instance: Arc<Mutex<Option<SingleInstance>>> = Arc::new(Mutex::new(None));
     if diagnostics.is_none()
         && let Some(profile_dir) = folder.as_deref()
     {
         let ipc_dir = instance::instance_folder(profile_dir);
-        let ipc_window = Arc::clone(&window);
         let launch_payload = IncomingLaunch { link: opts.initial_link, activation_token: instance::env_activation_token() };
         match instance::acquire_in(&ipc_dir, launch_payload, move |incoming| {
-            if let Some(handle) = ipc_window.get() {
-                match incoming.activation_token.as_deref() {
-                    Some(token) => handle.activate(token),
-                    None => handle.open(),
-                }
-                if let Some(link) = incoming.link {
-                    handle.update(move |s, tx| s.open_rivet_link(link, tx));
-                }
-            }
+            let _ = incoming_tx.send(incoming);
         }) {
             Ok(Acquire::HandedOff) => return,
             Ok(Acquire::Primary(guard)) => {
@@ -431,9 +439,10 @@ pub fn run() {
                 app.configure_preferences(prefs_path);
             }
             app.set_notifier(Box::new(notifier));
-            app.set_autostart_backend(Arc::new(SystemLoginStart));
+            app.set_autostart_backend(Arc::new(SystemLoginStart::new(opts.profile.as_deref())));
             if diagnostics.is_none() {
                 app.updates.configure(UpdateConfig::from_build(), InstallKind::detect(), updates_dir, now);
+                app.updates.profile = opts.profile;
                 app.updates.set_before_relaunch(Arc::new(move || {
                     if let Some(mut guard) = relaunch_instance.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
                         guard.release();
@@ -489,6 +498,15 @@ pub fn run() {
         s.refresh_autostart();
         s.sync_title(tx);
     });
+    runtime.spawn(forward_launches(incoming_rx, move |incoming| {
+        match incoming.activation_token.as_deref() {
+            Some(token) => handle.activate(token),
+            None => handle.open(),
+        }
+        if let Some(link) = incoming.link {
+            handle.update(move |s, tx| s.open_rivet_link(link, tx));
+        }
+    }));
     runtime.spawn(async move {
         let mut seconds = tokio::time::interval(Duration::from_secs(1));
         loop {
@@ -512,4 +530,34 @@ pub fn run() {
     }
     // Calls may be on their way; nothing they're doing is worth waiting for.
     runtime.shutdown_background();
+}
+
+#[cfg(test)]
+mod tests {
+    //! Startup handoffs and profile selection without a native window.
+
+    use super::*;
+
+    /// A handoff can arrive before Rune creates the window or after it starts listening.
+    #[tokio::test]
+    async fn handoffs_wait_for_the_window_in_order() {
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+        let link = RivetLink::Workspace { workspace: rivet_core::WorkspaceId::new() };
+        send.send(IncomingLaunch { link: Some(link), activation_token: None }).unwrap();
+        send.send(IncomingLaunch { link: None, activation_token: None }).unwrap();
+        drop(send);
+        let mut seen = Vec::new();
+        forward_launches(receive, |launch| seen.push(launch.link)).await;
+        assert_eq!(seen, [Some(link), None]);
+    }
+
+    /// Both environment and command line profiles survive a restart.
+    #[test]
+    fn restart_uses_resolved_profile() {
+        for (args, expected) in [(vec![], "home"), (vec!["--profile".to_owned(), "work".to_owned()], "work")] {
+            let opts = LaunchOptions::parse(args, Some("home".into()));
+            let command = crate::updater::relaunch_command(std::path::Path::new("rivet"), opts.profile.as_deref());
+            assert_eq!(command.get_args().collect::<Vec<_>>(), ["--profile", expected]);
+        }
+    }
 }

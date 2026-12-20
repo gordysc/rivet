@@ -340,6 +340,21 @@ fn profile_hash(profile_dir: &Path) -> String {
     out
 }
 
+/// Bounds a Windows pipe request before buffering it, even if the sender omits the newline.
+#[cfg(any(target_os = "windows", test))]
+async fn read_pipe_line(reader: &mut (impl tokio::io::AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    // One extra byte distinguishes an oversized request from a frame exactly at the limit.
+    let mut limited = BufReader::new(reader.take((MAX_IPC_BYTES + 1) as u64));
+    let mut line = Vec::new();
+    limited.read_until(b'\n', &mut line).await?;
+    if line.len() > MAX_IPC_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "IPC message too large"));
+    }
+    Ok(line)
+}
+
 /// Reads up to `MAX_IPC_BYTES` from `reader` until `\n` or EOF, failing if the message exceeds the
 /// cap.
 fn read_bounded_line(reader: &mut impl Read) -> io::Result<Vec<u8>> {
@@ -564,7 +579,7 @@ mod unix {
 /// Linux only, live Windows behavior has not been exercised interactively.
 #[cfg(target_os = "windows")]
 mod windows {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::AsyncWriteExt;
     use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
 
     use super::*;
@@ -622,11 +637,8 @@ mod windows {
                             }
                             let next = ServerOptions::new().reject_remote_clients(true).create(&pipe);
                             if connected.is_ok() {
-                                let mut reader = BufReader::new(current);
-                                let mut line = Vec::new();
-                                let read_ok = tokio::time::timeout(IO_TIMEOUT, reader.read_until(b'\n', &mut line)).await;
-                                let mut stream = reader.into_inner();
-                                if let Ok(Ok(_)) = read_ok
+                                let mut stream = current;
+                                if let Ok(Ok(line)) = tokio::time::timeout(IO_TIMEOUT, read_pipe_line(&mut stream)).await
                                     && let Some(payload) = decode_wire_message(&line, &token)
                                 {
                                     let _ = stream.write_all(ACK_OK).await;
@@ -697,6 +709,17 @@ mod tests {
     use rivet_core::{ChannelId, WorkspaceId};
 
     use super::*;
+
+    /// An unterminated pipe request consumes at most one byte past the limit.
+    #[tokio::test]
+    async fn async_pipe_read_is_bounded() {
+        let bytes = vec![b'x'; MAX_IPC_BYTES * 3];
+        let mut input = bytes.as_slice();
+        assert!(read_pipe_line(&mut input).await.is_err());
+        assert_eq!(input.len(), bytes.len() - MAX_IPC_BYTES - 1);
+        let mut valid = &b"ok\n"[..];
+        assert_eq!(read_pipe_line(&mut valid).await.unwrap(), b"ok\n");
+    }
 
     /// Checks that valid wire messages round-trip and bad tokens, versions, or links are rejected.
     #[test]

@@ -14,7 +14,7 @@ use rivet_client::api::Api;
 use rivet_client::gateway::Update;
 use rivet_client::session::SavedState;
 use rivet_client::store::Item;
-use rivet_core::account::{Account, Secret};
+use rivet_core::account::{Account, Me, MeOutput, Secret};
 use rivet_core::channel::{Channel, ChannelEntry};
 use rivet_core::event::Mentions;
 use rivet_core::file::{File, FileKind};
@@ -601,13 +601,32 @@ fn purged_messages_do_not_come_back_from_disk() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = CacheStore::custom(dir.path().to_path_buf(), KeyProvider::memory(), CacheLimits::default(), Duration::ZERO);
     let ch = make_channel(82, "general", 5);
-    let boot = BootOutput { channels: vec![ch.clone()], seq: EventSeq(5), ..samples::boot() };
+    let boot = BootOutput { unread_activity: 1, channels: vec![ch.clone()], seq: EventSeq(5), ..samples::boot() };
     let ws = boot.workspace.id;
     let expired = make_message(821, ch.channel.id, 4, "Expired");
     let kept = make_message(822, ch.channel.id, 5, "Kept");
 
     let mut app1 = signed_in_app(cfg.clone(), ts(0));
     boot_and_cache(&mut app1, boot, vec![expired.clone(), kept.clone()]);
+    // The saved boot count must also lose a row that only Activity knows is unread.
+    let row = rivet_core::activity::ActivityItem {
+        kind: rivet_core::activity::ActivityKind::Mention,
+        seq: expired.seq,
+        message_seq: Some(expired.seq),
+        channel: ch.channel.clone(),
+        message: expired.id,
+        thread: None,
+        actor: expired.author,
+        created_at: expired.created_at,
+        excerpt: String::new(),
+        unread: true,
+        mention: None,
+        reactions: Vec::new(),
+        file_count: 0,
+    };
+    let page =
+        rivet_core::activity::ListOutput { items: vec![row], next: None, last_read: EventSeq::ZERO, unread_activity: 1, seq: EventSeq(5) };
+    app1.home.as_mut().unwrap().store.add_activity_page(&page, true);
     app1.apply(Update::Event {
         seq: EventSeq(6),
         event: Event::MessagesPurged { channel: ch.channel.id, messages: vec![expired.id], last_seq: EventSeq(5) },
@@ -620,6 +639,7 @@ fn purged_messages_do_not_come_back_from_disk() {
     drain_background(&mut app2);
     // The app resumes after the purge, so the server never sends that event again.
     assert_eq!(app2.backend.following(), Some((Some(ws), EventSeq(6))));
+    assert_eq!(app2.home.as_ref().unwrap().store.unread_activity(), 0);
     let shown: Vec<MessageId> = app2
         .home
         .as_ref()
@@ -767,4 +787,42 @@ fn waiting_send_with_unuploaded_file_is_kept_not_sent_and_never_sent_without_fil
     app2.retry(place, sends[0].nonce, sends[0].text.clone());
     assert_eq!(app2.backend.pending_count(Post::NAME), 0, "retry must never send without its file");
     assert!(app2.toasts.iter().any(|toast| toast.error));
+}
+
+/// A queued channel link wins over the initial channel as soon as the cache opens.
+#[test]
+fn cached_workspace_resolves_a_link_before_the_gateway_connects() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = CacheStore::custom(dir.path().to_path_buf(), KeyProvider::memory(), CacheLimits::default(), Duration::ZERO);
+    let target = make_channel(11, "tools", 0);
+    let channel = target.channel.id;
+    let boot = BootOutput { channels: vec![make_channel(10, "general", 0), target], ..samples::boot() };
+    let workspace = boot.workspace.id;
+    let mut first = signed_in_app(cfg.clone(), ts(0));
+    boot_and_cache(&mut first, boot, Vec::new());
+    drop(first);
+
+    let mut app = signed_in_app(cfg, ts(1));
+    app.open_workspace(workspace);
+    app.open_rivet_link_opt(rivet::link::RivetLink::Channel { workspace, channel }, None);
+    drain_background(&mut app);
+    let home = app.home.as_ref().unwrap();
+    assert!(home.showing_cached);
+    assert_eq!(home.transcript.place().unwrap().channel, channel);
+    assert_eq!(app.backend.pending_count(Boot::NAME), 0);
+}
+
+/// A link to another workspace waits for the account list after startup shows the last cache.
+#[test]
+fn cached_startup_waits_for_membership_before_following_a_link() {
+    let mut app = rivet::demo::app(Backend::null());
+    let account = app.account.clone().unwrap();
+    let workspaces = std::mem::take(&mut app.workspaces);
+    let workspace = workspaces[1].workspace.id;
+    app.home.as_mut().unwrap().showing_cached = true;
+    app.open_rivet_link_opt(rivet::link::RivetLink::Workspace { workspace }, None);
+    assert_eq!(app.backend.pending_count(Boot::NAME), 0);
+    app.apply(Update::Online { active: Vec::new() });
+    app.backend.take_call(Me::NAME).unwrap().deliver(&mut app, Ok(MeOutput { account, workspaces }));
+    assert_eq!(app.backend.take_call(Boot::NAME).unwrap().workspace, Some(workspace));
 }
