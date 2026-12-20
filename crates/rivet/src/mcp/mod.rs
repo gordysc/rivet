@@ -128,6 +128,8 @@ struct Job {
     arguments: Value,
     /// The key of a change, once the window has moved it out of the arguments.
     key: Option<String>,
+    /// The arguments of a change with a key as the agent sent them, before names became IDs.
+    given: Option<Value>,
     /// The protocol creates this sender only for subscriptions.
     subscription: Option<actions::news::Subscription>,
     /// A single answer. A closed receiver means the agent left.
@@ -179,6 +181,7 @@ impl Dispatch {
         let (reply, answer) = oneshot::channel();
         let job = Job {
             key: None,
+            given: None,
             subscription,
             peer: self.peer(name).ok_or_else(missing)?,
             spec,
@@ -186,7 +189,7 @@ impl Dispatch {
             reply,
             waiting: Arc::downgrade(&wait),
         };
-        self.jobs.try_send(Request::Call(job)).map_err(|_| ActionError::io("Rivet is busy. Try again later."))?;
+        self.jobs.try_send(Request::Call(Box::new(job))).map_err(|_| ActionError::io("Rivet is busy. Try again later."))?;
         if let Some(window) = self.window.get() {
             window.wake();
         }
@@ -295,8 +298,8 @@ async fn serve_agents(listener: local::Listener, dispatch: Dispatch) -> io::Resu
 enum Request {
     /// The handshake or discovery introduced this client.
     Connect(Peer),
-    /// Run one tool.
-    Call(Job),
+    /// Run one tool. A box keeps the other variant small in the queue.
+    Call(Box<Job>),
 }
 
 /// The window checks the original connection and grant on every subscription event.
@@ -452,13 +455,6 @@ fn run(app: &mut App, mut job: Job, approval: Option<(Level, Target, String)>) {
         let _ = job.reply.send(Err(error));
         return;
     }
-    // The question, the record of repeats and the gate below then see the same IDs as the action.
-    if let Some(schema) = protocol::input_schema(job.spec)
-        && let Err(error) = names::resolve(app, schema, &mut job.arguments)
-    {
-        let _ = job.reply.send(Err(error));
-        return;
-    }
     if job.spec.effect != Effect::Read
         && let Some(key) = job.arguments.as_object_mut().and_then(|fields| fields.remove(catalog::KEY))
     {
@@ -467,6 +463,18 @@ fn run(app: &mut App, mut job: Job, approval: Option<(Level, Target, String)>) {
             let _ = job.reply.send(Err(ActionError::invalid("Use a key with 1 to 80 plain characters.")));
             return;
         }
+    }
+    if job.key.is_some() && job.given.is_none() {
+        job.given = Some(job.arguments.clone());
+    }
+    // The question, the record of repeats and the gate below then see the same IDs as the action.
+    if let Some(known) = app.agents.resolved(agent, &job) {
+        job.arguments = known;
+    } else if let Some(schema) = protocol::input_schema(job.spec)
+        && let Err(error) = names::resolve(app, schema, &mut job.arguments)
+    {
+        let _ = job.reply.send(Err(error));
+        return;
     }
     if let Some(answer) = app.agents.repeated(app, agent, &job) {
         let _ = job.reply.send(answer);
@@ -623,7 +631,7 @@ pub(crate) fn poll(app: &mut App, tx: &mut rune::Tx) -> bool {
         changed = true;
         match request {
             Request::Connect(peer) => connect(app, &peer),
-            Request::Call(job) => run(app, job, None),
+            Request::Call(job) => run(app, *job, None),
         }
     }
     if let Some(q) = &app.agents.question {

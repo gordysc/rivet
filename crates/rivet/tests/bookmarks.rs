@@ -259,6 +259,20 @@ fn a_preview_refreshes_after_its_form_closes_early() {
     assert_eq!(rt.state.backend.pending_count(bookmarks::List::NAME), before + 1);
 }
 
+/// An action follows the same path as the window, so an open preview shows its change too.
+#[test]
+fn an_action_refreshes_an_open_preview_once() {
+    let mut rt = window(demo::bookmarks_preview_scene, DEFAULT_SIZE);
+    let bookmark = links(&rt.state)[0].id;
+    let (sent, answer) = std::sync::mpsc::channel();
+    rt.update(|app, _| rivet::actions::Action::execute(bookmarks::Remove { bookmark }, app, move |result| sent.send(result.is_ok()).unwrap()));
+    let call = rt.state.backend.take_call(bookmarks::Remove::NAME).unwrap();
+    let before = rt.state.backend.pending_count(bookmarks::List::NAME);
+    rt.update(|app, _| call.deliver(app, Ok(rivet_core::Empty {})));
+    assert_eq!(rt.state.backend.pending_count(bookmarks::List::NAME), before + 1);
+    assert!(answer.try_recv().unwrap());
+}
+
 /// A normal move reply changes the order even before the gateway event.
 #[test]
 fn move_answer_updates_the_bar() {

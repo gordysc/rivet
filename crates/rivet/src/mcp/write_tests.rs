@@ -128,6 +128,31 @@ fn a_message_goes_out_once() {
     assert_eq!(restarted.backend.take_call("messages.post").unwrap().request["nonce"], nonce);
 }
 
+/// A repeat still finds its first result after that call renamed the channel that it names.
+#[test]
+fn a_rename_by_name_can_repeat() {
+    let (mut app, wait, _) = window(Level::Act);
+    let mut channel = app.home.as_ref().unwrap().channel().unwrap().clone();
+    let arguments = json!({"channel":format!("#{}", channel.name),"name":"renamed","idempotency_key":"one"});
+    let mut first = call(&mut app, &wait, "channels.update", arguments.clone());
+    if app.agents.question.is_some() {
+        answer(&mut app, true);
+    }
+    channel.name = "renamed".into();
+    deliver(&mut app, "channels.update", &channel);
+    let renamed = first.try_recv().unwrap().unwrap();
+    let store = &mut app.home.as_mut().unwrap().store;
+    store.apply(rivet_core::EventSeq(store.seq().0 + 1), rivet_core::event::Event::ChannelUpdated { channel });
+
+    let mut second = call(&mut app, &wait, "channels.update", arguments.clone());
+    assert_eq!(second.try_recv().unwrap().unwrap(), renamed);
+    assert_eq!(app.backend.pending_count("channels.update"), 0);
+    // Without the key, nothing has the old name.
+    let mut fresh = arguments;
+    fresh.as_object_mut().unwrap().remove("idempotency_key");
+    assert_eq!(error(&mut call(&mut app, &wait, "channels.update", fresh)), missing());
+}
+
 /// The question shows the text, and the deletion succeeds although its target is then gone.
 #[test]
 fn deleting_a_message_shows_its_text() {
@@ -161,6 +186,20 @@ fn a_question_names_people() {
     let member = home.store.members().find(|member| member.id != home.store.me().id).unwrap().clone();
     let _invite = call(&mut app, &wait, "channels.invite", json!({"channel":channel,"members":[member.id]}));
     assert!(app.agents.question.as_ref().unwrap().detail.contains(&member.display_name));
+}
+
+/// The cells of a list item are a map, and a person cell holds members.
+#[test]
+fn names_stand_for_ids_in_list_cells() {
+    let (app, wait, _) = window(Level::Act);
+    let member = app.home.as_ref().unwrap().store.me().clone();
+    let cells = |person: String| json!({"values":{"a":{"kind":"person","value":[person]},"b":{"kind":"text","value":"@nobody"}}});
+    for name in ["lists.create_item", "lists.update_item"] {
+        let (job, _answer) = job(&wait, name, json!({}));
+        let mut arguments = cells(format!("@{}", member.display_name));
+        names::resolve(&app, protocol::input_schema(job.spec).unwrap(), &mut arguments).unwrap();
+        assert_eq!(arguments, cells(member.id.to_string()), "{name}");
+    }
 }
 
 /// A name stands for an ID at any depth. One that fits nothing, several items or a hidden channel doesn't.
