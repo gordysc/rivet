@@ -5755,7 +5755,9 @@ impl Store {
                 | PendingOp::Away { .. }
                 | PendingOp::GroupDisabled { .. }
                 | PendingOp::Reminder { .. }
-                | PendingOp::Scheduled { .. } => true,
+                | PendingOp::Scheduled { .. }
+                | PendingOp::EmojiRename { .. }
+                | PendingOp::EmojiRemove { .. } => true,
             });
             if self.threads.remove(&id).is_some() {
                 applied.thread = Some(id);
