@@ -118,7 +118,7 @@ pub fn password(k: &Kit, edit: &TextEdit, label: &str, access: Access, submit: f
 }
 
 /// Stacks a field `label` above `field` with a stable key derived from `label`.
-fn labelled(k: &Kit, label: &str, field: El) -> El {
+pub fn labelled(k: &Kit, label: &str, field: El) -> El {
     col()
         .key(format!("field-{label}"))
         .w_full()
