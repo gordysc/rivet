@@ -1,15 +1,46 @@
 //! Workspace actions reuse the canvas protocol so both entry points validate the same input.
 //!
-//! The editor's own catch-up and embed requests are not actions. An embed request accepts any file
-//! or message ID, so it would show an agent things that are outside the canvas.
+//! The editor's own catch-up (`canvases.sync`) and embed (`canvases.resolveEmbeds`) requests are
+//! not actions. An embed request accepts any file or message ID, so it would show an agent things
+//! that are outside the canvas.
 use super::{Action, ActionError, Effect, ReadTarget, workspace_callback};
 use crate::app::App;
-use rivet_core::Method;
 pub use rivet_core::canvas::{
     Apply, CommentAdd, CommentResolve, Comments, Create, Delete, Duplicate, Get, GetForChannel, GetVersion, List, Rename, RestoreVersion,
     SaveVersion, Share, Versions,
 };
 pub use rivet_core::search::Canvases;
+use rivet_core::{ApiError, Method};
+
+/// Sends a canvas protocol request through the shared desktop dispatch path.
+///
+/// Read actions pass [`ReadTarget::Action`] so background queries do not run [`App::changed`].
+/// Window callers and write actions pass [`ReadTarget::Window`].
+pub(crate) fn dispatch<M>(
+    app: &mut App,
+    request: M,
+    target: ReadTarget,
+    done: impl FnOnce(&mut App, Result<<M as Method>::Output, ApiError>) + Send + 'static,
+) where
+    M: Method + Action<Output = <M as Method>::Output>,
+{
+    target.dispatch(app, request, done);
+}
+
+/// Switches the open canvas between side-by-side and full-width layout.
+///
+/// # Errors
+///
+/// Returns [`ActionError`] with `NotFound` when no canvas is currently open.
+pub(crate) fn dispatch_layout(app: &mut App, beside: bool) -> Result<(), ActionError> {
+    if app.canvases.open.is_none() {
+        return Err(ActionError::not_found("Open a canvas first."));
+    }
+    app.canvases.beside = beside;
+    app.pane.set_open(true);
+    app.changed();
+    Ok(())
+}
 
 /// Registers a method with workspace cancellation and a fixed permission level.
 macro_rules! action {
@@ -21,11 +52,8 @@ macro_rules! action {
             type Output = <$request as Method>::Output;
             fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
                 if let Some(reply) = workspace_callback(app, done) {
-                    if Self::EFFECT == Effect::Read {
-                        ReadTarget::Action.dispatch(app, self, reply)
-                    } else {
-                        ReadTarget::Window.dispatch(app, self, reply)
-                    }
+                    let target = if Self::EFFECT == Effect::Read { ReadTarget::Action } else { ReadTarget::Window };
+                    dispatch(app, self, target, reply);
                 }
             }
         }
@@ -98,13 +126,6 @@ impl Action for Layout {
     const EFFECT: Effect = Effect::Window;
     type Output = rivet_core::Empty;
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        if app.canvases.open.is_none() {
-            done(Err(ActionError::not_found("Open a canvas first.")));
-            return;
-        }
-        app.canvases.beside = self.beside;
-        app.pane.set_open(true);
-        app.changed();
-        done(Ok(rivet_core::Empty {}));
+        done(dispatch_layout(app, self.beside).map(|()| rivet_core::Empty {}));
     }
 }

@@ -4,7 +4,7 @@ use rivet_client::{CanvasDocument, RenderedBlock, canvas_live};
 use rivet_core::{
     CanvasBlockId as Id,
     canvas::{BlockKind as Kind, CanvasCursor, CanvasServerFrame, EmbedTarget, MAX_BLOCK_TEXT, MAX_BLOCKS, MAX_CANVAS_CHARS},
-    canvas_crdt::{CanvasOp, CharId},
+    canvas_crdt::{CanvasOp, CharId, RgaText},
 };
 use rune::{Key, KeyEvent, TextEdit, Tx};
 use std::collections::{HashMap, HashSet};
@@ -159,7 +159,33 @@ impl Editor {
                 );
             }
         }
+        let old_texts: HashMap<Id, RgaText> = if matches!(frame, CanvasServerFrame::Reload { .. }) {
+            // Keep pre-reload RGA trees only for blocks referenced by undo/redo anchors so a
+            // compacted snapshot can remap pruned tombstones to their nearest surviving neighbour.
+            self.undo
+                .iter()
+                .chain(&self.redo)
+                .flatten()
+                .filter_map(|step| match step {
+                    Step::Replace(id, Some(_), ..) => self.doc.state().block(*id).map(|b| (*id, b.text.clone())),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
         canvas_live::apply(&mut self.doc, frame);
+        if !old_texts.is_empty() {
+            for step in self.undo.iter_mut().chain(&mut self.redo).flatten() {
+                if let Step::Replace(id, left, ..) = step
+                    && let Some(anchor) = *left
+                    && let Some(block) = self.doc.state().block(*id)
+                    && !block.text.contains(anchor)
+                {
+                    *left = old_texts.get(id).and_then(|old| old.surviving_at_or_before(anchor, &block.text));
+                }
+            }
+        }
         self.fields.retain(|id, _| self.doc.state().block(*id).is_some_and(|b| b.alive));
         if let Some(id) = self.active {
             // Choosing another block cancels a pending focus transfer.
@@ -284,7 +310,9 @@ impl Editor {
             }
         }
         let inverse = std::mem::take(&mut self.group);
-        if redo { self.undo.push(inverse) } else { self.redo.push(inverse) }
+        if !inverse.is_empty() {
+            if redo { self.undo.push(inverse) } else { self.redo.push(inverse) }
+        }
     }
 
     /// Moves a block by drag or keyboard.
@@ -348,6 +376,16 @@ impl Editor {
         {
             let Some(state) = self.doc.state().block(id) else { return };
             let ids = state.text.visible_chars().into_iter().map(|(key, _)| key).collect();
+            // Snap tombstoned undo anchors to their nearest visible neighbour before removing the
+            // block, because `Step::Restore` only maps the characters visible at deletion time.
+            for step in self.undo.iter_mut().chain(&mut self.redo).flatten() {
+                if let Step::Replace(step_id, left, ..) = step
+                    && *step_id == id
+                    && let Some(anchor) = *left
+                {
+                    *left = state.text.nearest_visible_at_or_before(anchor);
+                }
+            }
             self.doc.delete_block(id);
             self.fields.remove(&id);
             self.group.push(Step::Restore(index, Box::new(block), ids));
@@ -376,12 +414,18 @@ impl Editor {
             self.doc.delete_text(id, start, end - start);
             end = start;
         }
-        let start = left.and_then(|key| chars.iter().position(|(k, _)| *k == key)).map_or(0, |i| i + 1);
+        // Resolve the insertion point from the CRDT after deletions, walking through tombstones
+        // when another writer deleted `left`.
+        let start = self.doc.state().block(id).and_then(|block| left.and_then(|key| block.text.visible_offset_after(key))).unwrap_or(0);
         self.doc.insert_text(id, start, insert);
         let Some(block) = self.doc.state().block(id) else { return };
+        let visible = block.text.visible_chars();
         let count = insert.chars().count();
-        let added = block.text.visible_chars().into_iter().skip(start).take(count).map(|(key, _)| key).collect();
-        self.group.push(Step::Replace(id, left, added, deleted));
+        let added = visible.iter().skip(start).take(count).map(|(key, _)| *key).collect();
+        // Keep `left` while the CRDT still holds its node (live or tombstone); otherwise anchor on
+        // the current visible character directly before the inserted text.
+        let next_left = left.filter(|key| block.text.contains(*key)).or_else(|| start.checked_sub(1).map(|i| visible[i].0));
+        self.group.push(Step::Replace(id, next_left, added, deleted));
         let text = block.text.visible_text();
         let field = self.fields.entry(id).or_default();
         if text != field.text {
@@ -573,6 +617,19 @@ impl Editor {
         tx.focus_when_shown(key(prev), false);
     }
 
+    /// Whether the caret is on the first (`up`) or last (`!up`) displayed line of block `id`.
+    ///
+    /// Queries Rune's live shaped layout via [`Tx::input_at_visual_edge`] so soft wraps stay
+    /// inside the block, and falls back to hard line breaks when no layout snapshot is available.
+    fn at_vertical_edge(id: Id, field: &TextEdit, up: bool, tx: &Tx) -> bool {
+        let block_key = key(id);
+        let edge = tx
+            .input_at_visual_edge(&format!("{block_key}/scroll/input"), up)
+            .or_else(|| tx.input_at_visual_edge(&format!("{block_key}/input"), up))
+            .or_else(|| tx.input_at_visual_edge(&block_key, up));
+        edge.unwrap_or_else(|| if up { !field.text[..field.focus].contains('\n') } else { !field.text[field.focus..].contains('\n') })
+    }
+
     /// Handles structural commands before Rune consumes keys in one field.
     pub fn key(&mut self, id: Id, event: &KeyEvent, tx: &mut Tx) -> bool {
         if let Some(format) = Format::from_key_event(event, tx) {
@@ -615,7 +672,10 @@ impl Editor {
             Key::Up | Key::Down if command && shift => {
                 self.move_to(id, if event.key == Key::Up { index.saturating_sub(1) } else { index + 1 })
             }
-            Key::Up | Key::Down if shift => {
+            Key::Up | Key::Down if shift && !command && !event.mods.alt => {
+                if self.anchor.is_none() && !Self::at_vertical_edge(id, field, event.key == Key::Up, tx) {
+                    return false;
+                }
                 self.anchor.get_or_insert(id);
                 let at = self.active.and_then(|b| self.index(b)).unwrap_or(index);
                 self.active = ids.get(if event.key == Key::Up { at.saturating_sub(1) } else { (at + 1).min(ids.len() - 1) }).copied();
@@ -643,10 +703,13 @@ impl Editor {
                     self.join(id, prev, tx)
                 }
             }
-            Key::Left | Key::Right | Key::Up | Key::Down => {
+            Key::Left | Key::Right | Key::Up | Key::Down if !shift && !command && !event.mods.alt => {
                 self.anchor = None;
                 let backward = matches!(event.key, Key::Up | Key::Left);
-                if (event.key == Key::Left && !start) || (event.key == Key::Right && !end) {
+                if (event.key == Key::Left && !start)
+                    || (event.key == Key::Right && !end)
+                    || (matches!(event.key, Key::Up | Key::Down) && !Self::at_vertical_edge(id, field, backward, tx))
+                {
                     return false;
                 }
                 let can_focus = |id: &&Id| self.doc.state().block(**id).is_some_and(|b| !matches!(b.kind, Kind::Embed | Kind::Divider));
@@ -793,5 +856,88 @@ mod tests {
         assert!(local.fields[&id].text == generated);
         local.undo(true);
         assert_eq!(local.fields[&id].text.len(), generated.len() * 2);
+    }
+
+    /// Undoing a local deletion uses the CRDT's tombstone order when a peer deletes the left
+    /// neighbour, placing the restored character after the nearest surviving character.
+    #[test]
+    fn undo_places_text_after_surviving_neighbour() {
+        let mut peer = CanvasDocument::new(Uuid::new_v4());
+        let (id, _) = peer.insert_block(0, Kind::Paragraph);
+        peer.insert_text(id, 0, "abcde");
+        let mut local = Editor::new(CanvasDocument::from_snapshot(Uuid::new_v4(), &peer.to_snapshot(), CanvasSeq::ZERO));
+        // Local deletes `d` (left neighbour is `c`), then peer deletes `c`.
+        local.write(id, "abce");
+        local.finish();
+        local.remote(&remote(peer.delete_text(id, 2, 1).expect("`c` is live on peer")));
+        assert_eq!(local.fields[&id].text, "abe");
+        local.undo(false);
+        assert_eq!(local.fields[&id].text, "abde");
+        local.undo(true);
+        assert_eq!(local.fields[&id].text, "abe");
+        local.undo(false);
+        assert_eq!(local.fields[&id].text, "abde");
+    }
+
+    /// A compacted reload remaps pruned left-neighbour tombstones so undo still restores in place.
+    #[test]
+    fn undo_places_text_after_surviving_neighbour_across_compacted_reload() {
+        let mut peer = CanvasDocument::new(Uuid::new_v4());
+        let (id, _) = peer.insert_block(0, Kind::Paragraph);
+        peer.insert_text(id, 0, "abcde");
+        let mut local = Editor::new(CanvasDocument::from_snapshot(Uuid::new_v4(), &peer.to_snapshot(), CanvasSeq::ZERO));
+        local.write(id, "abce");
+        local.finish();
+        let batch = local.doc.pending_batches()[0].clone();
+        peer.apply_remote(CanvasSeq(1), batch.op_id, &batch.ops);
+        peer.delete_text(id, 2, 1).expect("`c` is still live on peer");
+        let mut compacted = peer.state().clone();
+        assert!(compacted.compact_tombstones_if_needed(0, 0));
+        local.remote(&CanvasServerFrame::Ack { op_id: batch.op_id, seq: CanvasSeq(1) });
+        local.remote(&CanvasServerFrame::Reload { seq: CanvasSeq(2), snapshot: compacted.to_snapshot() });
+        assert_eq!(local.fields[&id].text, "abe");
+        local.undo(false);
+        assert_eq!(local.fields[&id].text, "abde");
+    }
+
+    /// Without a layout snapshot, Up and Down stay inside a multi-line code block until the caret
+    /// reaches its first or last hard line.
+    #[test]
+    fn vertical_moves_stay_inside_multiline_code_block() {
+        let mut doc = CanvasDocument::new(Uuid::new_v4());
+        let (above, _) = doc.insert_block(0, Kind::Paragraph);
+        let (code, _) = doc.insert_block(1, Kind::Code);
+        let (below, _) = doc.insert_block(2, Kind::Paragraph);
+        doc.insert_text(above, 0, "top");
+        doc.insert_text(code, 0, "a\nb\nc");
+        doc.insert_text(below, 0, "end");
+        let mut local = Editor::new(doc);
+        local.active = Some(code);
+        let mut tx = Tx::default();
+        let down = KeyEvent { key: Key::Down, mods: rune::Mods::NONE };
+        let up = KeyEvent { key: Key::Up, mods: rune::Mods::NONE };
+
+        // First line: Down stays inside the code block; Up leaves to `above`.
+        local.fields.get_mut(&code).expect("code block field exists").set_caret(0);
+        assert!(!local.key(code, &down, &mut tx));
+        assert_eq!(local.active, Some(code));
+
+        // Middle line: both Up and Down stay inside the code block.
+        local.fields.get_mut(&code).expect("code block field exists").set_caret(2);
+        assert!(!local.key(code, &up, &mut tx));
+        assert!(!local.key(code, &down, &mut tx));
+        assert_eq!(local.active, Some(code));
+
+        // Last line: Down leaves to `below`; Up stays inside the code block.
+        local.fields.get_mut(&code).expect("code block field exists").set_caret(4);
+        assert!(!local.key(code, &up, &mut tx));
+        assert!(local.key(code, &down, &mut tx));
+        assert_eq!(local.active, Some(below));
+
+        // Return to the first line of `code` and verify Up leaves to `above`.
+        local.active = Some(code);
+        local.fields.get_mut(&code).expect("code block field exists").set_caret(0);
+        assert!(local.key(code, &up, &mut tx));
+        assert_eq!(local.active, Some(above));
     }
 }

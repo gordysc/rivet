@@ -2982,7 +2982,11 @@ impl App {
             return true;
         }
         if self.canvases.visible {
-            if self.canvases.preview.take().is_none() && self.canvases.panel.take().is_none() {
+            if self.canvases.preview.is_some() {
+                self.canvases.clear_preview();
+            } else if self.canvases.panel.is_some() {
+                self.canvases.close_panel();
+            } else {
                 self.close_canvas();
             }
             return true;

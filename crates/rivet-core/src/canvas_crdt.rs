@@ -477,6 +477,54 @@ impl RgaText {
         self.nodes.contains_key(&id)
     }
 
+    /// Returns the visible character offset immediately after `anchor`, walking through tombstones
+    /// when `anchor` itself was deleted.
+    ///
+    /// Returns `None` if `anchor` is not in the character tree.
+    #[must_use]
+    pub fn visible_offset_after(&self, anchor: CharId) -> Option<usize> {
+        if !self.nodes.contains_key(&anchor) {
+            return None;
+        }
+        let mut offset = 0;
+        for id in self.linearize_reachable() {
+            if !self.deleted.contains(&id) {
+                offset += 1;
+            }
+            if id == anchor {
+                return Some(offset);
+            }
+        }
+        None
+    }
+
+    /// Returns `anchor` if it is still visible, or the nearest visible character before it.
+    #[must_use]
+    pub fn nearest_visible_at_or_before(&self, anchor: CharId) -> Option<CharId> {
+        if !self.nodes.contains_key(&anchor) {
+            return None;
+        }
+        let mut last_visible = None;
+        for id in self.linearize_reachable() {
+            if !self.deleted.contains(&id) {
+                last_visible = Some(id);
+            }
+            if id == anchor {
+                return last_visible;
+            }
+        }
+        None
+    }
+
+    /// Finds `anchor` or the closest earlier character in this tree that still exists in
+    /// `restored`.
+    #[must_use]
+    pub fn surviving_at_or_before(&self, anchor: CharId, restored: &Self) -> Option<CharId> {
+        let order = self.linearize_reachable();
+        let index = order.iter().position(|id| *id == anchor)?;
+        order[..=index].iter().rev().copied().find(|id| restored.contains(*id))
+    }
+
     /// Finds the closest earlier anchor that survived a reload and predates the pending insert.
     ///
     /// Walk the old order including tombstones. Local deletes can hide the original anchor.
