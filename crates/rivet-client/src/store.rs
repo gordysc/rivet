@@ -6703,7 +6703,7 @@ mod tests {
     //! Unit tests for [`Store`] event application, timeline paging, and optimistic sends.
 
     use rivet_core::channel::{Channel, ChannelKind, Membership};
-    use rivet_core::message::ThreadSummary;
+    use rivet_core::message::{MessageKind, ThreadSummary};
     use rivet_core::samples;
     use rivet_core::workspace::Role;
 

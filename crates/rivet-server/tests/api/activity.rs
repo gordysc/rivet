@@ -275,7 +275,7 @@ async fn deleted_and_edited_messages_and_deactivated_people_leave_no_activity(db
     assert_eq!(bob.boot().await.unread_activity, 1);
 
     // Editing m2 to remove Bob's mention removes it from Bob's activity feed too.
-    ada.call(Edit { message: m2.id, text: "plain update without mention".into() }).await.unwrap();
+    ada.call(Edit { message: m2.id, text: "plain update without mention".into(), blocks: None }).await.unwrap();
     assert!(bob.call(List::default()).await.unwrap().items.is_empty());
     assert_eq!(bob.boot().await.unread_activity, 0);
 
@@ -433,7 +433,7 @@ async fn edit_adding_at_channel_notifies_each_member_with_their_exact_unread_cou
     let mut gw_dave = dave.listen().await;
 
     // Editing `target` to add `@channel` must deliver exact per-member unread counts in bulk.
-    ada.call(Edit { message: target.id, text: "<!channel> release notes live".into() }).await.unwrap();
+    ada.call(Edit { message: target.id, text: "<!channel> release notes live".into(), blocks: None }).await.unwrap();
 
     let (_, _, bob_unread, _) = next_activity_updated(&mut gw_bob).await;
     let (_, _, carol_unread, _) = next_activity_updated(&mut gw_carol).await;

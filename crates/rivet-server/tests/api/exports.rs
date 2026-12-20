@@ -170,7 +170,7 @@ async fn slack_zip_contents_threads_edits_deletions_reactions_pins_subtypes_and_
 
     // Edited message.
     let edited = owner.post(eng, "first draft").await;
-    owner.call(EditMessage { message: edited.id, text: "second *edited* draft".into() }).await.unwrap();
+    owner.call(EditMessage { message: edited.id, text: "second *edited* draft".into(), blocks: None }).await.unwrap();
 
     // A `/me` message, and a message with blocks. Only apps may post blocks, so the test stores them
     // directly instead of building an app.
@@ -449,7 +449,7 @@ async fn private_conversations_and_legal_hold_content_require_owner_and_explicit
     owner.call(CreateHold { name: "Hold 2".into(), reason: "Deal review".into(), target: HoldTarget::Channel(doomed_ch) }).await.unwrap();
 
     let held_edit = owner.post(general, "original held version").await;
-    owner.call(EditMessage { message: held_edit.id, text: "revised public version".into() }).await.unwrap();
+    owner.call(EditMessage { message: held_edit.id, text: "revised public version".into(), blocks: None }).await.unwrap();
 
     let held_file = owner.upload("evidence.txt", b"preserved-file-bytes".to_vec()).await;
     let held_del = owner
@@ -1065,13 +1065,13 @@ async fn held_mid_export_changes_standalone_deleted_files_and_deleted_held_paren
 
     // Advance clock past `snapshot_at` and perform edits/deletes while the export is queued.
     clock.advance(Duration::from_secs(5));
-    owner.call(EditMessage { message: mid_msg.id, text: "edited during export".into() }).await.unwrap();
+    owner.call(EditMessage { message: mid_msg.id, text: "edited during export".into(), blocks: None }).await.unwrap();
     owner.call(DeleteMessage { message: mid_msg.id }).await.unwrap();
     owner.call(DeleteFile { file: standalone_file.id }).await.unwrap();
 
     // Post, edit, and delete a NEW message AFTER `exports.start` — must NOT leak into the export.
     let post_snapshot = owner.post(general, "brand new after start").await;
-    owner.call(EditMessage { message: post_snapshot.id, text: "brand new edited after start".into() }).await.unwrap();
+    owner.call(EditMessage { message: post_snapshot.id, text: "brand new edited after start".into(), blocks: None }).await.unwrap();
     owner.call(DeleteMessage { message: post_snapshot.id }).await.unwrap();
 
     assert_eq!(process_next_export(&app).await.unwrap(), Some(job.id));
