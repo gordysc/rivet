@@ -47,7 +47,7 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
-use crate::harness::{PASSWORD, Person, server_pool};
+use crate::harness::{PASSWORD, PATIENCE, Person, server_pool, wait_for_xact_lock_waiter};
 
 /// Number of seconds in one 24-hour day.
 const DAY_SECS: u64 = 24 * 60 * 60;
@@ -1590,4 +1590,66 @@ async fn slow_storage_renews_lease_honors_deadline_and_stops_on_lease_loss(db: P
     assert!(shared_storage.get_bytes(&winner_key4).await.unwrap().is_some());
     let (_, entries4) = download_and_read_zip(&owner, job4.id).await;
     assert!(entries4.contains_key("users.json"));
+}
+
+/// Verifies that the time a lease renewal spends waiting on the database counts towards the next
+/// renewal, so a slow renewal doesn't let the lease run out.
+#[sqlx::test]
+async fn slow_lease_renewal_does_not_delay_the_next_one(db: PgPool) {
+    let clock = Clock::default();
+    let (address, _app, _dir, _storage) = serve_exports(db.clone(), clock.clone(), manual_export_options()).await;
+    let owner = Person::founder(&address, "Ada").await;
+
+    // This server's storage never finishes by itself, so only the lease keeper touches the export.
+    let (entered_tx, mut entered_rx) = tokio::sync::watch::channel(0u64);
+    let (allow_tx, allow_rx) = tokio::sync::watch::channel(false);
+    let gated_store = Arc::new(GatedStore { inner: Arc::new(InMemory::new()), entered: entered_tx, allow_finish: allow_rx });
+    let app_slow = App::with_options(
+        db.clone(),
+        Bus::local(),
+        AppOptions {
+            limit_prefix: format!("rivet:limit:test:{}", Uuid::now_v7().simple()),
+            clock: clock.clone(),
+            storage: Storage::from_store(gated_store),
+            exports: ExportOptions {
+                lease_ttl: Duration::from_secs(240),
+                // Longer than `PATIENCE`, because the clock also moves with real time. A late second
+                // renewal would otherwise still happen before this test gives up.
+                heartbeat_interval: PATIENCE * 2,
+                max_duration: Duration::from_secs(1800),
+                ..manual_export_options()
+            },
+            ..AppOptions::default()
+        },
+    );
+    let job = owner.call(StartExport::default()).await.unwrap();
+    let slow_task = tokio::spawn(async move { process_next_export(&app_slow).await });
+    tokio::time::timeout(PATIENCE, entered_rx.wait_for(|&n| n > 0)).await.unwrap().unwrap();
+    let initial_lease: jiff_sqlx::Timestamp =
+        sqlx::query_scalar("select lease_expires_at from workspace_exports where id = $1").bind(job.id).fetch_one(&db).await.unwrap();
+
+    // Hold the export's row so that the first renewal waits, and let 80 seconds pass while it does.
+    let mut holder = db.begin().await.unwrap();
+    sqlx::query("select id from workspace_exports where id = $1 for update").bind(job.id).execute(&mut *holder).await.unwrap();
+    let xid: String = sqlx::query_scalar("select pg_current_xact_id()::xid::text").fetch_one(&mut *holder).await.unwrap();
+    clock.advance(Duration::from_secs(80));
+    wait_for_xact_lock_waiter(&db, &xid).await;
+    clock.advance(Duration::from_secs(80));
+    holder.commit().await.unwrap();
+
+    // The first renewal adds 80 seconds to the lease. Only a second one can add 160.
+    let renewed_twice = initial_lease.to_jiff() + jiff::SignedDuration::from_secs(160);
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let lease: jiff_sqlx::Timestamp =
+            sqlx::query_scalar("select lease_expires_at from workspace_exports where id = $1").bind(job.id).fetch_one(&db).await.unwrap();
+        if lease.to_jiff() >= renewed_twice {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the second renewal was already due, but it didn't happen");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    allow_tx.send(true).unwrap();
+    assert_eq!(tokio::time::timeout(PATIENCE, slow_task).await.unwrap().unwrap().unwrap(), Some(job.id));
 }

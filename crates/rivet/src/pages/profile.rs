@@ -7,32 +7,29 @@
 use jiff::civil::Time;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use rivet_client::store::MemberPatch;
 use rivet_core::MemberId;
-use rivet_core::member::{
-    DndSchedule, MAX_DISPLAY_NAME, MAX_FULL_NAME, MAX_PHONE, MAX_PRONOUNS, MAX_TITLE, Member, Status, Update, UpdateProfile, Weekday,
-};
+use rivet_core::member::{DndSchedule, Member, Status, Update, Weekday};
 use rivet_core::search::AuthorFilter;
 use rivet_core::workspace::Role;
-use rune::{Align, El, TextEdit, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Align, El, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::shell::toolbar_height;
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Dialog, HoverCard, IconButton, IconButtonVariant, Kit, Menu,
-    MenuEntry, MenuItem, Placement, TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ComboboxState, ControlSize, HoverCard, IconButton, IconButtonVariant, Kit, Menu,
+    MenuEntry, MenuItem, Placement,
 };
 
 use crate::app::{App, Home};
 use crate::icons;
-use crate::pages::{status as status_page, transcript};
+pub use crate::pages::edit_profile::EditProfileDialog;
+use crate::pages::edit_profile::{ProfileField, ZONE_FOCUS};
+use crate::pages::{edit_profile, status as status_page, transcript};
 use crate::preferences::Density;
 use crate::shortcuts::{self, ShortcutId};
 pub use crate::status::{ClearAfter, ScheduledStatusesState, StartAt, StatusDialog, StatusTab};
 use crate::theme;
 use crate::ui::when::WhenState;
-use crate::ui::{Ui, avatar, dialogs, emoji, time, widgets};
+use crate::ui::{Ui, avatar, emoji, time, widgets};
 
-/// Element key focused when the profile editor dialog opens.
-const PROFILE_FIRST_FIELD: &str = "profile-field-display-name";
 /// Delay before closing a hover card after the pointer leaves its trigger, in seconds.
 const HOVER_CLOSE_DELAY_SECS: i64 = 1;
 
@@ -69,25 +66,6 @@ pub struct HoverCardState {
     pub close_at: Option<Timestamp>,
 }
 
-/// Form state for the "Edit profile" dialog.
-#[derive(Clone, Debug, Default)]
-pub struct EditProfileDialog {
-    /// Editable display name.
-    pub display_name: TextEdit,
-    /// Editable full name.
-    pub full_name: TextEdit,
-    /// Editable job title.
-    pub title: TextEdit,
-    /// Editable pronouns.
-    pub pronouns: TextEdit,
-    /// Editable phone number.
-    pub phone: TextEdit,
-    /// Editable IANA time zone name.
-    pub time_zone: TextEdit,
-    /// Validation error shown inside the dialog.
-    pub error: Option<String>,
-}
-
 /// All UI state owned by the profile, hover card, self menu, and profile/status dialogs.
 #[derive(Clone, Debug, Default)]
 pub struct ProfileUi {
@@ -109,6 +87,8 @@ pub struct ProfileUi {
     pub scheduled: ScheduledStatusesState,
     /// Fallback date-time state if a date or time handler fires after the status dialog closes.
     pub(crate) stray_dt: WhenState,
+    /// Fallback picker state if a time zone picker handler fires after the edit dialog closes.
+    pub(crate) stray_picker: ComboboxState,
 }
 
 impl ProfileUi {
@@ -138,9 +118,13 @@ impl ProfileUi {
     /// Closes the topmost inner layer inside the status dialog (date picker popover,
     /// inline cancel confirmation, or scheduled-status edit view) and returns focus to its trigger.
     ///
+    /// In the profile editor, closes the time zone picker, or asks before unsaved edits are lost.
+    ///
     /// Returns `true` when an inner layer consumed Escape.
     pub fn close_inner_escape(&mut self, tx: &mut Tx) -> bool {
+        // `||` stops at the first dialog that handled it, so one press closes one layer.
         self.status_dialog.as_mut().is_some_and(|dialog| dialog.close_inner_escape(tx))
+            || self.edit_dialog.as_mut().is_some_and(|dialog| dialog.step_back(tx))
     }
 
     /// Closes whichever profile or status dialog is open and returns keyboard focus to its trigger.
@@ -275,24 +259,6 @@ impl App {
         });
     }
 
-    /// Opens the "Edit profile" dialog pre-filled with the reader's current profile fields.
-    pub fn open_edit_profile(&mut self, tx: &mut Tx) {
-        self.profile.close_self_menu();
-        let Some(home) = &mut self.home else { return };
-        home.attach.drop_hover = None;
-        let me = home.store.me();
-        self.profile.edit_dialog = Some(EditProfileDialog {
-            display_name: TextEdit::new(me.display_name.clone()),
-            full_name: TextEdit::new(me.full_name.clone()),
-            title: TextEdit::new(me.title.clone()),
-            pronouns: TextEdit::new(me.pronouns.clone()),
-            phone: TextEdit::new(me.phone.clone()),
-            time_zone: TextEdit::new(me.time_zone.clone().unwrap_or_default()),
-            error: None,
-        });
-        tx.focus_when_shown(PROFILE_FIRST_FIELD, false);
-    }
-
     /// Opens the "Edit profile" dialog from the reader's profile pane, with the field keyed `field`
     /// ready for typing.
     fn edit_profile_from_pane(&mut self, field: &'static str, tx: &mut Tx) {
@@ -301,101 +267,6 @@ impl App {
         // A row that adds a fact is gone once it's saved, so focus always returns to the button.
         self.profile.dialog_return_focus = Some("profile-edit");
     }
-
-    /// Validates and saves edits from [`ProfileUi::edit_dialog`] via `members.updateProfile`.
-    pub fn save_profile(&mut self) {
-        let Some(dialog) = &mut self.profile.edit_dialog else { return };
-        let display_name = dialog.display_name.text.trim().to_owned();
-        let full_name = dialog.full_name.text.trim().to_owned();
-        let title = dialog.title.text.trim().to_owned();
-        let pronouns = dialog.pronouns.text.trim().to_owned();
-        let phone = dialog.phone.text.trim().to_owned();
-        let raw_tz = dialog.time_zone.text.trim().to_owned();
-
-        if let Some(problem) = validate_profile(&display_name, &full_name, &title, &pronouns, &phone, &raw_tz) {
-            dialog.error = Some(problem);
-            return;
-        }
-        let canonical_tz =
-            if raw_tz.is_empty() { None } else { TimeZone::get(&raw_tz).ok().and_then(|tz| tz.iana_name().map(str::to_owned)) };
-
-        let Some(home) = &mut self.home else { return };
-        let current = home.store.me().clone();
-        let request = UpdateProfile {
-            member: None,
-            display_name: (display_name != current.display_name).then_some(display_name.clone()),
-            full_name: (full_name != current.full_name).then_some(full_name.clone()),
-            title: (title != current.title).then_some(title.clone()),
-            pronouns: (pronouns != current.pronouns).then_some(pronouns.clone()),
-            phone: (phone != current.phone).then_some(phone.clone()),
-            time_zone: (canonical_tz != current.time_zone).then_some(canonical_tz.clone().unwrap_or_default()),
-        };
-        if request.display_name.is_none()
-            && request.full_name.is_none()
-            && request.title.is_none()
-            && request.pronouns.is_none()
-            && request.phone.is_none()
-            && request.time_zone.is_none()
-        {
-            self.profile.edit_dialog = None;
-            return;
-        }
-        let patch = MemberPatch {
-            display_name: request.display_name.clone(),
-            full_name: request.full_name.clone(),
-            title: request.title.clone(),
-            pronouns: request.pronouns.clone(),
-            phone: request.phone.clone(),
-            time_zone: request.time_zone.as_ref().map(|_| canonical_tz),
-            ..MemberPatch::default()
-        };
-        let workspace = home.store.workspace().id;
-        let member_id = current.id;
-        self.profile.edit_dialog = None;
-        crate::actions::profile::dispatch_update_profile(self, member_id, request, patch, move |app, answer| {
-            if let Err(error) = answer
-                && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
-            {
-                app.toast_error(error.message);
-            }
-        });
-    }
-}
-
-/// Validates profile fields before sending `members.updateProfile`.
-fn validate_profile(display_name: &str, full_name: &str, title: &str, pronouns: &str, phone: &str, tz: &str) -> Option<String> {
-    if display_name.is_empty() {
-        return Some("Enter a display name.".into());
-    }
-    if display_name.chars().count() > MAX_DISPLAY_NAME {
-        return Some(format!("Display name can be up to {MAX_DISPLAY_NAME} characters."));
-    }
-    if full_name.is_empty() {
-        return Some("Enter a full name.".into());
-    }
-    if full_name.chars().count() > MAX_FULL_NAME {
-        return Some(format!("Full name can be up to {MAX_FULL_NAME} characters."));
-    }
-    if title.chars().count() > MAX_TITLE {
-        return Some(format!("Title can be up to {MAX_TITLE} characters."));
-    }
-    if pronouns.chars().count() > MAX_PRONOUNS {
-        return Some(format!("Pronouns can be up to {MAX_PRONOUNS} characters."));
-    }
-    if phone.chars().count() > MAX_PHONE {
-        return Some(format!("Phone number can be up to {MAX_PHONE} characters."));
-    }
-    for (label, val) in
-        [("Display name", display_name), ("Full name", full_name), ("Title", title), ("Pronouns", pronouns), ("Phone", phone)]
-    {
-        if val.chars().any(char::is_control) {
-            return Some(format!("{label} must be one line."));
-        }
-    }
-    if !tz.is_empty() && !TimeZone::get(tz).is_ok_and(|z| z.iana_name().is_some()) {
-        return Some("Use an IANA time zone name, such as America/New_York.".into());
-    }
-    None
 }
 
 /// Whether a message menu, emoji picker, or sidebar overlay is open, which suppresses hover cards.
@@ -530,7 +401,6 @@ pub fn hover_card(app: &App, ui: &mut Ui<'_>) {
     let k = ui.k;
     let me = home.store.me().id;
     let is_me = member.id == me;
-    let active = home.store.is_active(member.id);
 
     let card_width = (ui.width - 32.0).min(k.text_size(304.0).min(400.0));
     let mut card = HoverCard::new("member-hover-card")
@@ -556,7 +426,57 @@ pub fn hover_card(app: &App, ui: &mut Ui<'_>) {
         HoverAnchor::Rect(rect) => card.anchor_rect(*rect),
     };
 
-    let mut content = col().w_full().padding(12.0).gap(10.0);
+    let mut content = col().w_full().padding(12.0).gap(10.0).child(card_summary(app, home, k, member));
+
+    // Action buttons.
+    let target = member.id;
+    let copy_value = member.display_name.clone();
+    let mut actions = row().w_full().gap(6.0).pt(2.0);
+    if !is_me && !member.deactivated && !member.bot {
+        actions = actions.child(
+            Button::new("Message")
+                .variant(ButtonVariant::Contrast)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut App| {
+                    s.profile.close_hover_card();
+                    s.open_direct(vec![target]);
+                })
+                .build(k)
+                .key("hover-card-message"),
+        );
+    }
+    actions = actions
+        .child(
+            Button::new("View profile")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut App| s.open_profile(target))
+                .build(k)
+                .key("hover-card-profile"),
+        )
+        .child(
+            Button::new("Copy name")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    tx.copy(&copy_value);
+                    s.profile.close_hover_card();
+                    s.toast("Display name copied.");
+                })
+                .build(k)
+                .key("hover-card-copy-name"),
+        );
+    content = content.child(actions);
+
+    card.child(content).build_overlay(k, &mut ui.layer);
+}
+
+/// Draws who someone is for a small card: face, name, role, title, status and local time.
+///
+/// The hover card adds buttons below it, and the profile editor previews edits with it.
+pub(crate) fn card_summary(app: &App, home: &Home, k: &Kit, member: &Member) -> El {
+    let active = home.store.is_active(member.id);
+    let mut content = col().w_full().gap(10.0);
 
     // Top identity row: avatar + display name + presence/role + subtitle.
     let face_size = k.text_size(48.0).min(64.0);
@@ -605,12 +525,15 @@ pub fn hover_card(app: &App, ui: &mut Ui<'_>) {
         if let Some(tz) = member.time_zone.as_deref()
             && let Some((clock, diff)) = time::local_with_diff(app.now, tz, &app.zone)
         {
+            // On their own card, the reader would only learn that their time is their time.
+            let is_me = member.id == home.store.me().id;
+            let local = if is_me { format!("{clock} local time") } else { format!("{clock} local time · {diff}") };
             content = content.child(
                 row()
                     .gap(6.0)
                     .center_y()
                     .child(icon(&icons::CLOCK, 13.0).color(k.c.icon_muted))
-                    .child(text(format!("{clock} local time · {diff}")).font(k.ty.text_small).color(k.c.text_muted).truncate()),
+                    .child(text(local).font(k.ty.text_small).color(k.c.text_muted).truncate()),
             );
         }
         if !member.deactivated && member.is_paused(app.now) {
@@ -623,48 +546,7 @@ pub fn hover_card(app: &App, ui: &mut Ui<'_>) {
             );
         }
     }
-
-    // Action buttons.
-    let target = member.id;
-    let copy_value = member.display_name.clone();
-    let mut actions = row().w_full().gap(6.0).pt(2.0);
-    if !is_me && !member.deactivated && !member.bot {
-        actions = actions.child(
-            Button::new("Message")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut App| {
-                    s.profile.close_hover_card();
-                    s.open_direct(vec![target]);
-                })
-                .build(k)
-                .key("hover-card-message"),
-        );
-    }
-    actions = actions
-        .child(
-            Button::new("View profile")
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut App| s.open_profile(target))
-                .build(k)
-                .key("hover-card-profile"),
-        )
-        .child(
-            Button::new("Copy name")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut App, tx: &mut Tx| {
-                    tx.copy(&copy_value);
-                    s.profile.close_hover_card();
-                    s.toast("Display name copied.");
-                })
-                .build(k)
-                .key("hover-card-copy-name"),
-        );
-    content = content.child(actions);
-
-    card.child(content).build_overlay(k, &mut ui.layer);
+    content
 }
 
 /// Space between a details row's edge and its content, so its hover colour has a margin.
@@ -830,7 +712,7 @@ fn actions(home: &Home, k: &Kit, member: &Member) -> El {
     } else if is_me {
         Some(
             wide_action(k, ButtonVariant::Neutral, "Edit profile", |s: &mut App, tx: &mut Tx| {
-                s.edit_profile_from_pane(PROFILE_FIRST_FIELD, tx)
+                s.edit_profile_from_pane(ProfileField::DisplayName.key(), tx)
             })
             .key("profile-edit"),
         )
@@ -947,10 +829,10 @@ fn details(app: &App, k: &Kit, member: &Member, is_me: bool) -> El {
 
     let mut list = list;
     if is_me && member.title.is_empty() {
-        list = list.child(add_row(k, "profile-add-title", "Add a title", "profile-field-title"));
+        list = list.child(add_row(k, "profile-add-title", "Add a title", ProfileField::Title.key()));
     }
     if is_me && member.pronouns.is_empty() {
-        list = list.child(add_row(k, "profile-add-pronouns", "Add pronouns", "profile-field-pronouns"));
+        list = list.child(add_row(k, "profile-add-pronouns", "Add pronouns", ProfileField::Pronouns.key()));
     }
     if let Some(zone) = member.time_zone.as_deref()
         && let Some((clock, difference)) = time::local_with_diff(app.now, zone, &app.zone)
@@ -959,12 +841,12 @@ fn details(app: &App, k: &Kit, member: &Member, is_me: bool) -> El {
         let value = if is_me { clock } else { format!("{clock} · {difference}") };
         list = list.child(detail_row(k, &icons::CLOCK, "Local time", value, Some(zone.replace('_', " "))));
     } else if is_me {
-        list = list.child(add_row(k, "profile-add-time-zone", "Add a time zone", "profile-field-time-zone"));
+        list = list.child(add_row(k, "profile-add-time-zone", "Add a time zone", ZONE_FOCUS));
     }
     if !member.phone.is_empty() {
         list = list.child(phone_row(k, member.phone.clone()));
     } else if is_me {
-        list = list.child(add_row(k, "profile-add-phone", "Add a phone number", "profile-field-phone"));
+        list = list.child(add_row(k, "profile-add-phone", "Add a phone number", ProfileField::Phone.key()));
     }
     if let Some(schedule) = &member.dnd_schedule {
         list = list.child(detail_row(k, &icons::BELL_OFF, "Quiet hours", format_schedule(schedule), None));
@@ -1224,138 +1106,7 @@ pub fn self_menu(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
 /// Mounts the open status or profile editor dialog into `ui.layer`, if either is active.
 pub fn dialogs(app: &App, ui: &mut Ui<'_>) {
     status_page::dialog(app, ui);
-    edit_profile_dialog_view(app, ui);
-}
-
-/// Draws the "Edit profile" dialog for updating the reader's own profile fields.
-fn edit_profile_dialog_view(app: &App, ui: &mut Ui<'_>) {
-    let Some(dialog) = &app.profile.edit_dialog else { return };
-    let k = ui.k;
-    let submit = |s: &mut App, _: &mut Tx| s.save_profile();
-
-    let system_iana = app.zone.iana_name().map(str::to_owned);
-    let tz_input = TextInput::new(&dialog.time_zone)
-        .label("Time zone")
-        .placeholder("America/New_York")
-        .width(None)
-        .on_edit(|s: &mut App| s.profile.edit_dialog.as_mut().map_or(&mut s.stray, |d| &mut d.time_zone))
-        .on_submit(submit)
-        .build(k)
-        .key("profile-field-time-zone");
-    let mut tz_row = row().w_full().gap(8.0).center_y().child(tz_input.grow(1.0));
-    if let Some(sys) = system_iana {
-        tz_row = tz_row.child(
-            widgets::beside_field(k, "Use system", move |s: &mut App| {
-                if let Some(d) = &mut s.profile.edit_dialog {
-                    d.time_zone = TextEdit::new(sys.clone());
-                    d.error = None;
-                }
-            })
-            .key("profile-use-system-tz"),
-        );
-    }
-    let tz_field = col()
-        .key("field-Time zone")
-        .w_full()
-        .gap(6.0)
-        .child(text("Time zone").font(k.ty.text_small_medium).color(k.c.text_base))
-        .child(tz_row)
-        .child(text("Use an IANA time zone name so colleagues see your local time.").font(k.ty.small).color(k.c.text_muted));
-
-    let mut form = col()
-        .w_full()
-        .px(20.0)
-        .pb(8.0)
-        .gap(12.0)
-        .child(
-            widgets::field(
-                k,
-                &dialog.display_name,
-                "Display name",
-                "What people call you",
-                |s| s.profile.edit_dialog.as_mut().map_or(&mut s.stray, |d| &mut d.display_name),
-                submit,
-            )
-            .key(PROFILE_FIRST_FIELD),
-        )
-        .child(
-            widgets::field(
-                k,
-                &dialog.full_name,
-                "Full name",
-                "Your full name",
-                |s| s.profile.edit_dialog.as_mut().map_or(&mut s.stray, |d| &mut d.full_name),
-                submit,
-            )
-            .key("profile-field-full-name"),
-        )
-        .child(
-            widgets::field(
-                k,
-                &dialog.title,
-                "Title",
-                "What you do (optional)",
-                |s| s.profile.edit_dialog.as_mut().map_or(&mut s.stray, |d| &mut d.title),
-                submit,
-            )
-            .key("profile-field-title"),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .flex_wrap()
-                .child(
-                    widgets::field(
-                        k,
-                        &dialog.pronouns,
-                        "Pronouns",
-                        "she/her, they/them…",
-                        |s| s.profile.edit_dialog.as_mut().map_or(&mut s.stray, |d| &mut d.pronouns),
-                        submit,
-                    )
-                    .key("profile-field-pronouns")
-                    .grow(1.0)
-                    .min_w(160.0),
-                )
-                .child(
-                    widgets::field(
-                        k,
-                        &dialog.phone,
-                        "Phone",
-                        "+1 555 0100",
-                        |s| s.profile.edit_dialog.as_mut().map_or(&mut s.stray, |d| &mut d.phone),
-                        submit,
-                    )
-                    .key("profile-field-phone")
-                    .grow(1.0)
-                    .min_w(160.0),
-                ),
-        )
-        .child(tz_field);
-
-    if let Some(error) = &dialog.error {
-        form = form.child(widgets::problem(k, error));
-    }
-
-    let width = (ui.width - 32.0).min(k.text_size(500.0).min(680.0));
-    let height = (ui.height - 48.0).clamp(320.0, 560.0);
-    let return_key = app.profile.dialog_return_focus.unwrap_or("self-menu-trigger");
-    Dialog::new("edit-profile-dialog", "Edit profile")
-        .width(width)
-        .height(height)
-        .open(true)
-        .focus_return(return_key)
-        .on_close(|s: &mut App| s.profile.edit_dialog = None)
-        .child(widgets::scroll(k, "edit-profile-scroll", form).grow(1.0).min_h(0.0))
-        .child(dialogs::footer(
-            widgets::quiet(k, "Cancel", |s: &mut App, tx: &mut Tx| {
-                let _ = s.profile.close_dialogs(tx);
-            })
-            .key("profile-edit-cancel"),
-            widgets::primary(k, "Save changes", |s: &mut App| s.save_profile()).key("profile-edit-save"),
-        ))
-        .build(k, &mut ui.layer);
+    edit_profile::view(app, ui);
 }
 
 /// Returns the live description stored on a bot member for profiles and hover cards.
