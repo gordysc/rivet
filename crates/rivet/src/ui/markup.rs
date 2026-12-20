@@ -6,7 +6,7 @@ use rune::{El, InlineImage, Link, LinkPaint, PillStyle, Pixels, Span, TextStyle,
 use rune_kit::Kit;
 
 use crate::app::App;
-use crate::link::{self, RivetLink, SCHEME};
+use crate::link::{self, SCHEME};
 use crate::theme;
 use crate::ui::emoji;
 
@@ -435,10 +435,8 @@ fn hover_link(app: &mut App, id: Option<&str>, rect: Option<[f32; 4]>, _: &mut T
 fn follow(app: &mut App, id: &str, tx: &mut Tx) {
     match Target::parse(id) {
         Some(Target::Url(url)) => {
-            if let Some(parsed) = RivetLink::parse(&url) {
-                app.open_rivet_link(parsed, tx);
-            } else if url.get(..SCHEME.len() + 3).is_some_and(|p| p.eq_ignore_ascii_case("rivet://")) {
-                app.toast_error("That Rivet link isn't valid.");
+            if url.get(..SCHEME.len() + 3).is_some_and(|p| p.eq_ignore_ascii_case("rivet://")) {
+                app.open_external_url_opt(&url, Some(tx));
             } else if tx.open_url(&url).is_err() {
                 app.toast_error("That link couldn't be opened.");
             }

@@ -1,7 +1,7 @@
 //! Safe navigation for external and in-app `rivet://` links.
 //!
 //! Links arrive from untrusted places (browsers, emails, other apps, or pasted messages), so every
-//! link passes through [`RivetLink::parse`] and performs **navigation only**:
+//! link passes through [`DesktopLink::parse`] and performs **navigation only**:
 //! - Never sends a message, joins a channel, changes a setting, or contacts an unknown server.
 //! - If a link names a workspace where the person is not signed in, says so plainly.
 //! - If a link arrives during a cold start before startup loading finishes, queues it until the
@@ -13,6 +13,7 @@ use rivet_core::{ChannelId, EventSeq, MemberId, MessageId};
 use rune::Tx;
 
 use crate::app::App;
+use crate::link::DesktopLink;
 
 impl App {
     /// Handles a raw `rivet://` URL received from the OS, another copy of Rivet, or message text.
@@ -26,11 +27,19 @@ impl App {
     /// Same as [`Self::open_external_url`] when no active Rune [`Tx`] is available (for example
     /// during startup or headless unit tests).
     pub fn open_external_url_opt(&mut self, raw: &str, tx: Option<&mut Tx>) {
-        let Some(link) = RivetLink::parse(raw) else {
+        let Some(link) = DesktopLink::parse(raw) else {
             self.toast_error("That Rivet link isn't valid.");
             return;
         };
-        self.open_rivet_link_opt(link, tx);
+        self.open_desktop_link(link, tx);
+    }
+
+    /// An invitation only prepares the join form, even when the person is already signed in.
+    pub(crate) fn open_desktop_link(&mut self, link: DesktopLink, tx: Option<&mut Tx>) {
+        match link {
+            DesktopLink::Workspace(link) => self.open_rivet_link_opt(link, tx),
+            DesktopLink::Invite(invite) => self.open_join_form(invite),
+        }
     }
 
     /// Navigates safely to a parsed [`RivetLink`], queueing it if startup or a workspace switch is
