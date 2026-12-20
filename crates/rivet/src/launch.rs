@@ -108,6 +108,7 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("create-channel-filled", demo::create_filled_scene),
     ("create-add-people", demo::create_add_people_scene),
     ("profile", demo::profile_scene),
+    ("profile-paused", demo::profile_paused_scene),
     ("profile-deactivated", demo::profile_deactivated_scene),
     ("hover-card", demo::hover_card_scene),
     ("self-menu", demo::self_menu_scene),

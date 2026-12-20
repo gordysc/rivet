@@ -13,7 +13,7 @@ use rivet_core::channel::{
 use rivet_core::event::{Event, Mentions};
 use rivet_core::file::{self, File, FileKind};
 use rivet_core::links::LinkPreview;
-use rivet_core::member::{SetDnd, SetStatus, Status, UpdateProfile};
+use rivet_core::member::{Member, SetDnd, SetStatus, Status, UpdateProfile};
 use rivet_core::message::{Forwarded, Message, MessageKind};
 use rivet_core::pins::{self, Pin};
 use rivet_core::presence;
@@ -463,6 +463,21 @@ fn own_profile_status_edits_and_clears() {
     // The button that was pressed is gone, so the keyboard carries on from the field beside it.
     let focused = runtime.elements().into_iter().find(|el| el.focused).and_then(|el| el.key);
     assert_eq!(focused.as_deref(), Some("profile-status"));
+}
+
+/// The buttons stay where they are when a status that pauses notifications clears.
+#[test]
+fn profile_actions_stay_put_when_a_pausing_status_clears() {
+    let mut runtime = window("profile-paused", DEFAULT_SIZE);
+    assert!(runtime.find("profile-paused").is_some());
+    let before = runtime.find("profile-message").expect("the button shows");
+
+    let open = runtime.state.profile.open.expect("a profile is open");
+    let member = runtime.state.home.as_ref().unwrap().store.member(open).expect("they are a member").clone();
+    deliver_event(&mut runtime, Event::MemberUpdated { member: Member { status: None, ..member } });
+    assert!(runtime.find("profile-paused").is_none());
+    assert!(runtime.find("profile-status-card").is_none());
+    assert_eq!(runtime.find("profile-message"), Some(before));
 }
 
 /// Pressing a phone number copies it and says so.

@@ -713,7 +713,7 @@ const ROW_INSET: f32 = 8.0;
 /// Draws the right-hand profile pane when a member profile is open.
 ///
 /// From top to bottom: who they are, what the reader can do, what they're up to, and the details.
-/// The actions come before the status, so they stay put when a status appears or clears.
+/// The actions come before the status and any pause, so they stay put when one starts or ends.
 pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
     let k = ui.k;
     let compact = ui.prefs.density == Density::Compact;
@@ -738,7 +738,7 @@ pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
         );
 
     let tight = compact || (k.text_scale() > 1.25 && ui.height < 600.0);
-    let mut top = col().w_full().px(ROW_INSET).gap(if tight { 10.0 } else { 16.0 }).child(hero(app, home, k, member, tight));
+    let mut top = col().w_full().px(ROW_INSET).gap(if tight { 10.0 } else { 16.0 }).child(hero(home, k, member, tight));
 
     if member.deactivated {
         let (title, description) = if member.bot {
@@ -759,6 +759,18 @@ pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
         && let Some(status) = member.active_status(app.now)
     {
         top = top.child(status_pill(app, home, k, status).key("profile-status-card"));
+    }
+    // A status can pause notifications, so this too stays below the actions.
+    if !member.bot && !member.deactivated && member.is_paused(app.now) {
+        top = top.child(
+            row()
+                .key("profile-paused")
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(icon(&icons::BELL_OFF, k.text_size(16.0).min(22.0)).color(k.c.icon_muted).a11y_hidden())
+                .child(text(paused_summary(member, app.now, &app.zone)).font(k.ty.ui).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0)),
+        );
     }
 
     let pad = if tight { 14.0 } else { 20.0 };
@@ -786,7 +798,7 @@ pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
 ///
 /// It's centred like a contact card. When `tight`, the face sits beside the name instead, so the
 /// actions stay in view in a short window.
-fn hero(app: &App, home: &Home, k: &Kit, member: &Member, tight: bool) -> El {
+fn hero(home: &Home, k: &Kit, member: &Member, tight: bool) -> El {
     let align = if tight { Align::Start } else { Align::Center };
     // A wrapping row or a column starts at the left unless told otherwise.
     let place = |line: El| if tight { line } else { line.justify_center() };
@@ -829,20 +841,6 @@ fn hero(app: &App, home: &Home, k: &Kit, member: &Member, tight: bool) -> El {
                 .child(avatar::presence(k, active))
                 .child(text(if active { "Active" } else { "Away" }).font(k.ty.ui_medium).color(k.c.text_base)),
         );
-        if member.is_paused(app.now) {
-            identity = identity.child(
-                place(row().w_full().gap(6.0).center_y())
-                    .child(icon(&icons::BELL_OFF, k.text_size(13.0).min(18.0)).color(k.c.icon_muted).a11y_hidden())
-                    .child(
-                        text(paused_summary(member, app.now, &app.zone))
-                            .font(k.ty.text_small)
-                            .color(k.c.text_muted)
-                            .wrap()
-                            .shrink()
-                            .min_w(0.0),
-                    ),
-            );
-        }
     }
 
     if tight {

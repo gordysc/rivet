@@ -1577,6 +1577,20 @@ pub fn profile_scene(app: &mut App) {
     app.open_profile(member_id(TOMAS));
 }
 
+/// Right-hand profile pane open for Tomás while his status pauses his notifications.
+pub fn profile_paused_scene(app: &mut App) {
+    if let Some(home) = &mut app.home
+        && let Some(mut member) = home.store.member(member_id(TOMAS)).cloned()
+    {
+        if let Some(status) = &mut member.status {
+            status.pause_notifications = true;
+        }
+        let next_seq = EventSeq(home.store.seq().0 + 1);
+        home.store.apply(next_seq, Event::MemberUpdated { member });
+    }
+    app.open_profile(member_id(TOMAS));
+}
+
 /// Right-hand profile pane open for a deactivated colleague.
 pub fn profile_deactivated_scene(app: &mut App) {
     if let Some(home) = &mut app.home
