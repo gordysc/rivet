@@ -1116,6 +1116,7 @@ pub fn preferences_accessibility_scene(app: &mut App) {
 
 /// Agents cannot read Rivet by default.
 pub fn agents_scene(app: &mut App) {
+    app.agents.program = Some("/usr/bin/rivet".into());
     app.open_preferences(PrefSection::Agents);
 }
 
@@ -3927,6 +3928,14 @@ pub fn agent_settings_scene(app: &mut App) {
     app.agents.book.download_folder = Some("/home/maya/Downloads/Rivet".into());
     app.agents.book.channels.insert(channel_id(LAUNCH));
     agents_scene(app);
+}
+
+/// The settings for Claude Desktop, and a test that names the last agent.
+pub fn agent_setup_scene(app: &mut App) {
+    agent_settings_scene(app);
+    app.agents.guide = crate::mcp::Client::ClaudeDesktop;
+    let message = "Rivet is ready for agents. Desk assistant connected last, at 9:41 AM. It can only read.".into();
+    app.agents.test = Some(crate::mcp::Test::Done(crate::mcp::Connection { ready: true, message }));
 }
 
 /// An owner turned agents off in the open workspace.

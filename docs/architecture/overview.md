@@ -90,6 +90,7 @@ computer and the provider. The server takes no part and doesn't know.
 ## Local agents
 
 MCP is off by default. Preferences > Agents controls access on this computer.
+[Agents on your computer](../agents.md) explains it to people.
 The window asks before the first read. It pairs the name the client gives with the full path of the program that started the bridge.
 Rivet gets the process ID from the socket and checks the executable and parent through the OS.
 For a direct connection Rivet uses the client's own executable. An unknown program gets no access.
@@ -137,6 +138,12 @@ Linux uses a private directory under the login runtime directory. macOS uses a s
 mode `0600`. Windows grants pipe access only to the current SID and refuses remote clients.
 The Windows bridge checks the connected pipe owner and the server account, token restrictions and integrity before sending data.
 The small `rivet-pipe` crate isolates these Windows calls. Rivet opens no TCP port for MCP.
+
+An owner can turn agents off for a workspace. The app then treats it as a hidden workspace, but tells the agent why.
+The server stores this setting and cannot enforce it.
+
+Preferences > Agents and `rivet mcp --check` show the same report: whether the endpoint answers, and what the last agent did.
+The terminal gets the report over the socket without a grant. It names the last agent and nothing from a workspace.
 
 `rivet mcp` keeps one connection open while the app is available. This lets the window show an idle agent.
 If the bridge starts offline, it answers discovery itself and tries a fresh connection for each later call.

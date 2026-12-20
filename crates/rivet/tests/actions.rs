@@ -311,6 +311,7 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("agents.clear_download_folder", Effect::Local),
     ("agents.set_workspace_hidden", Effect::Local),
     ("agents.set_channel_hidden", Effect::Local),
+    ("agents.test_connection", Effect::Local),
     // Workspace apps, bot tokens, and incoming webhooks
     ("apps.list", Effect::Read),
     ("apps.create", Effect::Access),

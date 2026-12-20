@@ -745,6 +745,7 @@ pub const ACTIONS: &[ActionSpec] = &[
     spec::<agents::ClearDownloadFolder>(),
     spec::<agents::SetWorkspaceHidden>(),
     spec::<agents::SetChannelHidden>(),
+    spec::<agents::TestConnection>(),
     // Workspace apps, bot tokens, and incoming webhooks
     spec::<apps::ListApps>(),
     spec::<apps::CreateApp>(),

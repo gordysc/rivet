@@ -678,6 +678,14 @@ pub(crate) struct Question {
     pub id: Uuid,
 }
 
+/// A test of the connection from the Preferences page.
+pub(crate) enum Test {
+    /// It has not ended yet.
+    Running,
+    /// What it found.
+    Done(super::Connection),
+}
+
 /// Runtime state belongs to this window. Only the book goes to disk.
 #[derive(Default)]
 pub(crate) struct Agents {
@@ -689,6 +697,14 @@ pub(crate) struct Agents {
     pub(super) connected: Vec<std::sync::Weak<Wait>>,
     /// Current modal.
     pub question: Option<Question>,
+    /// The last agent that tried to connect.
+    pub(super) last: Option<super::Contact>,
+    /// Where the installed app is, for the settings to copy. It does not change while the app runs.
+    pub(crate) program: Option<PathBuf>,
+    /// The agent app whose settings the page shows.
+    pub(crate) guide: super::Client,
+    /// The last test of the connection, or `None` before the first one.
+    pub(crate) test: Option<Test>,
     /// Limit interruptions even from a client that keeps changing its name.
     pub(super) prompts: super::protocol::Rate,
     /// Select the history view in Preferences.
@@ -704,7 +720,7 @@ impl Agents {
     /// Read before opening the window. An unusable file grants no access.
     pub(crate) fn load(path: Option<PathBuf>) -> Self {
         let book = path.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        Self { book, saver: path.map(Saver::new), ..Default::default() }
+        Self { book, saver: path.map(Saver::new), program: super::setup::program(), ..Default::default() }
     }
 
     /// Save an independent snapshot without blocking the UI.

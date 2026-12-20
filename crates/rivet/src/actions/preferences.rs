@@ -411,6 +411,8 @@ impl Action for SetMcp {
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Preferences, ActionError>) + Send + 'static) {
         app.preferences.mcp = self.enabled;
+        // An earlier test says nothing about the new state.
+        app.agents.test = None;
         if let Some(service) = &mut app.mcp {
             service.set_enabled(self.enabled);
         }

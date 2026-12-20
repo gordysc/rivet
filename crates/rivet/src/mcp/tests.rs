@@ -418,6 +418,60 @@ fn owners_turn_agents_off() {
     assert!(call(&mut app, "channels.list", json!({})).try_recv().unwrap().is_ok());
 }
 
+/// A test says who connected last and what that agent may do, or why it could not connect.
+#[tokio::test]
+async fn a_test_names_the_last_agent() {
+    let (mut app, wait) = enabled();
+    let says = |app: &App, words: &str| {
+        let found = report(app);
+        assert!(found.ready && found.message.contains(words), "{}", found.message);
+    };
+    says(&app, "No agent has connected");
+    let agent = peer(&wait);
+    connect(&mut app, &agent);
+    says(&app, "waits for your answer");
+    answer(&mut app, true);
+    for (level, words) in
+        [(Level::Read, "only read"), (Level::Ask, "asks before"), (Level::Act, "make changes"), (Level::Blocked, "blocked")]
+    {
+        app.agents.book.grants[0].1 = level;
+        says(&app, words);
+    }
+    owners_choose(&mut app, false);
+    says(&app, "An owner turned agents off");
+
+    // The terminal gets the same report over the stream, also for a blocked agent.
+    let (control, changes) = watch::channel(None);
+    let mut service = Service { control, jobs: None, pending: Vec::new(), rate: Default::default() };
+    service.set_enabled(true);
+    let jobs = changes.borrow().clone().unwrap();
+    app.mcp = Some(service);
+    jobs.try_send(Request::Refused(setup::TOO_MANY)).unwrap();
+    let dispatch = Dispatch { jobs, window: Default::default(), program: "/opt/test".into(), stream: wait };
+    let mut output = Vec::new();
+    let request = protocol::check_request();
+    let serve = protocol::serve(request.as_bytes(), &mut output, Some(dispatch));
+    let window = async {
+        // Each turn of the loop is one frame. The other task sends its question between two frames.
+        loop {
+            poll(&mut app, &mut rune::Tx::default());
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::select! {
+        result = serve => result.unwrap(),
+        () = window => {}
+    }
+    let found = protocol::check_result(std::str::from_utf8(&output).unwrap()).unwrap();
+    assert!(found.ready && found.message.contains(setup::TOO_MANY), "{}", found.message);
+    assert_eq!(found, report(&app));
+
+    actions::run(&mut app, actions::preferences::SetMcp { enabled: false }, |_| {});
+    let (sent, off) = std::sync::mpsc::channel();
+    actions::run(&mut app, actions::agents::TestConnection {}, move |found| sent.send(found.unwrap()).unwrap());
+    assert!(!off.try_recv().unwrap().ready);
+}
+
 /// A request for the items of a list names only the list, so its channel must be known first.
 #[test]
 fn hidden_lists() {
