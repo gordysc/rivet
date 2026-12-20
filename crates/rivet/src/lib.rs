@@ -4,6 +4,7 @@
 //! carries calls to the server and their answers back. [`demo`] fills it with an invented team, for
 //! snapshots, tests and trying the app without a server.
 
+pub mod actions;
 pub mod app;
 pub mod attach;
 pub mod backend;

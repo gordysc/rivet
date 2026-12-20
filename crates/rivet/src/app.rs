@@ -14,11 +14,10 @@ use rivet_client::gateway::Update;
 use rivet_client::session::{SavedAccount, SavedDraft, SavedState};
 use rivet_client::store::{Applied, Item, PendingId, ReminderNotice, Store};
 use rivet_core::account::{Account, SignOut};
-use rivet_core::channel::{Channel, ChannelKind, Join, Leave, MarkRead, OpenDirect};
+use rivet_core::channel::{Channel, ChannelKind, MarkRead};
 use rivet_core::event::ClientFrame;
 use rivet_core::member::Member;
-use rivet_core::message::{Anchor, Edit, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post};
-use rivet_core::pins as core_pins;
+use rivet_core::message::{Anchor, History, HistoryOutput, MAX_PAGE, Message, MessageKind, Post};
 use rivet_core::saved as core_saved;
 use rivet_core::workspace::{Boot, CreateInvite, Role, WorkspaceEntry};
 use rivet_core::{ApiError, ChannelId, ErrorCode, EventSeq, MemberId, MessageId, WorkspaceId};
@@ -27,9 +26,10 @@ use rune_kit::shell::PaneState;
 use rune_kit::{ImageZoom, SortableState};
 use uuid::Uuid;
 
+use crate::actions::{ActionError, ActionTracker};
 use crate::attach::{AttachState, UploadState};
 use crate::backend::Backend;
-use crate::cache::{self, CacheStore};
+use crate::cache::CacheStore;
 use crate::compose::{self, ComposerLayouts, ComposerState, Editing, Resizing};
 use crate::emoji_images::EmojiImages;
 use crate::emoji_manager::EmojiManager;
@@ -562,12 +562,16 @@ pub struct App {
     switch_id: u64,
     /// Active workspace-switch attempt ID while `open_workspace` is booting a target workspace.
     switching: Option<u64>,
+    /// Pending [`crate::actions::workspaces::OpenWorkspace`] action ID for [`Self::switching`].
+    switch_action: Option<u64>,
     /// Monotonic counter assigning a unique session ID to each inline message edit.
     next_edit_session: u64,
     /// Monotonic counter assigning a unique ID to each request to refine a draft.
     pub(crate) next_refine: u64,
     /// Monotonic counter assigning a unique ID to each opened emoji picker.
     next_emoji_picker: u64,
+    /// Tracks in-flight action completions so workspace switches, sign-outs, and window close fail them cleanly.
+    pub(crate) actions: ActionTracker,
 }
 
 impl App {
@@ -617,9 +621,11 @@ impl App {
             next_id: 0,
             switch_id: 0,
             switching: None,
+            switch_action: None,
             next_edit_session: 0,
             next_refine: 0,
             next_emoji_picker: 0,
+            actions: ActionTracker::default(),
         }
     }
 
@@ -826,70 +832,69 @@ impl App {
     /// Shows a workspace, drawing from the encrypted disk cache at once if available, or booting
     /// from the server without disrupting any open workspace until it succeeds.
     pub fn open_workspace(&mut self, id: WorkspaceId) {
+        crate::actions::workspaces::dispatch_open(self, id, true, None, |_, _| {});
+    }
+
+    /// Reports whether a workspace switch is currently in flight.
+    #[must_use]
+    pub fn is_switching(&self) -> bool {
+        self.switching.is_some()
+    }
+
+    /// Reports whether `attempt` is still the active workspace switch.
+    #[must_use]
+    pub(crate) fn is_active_switch(&self, attempt: u64) -> bool {
+        self.switching == Some(attempt)
+    }
+
+    /// Starts a tracked workspace switch attempt, failing any superseded switch action, and
+    /// returns its generation ID.
+    pub(crate) fn begin_workspace_switch(&mut self, ui_feedback: bool, action_id: Option<u64>) -> u64 {
+        if let Some(prev) = self.switch_action.take() {
+            self.actions.fail_one(prev, ActionError::workspace_changed());
+        }
         self.switch_id += 1;
         let attempt = self.switch_id;
         self.switching = Some(attempt);
-        if self.home.is_none() {
+        self.switch_action = action_id;
+        if ui_feedback && self.home.is_none() {
             self.sign_in.busy = true;
             self.sign_in.error = None;
         }
-        if let (Some(store_cfg), Some((server, account))) = (self.cache_store.clone(), self.cache_identity()) {
-            self.backend.background(
-                move || cache::load_existing_workspace(&store_cfg, &server, account, id),
-                move |app, loaded| {
-                    if app.switching != Some(attempt) {
-                        return;
-                    }
-                    if let Some(loaded) = loaded
-                        && app.open_workspace_from_cache(id, loaded)
-                    {
-                        app.switching = None;
-                        app.sign_in.busy = false;
-                        return;
-                    }
-                    app.boot_workspace(id, attempt);
-                },
-            );
-            return;
-        }
-        self.boot_workspace(id, attempt);
+        attempt
     }
 
-    /// Calls `workspaces.boot` for `id` when no cached copy was opened for `attempt`.
-    fn boot_workspace(&mut self, id: WorkspaceId, attempt: u64) {
-        self.backend.call_in(id, Boot {}, move |app, answer| {
-            if app.switching != Some(attempt) {
-                return;
-            }
-            app.switching = None;
-            app.sign_in.busy = false;
-            match answer.and_then(Store::new) {
-                Ok(store) => {
-                    app.flush_all_drafts();
-                    app.backend.set_workspace(Some(id));
-                    if let Some(account) = app.saved_account_mut() {
-                        account.last_workspace = Some(id);
-                    }
-                    app.save();
-                    app.close_workspace_pages();
-                    let seq = store.seq();
-                    app.show(store);
-                    app.attach_workspace_cache(id);
-                    app.backend.follow(seq);
-                }
-                Err(error) => {
-                    if matches!(error.code, ErrorCode::Forbidden | ErrorCode::NotFound) {
-                        app.removed_from_workspace(id, None);
-                    }
-                    // The notice would be gone before anyone who's signing in had read it.
-                    if app.home.is_none() {
-                        app.sign_in.error = Some(error.message);
-                    } else {
-                        app.toast_error(error.message);
-                    }
-                }
-            }
-        });
+    /// Completes `attempt` when it is still the active switch, returning `false` if superseded.
+    pub(crate) fn finish_workspace_switch_attempt(&mut self, attempt: u64) -> bool {
+        if self.switching != Some(attempt) {
+            return false;
+        }
+        self.switching = None;
+        self.switch_action = None;
+        self.sign_in.busy = false;
+        true
+    }
+
+    /// Ends actions that cannot receive replies once the backend changes its workspace.
+    pub(crate) fn set_workspace(&mut self, workspace: Option<WorkspaceId>) {
+        self.actions.fail_previous_session(self.switch_action);
+        self.backend.set_workspace(workspace);
+    }
+
+    /// Activates a freshly booted `store` for workspace `id`, closing previous workspace pages,
+    /// attaching the encrypted disk cache, and connecting the gateway.
+    pub(crate) fn activate_booted_workspace(&mut self, id: WorkspaceId, store: Store) {
+        self.flush_all_drafts();
+        self.set_workspace(Some(id));
+        if let Some(account) = self.saved_account_mut() {
+            account.last_workspace = Some(id);
+        }
+        self.save();
+        self.close_workspace_pages();
+        let seq = store.seq();
+        self.show(store);
+        self.attach_workspace_cache(id);
+        self.backend.follow(seq);
     }
 
     /// Reloads the open workspace after [`Update::Reload`], retrying with backoff on failure.
@@ -953,6 +958,7 @@ impl App {
         home.synced_at = Some(self.now);
         let mut cancelled_downloads: Vec<u64> = Vec::new();
         if let Some(old) = old {
+            cancelled_downloads.extend(self.actions.fail_downloads());
             cancelled_downloads.extend(old.files.downloads.values().map(|dl| dl.id));
             home.cache = old.cache;
             home.outbox_in_flight = old.outbox_in_flight;
@@ -984,6 +990,9 @@ impl App {
             self.backend.cancel_download(id);
         }
         if switching_workspace {
+            for transfer_id in self.actions.fail_workspace_actions(ActionError::workspace_changed()) {
+                self.backend.cancel_download(transfer_id);
+            }
             self.close_invite();
             self.close_workspace_pages();
         }
@@ -1178,9 +1187,12 @@ impl App {
         self.flush_all_drafts();
         self.save();
         self.switching = None;
+        if let Some(action_id) = self.switch_action.take() {
+            self.actions.fail_one(action_id, ActionError::workspace_changed());
+        }
         self.sign_in.busy = false;
         self.backend.unfollow();
-        self.backend.set_workspace(None);
+        self.set_workspace(None);
         if let Some(home) = &mut self.home {
             home.apps.clear_secrets();
         }
@@ -1262,6 +1274,7 @@ impl App {
     /// Forgets who was signed in, their token, and every encrypted workspace cache and key.
     pub(crate) fn forget(&mut self) {
         self.switching = None;
+        self.switch_action = None;
         let active_writer = self.home.as_mut().and_then(|home| home.cache.take());
         let open_ws = self.home.as_ref().map(|home| home.store.workspace().id);
         let server = self.backend.api().map(|api| api.server().clone()).or_else(|| self.saved.last_server.clone());
@@ -1300,6 +1313,9 @@ impl App {
         self.save();
         self.backend.unfollow();
         self.backend.set_api(None);
+        for transfer_id in self.actions.fail_all(ActionError::signed_out()) {
+            self.backend.cancel_download(transfer_id);
+        }
         self.workspaces.clear();
         // `mem::take` moves the typed server field out and leaves a default `TextEdit` in place.
         let server = std::mem::take(&mut self.sign_in.server);
@@ -1417,7 +1433,7 @@ impl App {
         }
         let Some(home) = &mut self.home else { return };
         let Some(entry) = home.store.channel(channel) else {
-            self.backend.call(Join { channel }, |app, answer| app.entered(answer.map(|entry| entry.channel.id)));
+            crate::actions::channels::dispatch_join(self, channel, |app, answer| app.entered(answer.map(|entry| entry.channel.id)));
             return;
         };
         let last_read = entry.membership.last_read;
@@ -1622,7 +1638,7 @@ impl App {
     /// Opens the direct message with these people, closing any open profile pane once the DM opens.
     pub fn open_direct(&mut self, members: Vec<MemberId>) {
         let workspace = self.home.as_ref().map(|home| home.store.workspace().id);
-        self.backend.call(OpenDirect { members }, move |app, answer| {
+        crate::actions::channels::dispatch_open_direct(self, members, move |app, answer| {
             if app.home.as_ref().map(|home| home.store.workspace().id) != workspace {
                 return;
             }
@@ -1661,7 +1677,7 @@ impl App {
 
     /// Leaves a channel.
     pub fn leave_channel(&mut self, channel: ChannelId) {
-        self.backend.call(Leave { channel }, |app, answer| app.report(answer));
+        crate::actions::channels::dispatch_leave(self, channel, |app, answer| app.report(answer));
     }
 
     /// Opens a message's thread beside the conversation.
@@ -1773,22 +1789,10 @@ impl App {
             return;
         }
         home.pins_retry.entry(channel).or_insert_with(Retry::in_flight).next_at = None;
-        self.backend.call(core_pins::List { channel }, move |app, answer| {
+        crate::actions::messages::dispatch_pins_list(self, channel, move |app, answer| {
             let now = app.now;
             let Some(home) = &mut app.home else { return };
-            let stored = match answer {
-                Ok(output) => {
-                    let origins = crate::files::collect_pin_origins(&output.pins);
-                    let ok = home.store.set_pins(channel, output);
-                    if ok {
-                        for (file_id, origin) in origins {
-                            home.files.record_origin(file_id, origin);
-                        }
-                    }
-                    ok
-                }
-                Err(_) => false,
-            };
+            let stored = matches!(answer, Ok((_, true)));
             if stored || home.store.pins_loaded(channel) || home.store.channel(channel).is_none() {
                 home.pins_retry.remove(&channel);
             } else {
@@ -1826,31 +1830,21 @@ impl App {
             }
             home.saved_retry.get_or_insert_with(Retry::in_flight).next_at = None;
         }
-        self.backend.call(
+        crate::actions::messages::dispatch_saved_list(
+            self,
             core_saved::List { state: core_saved::SavedState::InProgress, after, limit: core_saved::MAX_PAGE },
             |app, answer| {
                 let now = app.now;
                 match answer {
-                    Ok(output) => {
-                        let next = output.next.clone();
-                        let origins = crate::files::collect_saved_origins(&output.items);
-                        let stored = app.home.as_mut().is_some_and(|home| {
-                            let ok = home.store.add_saved_page(output);
-                            if ok {
-                                for (file_id, origin) in origins {
-                                    home.files.record_origin(file_id, origin);
-                                }
-                            }
-                            ok
-                        });
+                    Ok((output, stored)) => {
                         if !stored {
                             if let Some(home) = &mut app.home {
                                 home.saved_retry.get_or_insert_with(Retry::in_flight).failed(now);
                             }
                             return;
                         }
-                        if next.is_some() {
-                            app.load_saved(next);
+                        if output.next.is_some() {
+                            app.load_saved(output.next);
                         } else if let Some(home) = &mut app.home {
                             home.saved_loaded = true;
                             home.saved_retry = None;
@@ -1875,7 +1869,8 @@ impl App {
             return false;
         }
         let request = History { channel: place.channel, thread: place.thread, from, limit: PAGE };
-        self.backend.call(request.clone(), move |app, answer| app.loaded(place, &request, answer));
+        let req_copy = request.clone();
+        crate::actions::messages::dispatch_history(self, request, move |app, answer| app.loaded(place, &req_copy, answer));
         true
     }
 
@@ -1883,24 +1878,11 @@ impl App {
     ///
     /// The store refuses a page that's too old to bring up to date. This then asks for it again,
     /// unless a queued `rivet://` message jump is waiting to load around a specific message.
-    fn loaded(&mut self, place: Place, request: &History, answer: Result<HistoryOutput, ApiError>) {
+    fn loaded(&mut self, place: Place, request: &History, answer: Result<(HistoryOutput, bool), ApiError>) {
         let Some(home) = &mut self.home else { return };
         let failed = answer.as_ref().err().map(|error| error.message.clone());
         let had_error = failed.is_some();
-        let refused = match answer {
-            Ok(page) => {
-                let origins = crate::files::collect_message_origins(&page.messages);
-                if home.store.add_page(request.clone(), page) {
-                    for (file_id, origin) in origins {
-                        home.files.record_origin(file_id, origin);
-                    }
-                    false
-                } else {
-                    true
-                }
-            }
-            Err(_) => false,
-        };
+        let refused = matches!(answer, Ok((_, false)));
         if let Some(transcript) = home.transcript_at(place) {
             transcript.finish_loading(failed);
         }
@@ -2161,26 +2143,18 @@ impl App {
         // Record the event sequence before sending so a stale edit reply cannot overwrite a newer
         // gateway update that arrives first.
         let since = home.store.seq();
-        self.backend.call(Edit { message, text }, move |app, answer| {
-            app.edit_finished(session, since, submitted_raw, submitted_trimmed, answer);
+        crate::actions::messages::dispatch_edit(self, message, text, since, move |app, answer| {
+            app.edit_finished(session, submitted_raw, submitted_trimmed, answer);
         });
     }
 
     /// Handles the server's answer to an inline edit, closing the editor only when the reply
     /// belongs to the open edit session and the text has not changed since Save was pressed.
-    pub fn edit_finished(
-        &mut self,
-        session: u64,
-        since: EventSeq,
-        submitted_raw: String,
-        submitted_trimmed: String,
-        answer: Result<Message, ApiError>,
-    ) {
+    pub fn edit_finished(&mut self, session: u64, submitted_raw: String, submitted_trimmed: String, answer: Result<Message, ApiError>) {
         let Some(home) = &mut self.home else { return };
         let matches_session = home.editing.as_ref().is_some_and(|e| e.session == session);
         match answer {
-            Ok(updated) => {
-                let applied = home.store.apply_local_message_update(updated.clone(), since);
+            Ok(_) => {
                 if matches_session {
                     let unchanged_since_save = home.editing.as_ref().is_some_and(|e| compose::to_markup(&e.edit) == submitted_raw);
                     if unchanged_since_save {
@@ -2194,9 +2168,6 @@ impl App {
                         editing.submitted = None;
                         editing.original_markup = submitted_trimmed;
                     }
-                }
-                if applied {
-                    self.request_expansions_for(&updated);
                 }
             }
             Err(error) => {
@@ -2380,12 +2351,24 @@ impl App {
 
     /// Changes light, dark, or system appearance, updates window chrome, and saves immediately.
     pub fn set_appearance(&mut self, appearance: Appearance, tx: &mut rune::Tx) {
+        if self.apply_appearance(appearance, Some(tx)) {
+            self.save_preferences();
+        }
+    }
+
+    /// Updates the preference and the window together. The caller saves any changes in one batch.
+    pub(crate) fn apply_appearance(&mut self, appearance: Appearance, tx: Option<&mut Tx>) -> bool {
         if self.preferences.appearance == appearance {
-            return;
+            return false;
         }
         self.preferences.appearance = appearance;
-        tx.set_color_scheme(appearance.color_scheme());
-        self.save_preferences();
+        let scheme = appearance.color_scheme();
+        if let Some(tx) = tx {
+            tx.set_color_scheme(scheme);
+        } else {
+            self.backend.set_color_scheme(scheme);
+        }
+        true
     }
 
     /// Changes the active colour theme and saves immediately.

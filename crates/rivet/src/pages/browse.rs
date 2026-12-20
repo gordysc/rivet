@@ -4,9 +4,7 @@
 use std::collections::HashSet;
 
 use jiff::Timestamp;
-use rivet_core::channel::{
-    Browse, BrowseEntry, BrowseOutput, ChannelKind, Create, Invite, Join, Leave, MAX_NAME, MAX_PURPOSE, Permissions, normalize_name,
-};
+use rivet_core::channel::{Browse, BrowseEntry, BrowseOutput, ChannelKind, Create, MAX_NAME, MAX_PURPOSE, Permissions, normalize_name};
 use rivet_core::workspace::{Member, Role};
 use rivet_core::{ApiError, ChannelId, MemberId};
 use rune::{El, HasPopup, Icon, Key, Mods, TextEdit, TextStyle, Tx, col, el, icon, row, text};
@@ -132,6 +130,13 @@ impl Browser {
     /// Opens the channel browser page. Follow it with [`App::search_channels`].
     pub fn find(&mut self, tx: &mut Tx) {
         self.show(Open::Find, "find", tx);
+    }
+
+    /// Opens the channel browser page without moving keyboard focus, for window actions.
+    pub(crate) fn open_page_without_focus(&mut self) {
+        let mut debounce = self.debounce;
+        debounce.cancel();
+        *self = Self { open: Some(Open::Find), asked: self.asked + 1, debounce, ..Self::default() };
     }
 
     /// Opens the form for a new channel.
@@ -404,7 +409,7 @@ impl App {
         let query = self.browser.query.text.clone();
         let include_archived = self.browser.filter.include_archived();
         let filter = self.browser.filter.to_browse_filter();
-        self.backend.call(Browse { query, after: None, include_archived, filter }, move |app, answer| {
+        crate::actions::channels::dispatch_browse(self, Browse { query, after: None, include_archived, filter }, move |app, answer| {
             app.channels_found(asked, false, answer);
         });
     }
@@ -421,9 +426,13 @@ impl App {
         let query = self.browser.query.text.clone();
         let include_archived = self.browser.filter.include_archived();
         let filter = self.browser.filter.to_browse_filter();
-        self.backend.call(Browse { query, after: Some(after), include_archived, filter }, move |app, answer| {
-            app.channels_found(asked, true, answer);
-        });
+        crate::actions::channels::dispatch_browse(
+            self,
+            Browse { query, after: Some(after), include_archived, filter },
+            move |app, answer| {
+                app.channels_found(asked, true, answer);
+            },
+        );
     }
 
     /// Stores or appends search results when `asked` still matches the latest request generation.
@@ -461,7 +470,7 @@ impl App {
         if !self.browser.pending_membership.insert(channel) {
             return;
         }
-        self.backend.call(Join { channel }, move |app, answer| {
+        crate::actions::channels::dispatch_join(self, channel, move |app, answer| {
             app.browser.pending_membership.remove(&channel);
             match answer {
                 Ok(joined) => {
@@ -495,7 +504,7 @@ impl App {
         if !self.browser.pending_membership.insert(channel) {
             return;
         }
-        self.backend.call(Leave { channel }, move |app, answer| {
+        crate::actions::channels::dispatch_leave(self, channel, move |app, answer| {
             app.browser.pending_membership.remove(&channel);
             match answer {
                 Ok(_) => {
@@ -579,7 +588,7 @@ impl App {
         self.browser.busy = true;
         self.browser.error = None;
         let request = Create { name, purpose, private: self.browser.private };
-        self.backend.call(request, move |app, answer| {
+        crate::actions::channels::dispatch_create(self, request, move |app, answer| {
             let same_workspace = app.home.as_ref().map(|h| h.store.workspace().id) == workspace;
             let same_dialog = same_workspace && app.browser.asked == asked && app.browser.open == Some(Open::Create);
             if same_dialog {
@@ -629,7 +638,7 @@ impl App {
         let workspace = self.home.as_ref().map(|h| h.store.workspace().id);
         self.browser.busy = true;
         self.browser.error = None;
-        self.backend.call(Invite { channel: created.id, members }, move |app, answer| {
+        crate::actions::channels::dispatch_invite(self, created.id, members, move |app, answer| {
             let same_workspace = app.home.as_ref().map(|h| h.store.workspace().id) == workspace;
             let same_dialog = same_workspace && app.browser.asked == asked && app.browser.open == Some(Open::AddPeople);
             if same_dialog {

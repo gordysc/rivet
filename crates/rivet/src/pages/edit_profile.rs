@@ -340,16 +340,18 @@ impl App {
             time_zone,
             ..MemberPatch::default()
         };
-        let Some(home) = &mut self.home else { return };
+        let Some(home) = &self.home else { return };
         let workspace = home.store.workspace().id;
         let me = home.store.me().id;
-        let Some(pending_id) = home.store.begin_member_update(me, patch) else { return };
         let _ = self.profile.close_dialogs(tx);
-        // `move` gives the closure its own copies of the IDs, because it runs after this returns.
-        self.backend.call(request, move |app, answer| {
-            profile::apply_member_answer(app, workspace, pending_id, answer);
+        // `move` gives the closure its own copy of the ID, because it runs after this returns.
+        crate::actions::profile::dispatch_update_profile(self, me, request, patch, move |app, answer| {
+            if let Err(error) = answer
+                && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+            {
+                app.toast_error(error.message);
+            }
         });
-        self.changed();
     }
 }
 

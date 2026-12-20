@@ -13,8 +13,7 @@ use std::sync::Arc;
 use rivet_client::store::Store;
 use rivet_client::upload::UploadSource;
 use rivet_core::emoji::{
-    self, Add, Alias, CustomEmoji, MAX_ALIAS_DEPTH, MAX_CUSTOM_EMOJI, MAX_IMAGE_SIDE, Remove, Rename, check_custom_name, check_name,
-    is_builtin_name,
+    self, CustomEmoji, MAX_ALIAS_DEPTH, MAX_CUSTOM_EMOJI, MAX_IMAGE_SIDE, check_custom_name, check_name, is_builtin_name,
 };
 use rivet_core::workspace::Role;
 use rivet_core::{EmojiId, MemberId};
@@ -815,22 +814,14 @@ impl App {
                             form.busy_label = Some("Saving…");
                         }
                         let since = app.home.as_ref().map_or(rivet_core::EventSeq::ZERO, |h| h.store.seq());
-                        app.backend.call(Add { name: name_for_add.clone(), file: file.id }, move |app, answer| {
+                        crate::actions::emoji::dispatch_add(app, name_for_add.clone(), file.id, since, move |app, answer| {
                             if app.active_add_image_ids() != Some((session_id, form_id)) {
-                                // Still apply a confirmed emoji to the store if we're in the same
-                                // workspace, without mutating a closed or reopened dialog.
-                                if let Ok(created) = answer
-                                    && let Some(home) = &mut app.home
-                                {
-                                    home.store.apply_local_emoji_added(created, since);
-                                }
                                 return;
                             }
                             match answer {
                                 Ok(created) => {
                                     let added_name = created.name.clone();
                                     if let Some(home) = &mut app.home {
-                                        home.store.apply_local_emoji_added(created, since);
                                         home.emoji_manager.mode = ManagerMode::List;
                                     }
                                     app.toast(format!("Added :{added_name}:."));
@@ -913,20 +904,14 @@ impl App {
             form.error = None;
         }
         let since = self.home.as_ref().map_or(rivet_core::EventSeq::ZERO, |h| h.store.seq());
-        self.backend.call(Alias { name, target }, move |app, answer| {
+        crate::actions::emoji::dispatch_alias(self, name, target, since, move |app, answer| {
             if app.active_add_alias_ids() != Some((session_id, form_id)) {
-                if let Ok(created) = answer
-                    && let Some(home) = &mut app.home
-                {
-                    home.store.apply_local_emoji_added(created, since);
-                }
                 return;
             }
             match answer {
                 Ok(created) => {
                     let added_name = created.name.clone();
                     if let Some(home) = &mut app.home {
-                        home.store.apply_local_emoji_added(created, since);
                         home.emoji_manager.mode = ManagerMode::List;
                     }
                     app.toast(format!("Added alias :{added_name}:."));
@@ -1005,22 +990,7 @@ impl App {
         if new_name == original {
             return;
         }
-        let pending_id = self.home.as_mut().and_then(|home| home.store.begin_emoji_rename(id, &new_name));
-        let Some(pending_id) = pending_id else { return };
-        self.backend.call(Rename { emoji: id, name: new_name }, move |app, answer| match answer {
-            Ok(updated) => {
-                if let Some(home) = &mut app.home {
-                    home.store.finish_emoji_rename(pending_id, updated);
-                }
-            }
-            Err(error) => {
-                if let Some(home) = &mut app.home {
-                    home.store.fail_pending(pending_id);
-                }
-                app.toast_error(error.message);
-            }
-        });
-        self.changed();
+        crate::actions::emoji::dispatch_rename(self, id, new_name, |app, answer| app.report(answer));
     }
 
     /// Opens a confirmation dialog before removing custom emoji `id`, noting any aliases that
@@ -1052,22 +1022,7 @@ impl App {
         if home.emoji_manager.renaming.as_ref().is_some_and(|r| r.id == id) {
             home.emoji_manager.renaming = None;
         }
-        let Some(pending_id) = home.store.begin_emoji_remove(id) else { return };
-        self.backend.call(Remove { emoji: id }, move |app, answer| match answer {
-            Ok(_) => {
-                if let Some(home) = &mut app.home {
-                    home.store.finish_emoji_remove(pending_id);
-                    home.emoji_images.remove(id);
-                }
-            }
-            Err(error) => {
-                if let Some(home) = &mut app.home {
-                    home.store.fail_pending(pending_id);
-                }
-                app.toast_error(error.message);
-            }
-        });
-        self.changed();
+        crate::actions::emoji::dispatch_remove(self, id, |app, answer| app.report(answer));
     }
 
     /// Returns `(session_id, form_id)` when the dialog is open on [`ManagerMode::AddImage`].

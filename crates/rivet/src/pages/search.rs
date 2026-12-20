@@ -181,8 +181,10 @@ impl App {
         let zone = self.zone.iana_name().map(str::to_owned);
         let sort = self.search.sort;
 
-        self.backend.call(
+        crate::actions::search::dispatch_messages(
+            self,
             Messages { query: raw.clone(), zone: zone.clone(), sort, after: None, limit: Some(SEARCH_PAGE) },
+            move |app| app.search.is_open() && app.search.request_gen == generation,
             move |app, answer| {
                 if !app.search.is_open() || app.search.request_gen != generation {
                     return;
@@ -190,11 +192,6 @@ impl App {
                 app.search.messages.loading = false;
                 match answer {
                     Ok(page) => {
-                        if let Some(home) = &mut app.home {
-                            for hit in &page.hits {
-                                home.files.record_message_origins(&hit.message);
-                            }
-                        }
                         app.search.messages.hits = page.hits;
                         app.search.messages.next = page.next;
                         app.search.messages.error = None;
@@ -208,37 +205,29 @@ impl App {
             },
         );
 
-        self.backend.call(Files { query: raw, zone, sort, after: None, limit: Some(SEARCH_PAGE) }, move |app, answer| {
-            if !app.search.is_open() || app.search.request_gen != generation {
-                return;
-            }
-            app.search.files.loading = false;
-            match answer {
-                Ok(page) => {
-                    if let Some(home) = &mut app.home {
-                        for hit in &page.hits {
-                            home.files.record_origin(
-                                hit.file.id,
-                                crate::files::FileOrigin {
-                                    channel: hit.channel.id,
-                                    message: hit.message,
-                                    thread: hit.thread,
-                                    seq: hit.seq,
-                                },
-                            );
-                        }
+        crate::actions::search::dispatch_files(
+            self,
+            Files { query: raw, zone, sort, after: None, limit: Some(SEARCH_PAGE) },
+            move |app| app.search.is_open() && app.search.request_gen == generation,
+            move |app, answer| {
+                if !app.search.is_open() || app.search.request_gen != generation {
+                    return;
+                }
+                app.search.files.loading = false;
+                match answer {
+                    Ok(page) => {
+                        app.search.files.hits = page.hits;
+                        app.search.files.next = page.next;
+                        app.search.files.error = None;
                     }
-                    app.search.files.hits = page.hits;
-                    app.search.files.next = page.next;
-                    app.search.files.error = None;
+                    Err(error) => {
+                        app.search.files.hits.clear();
+                        app.search.files.next = None;
+                        app.search.files.error = Some(error.message);
+                    }
                 }
-                Err(error) => {
-                    app.search.files.hits.clear();
-                    app.search.files.next = None;
-                    app.search.files.error = Some(error.message);
-                }
-            }
-        });
+            },
+        );
 
         let terms = plain_terms(&parsed);
         if terms.trim().is_empty() {
@@ -247,7 +236,7 @@ impl App {
             self.search.quick_loading = false;
         } else {
             self.search.quick_loading = true;
-            self.backend.call(Quick { text: terms, limit: Some(MAX_QUICK_PAGE) }, move |app, answer| {
+            crate::actions::search::dispatch_quick(self, Quick { text: terms, limit: Some(MAX_QUICK_PAGE) }, move |app, answer| {
                 if !app.search.is_open() || app.search.request_gen != generation {
                     return;
                 }
@@ -285,31 +274,31 @@ impl App {
                 }
                 let Some(after) = self.search.messages.next.clone() else { return };
                 self.search.messages.loading_more = true;
-                self.backend.call(Messages { query, zone, sort, after: Some(after), limit: Some(SEARCH_PAGE) }, move |app, answer| {
-                    if !app.search.is_open() || app.search.request_gen != generation {
-                        return;
-                    }
-                    app.search.messages.loading_more = false;
-                    match answer {
-                        Ok(page) => {
-                            if let Some(home) = &mut app.home {
-                                for hit in &page.hits {
-                                    home.files.record_message_origins(&hit.message);
-                                }
-                            }
-                            for hit in page.hits {
-                                if app.search.messages.hits.iter().all(|old| old.message.id != hit.message.id) {
-                                    app.search.messages.hits.push(hit);
-                                }
-                            }
-                            app.search.messages.next = page.next;
-                            app.search.messages.more_error = None;
+                crate::actions::search::dispatch_messages(
+                    self,
+                    Messages { query, zone, sort, after: Some(after), limit: Some(SEARCH_PAGE) },
+                    move |app| app.search.is_open() && app.search.request_gen == generation,
+                    move |app, answer| {
+                        if !app.search.is_open() || app.search.request_gen != generation {
+                            return;
                         }
-                        Err(error) => {
-                            app.search.messages.more_error = Some(error.message);
+                        app.search.messages.loading_more = false;
+                        match answer {
+                            Ok(page) => {
+                                for hit in page.hits {
+                                    if app.search.messages.hits.iter().all(|old| old.message.id != hit.message.id) {
+                                        app.search.messages.hits.push(hit);
+                                    }
+                                }
+                                app.search.messages.next = page.next;
+                                app.search.messages.more_error = None;
+                            }
+                            Err(error) => {
+                                app.search.messages.more_error = Some(error.message);
+                            }
                         }
-                    }
-                });
+                    },
+                );
             }
             SearchTab::Files => {
                 if self.search.files.loading || self.search.files.loading_more || self.search.files.more_error.is_some() {
@@ -317,39 +306,31 @@ impl App {
                 }
                 let Some(after) = self.search.files.next.clone() else { return };
                 self.search.files.loading_more = true;
-                self.backend.call(Files { query, zone, sort, after: Some(after), limit: Some(SEARCH_PAGE) }, move |app, answer| {
-                    if !app.search.is_open() || app.search.request_gen != generation {
-                        return;
-                    }
-                    app.search.files.loading_more = false;
-                    match answer {
-                        Ok(page) => {
-                            if let Some(home) = &mut app.home {
-                                for hit in &page.hits {
-                                    home.files.record_origin(
-                                        hit.file.id,
-                                        crate::files::FileOrigin {
-                                            channel: hit.channel.id,
-                                            message: hit.message,
-                                            thread: hit.thread,
-                                            seq: hit.seq,
-                                        },
-                                    );
-                                }
-                            }
-                            for hit in page.hits {
-                                if app.search.files.hits.iter().all(|old| old.file.id != hit.file.id) {
-                                    app.search.files.hits.push(hit);
-                                }
-                            }
-                            app.search.files.next = page.next;
-                            app.search.files.more_error = None;
+                crate::actions::search::dispatch_files(
+                    self,
+                    Files { query, zone, sort, after: Some(after), limit: Some(SEARCH_PAGE) },
+                    move |app| app.search.is_open() && app.search.request_gen == generation,
+                    move |app, answer| {
+                        if !app.search.is_open() || app.search.request_gen != generation {
+                            return;
                         }
-                        Err(error) => {
-                            app.search.files.more_error = Some(error.message);
+                        app.search.files.loading_more = false;
+                        match answer {
+                            Ok(page) => {
+                                for hit in page.hits {
+                                    if app.search.files.hits.iter().all(|old| old.file.id != hit.file.id) {
+                                        app.search.files.hits.push(hit);
+                                    }
+                                }
+                                app.search.files.next = page.next;
+                                app.search.files.more_error = None;
+                            }
+                            Err(error) => {
+                                app.search.files.more_error = Some(error.message);
+                            }
                         }
-                    }
-                });
+                    },
+                );
             }
             SearchTab::Channels | SearchTab::People => {}
         }

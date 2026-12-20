@@ -358,7 +358,7 @@ impl App {
         }
         self.sign_in.busy = true;
         self.sign_in.error = None;
-        self.backend.call(Create { name, org_id: None }, App::workspace_gained);
+        crate::actions::workspaces::dispatch_create(self, Create { name, org_id: None }, App::workspace_gained);
     }
 
     /// Submits the invite-code form when its code is non-empty and no request is in flight.
