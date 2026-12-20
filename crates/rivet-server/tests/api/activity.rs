@@ -20,7 +20,7 @@ use crate::harness::{Gateway, PASSWORD, Person, serve};
 /// Waits for the next `Event::ActivityUpdated` on `gw`, skipping unrelated preceding events.
 async fn next_activity_updated(gw: &mut Gateway) -> (EventSeq, EventSeq, i64, Option<ActivityItemRef>) {
     for _ in 0..16 {
-        let (seq, ev) = gw.event().await;
+        let (seq, ev) = gw.any_event().await;
         if let Event::ActivityUpdated { last_read, unread_activity, read_item } = ev {
             return (seq, last_read, unread_activity, read_item);
         }
@@ -335,8 +335,8 @@ async fn read_position_syncs_across_two_gateways(db: PgPool) {
     let out1 = bob1.call(MarkRead { seq: None, item: Some(m2_ref) }).await.unwrap();
     assert_eq!(out1.unread_activity, 2);
 
-    let (ev1_seq, ev1) = gw1.event().await;
-    let (_, ev2) = gw2.event().await;
+    let (ev1_seq, ev1) = gw1.any_event().await;
+    let (_, ev2) = gw2.any_event().await;
     assert_eq!(out1.seq, ev1_seq);
     assert_eq!(ev1, Event::ActivityUpdated { last_read: out1.last_read, unread_activity: 2, read_item: Some(m2_ref) });
     assert_eq!(ev2, ev1);
@@ -350,8 +350,8 @@ async fn read_position_syncs_across_two_gateways(db: PgPool) {
     assert_eq!(out2.unread_activity, 0);
     assert!(out2.last_read >= m3.seq);
 
-    let (ev2_seq, ev1) = gw1.event().await;
-    let (_, ev2) = gw2.event().await;
+    let (ev2_seq, ev1) = gw1.any_event().await;
+    let (_, ev2) = gw2.any_event().await;
     assert_eq!(out2.seq, ev2_seq);
     assert!(out2.seq > out1.seq);
     assert_eq!(ev1, Event::ActivityUpdated { last_read: out2.last_read, unread_activity: 0, read_item: None });
@@ -365,7 +365,7 @@ async fn read_position_syncs_across_two_gateways(db: PgPool) {
     ada.call(React { message: bob_msg.id, emoji: "rocket".into(), on: true }).await.unwrap();
     let mut saw_reaction_activity = false;
     for _ in 0..4 {
-        let (_, ev) = gw2.event().await;
+        let (_, ev) = gw2.any_event().await;
         if let Event::ActivityUpdated { unread_activity: 1, read_item: None, .. } = ev {
             saw_reaction_activity = true;
             break;
@@ -545,7 +545,7 @@ async fn activity_migration_backfills_last_read_and_joined_seq(db: PgPool) {
         (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
     let (ch_general, ch_same_tick, ch_joined_notice) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
 
-    sqlx::query("insert into organizations (id, name) values ($1, 'Acme')").bind(org).execute(&db).await.unwrap();
+    sqlx::query("insert into organizations (id, name, slug) values ($1, 'Acme', 'acme')").bind(org).execute(&db).await.unwrap();
     sqlx::query("insert into workspaces (id, org_id, name, slug, event_seq) values ($1, $2, 'Acme', 'acme', 50)")
         .bind(ws)
         .bind(org)
