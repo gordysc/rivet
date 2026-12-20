@@ -22,10 +22,15 @@ use crate::files::downloads_dir;
 pub(crate) trait DataRequest: Method {
     /// Minimum workspace role allowed to send this request.
     const ROLE: Role;
+    /// Whether only people with that role may see the answer.
+    ///
+    /// False for a change that can lower the caller's own role and gives back only a public profile.
+    /// The caller must still learn that the change was made.
+    const PRIVATE: bool = true;
 }
 
 /// Checks local permissions before opening a file or sending a request. The server checks them again.
-fn permitted(app: &App, role: Role) -> Result<(), ActionError> {
+pub(super) fn permitted(app: &App, role: Role) -> Result<(), ActionError> {
     require_workspace(app)?;
     permitted_api(app, role).map_err(ActionError::from)
 }
@@ -40,7 +45,7 @@ fn permitted_api(app: &App, role: Role) -> Result<(), ApiError> {
 }
 
 /// Runs one admin data API call after checking workspace access before sending and again on delivery.
-fn dispatch_checked<M: Method>(
+pub(super) fn dispatch_checked<M: Method>(
     app: &mut App,
     role: Role,
     target: ReadTarget,
@@ -68,14 +73,21 @@ pub(crate) fn dispatch_request<M: DataRequest>(
     target: ReadTarget,
     done: impl FnOnce(&mut App, Result<M::Output, ApiError>) + Send + 'static,
 ) {
-    dispatch_checked(app, M::ROLE, target, request, done);
+    if M::PRIVATE {
+        dispatch_checked(app, M::ROLE, target, request, done);
+    } else if let Err(error) = permitted_api(app, M::ROLE) {
+        done(app, Err(error));
+    } else {
+        target.dispatch(app, request, done);
+    }
 }
 
 /// Uses the exact API types whenever neither side of the call contains a credential.
 macro_rules! action {
-    ($input:ty, $name:literal, $effect:ident, $role:ident, $description:literal) => {
+    ($input:ty, $name:literal, $effect:ident, $role:ident, $description:literal $(, PRIVATE = $private:literal)?) => {
         impl DataRequest for $input {
             const ROLE: Role = Role::$role;
+            $(const PRIVATE: bool = $private;)?
         }
 
         impl Action for $input {
@@ -95,6 +107,8 @@ macro_rules! action {
         }
     };
 }
+// `admin.rs` registers its requests in the same way.
+pub(super) use action;
 
 action!(imports::ListImports, "imports.list", Read, Owner, "List Slack imports in this workspace.");
 action!(imports::GetImport, "imports.get", Read, Owner, "Read import progress and the check or final report.");

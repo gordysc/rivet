@@ -88,6 +88,7 @@ pub fn normalize_domain(raw: &str) -> Result<String, ApiError> {
 /// to [`Role::Guest`] removes them from all non-direct channels not listed in [`channels`](Self::channels).
 /// Any open invites the member created that their new role can no longer issue (under the workspace
 /// invite policy or role cap) are revoked automatically in the same transaction.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SetRole {
     /// Whose role to change.
@@ -99,6 +100,7 @@ pub struct SetRole {
     pub channels: Vec<ChannelId>,
     /// Optional end date when assigning [`Role::Guest`]. Must be `None` for other roles.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub guest_expires_at: Option<Timestamp>,
 }
 method!(SetRole, "members.setRole" => Member);
@@ -109,6 +111,7 @@ method!(SetRole, "members.setRole" => Member);
 /// Any open invites created by the deactivated member are revoked automatically in the same
 /// transaction. Once deactivated by an admin, the person can return only through [`Reactivate`] or
 /// an email invite that an admin or owner sends to their address after deactivation.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Deactivate {
     /// The member to deactivate.
@@ -117,12 +120,14 @@ pub struct Deactivate {
 method!(Deactivate, "members.deactivate" => Member);
 
 /// Reactivates a deactivated or expired member in this workspace.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Reactivate {
     /// The member to reactivate.
     pub member: MemberId,
     /// Optional new end date when reactivating a [`Role::Guest`]. Omit to leave active without an end date.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub guest_expires_at: Option<Timestamp>,
 }
 method!(Reactivate, "members.reactivate" => Member);
@@ -133,6 +138,7 @@ method!(Reactivate, "members.reactivate" => Member);
 /// Any open invites created by the former owner that an admin can no longer issue (such as owner
 /// invites, or all invites when only owners may invite) are revoked automatically in the same
 /// transaction.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TransferOwnership {
     /// The active member who will become an owner.
@@ -154,6 +160,7 @@ method!(LeaveWorkspace, "members.leave" => Empty);
 /// Replacing [`channels`](Self::channels) updates only channels the caller can see: public channels
 /// and private channels the caller belongs to. Private channels the caller cannot see are left
 /// untouched.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SetGuestAccess {
     /// The guest member to update.
@@ -164,11 +171,13 @@ pub struct SetGuestAccess {
     pub channels: Option<Vec<ChannelId>>,
     /// Updates the guest's access end date. Omit to keep, `null` to clear, timestamp to set.
     #[serde(default, skip_serializing_if = "Update::is_keep")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub expires_at: Update<Timestamp>,
 }
 method!(SetGuestAccess, "members.setGuestAccess" => Member);
 
 /// Sends a single-use workspace invitation by email.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SendInvite {
     /// Email address of the person to invite.
@@ -182,11 +191,13 @@ pub struct SendInvite {
     pub channels: Vec<ChannelId>,
     /// Optional end date for a guest who accepts this invite. Must be `None` for non-guests.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub guest_expires_at: Option<Timestamp>,
 }
 method!(SendInvite, "invites.send" => InviteInfo);
 
 /// Metadata for one workspace invite. Never includes the invite secret or its hash.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InviteInfo {
     /// Its ID, for revoking it.
@@ -209,17 +220,22 @@ pub struct InviteInfo {
     pub guest_channels: Vec<ChannelId>,
     /// End date assigned when a guest accepts this invite.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub guest_expires_at: Option<Timestamp>,
     /// When the invite stops working.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub expires_at: Timestamp,
     /// When the invite was revoked, if it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub revoked_at: Option<Timestamp>,
     /// When the invite was created.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
 }
 
 /// Lists workspace invites, newest first. Admins and owners only.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ListInvites {
     /// Cursor from the previous page's `next` field.
@@ -232,6 +248,7 @@ pub struct ListInvites {
 method!(ListInvites, "invites.list" => InviteList);
 
 /// One page of workspace invites.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InviteList {
     /// Invites on this page, newest first.
@@ -241,6 +258,7 @@ pub struct InviteList {
 }
 
 /// Revokes a pending invite so it can no longer be used. Admins and owners only.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RevokeInvite {
     /// The invite to revoke.
@@ -329,6 +347,7 @@ method!(UpdateWorkspaceSettings, "workspaces.updateSettings" => Workspace);
 /// Reads a page of the workspace audit log, newest first. Owners only.
 ///
 /// Private channel IDs in entry details are omitted unless the caller belongs to those channels.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ListAuditLog {
     /// Cursor from the previous page's `next` field.
@@ -341,6 +360,7 @@ pub struct ListAuditLog {
 method!(ListAuditLog, "audit.list" => AuditLogPage);
 
 /// One recorded administrative action in a workspace.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEntry {
     /// Entry ID, ordered newest first.
@@ -358,10 +378,12 @@ pub struct AuditEntry {
     /// Small structured details; never contains tokens, passwords, invite secrets or message text.
     pub details: Value,
     /// When the action took place.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
 }
 
 /// One page of audit log entries, newest first.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditLogPage {
     /// Entries on this page, newest first.

@@ -185,6 +185,47 @@ fn an_agent_joins_a_channel_that_it_found() {
     assert_eq!(error(&mut call(&mut app, &wait, "channels.join", arguments)), missing());
 }
 
+/// A bookmark request names no conversation. The question still shows the conversation and the title.
+#[test]
+fn a_bookmark_belongs_to_its_conversation() {
+    let (mut app, wait, channel) = window(Level::Act);
+    let id = uuid::Uuid::new_v4();
+    let arguments = json!({"bookmark":id});
+    assert_eq!(error(&mut call(&mut app, &wait, "bookmarks.remove", arguments.clone())), missing());
+
+    let mut listed = call(&mut app, &wait, "bookmarks.list", json!({"channel":channel}));
+    let (me, now) = (app.home.as_ref().unwrap().store.me().id, app.now);
+    let row = json!({"id":id,"channel":channel,"title":"Release plan","url":"https://example.com","emoji":null,"position":0,
+        "created_by":me,"created_at":now,"updated_at":now});
+    deliver(&mut app, "bookmarks.list", json!({"bookmarks":[row],"seq":1}));
+    assert!(listed.try_recv().unwrap().is_ok());
+    let _removed = call(&mut app, &wait, "bookmarks.remove", arguments.clone());
+    let question = app.agents.question.as_ref().unwrap();
+    assert_eq!(question.target.channel, Some(channel));
+    assert!(question.detail.contains("Release plan"));
+    answer(&mut app, false);
+
+    app.agents.book.channels.insert(channel);
+    assert_eq!(error(&mut call(&mut app, &wait, "bookmarks.remove", arguments)), missing());
+}
+
+/// The question about an invite shows who loses it. An unknown invite gets no question.
+#[test]
+fn revoking_an_invite_shows_the_address() {
+    let (mut app, wait, _) = window(Level::Act);
+    let id = uuid::Uuid::new_v4();
+    let arguments = json!({"invite":id});
+    assert_eq!(error(&mut call(&mut app, &wait, "invites.revoke", arguments.clone())), missing());
+
+    let mut listed = call(&mut app, &wait, "invites.list", json!({}));
+    let (me, now) = (app.home.as_ref().unwrap().store.me().id, app.now);
+    let row = json!({"id":id,"created_by":me,"role":"member","email":"sam@example.com","uses":0,"expires_at":now,"created_at":now});
+    deliver(&mut app, "invites.list", json!({"invites":[row],"next":null}));
+    assert!(listed.try_recv().unwrap().is_ok());
+    let _revoked = call(&mut app, &wait, "invites.revoke", arguments);
+    assert!(app.agents.question.as_ref().unwrap().detail.contains("sam@example.com"));
+}
+
 /// No field, list or link in a change can name a hidden conversation.
 #[test]
 fn changes_cannot_name_a_hidden_channel() {

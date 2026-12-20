@@ -16,6 +16,7 @@ pub const MAX_URL: usize = 2000;
 pub const MAX_EMOJI: usize = 100;
 
 /// A link shown at the top of a channel.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bookmark {
     /// Its ID.
@@ -33,8 +34,10 @@ pub struct Bookmark {
     /// Who added it.
     pub created_by: MemberId,
     /// When it was added.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When it was last changed.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
 }
 
@@ -114,6 +117,7 @@ pub fn check_emoji(input: &str) -> Result<Option<&str>, ApiError> {
 }
 
 /// Adds a bookmark to the end of a channel's bookmark bar.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Add {
     /// The channel to add the bookmark to.
@@ -129,6 +133,7 @@ pub struct Add {
 method!(Add, "bookmarks.add" => Bookmark);
 
 /// Changes a bookmark's title, link or emoji. `None` leaves a field alone.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Update {
     /// The bookmark to change.
@@ -148,6 +153,7 @@ method!(Update, "bookmarks.update" => Bookmark);
 /// Moves a bookmark to a new zero-based position in its channel.
 ///
 /// Positions past the end are clamped to the last slot.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Move {
     /// The bookmark to move.
@@ -158,6 +164,7 @@ pub struct Move {
 method!(Move, "bookmarks.move" => ListOutput);
 
 /// Removes a bookmark from its channel.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Remove {
     /// The bookmark to remove.
@@ -166,6 +173,7 @@ pub struct Remove {
 method!(Remove, "bookmarks.remove" => Empty);
 
 /// Lists a channel's bookmarks in display order.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct List {
     /// The channel to list bookmarks for.
@@ -174,6 +182,7 @@ pub struct List {
 method!(List, "bookmarks.list", bot: ChannelsRead => ListOutput);
 
 /// A channel's bookmarks in display order.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListOutput {
     /// Bookmarks ordered by [`Bookmark::position`].

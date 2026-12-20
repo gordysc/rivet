@@ -9,6 +9,8 @@ use rune::{TextEdit, Tx};
 use uuid::Uuid;
 
 use super::{Editor, Reveal, words};
+use crate::actions::ReadTarget;
+use crate::actions::data::dispatch_request;
 use crate::app::App;
 use crate::link::InviteLink;
 
@@ -110,7 +112,7 @@ impl App {
         let name = &m.display_name;
         if m.is_deactivated(self.now) {
             p.ask(format!("Reactivate {name}?"), "This restores access to the workspace.", "Reactivate", "access-save", move |app| {
-                app.save_settings(admin::Reactivate { member, guest_expires_at })
+                app.save_data(admin::Reactivate { member, guest_expires_at })
             });
         } else if m.role == Role::Guest && role == Role::Guest {
             let channels = a.replace.then_some(channels);
@@ -125,7 +127,7 @@ impl App {
                 "Only the guest end date changes."
             };
             p.ask(format!("Update access for {name}?"), detail, "Update access", "access-save", move |app| {
-                app.save_settings(admin::SetGuestAccess { member, channels, expires_at })
+                app.save_data(admin::SetGuestAccess { member, channels, expires_at })
             });
         } else {
             let detail = if role == Role::Guest {
@@ -134,7 +136,7 @@ impl App {
                 "Their permissions change immediately. Some open invites may stop working."
             };
             p.ask(format!("Change the role for {name} to {role:?}?"), detail, "Change role", "access-save", move |app| {
-                app.save_settings(admin::SetRole { member, role, channels, guest_expires_at })
+                app.save_data(admin::SetRole { member, role, channels, guest_expires_at })
             });
         }
     }
@@ -142,7 +144,7 @@ impl App {
     /// Appends open invites in server order.
     pub(crate) fn load_invites(&mut self) {
         let after = self.workspace_settings.as_ref().and_then(|p| p.next_invite);
-        self.settings_call(admin::ListInvites { after, include_inactive: false }, |app, list| {
+        self.data_call(admin::ListInvites { after, include_inactive: false }, |app, list| {
             if let Some(p) = &mut app.workspace_settings {
                 p.invites.extend(list.invites);
                 p.next_invite = list.next;
@@ -243,7 +245,7 @@ impl App {
             return;
         };
         request.email = email;
-        self.backend.call(request.clone(), move |app, result| {
+        dispatch_request(self, request.clone(), ReadTarget::Window, move |app, result| {
             let Some(p) = app.current_settings(id) else { return };
             if let Err(error) = result {
                 emails.push(request.email);

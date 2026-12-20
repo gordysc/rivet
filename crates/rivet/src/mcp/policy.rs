@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use rivet_core::{AccountId, ChannelId, ErrorCode, ListId, MessageId, WorkspaceId};
+use rivet_core::{AccountId, BookmarkId, ChannelId, ErrorCode, ListId, MessageId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -192,7 +192,8 @@ impl Target {
 /// Arguments that name a document with contents of its own.
 const DOCUMENTS: [&str; 2] = ["list", "canvas"];
 /// Arguments that name one item of the open workspace.
-const ITEMS: [&str; 9] = ["channel", "message", "file", "files", "group", "scheduled", "reminder", "list", "canvas"];
+const ITEMS: [&str; 12] =
+    ["channel", "message", "file", "files", "group", "scheduled", "reminder", "list", "canvas", "bookmark", "member", "invite"];
 /// Reads whose answer names the document's channel, so the answer itself can be checked.
 const DOCUMENT_READS: [&str; 2] = ["lists.get", "canvases.get"];
 /// Most documents to remember. After that, an agent must read a document again first.
@@ -203,8 +204,10 @@ const MAX_SEEN: usize = 4096;
 /// What an answer told an agent about one item, so that a question can describe it to the person.
 #[derive(Clone)]
 struct Seen {
-    /// The conversation of a message. Empty for every other item.
+    /// The conversation that a message or a bookmark is in. Empty for every other item.
     channel: Option<ChannelId>,
+    /// Whether the label is the text of a message.
+    message: bool,
     /// The whole text of a message, or the name of another item.
     label: String,
 }
@@ -326,6 +329,11 @@ impl Book {
             if let Some(id) = field(args, "scheduled") {
                 target.channel = Some(home.store.scheduled_message(id)?.channel);
             }
+            if let Some(id) = field(args, "bookmark") {
+                // A bookmark request names only the bookmark.
+                let shown = home.store.bookmark(id).map(|bookmark| bookmark.channel);
+                target.channel = Some(shown.or_else(|| self.seen.get(&id.0)?.channel)?);
+            }
             if let Some(id) = field(args, "reminder") {
                 target.channel = home.store.reminder(id)?.channel;
             }
@@ -395,14 +403,16 @@ impl Book {
                 let label = if message {
                     data["text"].as_str()
                 } else {
-                    ["display_name", "name", "title", "handle", "text"].iter().find_map(|key| data[*key].as_str()).filter(|s| !s.is_empty())
+                    let names = ["display_name", "name", "title", "handle", "email", "text"];
+                    let name = names.iter().find_map(|key| data[*key].as_str()).filter(|s| !s.is_empty());
+                    // An invite without an address is a link that several people can use.
+                    name.or_else(|| data["uses"].is_i64().then_some("An invite link"))
                 };
                 if let Some(label) = label {
                     if self.seen.len() >= MAX_SEEN {
                         self.seen.clear();
                     }
-                    let channel = message.then(|| field(data, "channel")).flatten();
-                    self.seen.insert(id, Seen { channel, label: label.to_owned() });
+                    self.seen.insert(id, Seen { channel: field(data, "channel"), message, label: label.to_owned() });
                 }
             }
             _ => {}
@@ -420,6 +430,7 @@ impl Book {
         let shown = shown.or_else(|| home.store.channel(ChannelId(id)).map(|entry| home.channel_title(&entry.channel)));
         let shown = shown.or_else(|| home.store.group(rivet_core::GroupId(id)).map(|group| group.name.clone()));
         let shown = shown.or_else(|| home.store.list(ListId(id)).map(|list| list.name.clone()));
+        let shown = shown.or_else(|| home.store.bookmark(BookmarkId(id)).map(|bookmark| bookmark.title.clone()));
         shown.or_else(|| self.message(app, MessageId(id))).or_else(|| self.seen.get(&id).map(|seen| seen.label.clone()))
     }
 
@@ -436,7 +447,7 @@ impl Book {
         let home = app.home.as_ref()?;
         let shown = actions::messages::find_channel_for_message(home, id).and_then(|channel| home.store.find_message(channel, None, id));
         let text = shown.map(|message| message.text.clone());
-        text.or_else(|| self.seen.get(&id.0).filter(|seen| seen.channel.is_some()).map(|seen| seen.label.clone()))
+        text.or_else(|| self.seen.get(&id.0).filter(|seen| seen.message).map(|seen| seen.label.clone()))
     }
 
     /// The channel of a document, or `None` if neither the window nor an agent has seen it.
@@ -802,6 +813,10 @@ pub(super) fn describe(app: &App, target: Target, job: &Job) -> Option<String> {
     }
     if let Some(id) = field(&job.arguments, "message") {
         args.push_str(&format!("\nOriginal message\n{}", serde_json::to_string(&book.message(app, id)?).ok()?));
+    }
+    // An ID alone says nothing about who loses an invite, so the agent must list the invites first.
+    if let Some(id) = field(&job.arguments, "invite") {
+        book.name(app, id)?;
     }
     let mut ids = Vec::new();
     item_ids(&job.arguments, &mut ids);

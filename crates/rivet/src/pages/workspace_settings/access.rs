@@ -110,7 +110,7 @@ fn member_form(app: &App, p: &Settings, m: &rivet_core::member::Member, k: &Kit)
                     "This ends workspace access immediately and revokes their open invites.",
                     "Deactivate",
                     "member-deactivate",
-                    move |app| app.save_settings(Deactivate { member }),
+                    move |app| app.save_data(Deactivate { member }),
                 );
             }
         })
@@ -126,7 +126,7 @@ fn member_form(app: &App, p: &Settings, m: &rivet_core::member::Member, k: &Kit)
                         "You become an admin. You lose access to legal holds and the audit log.",
                         "Transfer ownership",
                         "member-transfer",
-                        move |app| app.save_settings(TransferOwnership { member }),
+                        move |app| app.save_data(TransferOwnership { member }),
                     );
                 }
             })
@@ -237,7 +237,7 @@ pub(super) fn invites(app: &App, home: &Home, p: &Settings, k: &Kit) -> El {
                             "This invite stops working immediately.",
                             "Revoke",
                             format!("invite-revoke-{invite}"),
-                            move |app| app.save_settings(RevokeInvite { invite }),
+                            move |app| app.save_data(RevokeInvite { invite }),
                         );
                     }
                 })
