@@ -1994,3 +1994,133 @@ fn command_actions_omit_the_signing_secret() {
     assert!(public.get("signing_secret").is_none());
     assert_eq!(public["app"], serde_json::to_value(id).unwrap());
 }
+
+/// Wrapper data actions validate inputs, reject Slack tokens in JSON and recheck access on delivery.
+#[test]
+fn data_wrapper_actions_share_permission_and_validation_checks() {
+    use rivet::actions::data::{ContinueImport, SetRetention, StartImport};
+    use rivet_core::ImportId;
+    use rivet_core::compliance::RetentionPolicy;
+    use rivet_core::imports::{ImportProgress, ImportStatus, WorkspaceImport};
+
+    let sample_import = |me, now, id| WorkspaceImport {
+        id,
+        requested_by: me,
+        status: ImportStatus::Running,
+        archive_name: "northwind-slack.zip".into(),
+        archive_size_bytes: 1024,
+        slack_team_id: "T0082".into(),
+        download_files: false,
+        progress: ImportProgress::default(),
+        check: None,
+        report: None,
+        failure_reason: None,
+        created_at: now,
+        updated_at: now,
+        started_at: None,
+        finished_at: None,
+        stopped_by: None,
+        stopped_at: None,
+    };
+
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+
+    // Invalid default retention fails locally without touching the server.
+    let bad = start(&mut app, SetRetention { retention: RetentionPolicy::Days(0) });
+    assert_eq!(take_result(&bad).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Invalid));
+    assert!(app.backend.take_call("workspaces.updateSettings").is_none());
+
+    // Slack credentials stay outside the JSON contract for both import start and resume.
+    for name in ["imports.start", "imports.continue"] {
+        let slot: Slot<serde_json::Value> = Arc::new(Mutex::new(None));
+        let capture = Arc::clone(&slot);
+        run_json(&mut app, name, serde_json::json!({ "import": ImportId::new(), "slack_token": "never-accepted" }), move |answer| {
+            *capture.lock().expect("slot lock") = Some(answer);
+        });
+        assert_eq!(take_result(&slot).unwrap_err().code, ActionErrorCode::InvalidInput);
+    }
+    assert!(app.backend.take_call("imports.start").is_none());
+    assert!(app.backend.take_call("imports.continue").is_none());
+
+    // Losing ownership before delivery rejects StartImport and ContinueImport.
+    let import_id = ImportId::new();
+    let start_slot =
+        start(&mut app, StartImport { import: import_id, download_files: false, source_team: None, skip_unverified_matches: false });
+    let start_call = app.backend.take_call("imports.start").unwrap();
+    assert!(!start_call.refreshes_window());
+    let resume_slot = start(&mut app, ContinueImport { import: import_id });
+    let resume_call = app.backend.take_call("imports.continue").unwrap();
+    assert!(!resume_call.refreshes_window());
+
+    let home = app.home.as_mut().unwrap();
+    let me = home.store.me().id;
+    let mut member = home.store.me().clone();
+    member.role = Role::Admin;
+    home.store.apply(EventSeq(home.store.seq().0 + 1), Event::MemberUpdated { member });
+
+    let now = app.now;
+    start_call.deliver(&mut app, Ok(sample_import(me, now, import_id)));
+    resume_call.deliver(&mut app, Ok(sample_import(me, now, import_id)));
+    assert_eq!(take_result(&start_slot).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Forbidden));
+    assert_eq!(take_result(&resume_slot).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Forbidden));
+
+    // Losing admin access before delivery rejects SetRetention.
+    let retention_slot = start(&mut app, SetRetention { retention: RetentionPolicy::Days(30) });
+    let retention_call = app.backend.take_call("workspaces.updateSettings").unwrap();
+    assert!(!retention_call.refreshes_window());
+    let home = app.home.as_mut().unwrap();
+    let workspace = home.store.workspace().clone();
+    let mut member = home.store.me().clone();
+    member.role = Role::Member;
+    home.store.apply(EventSeq(home.store.seq().0 + 1), Event::MemberUpdated { member });
+    retention_call.deliver(&mut app, Ok(workspace));
+    assert_eq!(take_result(&retention_slot).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Forbidden));
+}
+
+/// Transfer actions surface failures, respect cancellation and reject answers after role changes.
+#[test]
+fn archive_transfer_actions_handle_failure_cancellation_and_role_changes() {
+    use rivet::actions::data::{CancelTransfer, DownloadExport, UploadImport};
+    use rivet_core::ExportId;
+    use rivet_core::compliance::ExportDownload;
+
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+
+    // Streaming upload failure returns the API error to the action caller.
+    let upload = start(&mut app, UploadImport { path: "slack.zip".into() });
+    let pending = app.backend.take_archive().unwrap();
+    assert!(pending.export.is_none());
+    pending.deliver_err(&mut app, ApiError::new(ErrorCode::Unreachable, "Connection lost."));
+    assert_eq!(take_result(&upload).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Unreachable));
+
+    // Cancelling an upload resolves the action as stopped.
+    let upload = start(&mut app, UploadImport { path: "slack.zip".into() });
+    let pending = app.backend.take_archive().unwrap();
+    let cancel = start(&mut app, CancelTransfer {});
+    assert!(take_result(&cancel).is_ok());
+    pending.deliver_err(&mut app, ApiError::invalid("The transfer stopped."));
+    assert_eq!(take_result(&upload).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Invalid));
+
+    // Demoting an admin while exports.download is in flight blocks starting the streaming transfer.
+    let export = ExportId::new();
+    let download = start(&mut app, DownloadExport { export });
+    let call = app.backend.take_call("exports.download").unwrap();
+    let home = app.home.as_mut().unwrap();
+    let mut member = home.store.me().clone();
+    member.role = Role::Member;
+    home.store.apply(EventSeq(home.store.seq().0 + 1), Event::MemberUpdated { member });
+    let now = app.now;
+    call.deliver(
+        &mut app,
+        Ok(ExportDownload {
+            path: Secret::new(format!("/exports/{export}/download/tok")),
+            expires_at: now,
+            size_bytes: 42,
+            file_name: "export.zip".into(),
+        }),
+    );
+    assert!(app.backend.take_archive().is_none());
+    assert_eq!(take_result(&download).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Forbidden));
+}

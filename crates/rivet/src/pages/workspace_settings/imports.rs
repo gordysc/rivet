@@ -1,7 +1,7 @@
 //! Owner-only Slack ZIP review, resumable jobs and safe reports.
 
 use rivet_core::imports::{
-    ClashResolution, DeleteImport, ImportCheck, ImportIssue, ImportPhase, ImportReport, ImportStatus, StopImport, WorkspaceImport,
+    ClashResolution, DeleteImport, ImportCheck, ImportIssue, ImportPhase, ImportReport, ImportStatus, WorkspaceImport,
 };
 use rune::{El, Tx};
 use rune_kit::Kit;
@@ -103,7 +103,7 @@ fn row(app: &App, home: &Home, k: &Kit, job: &WorkspaceImport) -> El {
                         "Rivet deletes the ZIP and its report. Imported data and duplicate checks stay in place. You cannot undo this.",
                         "Delete import",
                         format!("import-delete-{import}"),
-                        move |app| app.save_settings(DeleteImport { import }),
+                        move |app| app.save_data(DeleteImport { import }),
                     );
                 }
             })
@@ -117,7 +117,7 @@ fn row(app: &App, home: &Home, k: &Kit, job: &WorkspaceImport) -> El {
 /// Stopping commits all work up to the saved position.
 fn stop(k: &Kit, job: &WorkspaceImport) -> El {
     let import = job.id;
-    widgets::secondary(k, "Stop import", move |app: &mut App| app.change_import(StopImport { import })).key(format!("import-stop-{import}"))
+    widgets::secondary(k, "Stop import", move |app: &mut App| app.stop_import(import)).key(format!("import-stop-{import}"))
 }
 
 /// Each stage has its own unit. Pinning and finishing have no known total.

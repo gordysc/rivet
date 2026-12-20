@@ -13,9 +13,10 @@ use rivet_client::upload::{self, UploadEvent, UploadHandle, UploadProgress, Uplo
 use rivet_core::emoji::MAX_IMAGE_BYTES;
 use rivet_core::event::ClientFrame;
 use rivet_core::file::File;
-use rivet_core::{ApiError, EmojiId, EventSeq, FileId, Method, WorkspaceId};
+use rivet_core::{ApiError, EmojiId, EventSeq, ExportId, FileId, Method, WorkspaceId};
 use rune::{AppHandle, ColorScheme, Pixels, Tx};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use tokio::runtime::Handle;
 
 use crate::app::App;
@@ -39,6 +40,8 @@ pub struct PendingCall {
     pub workspace: Option<WorkspaceId>,
     /// Session generation captured when the call started.
     session: u64,
+    /// Whether delivering this call also runs [`App::changed`].
+    refresh: bool,
     /// Callback that decodes the JSON response and applies it to [`App`].
     deliver: Deliver,
 }
@@ -54,6 +57,12 @@ impl fmt::Debug for PendingCall {
 }
 
 impl PendingCall {
+    /// Whether delivering this call triggers a window refresh via [`App::changed`].
+    #[must_use]
+    pub const fn refreshes_window(&self) -> bool {
+        self.refresh
+    }
+
     /// Delivers `answer` to `app` when the session that started this call is still current.
     ///
     /// Uses the same central session check as [`Backend::Live`], so answers arriving after
@@ -388,6 +397,42 @@ impl PendingDownload {
     }
 }
 
+/// One ZIP upload or export download held back by [`Backend::Null`] so tests can drive
+/// completion, failure, cancellation and late delivery after navigation or workspace switches.
+pub struct PendingArchive {
+    /// Export being downloaded, or `None` for a Slack import ZIP upload.
+    pub export: Option<ExportId>,
+    /// Callback that decodes the JSON result and delivers it to [`App`].
+    deliver: Deliver,
+}
+
+impl fmt::Debug for PendingArchive {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingArchive").field("export", &self.export).finish_non_exhaustive()
+    }
+}
+
+impl PendingArchive {
+    /// Delivers `answer` to `app`, matching the spawned worker callback on [`Backend::Live`].
+    ///
+    /// Like [`Backend::spawn`], this runs even after the account or workspace changes so the
+    /// transfer callback itself must discard stale answers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `answer` fails to serialize to JSON or does not match the transfer output type.
+    pub fn deliver<T: Serialize>(self, app: &mut App, answer: Result<T, ApiError>) {
+        let json = answer.map(|value| serde_json::to_value(value).expect("transfer outputs always serialize to JSON"));
+        (self.deliver)(app, json);
+        app.changed();
+    }
+
+    /// Delivers `error` to `app`, simulating a failed ZIP upload or export download.
+    pub fn deliver_err(self, app: &mut App, error: ApiError) {
+        self.deliver::<serde_json::Value>(app, Err(error));
+    }
+}
+
 /// Offline backend used by snapshots, demos, and tests.
 ///
 /// Records method names, pending API calls, gateway follow state, streaming uploads, streaming
@@ -415,6 +460,8 @@ pub struct Null {
     downloads: Vec<PendingDownload>,
     /// Active download cancellation flags indexed by download ID.
     download_cancels: HashMap<u64, Arc<AtomicBool>>,
+    /// In-flight archive transfers waiting for a test to deliver or fail them.
+    archives: Vec<PendingArchive>,
     /// In-flight preview-image fetches waiting for a test to inspect or deliver them.
     images: Vec<PendingImage>,
     /// In-flight workspace file image fetches waiting for a test to inspect or deliver them.
@@ -628,6 +675,7 @@ impl Backend {
                     request: request_json,
                     workspace,
                     session,
+                    refresh: refresh_window,
                     deliver: Box::new(move |app, answer| {
                         let typed =
                             answer.map(|value| serde_json::from_value::<M::Output>(value).expect("test answer matches method Output"));
@@ -1284,6 +1332,48 @@ impl Backend {
         }
     }
 
+    /// Whether this backend can start a ZIP archive transfer right now.
+    #[must_use]
+    pub(crate) fn can_transfer(&self) -> bool {
+        matches!(self, Self::Null(_)) || self.api().is_some()
+    }
+
+    /// Runs a ZIP archive transfer on [`Backend::Live`] or holds it in [`Backend::Null`] for tests.
+    pub(crate) fn spawn_archive<T, F>(
+        &mut self,
+        export: Option<ExportId>,
+        work: impl FnOnce(Api) -> F + Send + 'static,
+        done: impl FnOnce(&mut App, Result<T, ApiError>) + Send + 'static,
+    ) where
+        T: DeserializeOwned + Send + 'static,
+        F: Future<Output = Result<T, ApiError>> + Send + 'static,
+    {
+        match self {
+            Self::Null(null) => {
+                null.archives.push(PendingArchive {
+                    export,
+                    deliver: Box::new(move |app, answer| {
+                        let typed = answer.map(|value| serde_json::from_value::<T>(value).expect("test answer matches transfer output"));
+                        done(app, typed);
+                    }),
+                });
+            }
+            Self::Live(live) => {
+                let Some(api) = live.api.clone() else { return };
+                let window = Arc::clone(&live.window);
+                live.runtime.spawn(async move {
+                    let result = work(api).await;
+                    if let Some(window) = window.get() {
+                        window.update(move |app, _| {
+                            done(app, result);
+                            app.changed();
+                        });
+                    }
+                });
+            }
+        }
+    }
+
     /// Runs `work`, which waits for something other than the server, such as another program. `done`
     /// runs on the UI thread with its result, also after the account or workspace changed.
     ///
@@ -1384,12 +1474,19 @@ impl Backend {
             null.upload_cancels.clear();
             null.downloads.clear();
             null.download_cancels.clear();
+            null.archives.clear();
             null.delayed.clear();
             null.images.clear();
             null.file_images.clear();
             null.file_texts.clear();
             null.emoji_fetches.clear();
         }
+    }
+
+    /// Removes and returns the oldest held-back archive transfer on [`Backend::Null`].
+    pub fn take_archive(&mut self) -> Option<PendingArchive> {
+        let Self::Null(null) = self else { return None };
+        if null.archives.is_empty() { None } else { Some(null.archives.remove(0)) }
     }
 
     /// Removes and returns the oldest queued delayed callback on [`Backend::Null`].
