@@ -84,6 +84,16 @@ impl App {
         if !self.leave_canvas_tx(move |s, tx| s.open_search_with_query(deferred.clone(), tx)) {
             return;
         }
+        self.show_search_query(query);
+        tx.focus_when_shown(INPUT_KEY, false);
+    }
+
+    /// Runs a query from a command or the search control.
+    pub(crate) fn show_search_query(&mut self, query: String) {
+        let deferred = query.clone();
+        if !self.leave_canvas(move |s| s.show_search_query(deferred.clone())) {
+            return;
+        }
         if self.home.is_none() {
             return;
         }
@@ -112,7 +122,6 @@ impl App {
         self.search.tab = SearchTab::Messages;
         self.search.query = TextEdit::new(query);
         self.submit_search();
-        tx.focus_when_shown(INPUT_KEY, false);
     }
 
     /// Expands docked search results back into the full search page.
@@ -1638,7 +1647,16 @@ fn message_hit_card(app: &App, home: &Home, hit: &MessageHit, style: HitCardStyl
         author_row = author_row.child(badge);
     }
 
-    let excerpt_el = emoji::attach_inline_images(highlighted_excerpt(k, &hit.excerpt, k.ty.body), k, home, &hit.excerpt.text, 16.0);
+    let mut excerpt = hit.excerpt.clone();
+    if hit.message.kind == rivet_core::message::MessageKind::Action {
+        let prefix = format!("{} ", home.member_name(hit.message.author));
+        excerpt.text.insert_str(0, &prefix);
+        for mark in &mut excerpt.highlights {
+            mark.start += prefix.len();
+            mark.end += prefix.len();
+        }
+    }
+    let excerpt_el = emoji::attach_inline_images(highlighted_excerpt(k, &excerpt, k.ty.body), k, home, &excerpt.text, 16.0);
 
     let mut card = col()
         .key(result_row_key(SearchTab::Messages, index))
@@ -1655,8 +1673,10 @@ fn message_hit_card(app: &App, home: &Home, hit: &MessageHit, style: HitCardStyl
         .focusable(true)
         .on_press(move |s: &mut App, tx: &mut Tx| s.open_search_message(index, tx))
         .child(header)
-        .child(author_row);
-    if !hit.excerpt.text.trim().is_empty() {
+        .children((hit.message.kind != rivet_core::message::MessageKind::Action).then_some(author_row));
+    if !hit.message.blocks.is_empty() {
+        card = card.child(crate::ui::blocks::message(app, home, k, &hit.message));
+    } else if !hit.excerpt.text.trim().is_empty() {
         card = card.child(excerpt_el);
     }
     if let Some(forwarded) = &hit.message.forwarded {

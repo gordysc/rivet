@@ -455,7 +455,7 @@ mod tests {
             ..Preferences::default()
         };
         let saver = Saver::new(path.clone());
-        saver.save(prefs);
+        saver.save(prefs.clone());
         saver.flush();
         assert_eq!(load_preferences(&path), prefs);
 

@@ -251,12 +251,27 @@ impl Api {
     /// exceeds `max_bytes`.
     pub async fn get_preview_image(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
         let id = parse_preview_image_id(path).ok_or_else(|| ApiError::invalid("That preview image address isn't valid."))?;
+        self.download_image(&["links", "images", id], max_bytes).await
+    }
+
+    /// Downloads a block image from the active workspace with the preview byte limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid paths, redirects, access failures, or unsupported images.
+    pub async fn get_block_image(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
+        let segments = block_image_segments(path).ok_or_else(|| ApiError::invalid("Check the app image address."))?;
+        self.download_image(&segments, max_bytes).await
+    }
+
+    /// Fetches a raster from a route whose segments the caller has checked.
+    async fn download_image(&self, segments: &[&str], max_bytes: usize) -> Result<Vec<u8>, ApiError> {
         let token = self.token.as_deref().ok_or_else(|| ApiError::new(ErrorCode::Unauthenticated, "Sign in first."))?;
         let workspace = self.workspace.ok_or_else(|| ApiError::invalid("Choose a workspace first."))?;
 
         let mut response = self
             .http
-            .get(self.endpoint(&["links", "images", id]))
+            .get(self.endpoint(segments))
             .timeout(self.timeout)
             .bearer_auth(token.expose())
             .header(WORKSPACE_HEADER, workspace.to_string())
@@ -533,6 +548,20 @@ fn parse_preview_image_id(path: &str) -> Option<&str> {
     Some(id)
 }
 
+/// Accepts only the two server routes that serve app images.
+fn block_image_segments(path: &str) -> Option<Vec<&str>> {
+    let (base, id) = path.rsplit_once('/')?;
+    let uuid = uuid::Uuid::parse_str(id).ok()?;
+    if uuid.to_string() != id {
+        return None;
+    }
+    match base {
+        "/apps/images" => Some(vec!["apps", "images", id]),
+        "/files" => Some(vec!["files", id]),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Unit tests for URL validation, header scoping, and transport errors.
@@ -642,6 +671,19 @@ mod tests {
             .with_token(Secret::new("tok"))
             .with_timeout(Duration::from_millis(80));
         assert_eq!(api.call(Me {}).await.unwrap_err().code, ErrorCode::Unreachable);
+    }
+
+    /// Refuses alternate hosts and extra segments before adding credentials.
+    #[test]
+    fn block_image_routes() {
+        let id = uuid::Uuid::nil();
+        for root in ["/apps/images", "/files"] {
+            assert!(block_image_segments(&format!("{root}/{id}")).is_some());
+            for prefix in ["https://example.com", "//example.com", "/.."] {
+                assert!(block_image_segments(&format!("{prefix}{root}/{id}")).is_none());
+            }
+            assert!(block_image_segments(&format!("{root}/{id}?next")).is_none());
+        }
     }
 
     /// Checks that preview image paths only accept single segments under `/links/images/`.

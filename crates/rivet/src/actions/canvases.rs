@@ -1,48 +1,53 @@
 //! Workspace actions reuse the canvas protocol so both entry points validate the same input.
-use super::{Action, ActionError, Effect, workspace_callback};
+//!
+//! The editor's own catch-up and embed requests are not actions. An embed request accepts any file
+//! or message ID, so it would show an agent things that are outside the canvas.
+use super::{Action, ActionError, Effect, ReadTarget, workspace_callback};
 use crate::app::App;
 use rivet_core::Method;
 pub use rivet_core::canvas::{
-    Apply, CommentAdd, CommentResolve, Comments, Create, Delete, Duplicate, Get, GetForChannel, GetVersion, List, Rename, ResolveEmbeds,
-    RestoreVersion, SaveVersion, Share, Sync, Versions,
+    Apply, CommentAdd, CommentResolve, Comments, Create, Delete, Duplicate, Get, GetForChannel, GetVersion, List, Rename, RestoreVersion,
+    SaveVersion, Share, Versions,
 };
 pub use rivet_core::search::Canvases;
 
 /// Registers a method with workspace cancellation and a fixed permission level.
 macro_rules! action {
-    ($request:ident,$effect:ident,$help:literal) => {
+    ($request:ident,$name:literal,$effect:ident,$help:literal) => {
         impl Action for $request {
-            const NAME: &'static str = <$request as Method>::NAME;
+            const NAME: &'static str = $name;
             const DESCRIPTION: &'static str = $help;
             const EFFECT: Effect = Effect::$effect;
             type Output = <$request as Method>::Output;
             fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
                 if let Some(reply) = workspace_callback(app, done) {
-                    app.backend.call(self, reply);
+                    if Self::EFFECT == Effect::Read {
+                        ReadTarget::Action.dispatch(app, self, reply)
+                    } else {
+                        ReadTarget::Window.dispatch(app, self, reply)
+                    }
                 }
             }
         }
     };
 }
-action!(List, Read, "List accessible canvases.");
-action!(Get, Read, "Read a canvas with its resolved embeds.");
-action!(GetForChannel, Read, "Read a channel's main canvas.");
-action!(Canvases, Read, "Search canvas titles and contents.");
-action!(Create, Write, "Create a standalone or channel canvas.");
-action!(Rename, Write, "Rename a canvas.");
-action!(Duplicate, Write, "Copy a canvas to a private document.");
-action!(Delete, Destroy, "Delete a canvas permanently.");
-action!(Share, Destroy, "Grant, change or revoke canvas access.");
-action!(Apply, Write, "Apply a batch of collaborative block edits.");
-action!(Sync, Read, "Fetch edits since a canvas position.");
-action!(ResolveEmbeds, Read, "Resolve embeds visible to the current reader.");
-action!(Comments, Read, "Read discussion threads on canvas blocks.");
-action!(CommentAdd, Send, "Post a comment or reply on a canvas.");
-action!(CommentResolve, Write, "Resolve or reopen a comment thread.");
-action!(Versions, Read, "List saved versions.");
-action!(GetVersion, Read, "Preview a saved version.");
-action!(SaveVersion, Write, "Save the current canvas as a version.");
-action!(RestoreVersion, Destroy, "Replace the current canvas with a saved version.");
+action!(List, "canvases.list", Read, "List accessible canvases.");
+action!(Get, "canvases.get", Read, "Read a canvas with its resolved embeds.");
+action!(GetForChannel, "canvases.get_for_channel", Read, "Read a channel's main canvas.");
+action!(Canvases, "search.canvases", Read, "Search canvas titles and contents.");
+action!(Create, "canvases.create", Write, "Create a standalone or channel canvas.");
+action!(Rename, "canvases.rename", Write, "Rename a canvas.");
+action!(Duplicate, "canvases.duplicate", Write, "Copy a canvas to a private document.");
+action!(Delete, "canvases.delete", Destroy, "Delete a canvas permanently.");
+action!(Share, "canvases.share", Destroy, "Grant, change or revoke canvas access.");
+action!(Apply, "canvases.apply", Write, "Apply a batch of collaborative block edits.");
+action!(Comments, "canvases.list_comments", Read, "Read discussion threads on canvas blocks.");
+action!(CommentAdd, "canvases.add_comment", Send, "Post a comment or reply on a canvas.");
+action!(CommentResolve, "canvases.resolve_comment", Write, "Resolve or reopen a comment thread.");
+action!(Versions, "canvases.list_versions", Read, "List saved versions.");
+action!(GetVersion, "canvases.get_version", Read, "Preview a saved version.");
+action!(SaveVersion, "canvases.save_version", Write, "Save the current canvas as a version.");
+action!(RestoreVersion, "canvases.restore_version", Destroy, "Replace the current canvas with a saved version.");
 
 /// Shows a document by ID, a channel's main canvas, or the collection when both are absent.
 #[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]

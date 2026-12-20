@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use super::blocks::Dismiss;
 use jiff::Timestamp;
 use jiff::civil::Time;
 use rivet_core::activity::{
@@ -22,11 +23,21 @@ use rivet_core::blocks::{
 use rivet_core::channel::{
     BrowseEntry, BrowseFilter, BrowseOutput, Channel, ChannelEntry, ChannelKind, MembersOutput as ChannelMembersOutput, Membership,
 };
-use rivet_core::compliance::RetentionPolicy;
+use rivet_core::commands::{Act, ActModal, ActOutput, CloseModal, EphemeralMessage, GetModal, ModalView, SubmitModal, SubmitModalOutput};
+use rivet_core::compliance::{
+    CancelExport, CreateHold, DeleteExport, ExportProgress, ExportStatus, GetExport, HoldItemsPage, HoldTarget, LegalHold, ListExports,
+    ListExportsOutput, ListHoldItems, ListHolds, ListHoldsOutput, PreservationReason, PreservedFile, PreservedForwarded, PreservedMessage,
+    ReleaseHold, RetentionPolicy, SetChannelRetention, StartExport, UpdateHold, WorkspaceExport,
+};
 use rivet_core::drafts::{ClearOutput as DraftClearOutput, Draft, ListOutput as DraftsListOutput, SetOutput as DraftSetOutput};
 use rivet_core::emoji::{CustomEmoji, EmojiImage, EmojiSource, ListOutput as EmojiListOutput};
 use rivet_core::file::{File, FileKind, FileShare, ListOutput as FilesListOutput};
 use rivet_core::group::{Group, ListOutput as GroupsListOutput, MembersOutput as GroupMembersOutput};
+use rivet_core::imports::{
+    ChannelClash, CheckImport, ClashResolution, DeleteImport, GetImport, ImportCheck, ImportCheckCounts, ImportIssue, ImportIssueKind,
+    ImportPhase, ImportProgress, ImportReport, ImportStatus, ListImports, ListImportsOutput, MatchedUser, StopImport, UnverifiedUserMatch,
+    WorkspaceImport,
+};
 use rivet_core::links::{LinkPreview, MessageExpansion};
 use rivet_core::member::{DndSchedule, Member, ScheduledStatus, ScheduledStatusesOutput, Status, Update as MemberUpdate, Weekday};
 use rivet_core::message::{Anchor, Forwarded, HistoryOutput, Message, MessageKind, Reaction, ThreadSummary};
@@ -46,8 +57,11 @@ use rivet_core::{
     AccountId, BotAppId, BotTokenId, ChannelId, EmojiId, Empty, EventSeq, FileId, GroupId, InviteId, MemberId, MessageId, OrgId,
     PreviewImageId, ReminderId, ScheduledMessageId, ScheduledStatusId, SectionId, WebhookId, WorkspaceId,
 };
+use rivet_core::{EphemeralMessageId, ModalId, blocks::ActionValue};
+use rivet_core::{ExportId, ImportId, LegalHoldId, PreservedFileId, PreservedMessageId};
 use uuid::Uuid;
 
+use crate::models::{Choice, Effort};
 use crate::preferences::{Appearance, Density, EmojiSkinTone, Preferences, Section as PreferencesSection, ThemeId};
 use crate::providers::Provider;
 use crate::updater::UpdateChannel;
@@ -133,6 +147,7 @@ impl NoSecret for i64 {}
 impl NoSecret for String {}
 impl NoSecret for Timestamp {}
 impl NoSecret for Time {}
+impl NoSecret for jiff::civil::Date {}
 impl NoSecret for Uuid {}
 
 impl<T: NoSecret> NoSecret for Option<T> {}
@@ -160,6 +175,8 @@ macro_rules! check_wrappers {
 }
 
 check_wrappers!(
+    EphemeralMessageId,
+    ModalId,
     AccountId,
     OrgId,
     WorkspaceId,
@@ -175,6 +192,7 @@ check_wrappers!(
     ScheduledMessageId,
     ScheduledStatusId,
     PreviewImageId,
+    AppCommandId,
     BotAppId,
     BotTokenId,
     WebhookId,
@@ -224,6 +242,19 @@ impl_no_secret!(BrowseEntry { channel, joined });
 impl_no_secret!(BrowseOutput { channels, next });
 impl_no_secret!(ChannelMembersOutput { members, next });
 
+// Private answers and form values stay in memory.
+check_enum!(ActionValue {Button {value}, StaticSelect {selected}, MemberSelect {selected}, ChannelSelect {selected}, Overflow {selected}, DatePicker {selected}, TimePicker {selected}, Checkboxes {selected}, RadioButtons {selected}, PlainTextInput {value}});
+impl_no_secret!(Act { message, block_id, action_id, value });
+impl_no_secret!(ActOutput { message, ephemeral, modal });
+impl_no_secret!(EphemeralMessage { id, channel, thread, author, recipient, text, blocks, created_at });
+impl_no_secret!(Dismiss { message });
+impl_no_secret!(ModalView { id, app, bot_member, callback_id, title, submit, close, blocks, revision, expires_at });
+impl_no_secret!(GetModal { modal });
+impl_no_secret!(CloseModal { modal });
+impl_no_secret!(ActModal { modal, revision, block_id, action_id, value });
+impl_no_secret!(SubmitModal { modal, values });
+check_enum!(SubmitModalOutput {Closed, Errors {errors}, Updated {modal}});
+
 // Blocks that apps draw in a message.
 check_enum!(TextObject { PlainText { text, emoji }, Mrkdwn { text, verbatim }, Unknown });
 check_enum!(ButtonStyle { Default, Primary, Danger, Unknown });
@@ -248,6 +279,8 @@ check_enum!(InputElement { PlainTextInput(value), StaticSelect(value), MemberSel
 check_enum!(Block { Section { block_id, text, fields, accessory }, Header { block_id, text }, Divider { block_id }, Context { block_id, elements }, Image { block_id, image, title }, Actions { block_id, elements }, Input { block_id, label, element, hint, optional, dispatch_action }, Unknown });
 
 check_enum!(Anchor { Latest, Before(value), After(value), Around(value) });
+use rivet_core::message::PostKind;
+check_enum!(PostKind { Text, Action });
 check_enum!(MessageKind { Text, Action, Joined, Left, Notice });
 impl_no_secret!(Reaction { emoji, members });
 impl_no_secret!(ThreadSummary { count, last_seq, last_at, members });
@@ -416,6 +449,29 @@ impl_no_secret!(TokenList { tokens });
 impl_no_secret!(WebhookInfo { id, app, channel, name, created_by, created_at, rotated_at, last_used_at, revoked_at });
 impl_no_secret!(WebhookList { webhooks });
 
+// Callback replies with signing secrets never implement NoSecret.
+use rivet_core::AppCommandId;
+use rivet_core::commands::{
+    AppCommand, AppCommandList, AvailableCommand, CommandSource, CreateCommand, DeleteCommand, GetInteractions, GetInteractionsOutput,
+    List as CommandList, ListAppCommands, ListOutput as AvailableCommands, Run, SetInteractions, UpdateCommand,
+};
+check_enum!(CommandSource { BuiltIn, App {app_id,app_name} });
+impl_no_secret!(AppCommand { id, app, name, description, usage_hint, url, created_by, created_at, updated_at });
+impl_no_secret!(AvailableCommand { name, description, usage_hint, source });
+impl_no_secret!(AvailableCommands { commands });
+impl_no_secret!(AppCommandList { commands });
+use super::commands::OpenAppCommands;
+impl_no_secret!(OpenAppCommands { app });
+impl_no_secret!(CommandList {});
+impl_no_secret!(Run { channel, thread, command, text });
+impl_no_secret!(ListAppCommands { app });
+impl_no_secret!(CreateCommand { app, name, description, usage_hint, url });
+impl_no_secret!(UpdateCommand { command, name, description, usage_hint, url });
+impl_no_secret!(DeleteCommand { command });
+impl_no_secret!(GetInteractions { app });
+impl_no_secret!(GetInteractionsOutput { app, url });
+impl_no_secret!(SetInteractions { app, url });
+
 // Non-secret desktop preference types.
 impl NoSecret for Appearance {}
 impl NoSecret for ThemeId {}
@@ -424,6 +480,8 @@ impl NoSecret for EmojiSkinTone {}
 impl NoSecret for PreferencesSection {}
 impl NoSecret for UpdateChannel {}
 impl NoSecret for Provider {}
+impl NoSecret for Effort {}
+impl_no_secret!(Choice { model, effort });
 impl_no_secret!(Preferences {
     version,
     appearance,
@@ -433,6 +491,7 @@ impl_no_secret!(Preferences {
     reduced_motion,
     underline_links,
     refine_with,
+    refine_choices,
     show_link_previews,
     show_link_preview_images,
     emoji_skin_tone,
@@ -543,3 +602,320 @@ mod canvases {
     impl_no_secret!(CanvasesOutput { hits, next });
     impl_no_secret!(Canvases { query, zone, sort, after, limit });
 }
+
+use super::window::WorkspacePage;
+check_enum!(WorkspacePage { ChannelBrowser, PeopleDirectory, FileBrowser, Lists, Search { query }, Activity, Threads, Later { tab } });
+
+/// Checks list requests, replies and all nested values, including nullable cell updates.
+mod lists {
+    use super::{NoSecret, check};
+    use crate::actions::lists::Open;
+    use rivet_core::lists::{
+        AddComment, AddField, AddOption, Archive, ChoiceOption, Create, CreateItem, CreateView, Delete, DeleteComment, DeleteField,
+        DeleteItem, DeleteOption, DeleteView, Duplicate, EditComment, Field, FieldKind, FieldValue, Get, GetItem, GroupFilter, ItemFilter,
+        ItemSort, LinkValue, List, ListAccess, ListComment, ListComments, ListCommentsOutput, ListDetail, ListItem, ListItems,
+        ListItemsOutput, ListOutput, ListShare, ListShares, ListSharesOutput, ListSummary, ListTemplate, ListTemplateKind, ListTemplates,
+        ListTemplatesOutput, ListView, MoveItem, NewOption, OptionColor, OptionalChange, ParentChange, ReorderFields, ReorderOptions,
+        Share, ShareAccess, ShareTarget, SortDirection, SortTarget, TemplateField, TemplateView, Unarchive, Unshare, Update, UpdateField,
+        UpdateItem, UpdateOption, UpdateView, ViewKind, WorkList,
+    };
+    use rivet_core::{FieldId, ListCommentId, ListId, ListItemId, ListViewId, OptionId};
+    impl_no_secret!(Open { channel, list, view, item });
+    check_wrappers!(ListId, ListItemId, ListViewId, ListCommentId, OptionId, FieldId);
+    impl NoSecret for f64 {}
+    impl<T: NoSecret> NoSecret for OptionalChange<T> {}
+    /// Check all operations separately from the generic value bound.
+    const _: fn(&OptionalChange<()>) = |change| match change {
+        OptionalChange::Keep | OptionalChange::Clear => {}
+        OptionalChange::Set(value) => check(value),
+    };
+    impl_no_secret!(WorkList { id, name, emoji, description, owner, channel, archived, created_at, updated_at });
+    check_enum!(ListAccess { View, Edit, Manage });
+    check_enum!(ShareAccess { View, Edit });
+    check_enum!(ShareTarget { Member(value), Channel(value), });
+    impl_no_secret!(ListShare { list, target, access, shared_by, created_at, updated_at });
+    impl_no_secret!(ListSummary { list, access });
+    impl_no_secret!(ListDetail { list, access, fields, views, seq });
+    check_enum!(FieldKind { Text, LongText, Number, Checkbox, Date, Person, SingleChoice, MultiChoice, Link, File });
+    check_enum!(OptionColor { Gray, Red, Orange, Yellow, Green, Teal, Blue, Indigo, Purple, Pink });
+    impl_no_secret!(ChoiceOption { id, name, color, position });
+    impl_no_secret!(NewOption { name, color });
+    impl_no_secret!(Field { id, list, name, kind, allow_multiple, position, options });
+    impl_no_secret!(LinkValue { url, label });
+    check_enum!(FieldValue { Text(value), LongText(value), Number(value), Checkbox(value), Date(value), Person(value), SingleChoice(value), MultiChoice(value), Link(value), File(value), });
+    impl_no_secret!(ListItem {
+        id,
+        list,
+        parent,
+        title,
+        position,
+        completed,
+        completed_at,
+        completed_by,
+        values,
+        subitem_count,
+        comment_count,
+        created_by,
+        created_at,
+        updated_at
+    });
+    impl_no_secret!(ListComment { id, list, item, author, seq, text, created_at, edited_at });
+    check_enum!(ViewKind { Table, Board });
+    check_enum!(ItemFilter { Completed { value }, IsEmpty { field, empty }, TextContains { field, query }, Checkbox { field, value }, NumberRange { field, min, max }, DateRange { field, from, to }, HasPerson { field, member }, HasOption { field, options }, });
+    check_enum!(SortTarget { Position, Title, CreatedAt, UpdatedAt, Completed, Field { field }, });
+    check_enum!(SortDirection { Asc, Desc });
+    impl_no_secret!(ItemSort { target, direction });
+    check_enum!(GroupFilter { Unassigned, Option { option }, Person { member }, });
+    impl_no_secret!(ListView {
+        id,
+        list,
+        name,
+        kind,
+        group_by,
+        filters,
+        sort,
+        visible_fields,
+        position,
+        created_by,
+        created_at,
+        updated_at
+    });
+    check_enum!(ParentChange { Keep, TopLevel, Under(value), });
+    check_enum!(ListTemplateKind { ProjectTracker, BugTriage, Onboarding });
+    impl_no_secret!(TemplateField { name, kind, allow_multiple, options });
+    impl_no_secret!(TemplateView { name, kind, group_by_field_index });
+    impl_no_secret!(ListTemplate { kind, name, emoji, description, fields, views });
+    impl_no_secret!(ListTemplates {});
+    impl_no_secret!(ListTemplatesOutput { templates });
+    impl_no_secret!(Create { name, emoji, description, channel, template });
+    impl_no_secret!(Get { list });
+    impl_no_secret!(List { channel, include_archived, after, limit });
+    impl_no_secret!(ListOutput { lists, next, seq });
+    impl_no_secret!(Update { list, name, emoji, description });
+    impl_no_secret!(Archive { list });
+    impl_no_secret!(Unarchive { list });
+    impl_no_secret!(Delete { list });
+    impl_no_secret!(Duplicate { list, name, channel, include_items });
+    impl_no_secret!(Share { list, target, access });
+    impl_no_secret!(Unshare { list, target });
+    impl_no_secret!(ListShares { list });
+    impl_no_secret!(ListSharesOutput { shares });
+    impl_no_secret!(AddField { list, name, kind, allow_multiple, options });
+    impl_no_secret!(UpdateField { list, field, name });
+    impl_no_secret!(ReorderFields { list, order });
+    impl_no_secret!(DeleteField { list, field });
+    impl_no_secret!(AddOption { list, field, name, color });
+    impl_no_secret!(UpdateOption { list, field, option, name, color });
+    impl_no_secret!(ReorderOptions { list, field, order });
+    impl_no_secret!(DeleteOption { list, field, option });
+    impl_no_secret!(CreateView { list, name, kind, group_by, filters, sort, visible_fields });
+    impl_no_secret!(UpdateView { list, view, name, kind, group_by, filters, sort, visible_fields });
+    impl_no_secret!(DeleteView { list, view });
+    impl_no_secret!(CreateItem { list, parent, title, values, after, before });
+    impl_no_secret!(GetItem { list, item });
+    impl_no_secret!(UpdateItem { list, item, title, completed, values });
+    impl_no_secret!(MoveItem { list, item, parent, after, before });
+    impl_no_secret!(DeleteItem { list, item });
+    impl_no_secret!(ListItems { list, parent, view, filters, sort, group, after, limit });
+    impl_no_secret!(ListItemsOutput { items, next, seq });
+    impl_no_secret!(AddComment { list, item, text });
+    impl_no_secret!(EditComment { list, item, comment, text });
+    impl_no_secret!(DeleteComment { list, item, comment });
+    impl_no_secret!(ListComments { list, item, after, limit });
+    impl_no_secret!(ListCommentsOutput { comments, next, seq });
+}
+
+// Administration records and cursors. Secret-bearing requests stay outside the registry.
+check_wrappers!(ImportId, ExportId, LegalHoldId, PreservedMessageId, PreservedFileId);
+impl_no_secret!(SetChannelRetention { channel, retention });
+check_enum!(HoldTarget { Member(value), Channel(value) });
+impl_no_secret!(LegalHold { id, name, reason, target, created_by, created_at, updated_at, released_by, released_at });
+impl_no_secret!(CreateHold { name, reason, target });
+impl_no_secret!(UpdateHold { hold, name, reason });
+impl_no_secret!(ReleaseHold { hold });
+impl_no_secret!(ListHolds { include_released });
+impl_no_secret!(ListHoldsOutput { holds });
+check_enum!(PreservationReason { Edited, Deleted, Expired, ChannelDeleted });
+impl_no_secret!(PreservedForwarded { message, channel, author, created_at, text, blocks });
+impl_no_secret!(PreservedMessage {
+    id,
+    message,
+    channel,
+    author,
+    seq,
+    kind,
+    text,
+    blocks,
+    thread,
+    broadcast,
+    forwarded,
+    message_created_at,
+    message_edited_at,
+    reason,
+    captured_at
+});
+impl_no_secret!(PreservedFile {
+    id,
+    file,
+    message,
+    channel,
+    author,
+    uploaded_by,
+    name,
+    size,
+    media_type,
+    kind,
+    width,
+    height,
+    has_thumbnail,
+    file_created_at,
+    reason,
+    captured_at
+});
+impl_no_secret!(ListHoldItems { hold, after_message, after_file, limit });
+impl_no_secret!(HoldItemsPage { messages, files, next_message, next_file });
+check_enum!(ExportStatus { Pending, Running, Ready, Failed, Cancelled, Expired });
+impl_no_secret!(ExportProgress { channels_done, channels_total, messages_written, files_written, bytes_written });
+impl_no_secret!(WorkspaceExport {
+    id,
+    requested_by,
+    status,
+    from,
+    to,
+    channels,
+    include_private,
+    include_files,
+    include_held,
+    snapshot_at,
+    progress,
+    size_bytes,
+    failure_reason,
+    created_at,
+    updated_at,
+    started_at,
+    finished_at,
+    cancelled_by,
+    cancelled_at,
+    expires_at
+});
+impl_no_secret!(StartExport { from, to, channels, include_private, include_files, include_held });
+impl_no_secret!(ListExports { after, limit });
+impl_no_secret!(ListExportsOutput { exports, next });
+impl_no_secret!(GetExport { export });
+impl_no_secret!(CancelExport { export });
+impl_no_secret!(DeleteExport { export });
+check_enum!(ImportStatus { Uploaded, Checked, Pending, Running, Stopped, Completed, Failed });
+check_enum!(ImportPhase { Users, Channels, Messages, Pins, Finalize });
+impl_no_secret!(ImportProgress {
+    phase,
+    users_done,
+    users_total,
+    channels_done,
+    channels_total,
+    day_files_done,
+    day_files_total,
+    messages_imported,
+    messages_skipped,
+    reactions_imported,
+    pins_imported,
+    files_imported,
+    files_failed
+});
+check_enum!(ImportIssueKind {
+    BrokenJson,
+    UnsupportedEntry,
+    FileSkipped,
+    FileFailed,
+    MessageTruncated,
+    UserAdjusted,
+    UnverifiedEmailMatch,
+    ChannelRenamed,
+    OrphanThreadReply,
+    OrphanChannel,
+    Other
+});
+impl_no_secret!(ImportIssue { kind, location, reason });
+check_enum!(ClashResolution { Merge, Rename });
+impl_no_secret!(MatchedUser { slack_id, email, member_id });
+impl_no_secret!(UnverifiedUserMatch { slack_id, member_id, display_name });
+impl_no_secret!(ChannelClash { slack_id, slack_name, slack_kind, existing_channel, existing_kind, resolution, resolved_name });
+impl_no_secret!(ImportCheckCounts {
+    users,
+    bots,
+    deleted_users,
+    public_channels,
+    private_channels,
+    dms,
+    mpims,
+    day_files,
+    messages,
+    files_in_archive,
+    files_remote
+});
+impl_no_secret!(ImportCheck {
+    slack_team_id,
+    counts,
+    matched_users,
+    matched_users_total,
+    unverified_matches,
+    unverified_matches_total,
+    channel_clashes,
+    channel_clashes_total,
+    not_imported,
+    issues,
+    issues_truncated
+});
+impl_no_secret!(ImportReport {
+    users_matched,
+    users_created,
+    bots_created,
+    channels_created,
+    channels_merged,
+    channels_renamed,
+    messages_imported,
+    messages_skipped,
+    orphan_replies,
+    reactions_imported,
+    reactions_skipped,
+    pins_imported,
+    pins_skipped,
+    files_imported,
+    files_skipped,
+    files_failed,
+    entries_skipped,
+    issues,
+    issues_truncated
+});
+impl_no_secret!(WorkspaceImport {
+    id,
+    requested_by,
+    status,
+    archive_name,
+    archive_size_bytes,
+    slack_team_id,
+    download_files,
+    progress,
+    check,
+    report,
+    failure_reason,
+    created_at,
+    updated_at,
+    started_at,
+    finished_at,
+    stopped_by,
+    stopped_at
+});
+impl_no_secret!(CheckImport { import });
+impl_no_secret!(ListImports { after, limit });
+impl_no_secret!(ListImportsOutput { imports, next });
+impl_no_secret!(GetImport { import });
+impl_no_secret!(StopImport { import });
+impl_no_secret!(DeleteImport { import });
+
+use super::data::{CancelTransfer, ContinueImport, DownloadExport, SetRetention, StartImport, UploadImport};
+impl_no_secret!(SetRetention { retention });
+impl_no_secret!(StartImport { import, download_files, source_team, skip_unverified_matches });
+impl_no_secret!(ContinueImport { import });
+impl_no_secret!(UploadImport { path });
+impl_no_secret!(DownloadExport { export });
+impl_no_secret!(CancelTransfer {});

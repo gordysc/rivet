@@ -10,9 +10,10 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::Dir;
 use rivet_core::method::WORKSPACE_HEADER;
 use rivet_core::{ApiError, ErrorCode, FileId};
-use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -80,16 +81,97 @@ impl Drop for DownloadHandle {
     }
 }
 
+/// The desktop chooses the destination policy before it starts a transfer.
+pub enum Destination {
+    /// Normal desktop downloads may create a folder and choose a numbered name on collision.
+    Folder(PathBuf),
+    /// Agent downloads require an existing absolute folder without symbolic links.
+    Confined(PathBuf),
+}
+
+impl From<PathBuf> for Destination {
+    fn from(path: PathBuf) -> Self {
+        Self::Folder(path)
+    }
+}
+
+impl Destination {
+    /// The folder for display. Confined writes use the directory handle instead.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Folder(path) | Self::Confined(path) => path,
+        }
+    }
+}
+
+/// Opens each component relative to its parent. Never reopen this path to write or clean up.
+fn open_folder(path: &Path) -> io::Result<Dir> {
+    use std::path::Component;
+    if !path.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut root = PathBuf::new();
+    let mut dir = None;
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => root.push(prefix.as_os_str()),
+            Component::RootDir => {
+                root.push(component.as_os_str());
+                dir = Some(Dir::open_ambient_dir(&root, cap_std::ambient_authority())?);
+            }
+            Component::Normal(name) => dir = Some(dir.ok_or(io::ErrorKind::InvalidInput)?.open_dir_nofollow(name)?),
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        }
+    }
+    dir.ok_or(io::ErrorKind::InvalidInput.into())
+}
+
 /// Deletes a temporary `.part` file automatically if a download fails or is cancelled mid-stream.
 struct TempGuard {
     /// Path to remove on drop, cleared once the temporary file has been cleaned up or moved away.
     path: Option<PathBuf>,
+    /// Relative paths stay tied to the same folder through cancellation and placement.
+    folder: Option<Dir>,
 }
 
 impl TempGuard {
     /// Tracks `path` for cleanup on drop.
     fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+        Self { path: Some(path), folder: None }
+    }
+
+    /// Creates the temporary file and its cleanup guard in the same blocking task.
+    fn create(destination: &Destination) -> io::Result<(Self, std::fs::File)> {
+        let part = format!(".rivet-download-{}.part", Uuid::new_v4());
+        match destination {
+            Destination::Folder(path) => {
+                std::fs::create_dir_all(path)?;
+                let path = path.join(part);
+                let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+                Ok((Self::new(path), file))
+            }
+            Destination::Confined(path) => {
+                let dir = open_folder(path)?;
+                let file = dir.open_with(&part, cap_std::fs::OpenOptions::new().write(true).create_new(true).follow(FollowSymlinks::No))?;
+                Ok((Self { path: Some(part.into()), folder: Some(dir) }, file.into_std()))
+            }
+        }
+    }
+
+    /// A hard link claims a fresh name atomically. An existing file or link makes the call fail.
+    fn place(mut self, dest: &Path, name: &str) -> io::Result<PathBuf> {
+        let part = self.path.as_ref().ok_or(io::ErrorKind::InvalidInput)?;
+        if let Some(dir) = &self.folder {
+            if safe_download_name(name) != name {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            dir.hard_link(part, dir, name)?;
+            return Ok(dest.join(name));
+        }
+        let placed = place_without_overwrite(part, dest, name)?;
+        self.disarm();
+        Ok(placed)
     }
 
     /// Disarms the guard after the temporary file has been removed or placed.
@@ -101,7 +183,11 @@ impl TempGuard {
 impl Drop for TempGuard {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
-            let _ = std::fs::remove_file(path);
+            if let Some(dir) = &self.folder {
+                let _ = dir.remove_file(path);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }
@@ -232,10 +318,11 @@ fn numbered_name(safe_name: &str, attempt: usize) -> String {
 pub fn download(
     api: Api,
     file: FileId,
-    dest_dir: PathBuf,
+    dest_dir: impl Into<Destination>,
     file_name: String,
     expected_size: Option<u64>,
 ) -> (DownloadHandle, mpsc::Receiver<DownloadEvent>) {
+    let dest_dir = dest_dir.into();
     let (events_tx, events_rx) = mpsc::channel(EVENT_BUFFER);
     let task = tokio::spawn(async move {
         let outcome = run_download(api, file, dest_dir, file_name, expected_size, events_tx.clone()).await;
@@ -270,23 +357,66 @@ impl Api {
 async fn run_download(
     api: Api,
     file: FileId,
-    dest_dir: PathBuf,
+    destination: Destination,
     file_name: String,
     expected_size: Option<u64>,
     events: mpsc::Sender<DownloadEvent>,
 ) -> Result<PathBuf, ApiError> {
     let token = api.token().ok_or_else(|| ApiError::new(ErrorCode::Unauthenticated, "Sign in first."))?.expose().to_owned();
     let workspace = api.workspace().ok_or_else(|| ApiError::invalid("Choose a workspace first."))?;
-    let safe_name = safe_download_name(&file_name);
-
-    tokio::fs::create_dir_all(&dest_dir)
-        .await
-        .map_err(|_| ApiError::invalid("Couldn't create the downloads folder. Check your permissions and try again."))?;
-
     let id_str = file.to_string();
     let url = api.endpoint(&["files", &id_str]);
-    let mut response =
+    let response =
         api.http().get(url).bearer_auth(token).header(WORKSPACE_HEADER, workspace.to_string()).send().await.map_err(transport_error)?;
+
+    save_response(response, destination, file_name, expected_size, |p| {
+        let _ = events.try_send(DownloadEvent::Progress(p));
+    })
+    .await
+}
+
+/// Saves an export with the same filename and placement rules as a shared file.
+///
+/// # Errors
+///
+/// Returns an error if the link is invalid or expired, the transfer stops or the file cannot be saved.
+///
+/// # Panics
+///
+/// The caller must poll this future on a Tokio runtime.
+pub async fn download_export(
+    api: Api,
+    export: rivet_core::ExportId,
+    link: rivet_core::compliance::ExportDownload,
+    dest_dir: PathBuf,
+    progress: impl Fn(DownloadProgress),
+) -> Result<PathBuf, ApiError> {
+    // Build the URL from the configured origin. Never follow an address supplied in the answer.
+    let id = export.to_string();
+    let token = link
+        .path
+        .expose()
+        .strip_prefix(&format!("/exports/{id}/download/"))
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+        .ok_or_else(|| ApiError::invalid("The download link is invalid. Request a new one."))?;
+    let url = api.endpoint(&["exports", &id, "download", token]);
+    let response = api.http().get(url).send().await.map_err(transport_error)?;
+    if !response.status().is_success() || response.content_length().is_some_and(|n| n != link.size_bytes) {
+        return Err(ApiError::invalid("The archive is unavailable. Refresh the export list and try again."));
+    }
+    save_response(response, dest_dir.into(), link.file_name, Some(link.size_bytes), progress).await
+}
+
+/// Writes each chunk to a temporary file before placing it in the destination folder.
+/// The guard removes that file when the transfer fails or stops.
+async fn save_response(
+    mut response: reqwest::Response,
+    destination: Destination,
+    file_name: String,
+    expected_size: Option<u64>,
+    progress: impl Fn(DownloadProgress),
+) -> Result<PathBuf, ApiError> {
+    let safe_name = safe_download_name(&file_name);
 
     let status = response.status();
     if !status.is_success() {
@@ -303,16 +433,14 @@ async fn run_download(
     }
 
     let total = response.content_length().or(expected_size);
-    let temp_path = dest_dir.join(format!(".rivet-download-{}.part", Uuid::new_v4()));
-    let mut out = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp_path)
+    let dest_dir = destination.path().to_owned();
+    let (guard, file) = tokio::task::spawn_blocking(move || TempGuard::create(&destination))
         .await
-        .map_err(|_| ApiError::invalid("Couldn't create the file on disk. Check your permissions and try again."))?;
-    let mut guard = TempGuard::new(temp_path.clone());
+        .map_err(|_| ApiError::new(ErrorCode::Internal, "Cannot prepare the download. Try again."))?
+        .map_err(|_| ApiError::invalid("Cannot create the file. Check the download folder and permissions."))?;
+    let mut out = tokio::fs::File::from_std(file);
 
-    let _ = events.try_send(DownloadEvent::Progress(DownloadProgress { received: 0, total }));
+    progress(DownloadProgress { received: 0, total });
     let mut received: u64 = 0;
     let mut last_reported: u64 = 0;
     let report_step = total.map_or(PROGRESS_STEP_BYTES, |t| (t / 100).max(PROGRESS_STEP_BYTES));
@@ -326,21 +454,21 @@ async fn run_download(
         received = received.saturating_add(chunk.len() as u64);
         if received.saturating_sub(last_reported) >= report_step || total.is_some_and(|t| received >= t) {
             last_reported = received;
-            let _ = events.try_send(DownloadEvent::Progress(DownloadProgress { received, total }));
+            progress(DownloadProgress { received, total });
         }
     }
 
+    if total.is_some_and(|size| size != received) {
+        return Err(ApiError::new(ErrorCode::Unreachable, "The download ended early. Try again."));
+    }
     out.flush().await.map_err(|_| ApiError::invalid("Couldn't finish saving the file. Check available disk space and try again."))?;
     let _ = out.sync_all().await;
     drop(out);
 
-    let dest_for_place = dest_dir.clone();
-    let temp_for_place = temp_path.clone();
-    let placed = tokio::task::spawn_blocking(move || place_without_overwrite(&temp_for_place, &dest_for_place, &safe_name))
+    let placed = tokio::task::spawn_blocking(move || guard.place(&dest_dir, &safe_name))
         .await
         .map_err(|_| ApiError::new(ErrorCode::Internal, "Couldn't finish saving the file."))?
         .map_err(|_| ApiError::invalid("Couldn't save the file to that folder. Check your permissions and try again."))?;
-    guard.disarm();
     Ok(placed)
 }
 
@@ -523,5 +651,50 @@ mod tests {
         }
         assert!(!part.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The chosen folder must exist. Neither an existing name nor a traversal can replace a file.
+    #[test]
+    fn confined_placement() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(Uuid::new_v4().to_string());
+        let target = Destination::Confined(dir.clone());
+        assert!(TempGuard::create(&target).is_err());
+        std::fs::create_dir(&dir).unwrap();
+        let (guard, file) = TempGuard::create(&target).unwrap();
+        drop(file);
+        guard.place(&dir, "result").unwrap();
+        for name in ["result", "../outside", "sub/file"] {
+            let (guard, file) = TempGuard::create(&target).unwrap();
+            drop(file);
+            assert!(guard.place(&dir, name).is_err());
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Swapping the chosen directory for a link cannot redirect placement or cleanup.
+    #[cfg(unix)]
+    #[test]
+    fn confined_download_stays_in_open_folder() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().canonicalize().unwrap().join(Uuid::new_v4().to_string());
+        let inside = root.join("inside");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let target = Destination::Confined(inside.clone());
+        symlink(outside.join("existing"), inside.join("link")).unwrap();
+        let (guard, file) = TempGuard::create(&target).unwrap();
+        drop(file);
+        assert!(guard.place(&inside, "link").is_err());
+        let (guard, file) = TempGuard::create(&target).unwrap();
+        drop(file);
+        std::fs::rename(&inside, root.join("original")).unwrap();
+        symlink(&outside, &inside).unwrap();
+        assert!(TempGuard::create(&target).is_err());
+        guard.place(&inside, "result").unwrap();
+        assert!(root.join("original/result").exists());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

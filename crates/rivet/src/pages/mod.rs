@@ -1,6 +1,7 @@
 //! What can fill the window, one module each.
 
 pub mod activity;
+pub(crate) mod agents;
 pub mod apps;
 pub(crate) mod bookmarks;
 pub mod browse;
@@ -15,6 +16,7 @@ pub mod files;
 pub mod forward;
 pub mod groups;
 pub mod later;
+pub(crate) mod lists;
 pub mod message_actions;
 pub mod notifications;
 pub mod preferences;

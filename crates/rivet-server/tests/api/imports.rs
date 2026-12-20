@@ -1800,7 +1800,9 @@ async fn private_channels_never_merge_by_name_even_with_existing_private_channel
     let imported_priv = owner.boot().await.channels.into_iter().find(|c| c.channel.name == "secret-plan-imported").unwrap().channel.id;
 
     // Bob (Group A) cannot read Group B's imported channel, and Group A's channel has only its own message.
-    let bob_a = bob.call(History { channel: existing_priv, thread: None, from: Anchor::Latest, limit: 20 }).await.unwrap().messages;
+    let mut bob_a = bob.call(History { channel: existing_priv, thread: None, from: Anchor::Latest, limit: 20 }).await.unwrap().messages;
+    // The notice that Ada added Bob isn't part of what the two groups wrote.
+    bob_a.retain(|message| message.kind != MessageKind::Notice);
     assert_eq!(bob_a.len(), 1);
     assert_eq!(bob_a[0].text, "Rivet group A secret");
     assert_eq!(bob.refused(History { channel: imported_priv, thread: None, from: Anchor::Latest, limit: 20 }).await, ErrorCode::NotFound);
@@ -2114,7 +2116,7 @@ async fn scim_inactive_user_claims_unclaimed_imported_member_without_duplicate(d
         mailer: Mailer::discard(),
         sso: SsoOptions {
             public_url: Some("https://chat.acme.test".into()),
-            verified_domains: vec![("acme.test".into(), "https://idp.acme.test".into())],
+            verified_domains: vec![("acme".into(), "acme.test".into())],
             allow_private_ips: true,
             ..SsoOptions::default()
         },

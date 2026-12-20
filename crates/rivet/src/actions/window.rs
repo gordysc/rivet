@@ -182,6 +182,8 @@ pub enum WorkspacePage {
     PeopleDirectory,
     /// Workspace file browser page.
     FileBrowser,
+    /// Work lists available in the current workspace.
+    Lists,
     /// Full search page, optionally pre-filled and run with `query`.
     Search {
         /// Optional search query to run immediately.
@@ -200,8 +202,6 @@ pub enum WorkspacePage {
     },
 }
 
-impl NoSecret for WorkspacePage {}
-
 /// Opens one workspace page in the main panel.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OpenPage {
@@ -212,7 +212,7 @@ impl_no_secret!(OpenPage { page });
 
 impl Action for OpenPage {
     const NAME: &'static str = "window.open_page";
-    const DESCRIPTION: &'static str = "Open Activity, Threads, Search, Channel browser, People, Files, or a Later tab such as Sent.";
+    const DESCRIPTION: &'static str = "Open Activity, Threads, Search, Channel browser, People, Files, Lists, or a Later tab such as Sent.";
     const EFFECT: Effect = Effect::Window;
     type Output = Empty;
 
@@ -231,6 +231,7 @@ impl Action for OpenPage {
             home.threads_page.close();
         }
         match self.page {
+            WorkspacePage::Lists => app.open_lists(super::lists::Open::default()),
             WorkspacePage::Activity => app.open_activity_page(),
             WorkspacePage::Threads => app.open_threads_page(),
             WorkspacePage::ChannelBrowser => {

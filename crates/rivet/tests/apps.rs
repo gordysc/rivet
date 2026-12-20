@@ -847,3 +847,64 @@ fn edit_app_sends_only_changed_fields_and_reloads_scopes_on_open() {
     assert!(update_scopes.request["description"].is_null(), "unchanged description must not be sent");
     assert_eq!(update_scopes.request["scopes"], serde_json::json!(["channels:read"]));
 }
+
+/// The command form keeps its values on refusal and sends the same update on retry.
+#[test]
+fn command_form_retries_without_losing_changes() {
+    let mut rt = window("apps-command-form");
+    press(&mut rt, "command-save");
+    let call = rt.state.backend.take_call("apps.updateCommand").unwrap();
+    let id = call.request["command"].clone();
+    rt.update(|app, _| call.deliver_err(app, ApiError::invalid("Check the command URL.")));
+    settle(&mut rt);
+    assert!(rt.find("commands-error").is_some());
+    press(&mut rt, "command-save");
+    assert_eq!(rt.state.backend.take_call("apps.updateCommand").unwrap().request["command"], id);
+}
+
+/// The empty tab supports keyboard cancellation and confirms disconnection.
+#[test]
+fn command_editor_and_interaction_confirmation() {
+    let mut rt = window("apps-commands-empty");
+    press(&mut rt, "command-new");
+    assert!(rt.find("command-name").is_some());
+    key(&mut rt, Key::Escape);
+    assert!(rt.find("commands-empty").is_some());
+    let mut rt = window("apps-commands");
+    press(&mut rt, "interaction-clear");
+    assert_eq!(rt.state.backend.pending_count("apps.setInteractions"), 0);
+    press(&mut rt, "confirm-yes");
+    assert!(rt.state.backend.take_call("apps.setInteractions").unwrap().request["url"].is_null());
+}
+
+/// Only the tab visit that requested a signing secret may show it.
+#[test]
+fn interaction_secret_dismissal_and_stale_answers() {
+    use rivet::pages::apps::DetailTab;
+    use rivet_core::commands::SetInteractionsOutput;
+    for leave in [false, true] {
+        let mut rt = window("apps-commands");
+        press(&mut rt, "interaction-save");
+        let call = rt.state.backend.take_call("apps.setInteractions").unwrap();
+        let app_id = serde_json::from_value(call.request["app"].clone()).unwrap();
+        let url = serde_json::from_value(call.request["url"].clone()).unwrap();
+        if leave {
+            rt.update(|app, _| {
+                app.select_app_detail_tab(DetailTab::Tokens);
+                app.select_app_detail_tab(DetailTab::Commands);
+            });
+        }
+        rt.update(|app, _| {
+            call.deliver(
+                app,
+                Ok(SetInteractionsOutput { app: app_id, url, signing_secret: Some(Secret::new(uuid::Uuid::new_v4().to_string())) }),
+            )
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.home.as_ref().unwrap().apps.has_revealed_secret(), !leave);
+        if !leave {
+            press(&mut rt, "signing-dismiss");
+            assert!(!rt.state.home.as_ref().unwrap().apps.has_revealed_secret());
+        }
+    }
+}

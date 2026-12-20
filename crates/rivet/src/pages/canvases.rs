@@ -391,6 +391,7 @@ fn block_view(home: &Home, o: &Open, b: &BlockState, number: usize, k: &Kit) -> 
                 .radius(4.0)
                 .center()
                 .fill(if checked { k.c.text_accent } else { k.c.layer_02 })
+                .border(1.0, if checked { k.c.text_accent } else { k.c.icon_muted })
                 .role("checkbox")
                 .label(if checked { "Completed" } else { "Incomplete" });
             if checked {

@@ -432,7 +432,8 @@ pub struct CanvasCursor {
     /// Optional RGA character ID for the selection anchor (`None` means start of block).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<CharId>,
-    /// Optional RGA character ID for the selection head (`None` collapses to `anchor`).
+    /// Optional RGA character ID for the selection head (`None` means start of block). A cursor
+    /// without a selection repeats `anchor` here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<CharId>,
 }

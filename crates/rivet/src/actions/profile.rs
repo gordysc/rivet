@@ -264,23 +264,7 @@ impl Action for ListScheduledStatuses {
     type Output = ScheduledStatusesOutput;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        let workspace = match require_workspace(app) {
-            Ok(id) => id,
-            Err(error) => {
-                done(Err(error));
-                return;
-            }
-        };
-        let reload_gen = app.profile.scheduled.reload_gen;
-        let (id, completion) = app.actions.register(Some(workspace), done);
-        dispatch_list_scheduled_statuses(
-            app,
-            move |app| app.profile.scheduled.reload_gen == reload_gen,
-            move |app, answer| {
-                app.actions.finish(id);
-                completion.resolve(answer.map_err(ActionError::from));
-            },
-        );
+        super::read_workspace(app, ListScheduledStatusesReq::default(), done);
     }
 }
 

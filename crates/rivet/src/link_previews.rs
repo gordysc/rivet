@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rivet_client::store::Item;
+use rivet_core::blocks::Block;
 use rivet_core::links::{Expand, message_links};
 use rivet_core::message::Message;
 use rivet_core::workspace::Role;
@@ -18,6 +19,7 @@ use crate::app::{App, Home};
 use crate::find::SearchTab;
 use crate::image_cache::BoundedImageCache;
 use crate::pages::details;
+use crate::pages::transcript::{Shown, Transcript};
 
 /// Largest encoded preview image downloaded from the server, in bytes (5 MiB).
 pub const MAX_PREVIEW_IMAGE_BYTES: usize = 5 * 1024 * 1024;
@@ -373,6 +375,49 @@ fn priority_indices(len: usize, focus: Option<usize>, newest_first: bool) -> Vec
     if newest_first { (0..len).rev().collect() } else { (0..len).collect() }
 }
 
+/// The pictures to load next, most wanted first, without repeats.
+#[derive(Default)]
+struct Wanted {
+    /// At most [`MAX_PREFETCH_IMAGES`] paths on the server.
+    paths: Vec<String>,
+}
+
+impl Wanted {
+    /// Whether later pictures would be ignored.
+    fn full(&self) -> bool {
+        self.paths.len() >= MAX_PREFETCH_IMAGES
+    }
+
+    /// Adds one picture, unless it is there already or the list is full.
+    fn add(&mut self, path: &str) {
+        // The list is so short that a scan costs less than a set.
+        if !self.full() && !self.paths.iter().any(|wanted| wanted == path) {
+            self.paths.push(path.to_owned());
+        }
+    }
+
+    /// Adds the pictures in an app's blocks.
+    fn blocks(&mut self, blocks: &[Block]) {
+        crate::ui::blocks::image_paths(blocks).into_iter().for_each(|path| self.add(path));
+    }
+
+    /// Adds the pictures of a message: its blocks, the messages it forwards, and its link previews.
+    fn message(&mut self, message: &Message) {
+        if message.deleted || self.full() {
+            return;
+        }
+        self.blocks(&message.blocks);
+        if let Some(snapshot) = &message.forwarded {
+            self.blocks(&snapshot.blocks);
+        }
+        for path in message.previews.iter().filter_map(|preview| preview.image.as_deref()) {
+            if path.starts_with("/links/images/") {
+                self.add(path);
+            }
+        }
+    }
+}
+
 /// Link-preview actions and background loaders on [`App`].
 impl App {
     /// Optimistically removes one preview (`url = Some(...)`) or every preview (`url = None`) on
@@ -411,62 +456,69 @@ impl App {
         // missing) prioritized around what is currently on screen.
         let active_paths: Vec<String> = {
             let Some(home) = &self.home else { return };
-            let mut active = Vec::with_capacity(MAX_PREFETCH_IMAGES);
-            let mut seen = HashSet::with_capacity(MAX_PREFETCH_IMAGES);
-            let mut consider = |msg: &Message| -> bool {
-                if msg.deleted {
-                    return active.len() < MAX_PREFETCH_IMAGES;
-                }
-                for preview in &msg.previews {
-                    if active.len() >= MAX_PREFETCH_IMAGES {
-                        return false;
-                    }
-                    let Some(path) = preview.image.as_deref() else { continue };
-                    if path.starts_with("/links/images/") && seen.insert(path.to_owned()) {
-                        active.push(path.to_owned());
-                    }
-                }
-                active.len() < MAX_PREFETCH_IMAGES
-            };
-
-            let mut has_room = true;
+            let mut wanted = Wanted::default();
+            if let Some(dialog) = &home.blocks.dialog {
+                wanted.blocks(&dialog.view.blocks);
+            }
             if let Some(channel) = open_pins_channel
                 && let Some(pins) = home.store.pins(channel)
             {
                 for pin in pins {
-                    has_room = consider(&pin.message);
-                    if !has_room {
-                        break;
-                    }
+                    wanted.message(&pin.message);
                 }
             }
-            if has_room && search_messages_open {
+            if search_messages_open {
                 let hits = &self.search.messages.hits;
                 for idx in priority_indices(hits.len(), search_selected, false) {
-                    has_room = consider(&hits[idx].message);
-                    if !has_room {
-                        break;
+                    wanted.message(&hits[idx].message);
+                }
+            }
+            if home.threads_page.open {
+                for thread in home.store.followed_threads() {
+                    std::iter::once(&thread.root).chain(&thread.replies).for_each(|message| wanted.message(message));
+                }
+            }
+            let transcripts = || [home.thread.as_ref(), Some(&home.transcript)].into_iter().flatten();
+            // What is on screen comes first, in both panes. Private replies off screen come last, so a
+            // long run of them cannot use up the room that visible messages need.
+            for transcript in transcripts() {
+                let Some((place, timeline)) = transcript.place().zip(transcript.timeline(&home.store)) else { continue };
+                let private = home.store.ephemeral(place.channel, place.thread);
+                for shown in transcript.shown() {
+                    match shown {
+                        Shown::Item(index) => {
+                            if let Some(Item::Message(message)) = timeline.items().get(index) {
+                                wanted.message(message);
+                            }
+                        }
+                        Shown::Private(index) => {
+                            if let Some(answer) = private.get(index) {
+                                wanted.blocks(&answer.blocks);
+                            }
+                        }
                     }
                 }
             }
-            for transcript in [Some(&home.transcript), home.thread.as_ref()].into_iter().flatten() {
-                if !has_room {
-                    break;
-                }
+            for transcript in transcripts() {
                 let Some(timeline) = transcript.timeline(&home.store) else { continue };
                 let items = timeline.items();
                 let focus_idx =
                     transcript.selected().and_then(|sel| items.iter().position(|item| matches!(item, Item::Message(msg) if msg.id == sel)));
                 for idx in priority_indices(items.len(), focus_idx, true) {
-                    if let Item::Message(msg) = &items[idx] {
-                        has_room = consider(msg);
-                        if !has_room {
-                            break;
-                        }
+                    if wanted.full() {
+                        break;
+                    }
+                    if let Item::Message(message) = &items[idx] {
+                        wanted.message(message);
                     }
                 }
             }
-            active
+            for place in transcripts().filter_map(Transcript::place) {
+                for answer in home.store.ephemeral(place.channel, place.thread).iter().rev() {
+                    wanted.blocks(&answer.blocks);
+                }
+            }
+            wanted.paths
         };
 
         if active_paths.is_empty() {
