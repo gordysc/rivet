@@ -15,6 +15,7 @@ pub mod time;
 pub mod toasts;
 pub mod when;
 pub mod widgets;
+pub mod zones;
 
 use rune::{Cx, El, KeyEvent, Tx, col};
 use rune_kit::Kit;

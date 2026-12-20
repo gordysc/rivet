@@ -35,6 +35,8 @@ export RIVET_FILES=${RIVET_FILES:-${XDG_DATA_HOME:-$HOME/.local/share}/rivet-dev
 # the same features as `make server/run` and `make app/dev` do, so they all share their work.
 cargo build --locked -p rivet-server
 cargo build --locked -p rivet
+programs=${CARGO_TARGET_DIR:-target}/debug
+scripts/sign-app.sh "$programs/rivet"
 # The builds can take minutes, and another server may have started since.
 refuse_busy_address
 
@@ -48,7 +50,6 @@ stop() {
 trap stop EXIT
 
 # Not `cargo run`: where a wrapper stands in for Cargo, stopping it can leave the server running.
-programs=${CARGO_TARGET_DIR:-target}/debug
 RIVET_LOG=${RIVET_LOG:-info,rivet_server=debug} "$programs/rivet-server" &
 server=$!
 
