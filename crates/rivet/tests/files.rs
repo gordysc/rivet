@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use rivet::backend::Backend;
 use rivet::demo;
 use rivet::files::{
-    BrowserFile, FileImageState, FileOrigin, FileTextState, FileViewer, MAX_IN_FLIGHT_FULL_IMAGES, MAX_IN_FLIGHT_TEXT,
-    MAX_IN_FLIGHT_THUMBS, MAX_PREFETCH_THUMBS, MAX_SNIPPET_BYTES, MAX_THUMB_ENTRIES, MAX_VIEWER_TEXT_BYTES, ViewerItem,
-    can_open_externally,
+    BrowserFile, FileBrowserLayout, FileBrowserMenu, FileImageState, FileOrigin, FileTextState, FileViewer, MAX_IN_FLIGHT_FULL_IMAGES,
+    MAX_IN_FLIGHT_TEXT, MAX_IN_FLIGHT_THUMBS, MAX_PREFETCH_GRID_THUMBS, MAX_PREFETCH_THUMBS, MAX_SNIPPET_BYTES, MAX_THUMB_ENTRIES,
+    MAX_VIEWER_TEXT_BYTES, ViewerItem, can_open_externally,
 };
 use rivet::launch::{DEFAULT_SIZE, SCENES, spec};
 use rivet::pages::files as files_page;
@@ -399,6 +399,145 @@ fn file_browser_filters_pagination_stale_answers_escape_and_exclusivity() {
     assert!(runtime.state.file_browser.open);
     send_key(&mut runtime, Key::Escape, Mods::NONE);
     assert!(!runtime.state.file_browser.open, "Escape closes File browser even when search input has focus");
+}
+
+/// The arrow keys select files in the list and the grid, `Menu` opens the selected file's actions,
+/// one Escape closes only that menu, and closing the viewer returns to the file it showed.
+#[test]
+fn file_browser_keyboard_selects_opens_menu_and_returns_from_viewer() {
+    let mut runtime = window("file-browser");
+    let ids: Vec<FileId> = runtime.state.file_browser.items.iter().map(|item| item.file.id).collect();
+    runtime.update(|_, tx| tx.focus(files_page::LIST_KEY, true));
+    settle(&mut runtime);
+
+    send_key(&mut runtime, Key::Down, Mods::NONE);
+    send_key(&mut runtime, Key::Down, Mods::NONE);
+    assert_eq!(runtime.state.file_browser.selected, Some(ids[1]));
+
+    send_key(&mut runtime, Key::ContextMenu, Mods::NONE);
+    assert_eq!(runtime.state.file_browser.menu, Some(FileBrowserMenu::File { file: ids[1], at: None }));
+    assert!(runtime.find("files-item-download").is_some());
+    assert!(runtime.find("files-item-open").is_none(), "source code must not open in another app");
+    send_key(&mut runtime, Key::Escape, Mods::NONE);
+    assert_eq!(runtime.state.file_browser.menu, None);
+    assert!(runtime.state.file_browser.open, "Escape closes the menu before the page");
+
+    press(&mut runtime, "files-layout-grid");
+    assert_eq!(runtime.state.file_browser.layout, FileBrowserLayout::Grid);
+    runtime.update(|app, tx| {
+        app.file_browser.selected = Some(ids[0]);
+        tx.focus(files_page::LIST_KEY, true);
+    });
+    settle(&mut runtime);
+    send_key(&mut runtime, Key::Right, Mods::NONE);
+    assert_eq!(runtime.state.file_browser.selected, Some(ids[1]));
+    send_key(&mut runtime, Key::Left, Mods::NONE);
+    send_key(&mut runtime, Key::Down, Mods::NONE);
+    let below = ids.iter().position(|id| runtime.state.file_browser.selected == Some(*id)).expect("a selected file");
+    assert!(below > 1, "Down moves a whole line in the grid");
+
+    send_key(&mut runtime, Key::Enter, Mods::NONE);
+    assert!(runtime.state.home.as_ref().unwrap().files.viewer.is_some());
+    runtime.update(|app, tx| app.close_file_viewer(tx));
+    settle(&mut runtime);
+    assert_eq!(runtime.state.file_browser.selected, Some(ids[below]));
+    assert!(runtime.state.file_browser.open);
+}
+
+/// Tab stops on the actions of the selected file only. Those of other files are invisible, and there
+/// can be hundreds of them.
+#[test]
+fn file_browser_tab_skips_hidden_actions_in_both_layouts() {
+    for layout in [FileBrowserLayout::List, FileBrowserLayout::Grid] {
+        let mut runtime = window("file-browser");
+        let id = runtime.state.file_browser.items[1].file.id;
+        runtime.update(|app, tx| {
+            app.set_file_browser_layout(layout);
+            app.file_browser.selected = Some(id);
+            tx.focus(files_page::LIST_KEY, true);
+        });
+        settle(&mut runtime);
+
+        let mut reached = Vec::new();
+        for _ in 0..12 {
+            send_key(&mut runtime, Key::Tab, Mods::NONE);
+            let focused = runtime.elements().into_iter().find(|element| element.focused).and_then(|element| element.key);
+            let is_action = |key: &String| ["show", "open", "dl"].iter().any(|name| key.starts_with(&format!("files-browser-{name}-")));
+            reached.extend(focused.filter(is_action));
+        }
+        assert!(reached.contains(&format!("files-browser-dl-{id}")), "{layout:?}: Tab reaches the selected file's actions");
+        let hidden: Vec<_> = reached.iter().filter(|key| !key.ends_with(&id.to_string())).collect();
+        assert!(hidden.is_empty(), "{layout:?}: Tab stops on hidden buttons: {hidden:?}");
+    }
+}
+
+/// The menu of a file closes whenever that file leaves the page, so it can't act on another one or
+/// take an Escape while nothing shows. It stays open while its file stays.
+#[test]
+fn file_browser_menu_closes_with_its_file() {
+    let file = sample_file("plan.pdf", "application/pdf", FileKind::Pdf, 200, None, false);
+    let other = sample_file("notes.pdf", "application/pdf", FileKind::Pdf, 300, None, false);
+    let page = |files: Vec<File>| Ok(ListOutput { files, next: None, shares: Vec::new() });
+    /// Opens the page with `file` listed and its menu open.
+    fn open(file: &File) -> rivet::app::App {
+        let mut app = demo::app(Backend::null());
+        app.file_browser.open = true;
+        app.file_browser.items = vec![BrowserFile { file: file.clone(), origin: None }];
+        app.open_file_browser_item_menu(file.id, Some([10.0, 10.0]));
+        app
+    }
+
+    let mut app = open(&file);
+    assert!(app.file_browser.remove_file(file.id));
+    assert_eq!(app.file_browser.menu, None, "deleted");
+    assert_eq!(app.file_browser.selected, None);
+
+    let mut app = open(&file);
+    app.file_browser.close();
+    assert_eq!(app.file_browser.menu, None, "page closed");
+
+    let mut app = open(&file);
+    app.file_browser.reset();
+    assert_eq!(app.file_browser.menu, None, "workspace switched");
+
+    let mut app = open(&file);
+    app.submit_file_browser();
+    app.backend.take_call(ListFiles::NAME).expect("files.list").deliver(&mut app, page(vec![other.clone()]));
+    assert_eq!(app.file_browser.menu, None, "new results without the file");
+
+    let mut app = open(&file);
+    app.submit_file_browser();
+    let error = rivet_core::ApiError::invalid("No.");
+    app.backend.take_call(ListFiles::NAME).expect("files.list").deliver(&mut app, Err::<ListOutput, _>(error));
+    assert_eq!(app.file_browser.menu, None, "results failed to load");
+
+    let mut app = open(&file);
+    app.submit_file_browser();
+    app.backend.take_call(ListFiles::NAME).expect("files.list").deliver(&mut app, page(vec![other, file.clone()]));
+    assert!(app.file_browser.menu.is_some(), "the file is still there");
+}
+
+/// The grid loads more pictures than the list, up to its own limit, and then stops asking.
+#[test]
+fn file_browser_grid_loads_up_to_its_own_limit_and_settles() {
+    let mut app = demo::app(Backend::null());
+    app.file_browser.open = true;
+    app.file_browser.layout = FileBrowserLayout::Grid;
+    app.file_browser.items = (0..MAX_PREFETCH_GRID_THUMBS + 8)
+        .map(|i| sample_file(&format!("grid-{i}.png"), "image/png", FileKind::Image, 80_000, Some((320, 240)), true))
+        .map(|file| BrowserFile { file, origin: None })
+        .collect();
+    let shown: Vec<FileId> = app.file_browser.items.iter().map(|item| item.file.id).collect();
+    app.backend.clear_pending();
+    app.changed();
+    let mut loaded = 0;
+    while let Some(request) = app.backend.take_file_image() {
+        loaded += usize::from(shown.contains(&request.file));
+        assert!(loaded <= MAX_PREFETCH_GRID_THUMBS, "the grid must stop at its limit");
+        request.deliver(&mut app, Ok(Pixels::from_rgba(4, 4, vec![60; 64])));
+        app.changed();
+    }
+    assert_eq!(loaded, MAX_PREFETCH_GRID_THUMBS);
 }
 
 /// Deleting a file or losing access to its channel removes it immediately from the viewer, the
