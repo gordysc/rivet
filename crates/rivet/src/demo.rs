@@ -1613,6 +1613,22 @@ pub fn set_status_scene(app: &mut App) {
     });
 }
 
+/// "Set a status" dialog with the emoji picker open over it, showing every category.
+pub fn set_status_emoji_scene(app: &mut App) {
+    set_status_scene(app);
+    let mut tx = Tx::default();
+    app.open_status_emoji_picker(&mut tx);
+}
+
+/// "Set a status" dialog with the emoji picker filtered by a search.
+pub fn set_status_emoji_search_scene(app: &mut App) {
+    set_status_emoji_scene(app);
+    let mut query = TextEdit::new("beach");
+    query.focused = true;
+    *app.reaction_picker_query_mut() = query;
+    app.emoji_picker_query_changed();
+}
+
 /// The "Edit profile" dialog pre-filled with Maya's profile details.
 pub fn edit_profile_scene(app: &mut App) {
     if let Some(home) = &app.home {

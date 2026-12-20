@@ -114,6 +114,8 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("self-menu-scheduled", demo::self_menu_scheduled_scene),
     ("self-profile-scheduled", demo::self_profile_scheduled_scene),
     ("set-status", demo::set_status_scene),
+    ("set-status-emoji", demo::set_status_emoji_scene),
+    ("set-status-emoji-search", demo::set_status_emoji_search_scene),
     ("set-status-schedule", demo::set_status_schedule_scene),
     ("set-status-error", demo::set_status_error_scene),
     ("set-status-scheduled", demo::set_status_scheduled_scene),
