@@ -2360,7 +2360,8 @@ async fn insert_mapping_if_absent(
 }
 
 /// Adds only `(slack_channel_id, slack_user_id)` pairs that have never been imported before into
-/// `channel_id` with `last_read` and `joined_seq` at `greatest(c.last_seq, 0)` and records each pair in
+/// `channel_id` with `last_read` at `greatest(c.last_seq, 0)` and `joined_seq` at the workspace's
+/// position, so nothing written before the import shows as new activity. Records each pair in
 /// `import_mappings('channel_member', ...)` so people who later leave or are removed in Rivet are
 /// never added back on a repeat or newer import.
 async fn sync_imported_channel_members(
@@ -2420,8 +2421,10 @@ async fn sync_imported_channel_members(
     fresh_members.dedup();
     let added = sqlx::query(
         "insert into channel_members (channel_id, member_id, last_read, joined_seq)
-         select c.id, m, greatest(c.last_seq, 0), greatest(c.last_seq, 0)
-           from channels c, unnest($2::uuid[]) as m
+         select c.id, m, greatest(c.last_seq, 0), w.event_seq
+           from channels c
+           join workspaces w on w.id = c.workspace_id
+          cross join unnest($2::uuid[]) as m
           where c.id = $1
          on conflict (channel_id, member_id) do nothing",
     )
