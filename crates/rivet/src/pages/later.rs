@@ -916,6 +916,7 @@ impl App {
         let Some(home) = &mut self.home else { return };
         home.later.sent_gen = home.later.sent_gen.wrapping_add(1);
         let generation = home.later.sent_gen;
+        let since = home.store.seq();
         home.later.sent_loading = true;
         home.later.sent_loading_more = false;
         home.later.sent_error = None;
@@ -930,7 +931,11 @@ impl App {
                 }
                 home.later.sent_loading = false;
                 match answer {
-                    Ok(page) => {
+                    Ok(mut page) => {
+                        if !home.store.sync_sent_hits(since, &mut page.hits) {
+                            app.load_sent();
+                            return;
+                        }
                         for hit in &page.hits {
                             home.files.record_message_origins(&hit.message);
                         }
@@ -962,6 +967,7 @@ impl App {
         }
         let Some(after) = home.later.sent_next.clone() else { return };
         let generation = home.later.sent_gen;
+        let since = home.store.seq();
         home.later.sent_loading_more = true;
 
         self.backend.call(
@@ -979,7 +985,11 @@ impl App {
                 }
                 home.later.sent_loading_more = false;
                 match answer {
-                    Ok(page) => {
+                    Ok(mut page) => {
+                        if !home.store.sync_sent_hits(since, &mut page.hits) {
+                            app.load_more_sent();
+                            return;
+                        }
                         for hit in page.hits {
                             home.files.record_message_origins(&hit.message);
                             if home.later.sent_hits.iter().all(|old| old.message.id != hit.message.id) {

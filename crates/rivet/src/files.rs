@@ -2506,6 +2506,7 @@ impl App {
                     }
                 }
             }
+            home.later.invalidate_sent_requests();
             home.later.sent_hits.retain(|hit| hit.channel.id != channel);
         }
         for item in &self.file_browser.items {

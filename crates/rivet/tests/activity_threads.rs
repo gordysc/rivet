@@ -280,6 +280,7 @@ fn make_activity_item(channel: &rivet_core::channel::Channel, actor: rivet_core:
     ActivityItem {
         kind: ActivityKind::Mention,
         seq: EventSeq(seq),
+        message_seq: Some(EventSeq(seq)),
         channel: channel.clone(),
         message: MessageId::new(),
         thread: None,
@@ -640,4 +641,189 @@ fn live_refresh_merges_first_page_without_losing_later_pages_cursor_or_selection
     assert!(home.store.followed_thread(t_p2.root.id).is_some(), "page 2 thread must be preserved");
     assert_eq!(home.store.threads_next(), Some("1080:tcur2"), "page 2 thread cursor must be preserved");
     assert_eq!(home.threads_page.selected, Some(t_p2.root.id), "selected thread on page 2 must be preserved");
+}
+
+/// A channel that becomes private disappears from both pages, even if an older answer arrives later.
+#[test]
+fn lost_public_channel_cannot_return_in_activity_or_threads() {
+    let mut runtime = window("activity");
+    let app = &mut runtime.state;
+    let home = app.home.as_mut().unwrap();
+    let channel = samples::channel();
+    assert!(home.store.channel(channel.id).is_none());
+    let item = make_activity_item(&channel, home.store.me().id, 955, "");
+    let page = ListOutput { items: vec![item.clone()], next: None, last_read: EventSeq(990), unread_activity: 3, seq: EventSeq(1_002) };
+    home.store.add_activity_page(&page, false);
+    home.activity.selected = Some(item.item_ref());
+    home.activity.items.push(item.clone());
+    let thread = make_thread_entry(&channel, item.actor, 900, 955, "");
+    let root = thread.root.id;
+    let threads = ThreadListOutput { threads: vec![thread], next: None, unread_threads: 1, seq: page.seq };
+    home.store.add_threads_page(ThreadList::default(), threads.clone());
+    assert!(home.store.followed_thread(root).is_some());
+
+    app.backend.clear_pending();
+    app.refresh_activity();
+    let stale = app.backend.take_call(ActivityList::NAME).unwrap();
+    app.apply(Update::Event { seq: EventSeq(1_003), event: Event::ChannelDeleted { channel: channel.id } });
+    let home = app.home.as_ref().unwrap();
+    assert!(home.activity.selected.is_none());
+    assert!(home.activity.items.iter().all(|row| row.channel.id != channel.id));
+    stale.deliver(app, Ok(page));
+    let home = app.home.as_mut().unwrap();
+    home.store.add_threads_page(ThreadList::default(), threads);
+    assert!(home.activity.items.iter().all(|row| row.channel.id != channel.id));
+    assert!(home.store.followed_thread(root).is_none());
+    assert!(home.store.boot_snapshot().followed_threads.iter().all(|entry| entry.thread != root));
+}
+
+/// Edits and removals reach Activity even before the reader opens the message's history.
+#[test]
+fn activity_reconciles_unloaded_messages_and_late_answers() {
+    let mut runtime = window("activity");
+    let app = &mut runtime.state;
+    let home = app.home.as_mut().unwrap();
+    let channel = home.activity.items[0].channel.clone();
+    let mut first = make_activity_item(&channel, home.store.me().id, 1_010, "");
+    first.excerpt = first.message.to_string();
+    let second = make_activity_item(&channel, first.actor, 1_009, "");
+    let page = ListOutput {
+        items: vec![first.clone(), second.clone()],
+        next: None,
+        last_read: EventSeq(1_001),
+        unread_activity: 2,
+        seq: EventSeq(1_010),
+    };
+    home.store.add_activity_page(&page, true);
+    home.activity.items.clone_from(&page.items);
+    home.activity.selected = Some(second.item_ref());
+    app.backend.clear_pending();
+    app.refresh_activity();
+    let stale = app.backend.take_call(ActivityList::NAME).unwrap();
+    let mut edited = Message { id: first.message, channel: channel.id, seq: first.seq, ..samples::message("") };
+    edited.text = channel.id.to_string();
+    app.apply(Update::Event { seq: EventSeq(1_011), event: Event::MessageUpdated { message: edited.clone() } });
+    assert!(app.home.as_ref().unwrap().activity.items[0].excerpt == edited.text);
+    edited.deleted = true;
+    edited.text.clear();
+    app.apply(Update::Event { seq: EventSeq(1_012), event: Event::MessageUpdated { message: edited } });
+    assert_eq!(app.home.as_ref().unwrap().activity.items.len(), 1);
+    app.apply(Update::Event {
+        seq: EventSeq(1_013),
+        event: Event::MessagesPurged { channel: channel.id, messages: vec![second.message], last_seq: channel.last_seq },
+    });
+    stale.deliver(app, Ok(page));
+    let home = app.home.as_ref().unwrap();
+    assert!(home.activity.items.is_empty());
+    assert!(home.activity.selected.is_none());
+    assert!(home.store.activity_items().is_empty());
+    assert_eq!(home.store.boot_snapshot().unread_activity, 0);
+}
+
+/// A Sent search that started before an edit or a purge cannot undo either change.
+#[test]
+fn sent_follows_edits_deletes_and_retention() {
+    let mut runtime = window("later-sent");
+    let app = &mut runtime.state;
+    let hits = app.home.as_ref().unwrap().later.sent_hits.clone();
+    let mut message = hits[0].message.clone();
+    app.backend.clear_pending();
+    app.load_sent();
+    let stale = app.backend.take_call(SearchMessages::NAME).unwrap();
+    message.text = message.id.to_string();
+    app.apply(Update::Event { seq: EventSeq(2_000), event: Event::MessageUpdated { message: message.clone() } });
+    let hit = &app.home.as_ref().unwrap().later.sent_hits[0];
+    assert!(hit.message.text == message.text && hit.excerpt.text == message.text);
+    let mut deleted = hits[1].message.clone();
+    deleted.deleted = true;
+    deleted.text.clear();
+    app.apply(Update::Event { seq: EventSeq(2_001), event: Event::MessageUpdated { message: deleted } });
+    app.apply(Update::Event {
+        seq: EventSeq(2_002),
+        event: Event::MessagesPurged {
+            channel: hits[2].channel.id,
+            messages: vec![hits[2].message.id],
+            last_seq: hits[2].channel.last_seq,
+        },
+    });
+    assert_eq!(app.home.as_ref().unwrap().later.sent_hits.len(), 1);
+    stale.deliver(app, Ok(MessagesOutput { hits, next: None }));
+    let later = &app.home.as_ref().unwrap().later;
+    assert_eq!(later.sent_hits.len(), 1);
+    assert!(later.sent_hits[0].message.text == message.text);
+}
+
+/// Neither a first page nor a later page can restore Sent results after access ends.
+#[test]
+fn sent_refuses_late_pages_after_channel_loss() {
+    for more in [false, true] {
+        let mut runtime = window("later-sent");
+        let app = &mut runtime.state;
+        let home = app.home.as_mut().unwrap();
+        let hit = home.later.sent_hits[0].clone();
+        let channel = hit.channel.id;
+        home.later.sent_next = Some("next".into());
+        app.backend.clear_pending();
+        if more {
+            app.load_more_sent();
+        } else {
+            app.load_sent();
+        }
+        let stale = app.backend.take_call(SearchMessages::NAME).unwrap();
+        app.apply(Update::Event { seq: EventSeq(2_000), event: Event::ChannelDeleted { channel } });
+        stale.deliver(app, Ok(MessagesOutput { hits: vec![hit], next: None }));
+        let later = &app.home.as_ref().unwrap().later;
+        assert!(later.sent_hits.iter().all(|row| row.channel.id != channel));
+    }
+}
+
+/// Typing a reply protects the draft from a remote edit and queues a write for this thread.
+#[test]
+fn threads_inline_reply_uses_draft_sync() {
+    use rivet_core::drafts::{self, Draft};
+
+    let mut runtime = window("threads");
+    let entry = rivet::pages::threads::ordered_threads(runtime.state.home.as_ref().unwrap())[0];
+    let root = entry.root.id;
+    let place = Place { channel: entry.channel.id, thread: Some(root) };
+    runtime.state.backend.clear_pending();
+    press(&mut runtime, &format!("thread-reply-input-{root}"));
+    key(&mut runtime, Key::Text("x".into()));
+    let app = &mut runtime.state;
+    assert!(app.home.as_ref().unwrap().later.draft_sync.is_dirty(place));
+    let draft =
+        Draft { channel: place.channel, thread: place.thread, text: root.to_string(), version: EventSeq(2_000), updated_at: app.now };
+    app.apply(Update::Event { seq: draft.version, event: Event::DraftUpdated { draft } });
+    assert!(app.draft(place).text == "x");
+    app.apply(Update::Event {
+        seq: EventSeq(2_001),
+        event: Event::DraftCleared { channel: place.channel, thread: place.thread, version: EventSeq(2_001) },
+    });
+    assert!(app.draft(place).text == "x");
+    app.tick(app.now.saturating_add(jiff::SignedDuration::from_secs(2)).unwrap());
+    let call = app.backend.take_call(drafts::Set::NAME).unwrap();
+    assert_eq!(call.request["thread"], root.to_string());
+    assert_eq!(call.request["base_version"], 2_001);
+}
+
+/// History must load around the post even when someone reacts much later.
+#[test]
+fn reaction_opens_history_at_the_original_message() {
+    use rivet_core::message::History;
+
+    for (position, expected) in [(Some(EventSeq(42)), 42), (None, 995)] {
+        let mut runtime = window("activity");
+        runtime.state.backend.clear_pending();
+        runtime.update(|app, tx| {
+            let home = app.home.as_mut().unwrap();
+            let item = home.activity.items.iter_mut().find(|item| item.kind == ActivityKind::Reaction).unwrap();
+            item.message = MessageId::new();
+            item.seq = EventSeq(995);
+            item.message_seq = position;
+            let target = item.item_ref();
+            app.open_activity_item(target, tx);
+        });
+        let history = runtime.state.backend.take_call(History::NAME).unwrap();
+        assert_eq!(history.request["from"]["around"], expected);
+    }
 }

@@ -53,6 +53,42 @@ fn bot_client(owner: &Person, token: Secret) -> Person {
     Person { http: reqwest::Client::new(), address: owner.address.clone(), token: Some(token), workspace: owner.workspace.clone() }
 }
 
+/// Replies do not advance the channel timeline, but joining still excludes their old broadcasts.
+#[sqlx::test]
+async fn joining_after_a_thread_broadcast_only_delivers_future_mentions(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let carol = ada.invite("Carol", Role::Member).await;
+    let dave = ada.invite("Dave", Role::Member).await;
+    let channel = ada.call(CreateChannel { name: "project".into(), purpose: String::new(), private: false }).await.unwrap().channel.id;
+    let root = ada.post(channel, &channel.to_string()).await;
+    let old = reply(&ada, channel, root.id, "<!channel>").await;
+    let joined = bob.call(Join { channel }).await.unwrap();
+    assert_eq!(joined.membership.last_read, root.seq);
+    assert_eq!(bob.boot().await.unread_activity, 0);
+    let before_invite = reply(&ada, channel, root.id, "<!channel>").await;
+    ada.call(Invite { channel, members: vec![carol.member()] }).await.unwrap();
+    assert_eq!(carol.boot().await.unread_activity, 1);
+    ada.call(CreateGroup {
+        name: "Design".into(),
+        handle: "design".into(),
+        description: String::new(),
+        default_channels: vec![channel],
+        members: vec![dave.member()],
+    })
+    .await
+    .unwrap();
+    assert_eq!(dave.boot().await.unread_activity, 0);
+    let new = reply(&ada, channel, root.id, "<!channel>").await;
+    for person in [&bob, &carol, &dave] {
+        let page = person.call(List { filter: ActivityFilter::Mentions, ..List::default() }).await.unwrap();
+        assert!(page.items.iter().all(|item| item.message != old.id));
+        assert!(page.items.iter().any(|item| item.message == new.id));
+        assert_eq!(page.items.iter().any(|item| item.message == before_invite.id), person.member() == bob.member());
+    }
+}
+
 /// Covers all four activity kinds, mention subkinds, reaction grouping/removal, filters, and
 /// unread-only queries.
 #[sqlx::test]
@@ -144,6 +180,8 @@ async fn activity_covers_all_kinds_grouping_filters_and_unread_only(db: PgPool) 
     let reactions_only = bob.call(List { filter: ActivityFilter::Reactions, ..List::default() }).await.unwrap();
     assert_eq!(reactions_only.items.len(), 1);
     assert_eq!(reactions_only.items[0].message, bob_root.id);
+    assert_eq!(reactions_only.items[0].message_seq, Some(bob_root.seq));
+    assert!(reactions_only.items[0].seq > bob_root.seq);
 
     // Removing Carol's reaction keeps the grouped item with Ada's reaction; removing Ada's deletes it.
     carol.call(React { message: bob_root.id, emoji: "tada".into(), on: false }).await.unwrap();
@@ -546,7 +584,7 @@ async fn activity_migration_backfills_last_read_and_joined_seq(db: PgPool) {
             .unwrap();
     }
 
-    // Bob joined #general after seq 10 and read up to seq 25.
+    // Bob joined #general after seq 14 and read up to seq 25.
     sqlx::query(
         "insert into channel_members (channel_id, member_id, last_read, joined_at)
          values ($1, $2, 25, '2026-01-01T11:00:00Z'::timestamptz),
@@ -564,6 +602,7 @@ async fn activity_migration_backfills_last_read_and_joined_seq(db: PgPool) {
     // Seed messages before and after Bob joined.
     for (channel, seq, author, kind, everyone, ts) in [
         (ch_general, 10_i64, ada_id, "text", true, "2026-01-01T10:00:00Z"),
+        (ch_general, 14, ada_id, "text", true, "2026-01-01T10:30:00Z"),
         (ch_general, 25, ada_id, "text", true, "2026-01-01T12:00:00Z"),
         (ch_same_tick, 15, ada_id, "text", true, "2026-01-01T10:00:00Z"),
         (ch_joined_notice, 12, ada_id, "text", true, "2026-01-01T09:00:00Z"),
@@ -587,6 +626,16 @@ async fn activity_migration_backfills_last_read_and_joined_seq(db: PgPool) {
         .unwrap();
     }
 
+    // An ordinary reply can be newer than the last post in the channel when Bob joins.
+    sqlx::query(
+        "update messages set thread_id = (select id from messages where channel_id = $1 and seq = 10)
+          where channel_id = $1 and seq = 14",
+    )
+    .bind(ch_general)
+    .execute(&db)
+    .await
+    .unwrap();
+
     // Now run the activity migration.
     db.execute(include_str!("../../migrations/20261219205130_activity.sql")).await.unwrap();
 
@@ -602,7 +651,7 @@ async fn activity_migration_backfills_last_read_and_joined_seq(db: PgPool) {
             .await
             .unwrap()
     };
-    assert_eq!(joined_seq(ch_general).await, 10, "pre-join @channel sets joined_seq, post-join seq 25 does not");
+    assert_eq!(joined_seq(ch_general).await, 14, "the pre-join reply counts, the later post does not");
     assert_eq!(joined_seq(ch_same_tick).await, 15, "same-timestamp @channel covered by last_read sets joined_seq");
     assert_eq!(joined_seq(ch_joined_notice).await, 18, "member's own joined notice sets joined_seq");
 

@@ -3002,6 +3002,7 @@ fn demo_activity_items() -> Vec<rivet_core::activity::ActivityItem> {
         ActivityItem {
             kind: ActivityKind::Mention,
             seq: EventSeq(998),
+            message_seq: Some(EventSeq(998)),
             channel: launch.clone(),
             message: MessageId(id(3, 8)),
             thread: None,
@@ -3016,6 +3017,7 @@ fn demo_activity_items() -> Vec<rivet_core::activity::ActivityItem> {
         ActivityItem {
             kind: ActivityKind::Reaction,
             seq: EventSeq(995),
+            message_seq: Some(EventSeq(949)),
             channel: launch.clone(),
             message: MessageId(id(3, 7)),
             thread: None,
@@ -3033,6 +3035,7 @@ fn demo_activity_items() -> Vec<rivet_core::activity::ActivityItem> {
         ActivityItem {
             kind: ActivityKind::ThreadReply,
             seq: EventSeq(992),
+            message_seq: Some(EventSeq(992)),
             channel: launch.clone(),
             message: MessageId(id(3, 52)),
             thread: Some(MessageId(id(3, THREAD))),
@@ -3047,6 +3050,7 @@ fn demo_activity_items() -> Vec<rivet_core::activity::ActivityItem> {
         ActivityItem {
             kind: ActivityKind::Mention,
             seq: EventSeq(985),
+            message_seq: Some(EventSeq(985)),
             channel: firmware.clone(),
             message: MessageId(id(3, 61)),
             thread: None,
@@ -3061,6 +3065,7 @@ fn demo_activity_items() -> Vec<rivet_core::activity::ActivityItem> {
         ActivityItem {
             kind: ActivityKind::ChannelInvite,
             seq: EventSeq(972),
+            message_seq: Some(EventSeq(972)),
             channel: firmware,
             message: MessageId(id(3, 62)),
             thread: None,
@@ -3075,6 +3080,7 @@ fn demo_activity_items() -> Vec<rivet_core::activity::ActivityItem> {
         ActivityItem {
             kind: ActivityKind::Mention,
             seq: EventSeq(960),
+            message_seq: Some(EventSeq(960)),
             channel: general,
             message: MessageId(id(3, 63)),
             thread: None,

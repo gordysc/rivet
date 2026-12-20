@@ -92,26 +92,24 @@ impl ActivityPageState {
         }
     }
 
-    /// Reconciles visible rows against live [`Store`](rivet_client::store::Store) state: updates
-    /// unread flags, updates renamed channels, and drops items from lost channels or deleted
-    /// messages.
+    /// Keeps only rows the store still has and updates their excerpts, channels and read flags.
     pub fn sync_from_store(&mut self, store: &rivet_client::store::Store) {
-        let is_guest = store.me().role == rivet_core::workspace::Role::Guest;
+        // The store applies edits, retention and access changes even without a loaded timeline.
         self.items.retain_mut(|item| {
-            let accessible =
-                store.channel(item.channel.id).is_some() || (!is_guest && item.channel.kind == rivet_core::channel::ChannelKind::Public);
-            if !accessible {
-                return false;
+            let Some(current) = store.activity_item(item.item_ref()) else { return false };
+            if item != current {
+                item.clone_from(current);
             }
             if let Some(entry) = store.channel(item.channel.id) {
-                item.channel = entry.channel.clone();
-            }
-            if let Some(live_msg) = store.find_message(item.channel.id, item.thread, item.message)
-                && live_msg.deleted
+                item.channel.clone_from(&entry.channel);
+            } else if item.channel.kind != rivet_core::channel::ChannelKind::Public || store.me().role == rivet_core::workspace::Role::Guest
             {
                 return false;
             }
-            item.unread = store.is_activity_unread(item.item_ref(), item.seq);
+            // A pending local delete can hide the message before the gateway confirms it.
+            if store.find_message(item.channel.id, item.thread, item.message).is_some_and(|message| message.deleted) {
+                return false;
+            }
             !self.unread_only || item.unread
         });
         if let Some(sel) = self.selected
@@ -214,7 +212,12 @@ impl App {
                 match answer {
                     Ok(page) => {
                         let replace = filter == ActivityFilter::All && !unread_only;
-                        home.store.add_activity_page(&page, replace);
+                        if !home.store.add_activity_page(&page, replace) {
+                            if home.activity.open {
+                                app.load_activity();
+                            }
+                            return;
+                        }
                         home.activity.items = page.items;
                         home.activity.next = page.next;
                         home.activity.error = None;
@@ -268,7 +271,10 @@ impl App {
                 home.activity.refreshing = false;
                 match answer {
                     Ok(page) => {
-                        home.store.add_activity_page(&page, false);
+                        if !home.store.add_activity_page(&page, false) {
+                            app.refresh_activity();
+                            return;
+                        }
                         home.activity.merge_first_page(page);
                         home.activity.sync_from_store(&home.store);
                     }
@@ -311,7 +317,10 @@ impl App {
             home.activity.loading_more = false;
             match answer {
                 Ok(page) => {
-                    home.store.add_activity_page(&page, false);
+                    if !home.store.add_activity_page(&page, false) {
+                        app.load_more_activity();
+                        return;
+                    }
                     for item in page.items {
                         let key = item.item_ref();
                         if home.activity.items.iter().all(|old| old.item_ref() != key) {
@@ -380,7 +389,7 @@ impl App {
         if let Some(home) = &mut self.home {
             home.activity.close();
         }
-        self.open_result_message(&item.channel, item.message, item.thread, Some(item.seq), tx);
+        self.open_result_message(&item.channel, item.message, item.thread, Some(item.message_seq.unwrap_or(item.seq)), tx);
     }
 
     /// Reconciles the open Activity page after a gateway event changed activity state.

@@ -37,7 +37,7 @@ use crate::emoji_manager::EmojiManager;
 use crate::emoji_picker::EmojiPicker;
 use crate::files::{FileBrowserState, FilesState, message_file_ids};
 use crate::find::{DirectoryState, QuickSwitcherState, SearchState, record_recent_search, remove_recent_search};
-use crate::later::{DueToastTarget, LaterState};
+use crate::later::{DueToastTarget, LaterState, LaterTab};
 use crate::link_previews::PreviewImageCache;
 use crate::notifications::NotificationsState;
 use crate::pages::apps::AppsState;
@@ -1003,6 +1003,9 @@ impl App {
             // timelines and prune any lost channels while keeping surviving pending sends.
             self.cache_boot(true);
         }
+        if self.home.as_ref().is_some_and(|home| home.later.open && home.later.tab == LaterTab::Sent) {
+            self.load_sent();
+        }
         self.on_workspace_shown_notifications();
         self.changed();
     }
@@ -1097,15 +1100,36 @@ impl App {
                     rivet_core::Event::MemberUpdated { member } => member.bot || member.id == home.store.me().id,
                     _ => false,
                 };
+                let sent_loading = home.later.sent_loading;
+                let previous = home.store.seq();
+                let was_guest = home.store.me().role == Role::Guest;
                 let applied = home.store.apply(seq, event);
                 if applied.applied {
                     home.synced_at = Some(now);
+                    if !was_guest && home.store.me().role == Role::Guest {
+                        home.later.invalidate_sent_requests();
+                        home.later.sent_hits.retain(|hit| home.store.channel(hit.channel.id).is_some());
+                    }
+                    if !home.later.sent_hits.is_empty()
+                        && matches!(notify_event, rivet_core::Event::MessageUpdated { .. } | rivet_core::Event::MessagesPurged { .. })
+                    {
+                        home.store.sync_sent_hits(previous, &mut home.later.sent_hits);
+                    }
                 }
                 if let Some(event) = cache_copy {
                     self.cache_event(seq, &event, &applied);
                 }
                 self.react_to(applied.clone());
                 self.on_files_gateway_event(&notify_event, prev_message_files);
+                // An access change can cancel the first search before the tab has any results.
+                if sent_loading
+                    && self
+                        .home
+                        .as_ref()
+                        .is_some_and(|home| home.later.open && home.later.tab == LaterTab::Sent && !home.later.sent_loading)
+                {
+                    self.load_sent();
+                }
                 if outbox_settled {
                     self.flush_outbox();
                 }
