@@ -370,5 +370,6 @@ impl_no_secret!(Preferences {
     show_link_previews,
     show_link_preview_images,
     emoji_skin_tone,
-    composer_height
+    composer_height,
+    mcp
 });
