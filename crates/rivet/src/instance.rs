@@ -24,9 +24,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rand::RngExt;
-use rivet_core::links::RivetLink;
+use rivet_core::account::Secret;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::link::DesktopLink;
 
 /// Maximum byte size accepted on the IPC channel, including the trailing newline.
 ///
@@ -71,7 +73,7 @@ const TOKEN_FILE: &str = "instance.token";
 #[derive(Clone, PartialEq, Eq)]
 pub struct IncomingLaunch {
     /// Validated `rivet://` link passed to the second launch, if any.
-    pub link: Option<RivetLink>,
+    pub link: Option<DesktopLink>,
     /// Optional Wayland/X11 activation token from the launching desktop environment.
     pub activation_token: Option<String>,
 }
@@ -94,7 +96,7 @@ struct WireMessage {
     token: String,
     /// Optional raw `rivet://` link string, strictly re-parsed by the receiver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    link: Option<String>,
+    link: Option<Secret>,
     /// Optional activation token forwarded from the second launch's environment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     activation_token: Option<String>,
@@ -254,8 +256,12 @@ pub fn acquire_in(dir: &Path, launch: IncomingLaunch, on_launch: impl Fn(Incomin
 /// [`MAX_IPC_BYTES`].
 fn encode_wire_message(launch: &IncomingLaunch, token: &str) -> io::Result<Vec<u8>> {
     let activation_token = launch.activation_token.as_deref().filter(|t| is_valid_activation_token(t)).map(str::to_owned);
-    let wire =
-        WireMessage { v: PROTOCOL_VERSION, token: token.to_owned(), link: launch.link.map(RivetLink::to_url_string), activation_token };
+    let wire = WireMessage {
+        v: PROTOCOL_VERSION,
+        token: token.to_owned(),
+        link: launch.link.as_ref().map(DesktopLink::to_secret),
+        activation_token,
+    };
     // `?` converts `serde_json::Error` into `io::Error` via its `From` implementation.
     let mut bytes = serde_json::to_vec(&wire)?;
     bytes.push(b'\n');
@@ -287,7 +293,7 @@ fn decode_wire_message(raw: &[u8], expected_token: &str) -> Option<IncomingLaunc
         return None;
     }
     let link = match wire.link {
-        Some(raw_link) => Some(RivetLink::parse(&raw_link)?),
+        Some(raw_link) => Some(DesktopLink::parse(raw_link.expose())?),
         None => None,
     };
     let activation_token = match wire.activation_token {
@@ -706,6 +712,7 @@ mod tests {
 
     use std::sync::mpsc;
 
+    use rivet_core::links::RivetLink;
     use rivet_core::{ChannelId, WorkspaceId};
 
     use super::*;
@@ -726,7 +733,7 @@ mod tests {
     fn wire_messages_are_strictly_checked() {
         let token = generate_token();
         let link = RivetLink::Channel { workspace: WorkspaceId::new(), channel: ChannelId::new() };
-        let launch = IncomingLaunch { link: Some(link), activation_token: Some("token-123".into()) };
+        let launch = IncomingLaunch { link: Some(DesktopLink::Workspace(link)), activation_token: Some("token-123".into()) };
         let encoded = encode_wire_message(&launch, &token).unwrap();
         assert_eq!(decode_wire_message(&encoded, &token), Some(launch));
 
@@ -765,12 +772,16 @@ mod tests {
 
         // Second copy hands off a link and exits without becoming primary.
         let link = RivetLink::Workspace { workspace: WorkspaceId::new() };
-        let second =
-            acquire_in(&instance_dir, IncomingLaunch { link: Some(link), activation_token: Some("xdg-tok".into()) }, |_| {}).unwrap();
+        let second = acquire_in(
+            &instance_dir,
+            IncomingLaunch { link: Some(DesktopLink::Workspace(link)), activation_token: Some("xdg-tok".into()) },
+            |_| {},
+        )
+        .unwrap();
         assert!(matches!(second, Acquire::HandedOff));
 
         let received = rx.recv_timeout(Duration::from_secs(2)).expect("primary received handoff");
-        assert_eq!(received.link, Some(link));
+        assert_eq!(received.link, Some(DesktopLink::Workspace(link)));
         assert_eq!(received.activation_token.as_deref(), Some("xdg-tok"));
 
         // Separate profile folder claims its own primary independently.

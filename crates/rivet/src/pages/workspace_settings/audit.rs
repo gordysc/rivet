@@ -1,4 +1,4 @@
-//! Human-readable audit history. Never display arbitrary details or unrecognised action strings.
+//! Human-readable audit history. Show the action code for new actions and omit the raw details.
 
 use rune::{El, col};
 use rune_kit::Kit;
@@ -70,8 +70,8 @@ pub(super) fn view(app: &App, home: &Home, p: &Settings, k: &Kit) -> El {
     form
 }
 
-/// Describes each action the server records, with a neutral fallback for future actions.
-fn sentence(action: &str) -> &'static str {
+/// Describes each action the server records, keeping the code for actions from newer servers.
+fn sentence(action: &str) -> &str {
     match action {
         "member.role_changed" => "changed a member’s role",
         "member.deactivated" => "deactivated a member",
@@ -103,6 +103,18 @@ fn sentence(action: &str) -> &'static str {
         "app.webhook_created" => "created a webhook",
         "app.webhook_rotated" => "rotated a webhook",
         "app.webhook_revoked" => "revoked a webhook",
+        "app.events_configured" => "configured app events",
+        "app.events_secret_rotated" => "rotated the app event signing secret",
+        "app.events_tested" => "tested app event delivery",
+        "app.events_paused" => "paused app event delivery",
+        "app.events_resumed" => "resumed app event delivery",
+        "app.events_removed" => "removed an app event subscription",
+        "app.events_auto_paused" => "automatically paused app event delivery",
+        "app.events_ended" => "ended app event delivery",
+        "export.started" => "started an export",
+        "export.cancelled" => "cancelled an export",
+        "export.deleted" => "deleted an export",
+        "export.downloaded" => "downloaded an export",
         "group.created" => "created a group",
         "group.disabled" => "disabled a group",
         "group.enabled" => "enabled a group",
@@ -111,6 +123,6 @@ fn sentence(action: &str) -> &'static str {
         "emoji.added" => "added a custom emoji",
         "emoji.removed" => "removed a custom emoji",
         "emoji.renamed" => "renamed a custom emoji",
-        _ => "performed an unrecognised action",
+        _ => action,
     }
 }

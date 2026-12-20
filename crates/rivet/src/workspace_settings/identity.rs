@@ -19,7 +19,7 @@ pub(crate) struct Provider {
     pub issuer: TextEdit,
     /// Public client identifier.
     pub client: TextEdit,
-    /// A replacement lives only until cancellation or submission.
+    /// A replacement stays here until the save succeeds or the editor closes.
     pub secret: Update<Secret>,
     /// Verified domains selected for this organisation.
     pub domains: TextEdit,
@@ -91,7 +91,7 @@ impl App {
         });
     }
 
-    /// Warns about lockout before moving the new secret into a request.
+    /// Warns about lockout before sending the provider settings.
     pub(crate) fn ask_provider(&mut self) {
         let (Some(home), Some(p)) = (&self.home, &mut self.workspace_settings) else { return };
         let Some(provider) = &p.provider else { return };
@@ -109,12 +109,13 @@ impl App {
             "Warning! An incorrect provider can lock people out of single sign-on across the organisation. Check the redirect address first."
         };
         p.ask(format!("Use {issuer} for sign-in?"), detail, "Save provider", "provider-save", move |app| {
-            let Some(form) = app.workspace_settings.as_mut().and_then(|p| p.provider.as_mut()) else { return };
+            let Some(form) = app.workspace_settings.as_ref().and_then(|p| p.provider.as_ref()) else { return };
             let req = sso::SetProvider {
                 org_id,
                 issuer_url: form.issuer.text.trim().into(),
                 client_id: form.client.text.trim().into(),
-                client_secret: std::mem::take(&mut form.secret),
+                // The request owns a copy so a rejected form can retry the same choice.
+                client_secret: form.secret.clone(),
                 domains: words(&form.domains),
                 auto_provision: form.provision,
                 default_workspace_id: form.default,

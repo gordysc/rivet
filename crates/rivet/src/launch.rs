@@ -12,7 +12,7 @@ use crate::app::App;
 use crate::autostart::{BACKGROUND_ARG, SystemLoginStart};
 use crate::backend::Backend;
 use crate::instance::{self, Acquire, IncomingLaunch, SingleInstance};
-use crate::link::{RivetLink, SCHEME};
+use crate::link::{DesktopLink, SCHEME};
 use crate::notifier::SystemNotifier;
 use crate::updater::{InstallKind, UpdateConfig};
 use crate::{demo, demo_files, providers, saved, ui};
@@ -54,6 +54,8 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("make-channel", demo::create_scene),
     ("new-message", demo::people_scene),
     ("invite", demo::invite_scene),
+    ("join-invite", demo::join_invite_scene),
+    ("invite-sign-in", demo::invite_sign_in_scene),
     ("confirm", demo::confirm_scene),
     ("notices", demo::notices_scene),
     ("sign-in", demo::sign_in_scene),
@@ -295,8 +297,8 @@ struct LaunchOptions {
     /// Optional validated profile name (`--profile <name>` or `RIVET_PROFILE`).
     profile: Option<String>,
     /// Validated `rivet://` link passed on the command line, if any.
-    initial_link: Option<RivetLink>,
-    /// `true` when a `rivet://` argument was passed but rejected by [`RivetLink::parse`].
+    initial_link: Option<DesktopLink>,
+    /// `true` when a `rivet://` argument was passed but rejected by [`DesktopLink::parse`].
     invalid_link: bool,
 }
 
@@ -329,7 +331,7 @@ impl LaunchOptions {
                 && opts.initial_link.is_none()
                 && !opts.invalid_link
             {
-                match RivetLink::parse(&arg) {
+                match DesktopLink::parse(&arg) {
                     Some(link) => opts.initial_link = Some(link),
                     None => opts.invalid_link = true,
                 }
@@ -390,7 +392,7 @@ pub fn run() {
         && let Some(profile_dir) = folder.as_deref()
     {
         let ipc_dir = instance::instance_folder(profile_dir);
-        let launch_payload = IncomingLaunch { link: opts.initial_link, activation_token: instance::env_activation_token() };
+        let launch_payload = IncomingLaunch { link: opts.initial_link.clone(), activation_token: instance::env_activation_token() };
         match instance::acquire_in(&ipc_dir, launch_payload, move |incoming| {
             let _ = incoming_tx.send(incoming);
         }) {
@@ -463,7 +465,7 @@ pub fn run() {
                 }));
             }
             if let Some(link) = initial_link {
-                app.open_rivet_link_opt(link, None);
+                app.open_desktop_link(link, None);
             } else if invalid_link {
                 app.toast_error("That Rivet link isn't valid.");
             }
