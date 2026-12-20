@@ -15,6 +15,7 @@ pub const MAX_PER_MESSAGE: usize = 10;
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// What sort of file something is, worked out from its bytes.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -34,6 +35,7 @@ pub enum FileKind {
 }
 
 /// Something uploaded to a workspace, before or after it's shared in a message.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct File {
     /// Its ID.
@@ -55,6 +57,7 @@ pub struct File {
     /// Who uploaded it.
     pub uploaded_by: MemberId,
     /// When it was uploaded.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
 }
 
@@ -106,6 +109,7 @@ pub struct List {
 method!(List, "files.list", bot: FilesRead => ListOutput);
 
 /// Where a listed file was shared, so clients can show its channel and jump to its message.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileShare {
     /// The file's ID.
@@ -123,6 +127,7 @@ pub struct FileShare {
 }
 
 /// A page of files.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListOutput {
     /// Shared files, newest first.

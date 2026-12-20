@@ -124,6 +124,7 @@ pub const MAX_CONFIRM_BUTTON_LEN: usize = 30;
 
 /// A text leaf inside a block: either unformatted plain text or Rivet `mrkdwn`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TextObject {
     /// Unformatted single- or multi-line text.
@@ -178,6 +179,7 @@ impl TextObject {
 
 /// Visual emphasis for a button or confirmation dialog action.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ButtonStyle {
     /// Standard neutral button styling.
@@ -194,6 +196,7 @@ pub enum ButtonStyle {
 
 /// Confirmation prompt shown by the client before firing an interactive element.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ConfirmDialog {
     /// Short plain-text heading for the confirmation prompt.
     pub title: TextObject,
@@ -210,6 +213,7 @@ pub struct ConfirmDialog {
 
 /// One selectable option in a static select, checkboxes, or radio buttons element.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SelectOption {
     /// Plain-text label shown to the user.
     pub text: TextObject,
@@ -222,6 +226,7 @@ pub struct SelectOption {
 
 /// One menu item inside an [`OverflowElement`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OverflowOption {
     /// Plain-text label shown in the overflow menu.
     pub text: TextObject,
@@ -239,6 +244,7 @@ pub struct OverflowOption {
 /// clients, the server clears `image_url` and sets [`image`](Self::image) to an internal Rivet
 /// path (`/apps/images/{id}` or `/files/{id}`) so a reader's computer never contacts a foreign host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BlockImage {
     /// External image URL supplied by an app; fetched server-side and cleared before delivery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -255,6 +261,7 @@ pub struct BlockImage {
 
 /// Clickable button element.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ButtonElement {
     /// Unique identifier for this button within its block.
     pub action_id: String,
@@ -276,6 +283,7 @@ pub struct ButtonElement {
 
 /// Drop-down menu with app-defined static options.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct StaticSelectElement {
     /// Unique identifier for this control within its block.
     pub action_id: String,
@@ -294,6 +302,7 @@ pub struct StaticSelectElement {
 
 /// Drop-down menu that selects one workspace member visible to the caller.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MemberSelectElement {
     /// Unique identifier for this control within its block.
     pub action_id: String,
@@ -310,6 +319,7 @@ pub struct MemberSelectElement {
 
 /// Drop-down menu that selects one workspace channel readable by the caller.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ChannelSelectElement {
     /// Unique identifier for this control within its block.
     pub action_id: String,
@@ -326,6 +336,7 @@ pub struct ChannelSelectElement {
 
 /// Compact `...` menu holding two to five options.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OverflowElement {
     /// Unique identifier for this control within its block.
     pub action_id: String,
@@ -338,6 +349,7 @@ pub struct OverflowElement {
 
 /// Calendar date picker using ISO `YYYY-MM-DD` strings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DatePickerElement {
     /// Unique identifier for this control within its block.
     pub action_id: String,
@@ -354,6 +366,7 @@ pub struct DatePickerElement {
 
 /// 24-hour time-of-day picker using `HH:MM` strings (`00:00` through `23:59`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TimePickerElement {
     /// Unique identifier for this control within its block.
     pub action_id: String,
@@ -370,6 +383,7 @@ pub struct TimePickerElement {
 
 /// Multi-select checkbox group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CheckboxesElement {
     /// Unique identifier for this control within its block.
     pub action_id: String,
@@ -385,6 +399,7 @@ pub struct CheckboxesElement {
 
 /// Single-select radio button group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RadioButtonsElement {
     /// Unique identifier for this control within its block.
     pub action_id: String,
@@ -400,6 +415,7 @@ pub struct RadioButtonsElement {
 
 /// Single-line or multi-line plain-text input field.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PlainTextInputElement {
     /// Unique identifier for this input within its block.
     pub action_id: String,
@@ -422,6 +438,7 @@ pub struct PlainTextInputElement {
 
 /// Trailing accessory element attached to a [`Block::Section`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SectionAccessory {
     /// Clickable button.
@@ -453,6 +470,7 @@ pub enum SectionAccessory {
 
 /// Interactive control placed inside a [`Block::Actions`] row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ActionElement {
     /// Clickable button.
@@ -482,6 +500,7 @@ pub enum ActionElement {
 
 /// Small metadata element placed inside a [`Block::Context`] footer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContextElement {
     /// Plain text item.
@@ -509,6 +528,7 @@ pub enum ContextElement {
 
 /// Form control placed inside a [`Block::Input`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputElement {
     /// Single-line or multi-line plain-text input.
@@ -536,6 +556,7 @@ pub enum InputElement {
 
 /// One top-level layout block inside a message or modal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Block {
     /// Rich text block with optional two-column fields and an optional right-side accessory.
@@ -621,6 +642,7 @@ pub enum Block {
 
 /// Value produced by a user interacting with one block control or submitting a modal field.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ActionValue {
     /// User pressed a button.

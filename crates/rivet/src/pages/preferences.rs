@@ -1,4 +1,4 @@
-//! The Preferences dialog: Appearance, Notifications, Accessibility, Keyboard shortcuts, Writing help, and General.
+//! The Preferences dialog: Appearance, Notifications, Accessibility, Keyboard shortcuts, Writing help, Agents, and General.
 
 use rune::{Cx, El, FocusGroupAxis, Icon, Orientation, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{ControlSize, Dialog, IconButton, IconButtonVariant, Keybind, Kit, SegmentedControl, Switch};
@@ -31,6 +31,7 @@ pub fn view(app: &App, ui: &mut Ui<'_>, cx: &Cx<App>) {
         Section::Accessibility => accessibility_section(app, k, cx.system_reduced_motion()),
         Section::Shortcuts => shortcuts_section(k),
         Section::Writing => writing_help::view(app, k),
+        Section::Agents => agents_section(app, k),
         Section::General => updates::view(app, k),
     };
     let pane = el()
@@ -72,6 +73,7 @@ fn section_icon(section: Section) -> &'static Icon {
         Section::Accessibility => &icons::EYE,
         Section::Shortcuts => &icons::KEYBOARD,
         Section::Writing => &icons::SPARKLES,
+        Section::Agents => &icons::BOT,
         Section::General => &icons::SETTINGS,
     }
 }
@@ -420,6 +422,25 @@ fn accessibility_section(app: &App, k: &Kit, system_reduced_motion: bool) -> El 
             "Always underline links in messages so they don't rely on color alone.",
             underline_switch,
         ))
+}
+
+/// Shows the scope of local access beside the switch.
+fn agents_section(app: &App, k: &Kit) -> El {
+    let switch = Switch::new(app.preferences.mcp)
+        .key("pref-mcp")
+        .label("Allow local agents to read Rivet")
+        .hide_label()
+        .on_toggle(|app: &mut App| {
+            let action = crate::actions::preferences::SetMcp { enabled: !app.preferences.mcp };
+            crate::actions::run(app, action, |_| {});
+        })
+        .build(k);
+    col().w_full().padding(20.0).child(settings::setting_row(
+        k,
+        "Allow local agents to read Rivet",
+        "Any program under your computer account can use MCP to read messages, files and drafts while Rivet is open.",
+        switch,
+    ))
 }
 
 /// Draws the Keyboard shortcuts section directly from [`SHORTCUTS`].

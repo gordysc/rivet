@@ -45,7 +45,7 @@ const CLAUDE_MAX_TOKENS: i64 = 16_000;
 const CLAUDE_FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 
 /// Who refines drafts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Provider {
     /// Anthropic's Claude, with the person's own API key.

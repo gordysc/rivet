@@ -15,6 +15,7 @@ use crate::thread::FollowedThread;
 use crate::{EventSeq, FileId, InviteId, MemberId, OrgId, WorkspaceId, method};
 
 /// Who may perform a workspace action, ordered from broadest to strictest.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -47,6 +48,7 @@ impl WhoCan {
 }
 
 /// How long after posting a member may edit their own message.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "seconds", rename_all = "snake_case")]
 pub enum EditWindow {
@@ -107,6 +109,7 @@ const fn default_true() -> bool {
 }
 
 /// Workspace-wide policies and allowed sign-up domains.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSettings {
     /// Who may create public and private channels.
@@ -160,6 +163,7 @@ impl Default for WorkspaceSettings {
 }
 
 /// A place people work together. Everything but accounts belongs to exactly one.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Workspace {
     /// Its ID.
@@ -177,10 +181,12 @@ pub struct Workspace {
     #[serde(default)]
     pub settings: WorkspaceSettings,
     /// When it was made.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
 }
 
 /// A workspace in someone's list of them.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceEntry {
     /// The workspace.
@@ -194,6 +200,7 @@ pub struct WorkspaceEntry {
 }
 
 /// What a member may do, weakest first, so `role >= Role::Admin` asks "at least an admin".
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]

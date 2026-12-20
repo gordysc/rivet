@@ -14,7 +14,7 @@ use crate::pages::details::Tab as DetailsTab;
 use crate::preferences::Section as PreferencesSection;
 
 /// Opens a joined channel or direct message in the main panel of this window.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OpenChannel {
     /// Joined channel ID to show in the window.
     pub channel: ChannelId,
@@ -42,7 +42,7 @@ impl Action for OpenChannel {
 }
 
 /// Opens a thread pane in this window, first navigating to `channel` if needed.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OpenThread {
     /// Channel holding the thread.
     pub channel: ChannelId,
@@ -73,7 +73,7 @@ impl Action for OpenThread {
 }
 
 /// Closes the open thread pane in this window.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CloseThread {}
 impl_no_secret!(CloseThread {});
 
@@ -94,7 +94,7 @@ impl Action for CloseThread {
 }
 
 /// Opens a member's profile pane on the right side of this window.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OpenProfile {
     /// Member ID whose profile to display.
     pub member: MemberId,
@@ -122,7 +122,7 @@ impl Action for OpenProfile {
 }
 
 /// Closes the open profile pane in this window.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CloseProfile {}
 impl_no_secret!(CloseProfile {});
 
@@ -143,7 +143,7 @@ impl Action for CloseProfile {
 }
 
 /// Tab inside the Later page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LaterPageTab {
     /// Saved items.
@@ -173,7 +173,7 @@ impl From<LaterPageTab> for LaterTab {
 }
 
 /// Full-page workspace view that [`OpenPage`] can display.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WorkspacePage {
     /// Channel browser page.
@@ -203,7 +203,7 @@ pub enum WorkspacePage {
 impl NoSecret for WorkspacePage {}
 
 /// Opens one workspace page in the main panel.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OpenPage {
     /// Workspace page to show in the main panel.
     pub page: WorkspacePage,
@@ -318,7 +318,7 @@ impl Action for OpenPage {
 }
 
 /// Tab inside the Channel details dialog.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelDetailsTab {
     /// Channel description, topic, and leave/rename controls.
@@ -349,7 +349,7 @@ impl From<ChannelDetailsTab> for DetailsTab {
 }
 
 /// Opens the Channel details dialog for `channel` on `tab`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OpenChannelDetails {
     /// Joined channel ID to inspect.
     pub channel: ChannelId,
@@ -380,7 +380,7 @@ impl Action for OpenChannelDetails {
 }
 
 /// Opens or closes the Preferences dialog in this window.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OpenPreferences {
     /// Preferences section to open, or `None` to close Preferences.
     #[serde(default)]
@@ -404,7 +404,7 @@ impl Action for OpenPreferences {
 }
 
 /// Shows, hides, or toggles the channel sidebar in this window.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ToggleSidebar {
     /// Explicit target state (`true` = open, `false` = closed), or `None` to toggle.
     #[serde(default)]
@@ -429,7 +429,7 @@ impl Action for ToggleSidebar {
 }
 
 /// Moves to the next or previous channel (or unread channel) in sidebar order.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct StepChannel {
     /// `true` for next channel, `false` for previous channel.
     pub forward: bool,
@@ -456,7 +456,7 @@ impl Action for StepChannel {
 }
 
 /// Toggles or sets the sidebar's "Unread only" filter in this window.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ToggleUnreadOnly {
     /// Explicit target state, or `None` to toggle.
     #[serde(default)]
@@ -489,7 +489,7 @@ impl Action for ToggleUnreadOnly {
 }
 
 /// Jumps this window to a specific message by ID, opening its channel and thread and highlighting it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OpenMessageLink {
     /// Channel holding the target message.
     pub channel: ChannelId,

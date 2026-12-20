@@ -16,7 +16,7 @@ use crate::actions::{Action, ActionError, Effect, call_workspace_api, require_wo
 use crate::app::App;
 
 /// Lists workspace apps via `apps.list`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListApps {
     /// Include disabled apps when `true`.
     #[serde(default)]
@@ -36,7 +36,7 @@ impl Action for ListApps {
 }
 
 /// Creates a workspace app and its bot member via `apps.create`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CreateApp {
     /// Display name for the app and its bot user.
     pub name: String,
@@ -87,7 +87,7 @@ impl Action for CreateApp {
 }
 
 /// Updates a workspace app's name, description, or scopes via `apps.update`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct UpdateApp {
     /// App ID to update.
     pub app: BotAppId,
@@ -152,7 +152,7 @@ impl Action for UpdateApp {
 }
 
 /// Enables or disables a workspace app via `apps.setEnabled`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SetAppEnabled {
     /// App ID to enable or disable.
     pub app: BotAppId,
@@ -184,7 +184,7 @@ impl Action for SetAppEnabled {
 }
 
 /// Lists bot token metadata for an app via `apps.listTokens`. Never returns token secrets.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListAppTokens {
     /// App ID whose tokens to list.
     pub app: BotAppId,
@@ -211,7 +211,7 @@ impl Action for ListAppTokens {
 }
 
 /// Permanently revokes a bot token via `apps.revokeToken`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RevokeAppToken {
     /// Token ID to revoke permanently.
     pub token: BotTokenId,
@@ -241,7 +241,7 @@ impl Action for RevokeAppToken {
 }
 
 /// Lists incoming webhook metadata for an app via `apps.listWebhooks`. Never returns secrets.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListAppWebhooks {
     /// App ID whose incoming webhooks to list.
     pub app: BotAppId,
@@ -268,7 +268,7 @@ impl Action for ListAppWebhooks {
 }
 
 /// Permanently revokes an incoming webhook via `apps.revokeWebhook`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RevokeAppWebhook {
     /// Webhook ID to revoke permanently.
     pub webhook: WebhookId,

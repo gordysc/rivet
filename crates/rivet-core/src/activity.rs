@@ -27,6 +27,7 @@ pub const MAX_UNREAD_COUNT: i64 = 1_000;
 
 /// Category of one entry in a member's activity feed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
 pub enum ActivityKind {
@@ -87,6 +88,7 @@ impl FromStr for ActivityKind {
 
 /// Filter applied by `activity.list`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityFilter {
     /// Every activity kind: mentions, followed-thread replies, reactions, and channel invitations.
@@ -102,6 +104,7 @@ pub enum ActivityFilter {
 
 /// How a [`ActivityKind::Mention`] item called for the reader.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MentionKind {
     /// The message mentioned the reader directly (`<@member_id>`).
@@ -126,6 +129,7 @@ pub enum MentionKind {
 /// [`MessageId`]: reactions to one message are grouped into a single [`ActivityKind::Reaction`]
 /// item, and channel invitations point to their invite notice message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ActivityItemRef {
     /// Category of the item.
     pub kind: ActivityKind,
@@ -135,6 +139,7 @@ pub struct ActivityItemRef {
 
 /// One row in a member's activity feed, carrying everything a client row needs to draw.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ActivityItem {
     /// What kind of activity this item represents.
     pub kind: ActivityKind,
@@ -154,6 +159,7 @@ pub struct ActivityItem {
     /// Member who triggered this item (message author, replier, newest reactor, or inviter).
     pub actor: MemberId,
     /// When the activity happened (message creation time, or newest reaction time for reactions).
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// Short `mrkdwn` excerpt of the message, empty for channel invitations or file-only messages.
     #[serde(default)]
@@ -184,6 +190,7 @@ impl ActivityItem {
 ///
 /// Closed to bot tokens.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct List {
     /// Which category of activity to return. Defaults to [`ActivityFilter::All`].
     #[serde(default)]
@@ -202,6 +209,7 @@ method!(List, "activity.list" => ListOutput);
 
 /// One page of the caller's activity feed, read from a single database snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ListOutput {
     /// Activity items on this page, newest first.
     pub items: Vec<ActivityItem>,
@@ -220,6 +228,7 @@ pub struct ListOutput {
 ///
 /// Closed to bot tokens.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MarkRead {
     /// Mark all activity items at or before this position as read (clamped to the current log
     /// position, or the current log position when both `seq` and `item` are `None`).
@@ -233,6 +242,7 @@ method!(MarkRead, "activity.markRead" => MarkReadOutput);
 
 /// Updated read cursor and unread total returned by `activity.markRead`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct MarkReadOutput {
     /// Position up to which all activity is now marked read.
     pub last_read: EventSeq,

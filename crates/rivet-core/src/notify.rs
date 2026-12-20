@@ -30,6 +30,7 @@ const fn default_true() -> bool {
 }
 
 /// Workspace-wide default notification level for a member.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -44,6 +45,7 @@ pub enum Level {
 }
 
 /// Per-channel override for which messages notify a member.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -72,6 +74,7 @@ pub enum ChannelLevel {
 ///    silent, matching Slack.
 /// 3. Otherwise, [`mention_everyone`](Self::mention_everyone) controls whether `@channel`,
 ///    `@here`, and `@everyone` count as mentions in this channel.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ChannelOverride {
     /// Whether this channel inherits the workspace [`Level`] or overrides it.
@@ -94,6 +97,7 @@ impl Default for ChannelOverride {
 /// message previews on, notification sound on, and no keywords.
 ///
 /// [`fmt::Debug`] prints only the number of keywords so keyword text never reaches logs.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
     /// Workspace-wide default level for channels without an override.

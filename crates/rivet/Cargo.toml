@@ -20,7 +20,10 @@ rivet-cache.workspace = true
 # Typed HTTP API calls, live WebSocket gateway, and in-memory workspace store.
 rivet-client.workspace = true
 # Shared API types, IDs, events, and message `mrkdwn` parser.
-rivet-core.workspace = true
+# The schema feature describes action fields for MCP.
+rivet-core = { workspace = true, features = ["schema"] }
+# Derive MCP schemas from action types, with UUID support.
+schemars.workspace = true
 # Anthropic's own SDK, which refines drafts with Claude for people who add an API key (disables
 # default features, which hold Managed Agents; enables `reqwest` and `rustls` for HTTPS, and
 # `rt-tokio` for timeouts and retries on Tokio).
@@ -61,7 +64,8 @@ tempfile = "3"
 # Background async runtime for network calls and timers (`rt-multi-thread`, `macros`,
 # `sync`, `time`, `net`, `signal`, `fs`, and `io-util`). `process` starts the Codex and Antigravity
 # command-line tools without blocking a thread while they work.
-tokio = { workspace = true, features = ["process"] }
+# The io-std feature connects the MCP bridge to standard input and output.
+tokio = { workspace = true, features = ["process", "io-std"] }
 # Structured warning and error logging.
 tracing.workspace = true
 # Formats logs to stderr and reads `RIVET_LOG` (`env-filter` and `json`).
@@ -70,6 +74,16 @@ tracing-subscriber.workspace = true
 url.workspace = true
 # Client nonces for optimistic sends and fixed demo IDs (`v4`, `v7`, and `serde`).
 uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# Read the effective user ID (process) and open the lock without following links (fs).
+rustix = { version = "1", features = ["process", "fs"] }
+
+[target.'cfg(windows)'.dependencies]
+# Create local named pipes with a user-specific access list. Tokio enables async pipes.
+interprocess = { version = "2.4", features = ["tokio"] }
+# Convert the Windows access list to the wide string that interprocess requires.
+widestring = "1"
 
 # Crates compiled only for `build.rs`, never linked into the app binary.
 [build-dependencies]

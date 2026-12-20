@@ -10,6 +10,7 @@ use crate::{ChannelId, Empty, EventSeq, MemberId, MessageId, method};
 pub const MAX_PINS: usize = 100;
 
 /// A message pinned to a channel.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pin {
     /// The channel the message is pinned in.
@@ -19,6 +20,7 @@ pub struct Pin {
     /// Who pinned it.
     pub pinned_by: MemberId,
     /// When it was pinned.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub pinned_at: Timestamp,
 }
 
@@ -52,6 +54,7 @@ pub struct List {
 method!(List, "pins.list", bot: MessagesRead => ListOutput);
 
 /// Every pin in a channel, newest first.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListOutput {
     /// Pinned messages, most recently pinned first.

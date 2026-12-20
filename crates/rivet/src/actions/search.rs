@@ -10,7 +10,7 @@ use crate::app::App;
 use crate::files::FileOrigin;
 
 /// Searches messages in readable channels via `search.messages`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SearchMessages {
     /// Query text, optionally including modifiers (`in:`, `from:`, `has:`, `is:`, `before:`, `after:`, `on:`).
     pub query: String,
@@ -65,7 +65,7 @@ impl Action for SearchMessages {
 }
 
 /// Searches shared files in readable channels via `search.files`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SearchFiles {
     /// Query text and optional search modifiers.
     pub query: String,
@@ -119,7 +119,7 @@ impl Action for SearchFiles {
 }
 
 /// Runs a quick lookup for matching channels and people via `search.quick`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct QuickSearch {
     /// Prefix or substring to match against channels and people.
     pub text: String,

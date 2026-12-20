@@ -9,6 +9,7 @@ use crate::{ChannelId, Empty, EventSeq, MessageId, ReminderId, method};
 pub const MAX_TEXT: usize = 500;
 
 /// A personal reminder owned by one member.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reminder {
     /// Its ID.
@@ -20,14 +21,19 @@ pub struct Reminder {
     /// The message this reminder links to, if any.
     pub message: Option<MessageId>,
     /// When this reminder should notify the member.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub due_at: Timestamp,
     /// When the due notification fired, or `None` while still waiting.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub fired_at: Option<Timestamp>,
     /// When the member marked this reminder done, or `None` while open.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub completed_at: Option<Timestamp>,
     /// When the reminder was created.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When the reminder last changed.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
 }
 
@@ -54,6 +60,7 @@ pub struct List {
 method!(List, "reminders.list" => ListOutput);
 
 /// The caller's reminders together with the workspace event position they reflect.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListOutput {
     /// Matching reminders, soonest due first.

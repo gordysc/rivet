@@ -9,7 +9,7 @@ use crate::actions::{Action, ActionError, Effect, ReadTarget, workspace_callback
 use crate::app::App;
 
 /// Requests one page of personal activity without a change to the visible feed.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListActivity {
     /// All activity by default, or only mentions, thread replies, or reactions.
     #[serde(default)]
@@ -41,7 +41,7 @@ impl Action for ListActivity {
 }
 
 /// Marks one item read without a change to the read position for other items.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MarkActivityRead {
     /// The kind and message ID from an item in [`ListActivity`].
     pub item: ActivityItemRef,
@@ -62,7 +62,7 @@ impl Action for MarkActivityRead {
 }
 
 /// Marks all activity read through the latest event the workspace has received.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MarkAllActivityRead {}
 impl_no_secret!(MarkAllActivityRead {});
 

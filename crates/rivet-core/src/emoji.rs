@@ -33,6 +33,7 @@ pub const MAX_GIF_FRAMES: usize = 64;
 pub const MAX_ALIAS_DEPTH: usize = 10;
 
 /// Metadata for a processed custom emoji picture served at `GET /emoji/{id}`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmojiImage {
     /// MIME type of the stored image (`image/png`, `image/jpeg`, or `image/gif`).
@@ -49,6 +50,7 @@ pub struct EmojiImage {
 }
 
 /// What a custom emoji shows: either its own stored picture or an alias to another emoji.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EmojiSource {
@@ -62,6 +64,7 @@ pub enum EmojiSource {
 }
 
 /// A custom emoji or alias defined in a workspace.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomEmoji {
     /// Its ID.
@@ -73,6 +76,7 @@ pub struct CustomEmoji {
     /// Who added this emoji.
     pub created_by: MemberId,
     /// When it was added.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
 }
 
@@ -147,6 +151,7 @@ pub struct List {}
 method!(List, "emoji.list", bot: MessagesRead => ListOutput);
 
 /// All custom emoji in a workspace, paired with the event log position of the snapshot.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListOutput {
     /// Custom emoji and aliases in this workspace, ordered by [`CustomEmoji::name`].

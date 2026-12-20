@@ -16,6 +16,7 @@ pub const MAX_PAGE: u16 = 50;
 pub const PREVIEW_REPLIES: usize = 3;
 
 /// One member's subscription and read state for a thread.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadState {
     /// Whether the member follows this thread.
@@ -30,6 +31,7 @@ pub struct ThreadState {
 
 /// Lightweight per-thread state sent in `workspaces.boot` so clients track unread counts from
 /// live channel events before loading `threads.list`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FollowedThread {
     /// The channel that holds the thread.
@@ -45,6 +47,7 @@ pub struct FollowedThread {
 }
 
 /// One followed thread in a member's thread list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadEntry {
     /// The channel that holds the thread.
@@ -74,6 +77,7 @@ pub struct List {
 method!(List, "threads.list", bot: MessagesRead => ListOutput);
 
 /// A page of followed threads.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListOutput {
     /// Followed threads with at least one non-deleted reply, newest reply first.
@@ -101,6 +105,7 @@ pub struct Get {
 method!(Get, "threads.get", bot: MessagesRead => GetOutput);
 
 /// One thread's preview, or `None` when the caller does not follow it or all replies were deleted.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetOutput {
     /// The thread entry if followed and holding at least one non-deleted reply.

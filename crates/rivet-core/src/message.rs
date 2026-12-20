@@ -14,6 +14,7 @@ use crate::{ChannelId, Empty, EventSeq, FileId, MemberId, MessageId, method};
 pub const MAX_TEXT: usize = 12_000;
 
 /// Something said in a channel.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     /// Its ID.
@@ -49,14 +50,17 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forwarded: Option<Box<Forwarded>>,
     /// When it was posted.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When it was last edited, if it was.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub edited_at: Option<Timestamp>,
     /// It was deleted, and remains only to hold its thread together.
     pub deleted: bool,
 }
 
 /// Why a message is there.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -104,6 +108,7 @@ impl From<PostKind> for MessageKind {
 }
 
 /// What a thread's first message shows about its replies.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSummary {
     /// How many replies there are, leaving out deleted ones.
@@ -111,12 +116,14 @@ pub struct ThreadSummary {
     /// The newest reply's position.
     pub last_seq: EventSeq,
     /// When the newest reply was posted.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub last_at: Timestamp,
     /// A few of the people who replied, the latest first.
     pub members: Vec<MemberId>,
 }
 
 /// One emoji on a message.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reaction {
     /// The emoji's short name, such as `thumbs_up`, without colons.
@@ -132,6 +139,7 @@ pub struct Reaction {
 /// that deleting a file removes it everywhere. Only the source channel's ID is stored — never its
 /// name or kind — so readers who cannot access that channel never learn about it; clients display
 /// the channel name locally when they know the channel.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Forwarded {
     /// The original message's ID.
@@ -141,6 +149,7 @@ pub struct Forwarded {
     /// Who wrote the original message.
     pub author: MemberId,
     /// When the original message was posted.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// The original message's text at the moment it was forwarded.
     pub text: String,
@@ -276,6 +285,7 @@ method!(History, "messages.history", bot: MessagesRead => HistoryOutput);
 pub const MAX_PAGE: u16 = 200;
 
 /// Where a page of history starts.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Anchor {
@@ -291,6 +301,7 @@ pub enum Anchor {
 }
 
 /// A page of messages.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HistoryOutput {
     /// The messages, oldest first.

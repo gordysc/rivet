@@ -18,12 +18,12 @@ use crate::actions::{Action, ActionError, Effect, require_workspace};
 use crate::app::App;
 
 /// Reads the signed-in member's own profile, presence, and do not disturb state.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GetProfile {}
 impl_no_secret!(GetProfile {});
 
 /// Own-profile snapshot returned by [`GetProfile`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GetProfileOutput {
     /// Signed-in member's full profile record.
     pub member: Member,
@@ -55,7 +55,7 @@ impl Action for GetProfile {
 }
 
 /// Updates a member's profile fields (`None` leaves a field unchanged) via `members.updateProfile`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct UpdateProfile {
     /// Target member ID, or `None` to edit the signed-in member's own profile.
     #[serde(default)]
@@ -140,7 +140,7 @@ impl Action for UpdateProfile {
 }
 
 /// Sets whether the signed-in member manually appears away across devices via `presence.set`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SetPresence {
     /// `true` to appear away, `false` to return to automatic presence.
     pub away: bool,
@@ -170,7 +170,7 @@ impl Action for SetPresence {
 }
 
 /// Sets the signed-in member's current status via `members.setStatus`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SetStatus {
     /// Emoji short name without colons (such as `"palm_tree"`).
     #[serde(default)]
@@ -180,6 +180,7 @@ pub struct SetStatus {
     pub text: String,
     /// Optional instant when this status clears automatically.
     #[serde(default)]
+    #[schemars(with = "Option<String>")]
     pub until: Option<Timestamp>,
     /// Pause notifications while this status is active.
     #[serde(default)]
@@ -225,7 +226,7 @@ impl Action for SetStatus {
 }
 
 /// Clears the signed-in member's current status via `members.setStatus`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ClearStatus {}
 impl_no_secret!(ClearStatus {});
 
@@ -252,7 +253,7 @@ impl Action for ClearStatus {
 }
 
 /// Lists pending scheduled statuses for the signed-in member via `members.listScheduledStatuses`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListScheduledStatuses {}
 impl_no_secret!(ListScheduledStatuses {});
 
@@ -284,7 +285,7 @@ impl Action for ListScheduledStatuses {
 }
 
 /// Schedules a future status via `members.scheduleStatus`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ScheduleStatus {
     /// Emoji short name without colons.
     #[serde(default)]
@@ -293,9 +294,11 @@ pub struct ScheduleStatus {
     #[serde(default)]
     pub text: String,
     /// Future instant when this status starts.
+    #[schemars(with = "String")]
     pub starts_at: Timestamp,
     /// Optional instant when this status ends.
     #[serde(default)]
+    #[schemars(with = "Option<String>")]
     pub ends_at: Option<Timestamp>,
     /// Pause notifications while this status lasts.
     #[serde(default)]
@@ -357,7 +360,7 @@ impl Action for ScheduleStatus {
 }
 
 /// Edits a pending scheduled status via `members.editScheduledStatus`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EditScheduledStatus {
     /// Pending scheduled status ID to edit.
     pub scheduled: ScheduledStatusId,
@@ -369,9 +372,11 @@ pub struct EditScheduledStatus {
     pub text: Option<String>,
     /// Replacement future start time, or `None` to leave unchanged.
     #[serde(default)]
+    #[schemars(with = "Option<String>")]
     pub starts_at: Option<Timestamp>,
     /// Change to end time: omit to keep, `null` to clear, or a timestamp to set.
     #[serde(default, skip_serializing_if = "Update::is_keep")]
+    #[schemars(with = "Option<String>")]
     pub ends_at: Update<Timestamp>,
     /// Replacement pause-notifications setting, or `None` to leave unchanged.
     #[serde(default)]
@@ -428,7 +433,7 @@ impl Action for EditScheduledStatus {
 }
 
 /// Cancels a pending scheduled status via `members.cancelScheduledStatus`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CancelScheduledStatus {
     /// Pending scheduled status ID to cancel.
     pub scheduled: ScheduledStatusId,
@@ -458,10 +463,11 @@ impl Action for CancelScheduledStatus {
 }
 
 /// Updates the signed-in member's do not disturb pause and/or daily schedule via `members.setDnd`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SetDnd {
     /// Ad-hoc pause deadline: omit to keep, `null` to resume immediately, or a timestamp to pause until.
     #[serde(default, skip_serializing_if = "Update::is_keep")]
+    #[schemars(with = "Option<String>")]
     pub pause_until: Update<Timestamp>,
     /// Daily schedule: omit to keep, `null` to turn off, or a [`DndSchedule`] to set.
     #[serde(default, skip_serializing_if = "Update::is_keep")]

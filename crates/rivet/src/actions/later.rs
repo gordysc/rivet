@@ -22,7 +22,7 @@ use crate::app::App;
 use crate::later;
 
 /// Lists reminders for the signed-in member via `reminders.list`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListReminders {
     /// Include completed reminders when `true`.
     #[serde(default)]
@@ -79,12 +79,13 @@ impl Action for ListReminders {
 }
 
 /// Creates a reminder (standalone or linked to a message) via `reminders.create`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CreateReminder {
     /// What to be reminded about. May be empty when `message` is provided.
     #[serde(default)]
     pub text: String,
     /// Future instant when the reminder becomes due.
+    #[schemars(with = "String")]
     pub due_at: Timestamp,
     /// Optional message to link to this reminder.
     #[serde(default)]
@@ -129,7 +130,7 @@ impl Action for CreateReminder {
 }
 
 /// Marks a reminder as completed via `reminders.complete`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CompleteReminder {
     /// Reminder ID to mark completed.
     pub reminder: ReminderId,
@@ -159,7 +160,7 @@ impl Action for CompleteReminder {
 }
 
 /// Permanently deletes a reminder via `reminders.delete`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeleteReminder {
     /// Reminder ID to delete.
     pub reminder: ReminderId,
@@ -189,7 +190,7 @@ impl Action for DeleteReminder {
 }
 
 /// Lists pending and failed scheduled messages via `scheduled.list`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListScheduled {
     /// Optional channel filter; omit to list scheduled messages across all channels.
     #[serde(default)]
@@ -220,7 +221,7 @@ impl Action for ListScheduled {
 }
 
 /// Schedules a message or thread reply to be sent later via `scheduled.create`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CreateScheduled {
     /// Destination channel.
     pub channel: ChannelId,
@@ -237,6 +238,7 @@ pub struct CreateScheduled {
     #[serde(default)]
     pub files: Vec<FileId>,
     /// Future instant when the server should post the message.
+    #[schemars(with = "String")]
     pub send_at: Timestamp,
 }
 impl_no_secret!(CreateScheduled { channel, text, thread, broadcast, files, send_at });
@@ -286,7 +288,7 @@ impl Action for CreateScheduled {
 }
 
 /// Edits a pending scheduled message's text, send time, broadcast flag, or attachments.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EditScheduled {
     /// Pending scheduled message ID to edit.
     pub scheduled: ScheduledMessageId,
@@ -295,6 +297,7 @@ pub struct EditScheduled {
     pub text: Option<String>,
     /// Replacement future send time, or `None` to leave unchanged.
     #[serde(default)]
+    #[schemars(with = "Option<String>")]
     pub send_at: Option<Timestamp>,
     /// Replacement thread broadcast flag, or `None` to leave unchanged.
     #[serde(default)]
@@ -342,7 +345,7 @@ impl Action for EditScheduled {
 }
 
 /// Immediately sends a pending scheduled message via `scheduled.sendNow`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SendScheduledNow {
     /// Pending scheduled message ID to send right away.
     pub scheduled: ScheduledMessageId,
@@ -372,7 +375,7 @@ impl Action for SendScheduledNow {
 }
 
 /// Cancels a pending scheduled message or dismisses a failed one via `scheduled.cancel`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CancelScheduled {
     /// Scheduled message ID to cancel.
     pub scheduled: ScheduledMessageId,
@@ -402,7 +405,7 @@ impl Action for CancelScheduled {
 }
 
 /// Lists synced drafts for the signed-in member via `drafts.list`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListDrafts {}
 impl_no_secret!(ListDrafts {});
 
@@ -430,7 +433,7 @@ impl Action for ListDrafts {
 
 /// Saves a synced draft for `(channel, thread)` via `drafts.set` without touching open composer UI
 /// fields or moving focus.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SetDraft {
     /// Channel the draft belongs to.
     pub channel: ChannelId,
@@ -480,7 +483,7 @@ impl Action for SetDraft {
 }
 
 /// Clears a synced draft for `(channel, thread)` via `drafts.clear`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ClearDraft {
     /// Channel whose draft to clear.
     pub channel: ChannelId,
@@ -513,7 +516,7 @@ impl Action for ClearDraft {
 }
 
 /// Lists messages the current member sent in this workspace, newest first.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListSentMessages {
     /// Use the previous page's [`MessagesOutput::next`] to fetch older messages.
     #[serde(default)]

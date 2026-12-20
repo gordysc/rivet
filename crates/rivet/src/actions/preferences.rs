@@ -14,7 +14,7 @@ use crate::preferences::{Appearance, Density, EmojiSkinTone, Preferences, ThemeI
 use crate::providers::Provider;
 
 /// Reads the signed-in member's workspace notification preferences via `notifications.get`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GetNotifications {}
 impl_no_secret!(GetNotifications {});
 
@@ -31,7 +31,7 @@ impl Action for GetNotifications {
 
 /// Updates workspace notification preferences (`None` leaves a field unchanged) via
 /// `notifications.set`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SetNotifications {
     /// New workspace-wide default notification level (`all`, `mentions`, or `nothing`).
     #[serde(default)]
@@ -95,7 +95,7 @@ impl Action for SetNotifications {
 }
 
 /// Updates per-channel notification overrides via `channels.setNotifications`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SetChannelNotifications {
     /// Channel to update.
     pub channel: ChannelId,
@@ -135,7 +135,7 @@ impl Action for SetChannelNotifications {
 }
 
 /// Reads the local desktop app preferences kept on this computer.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GetPreferences {}
 impl_no_secret!(GetPreferences {});
 
@@ -151,7 +151,7 @@ impl Action for GetPreferences {
 }
 
 /// Updates any subset of local desktop preferences kept on this computer and saves them.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SetPreferences {
     /// Light, dark, or system colour mode.
     #[serde(default)]
@@ -392,5 +392,29 @@ fn settle_channel_notifications(
                 }
             }
         }
+    }
+}
+
+/// Changes local agent access. Only the person at the window can use this action.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct SetMcp {
+    /// Whether to serve read tools under this computer account.
+    pub enabled: bool,
+}
+impl_no_secret!(SetMcp { enabled });
+
+impl Action for SetMcp {
+    const NAME: &'static str = "preferences.set_mcp";
+    const DESCRIPTION: &'static str = "Allow or stop local access through MCP.";
+    const EFFECT: Effect = Effect::Window;
+    type Output = Preferences;
+
+    fn execute(self, app: &mut App, done: impl FnOnce(Result<Preferences, ActionError>) + Send + 'static) {
+        app.preferences.mcp = self.enabled;
+        if let Some(service) = &mut app.mcp {
+            service.set_enabled(self.enabled);
+        }
+        app.save_preferences();
+        done(Ok(app.preferences));
     }
 }

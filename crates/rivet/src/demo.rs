@@ -1078,6 +1078,17 @@ pub fn preferences_accessibility_scene(app: &mut App) {
     app.open_preferences(PrefSection::Accessibility);
 }
 
+/// Agents cannot read Rivet by default.
+pub fn agents_scene(app: &mut App) {
+    app.open_preferences(PrefSection::Agents);
+}
+
+/// The switch shows that local agents can read Rivet.
+pub fn agents_enabled_scene(app: &mut App) {
+    app.preferences.mcp = true;
+    agents_scene(app);
+}
+
 /// Preferences open to the Keyboard shortcuts section.
 pub fn preferences_shortcuts_scene(app: &mut App) {
     app.open_preferences(PrefSection::Shortcuts);
