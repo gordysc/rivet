@@ -1562,9 +1562,11 @@ async fn slow_lease_renewal_does_not_delay_the_next_one(db: PgPool) {
             clock: clock.clone(),
             storage: Storage::from_store(gated_store),
             exports: ExportOptions {
-                lease_ttl: Duration::from_secs(60),
-                heartbeat_interval: Duration::from_secs(15),
-                max_duration: Duration::from_secs(300),
+                lease_ttl: Duration::from_secs(240),
+                // Longer than `PATIENCE`, because the clock also moves with real time. A late second
+                // renewal would otherwise still happen before this test gives up.
+                heartbeat_interval: PATIENCE * 2,
+                max_duration: Duration::from_secs(1800),
                 ..manual_export_options()
             },
             ..AppOptions::default()
@@ -1576,17 +1578,17 @@ async fn slow_lease_renewal_does_not_delay_the_next_one(db: PgPool) {
     let initial_lease: jiff_sqlx::Timestamp =
         sqlx::query_scalar("select lease_expires_at from workspace_exports where id = $1").bind(job.id).fetch_one(&db).await.unwrap();
 
-    // Hold the export's row so that the first renewal waits, and let 20 seconds pass while it does.
+    // Hold the export's row so that the first renewal waits, and let 80 seconds pass while it does.
     let mut holder = db.begin().await.unwrap();
     sqlx::query("select id from workspace_exports where id = $1 for update").bind(job.id).execute(&mut *holder).await.unwrap();
     let xid: String = sqlx::query_scalar("select pg_current_xact_id()::xid::text").fetch_one(&mut *holder).await.unwrap();
-    clock.advance(Duration::from_secs(20));
+    clock.advance(Duration::from_secs(80));
     wait_for_xact_lock_waiter(&db, &xid).await;
-    clock.advance(Duration::from_secs(20));
+    clock.advance(Duration::from_secs(80));
     holder.commit().await.unwrap();
 
-    // The first renewal adds 20 seconds to the lease. Only a second one can add 40.
-    let renewed_twice = initial_lease.to_jiff() + jiff::SignedDuration::from_secs(40);
+    // The first renewal adds 80 seconds to the lease. Only a second one can add 160.
+    let renewed_twice = initial_lease.to_jiff() + jiff::SignedDuration::from_secs(160);
     let deadline = tokio::time::Instant::now() + PATIENCE;
     loop {
         let lease: jiff_sqlx::Timestamp =
