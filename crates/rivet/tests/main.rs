@@ -23,6 +23,7 @@ macro_rules! register_test_modules {
 }
 
 register_test_modules!(
+    actions,
     apps,
     attach,
     cache,
