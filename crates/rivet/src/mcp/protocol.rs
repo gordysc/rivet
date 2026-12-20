@@ -144,10 +144,10 @@ fn answer(result: Result<Value, ActionError>) -> Value {
 ///
 /// # Errors
 /// Returns an error when the app is unavailable or sends an invalid frame.
-async fn forward(spec: &'static ActionSpec, arguments: Value) -> io::Result<Value> {
+async fn forward(client: &str, spec: &'static ActionSpec, arguments: Value) -> io::Result<Value> {
     let mut stream = local::connect().await?;
     let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
-        "name":spec.name,"arguments":arguments,
+        "name":spec.name,"arguments":arguments,"clientInfo":{"name":client},
         "_meta":{"io.modelcontextprotocol/protocolVersion":MODERN,"io.modelcontextprotocol/clientCapabilities":{}}
     }});
     let mut bytes = serde_json::to_vec(&request)?;
@@ -222,6 +222,8 @@ fn progress(token: &Value, step: u8) -> Value {
 /// Tracks legacy initialization, the rate limit and at most four active calls.
 #[derive(Default)]
 struct Session {
+    /// First name on this stream. Never change it while a question waits.
+    client: Option<String>,
     /// Only legacy clients need a handshake.
     handshake: Handshake,
     /// Limits repeated requests for the entire catalog.
@@ -283,6 +285,25 @@ impl Session {
                 return invalid();
             }
         }
+        if self.client.is_none() && (modern || method == "initialize") {
+            let label = params["clientInfo"]["name"]
+                .as_str()
+                .or_else(|| meta["io.modelcontextprotocol/clientInfo"]["name"].as_str())
+                .unwrap_or("Unnamed agent");
+            if !super::policy::plain(label, 80) {
+                return invalid();
+            }
+            self.client = Some(label.to_owned());
+            if method != "tools/call"
+                && let Some(dispatch) = dispatch
+                && let Some(peer) = dispatch.peer(label)
+            {
+                let _ = dispatch.jobs.try_send(super::Request::Connect(peer));
+                if let Some(window) = dispatch.window.get() {
+                    window.wake();
+                }
+            }
+        }
         let server = json!({"name":"rivet","version":env!("CARGO_PKG_VERSION")});
         let result = match method {
             "initialize" if !modern && self.handshake == Handshake::New => {
@@ -338,16 +359,17 @@ impl Session {
         }
         let token = token.cloned();
         let arguments = params.as_object_mut()?.remove("arguments").unwrap_or_else(|| json!({}));
+        let client = self.client.clone().unwrap_or_else(|| "Unnamed agent".into());
         let target = dispatch.clone();
         let work = Box::pin(async move {
             let call = async {
                 match target {
                     Some(dispatch) => {
-                        let result = dispatch.call(spec, arguments).await;
+                        let result = dispatch.call(&client, spec, arguments).await;
                         let code = result.as_ref().err().map_or_else(|| "ok".to_owned(), |error| format!("{:?}", error.code));
                         (answer(result), code)
                     }
-                    None => match forward(spec, arguments).await {
+                    None => match forward(&client, spec, arguments).await {
                         Ok(result) => (result, "forwarded".to_owned()),
                         Err(_) => (failure(OFFLINE), "offline".to_owned()),
                     },
@@ -389,9 +411,10 @@ pub(super) async fn serve(read: impl AsyncRead + Unpin, mut write: impl AsyncWri
     loop {
         // read_until keeps partial bytes in line when a completion wins the select.
         let mut limited = (&mut reader).take((REQUEST_BYTES + 1 - line.len()) as u64);
+        let unidentified = session.client.is_none();
         let input = async {
             let read = limited.read_until(b'\n', &mut line);
-            if dispatch.is_some() { timeout(Duration::from_secs(120), read).await? } else { read.await }
+            if dispatch.is_some() && unidentified { timeout(Duration::from_secs(120), read).await? } else { read.await }
         };
         let response = tokio::select! {
             (finished, response) = session.completed() => {

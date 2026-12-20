@@ -558,6 +558,8 @@ pub struct App {
     pub preferences: Preferences,
     /// Local agent access. Demo and diagnostic windows never listen.
     pub(crate) mcp: Option<crate::mcp::Service>,
+    /// Local decisions, activity and the pending question. These never enter an action output.
+    pub(crate) agents: crate::mcp::Agents,
     /// Background thread that writes `preferences` in order off the UI thread.
     preferences_saver: Option<Arc<saved::Saver<Preferences>>>,
     /// The active Preferences section while the Preferences dialog is open.
@@ -637,6 +639,7 @@ impl App {
             workspace_menu: false,
             preferences: Preferences::default(),
             mcp: None,
+            agents: Default::default(),
             preferences_saver: None,
             preferences_open: None,
             composer_layouts: ComposerLayouts::default(),
@@ -2674,7 +2677,7 @@ impl App {
         }
     }
 
-    /// Closes the topmost open overlay in one consistent Escape order:
+    /// Escape first refuses any agent question. Otherwise it closes the first open item below.
     /// 1. Confirmation dialog (`confirm`)
     /// 2. Full-window file viewer (`home.files.viewer`)
     /// 3. Workspace invite dialog (`invite`)
@@ -2720,6 +2723,10 @@ impl App {
     ///
     /// Restores keyboard focus cleanly on close. Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
+        if self.agents.question.is_some() {
+            crate::mcp::answer(self, false);
+            return true;
+        }
         if self.account.is_some() && self.sign_in.invite.is_some() {
             self.cancel_join();
             return true;

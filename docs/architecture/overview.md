@@ -86,17 +86,41 @@ computer and the provider. The server takes no part and doesn't know.
 ## Local agents
 
 MCP is off by default. Preferences > Agents controls access on this computer.
-Any program under the same OS account can use the read tools, including tools for messages and drafts.
-A client name proves nothing. The window checks each action's effect before it runs the action.
-Other people can put instructions in messages. Both result formats mark workspace text as untrusted data.
+The window asks before the first read. It pairs the name the client gives with the full path of the program that started the bridge.
+Rivet gets the process ID from the socket and checks the executable and parent through the OS.
+For a direct connection Rivet uses the client's own executable. An unknown program gets no access.
+The name proves nothing. Two scripts that use the same interpreter and name can share a decision.
+
+The tool catalog currently exposes reads. Each action declares an effect. The registry test checks every name and effect.
+The window applies the following rules before dispatch and checks the grant and destination again after a question.
+
+- A blocked agent cannot read. The first grant permits reads.
+- For ordinary changes and sends, the person chooses read only, ask first or act without asking.
+- Deletion and changes of audience always need a separate decision. Sharing an attachment changes the audience.
+- Window actions and local controls are unavailable. Sign-in, passwords, recovery and two-step codes have no tools.
+
+The window holds one question and admits at most four questions per minute.
+The person can see the complete arguments and destination before a change.
+Escape, closing the question, disconnecting and a 45-second deadline all refuse the request.
+The window checks the open account, workspace and hidden destinations again before it releases the result.
+
+Hidden workspaces and channels disappear from the agent's view. Rivet drops matching records, including nested links and forwarded messages.
+It ties file metadata to visible shares and counts only visible unread threads on the returned page when channels are hidden.
+It withholds a page cursor when filtering removes rows. A cursor can identify a hidden item.
+Tool failures use fixed messages. Both result formats identify workspace text as untrusted content that other people can write.
+
+The app saves grants, exclusions and up to 100 successful actions in local `agents.json`.
+Each activity entry holds a grant index, a registered action name, a time and identifiers to reopen the result.
+It holds no arguments, result text, credentials or URLs. The preferences tool cannot read this file.
 
 Linux uses a private directory under the login runtime directory. macOS uses a short private path under
 `/private/tmp`. Both ends check peer credentials. The directory has mode `0700` and the socket has
-mode `0600`. Windows checks the account SID through a protected pipe access list and rejects remote clients.
-Rivet opens no TCP port for MCP.
+mode `0600`. Windows grants pipe access only to the current SID and refuses remote clients.
+The Windows bridge checks the connected pipe owner and the server account, token restrictions and integrity before sending data.
+The small `rivet-pipe` crate isolates these Windows calls. Rivet opens no TCP port for MCP.
 
-`rivet mcp` answers discovery on standard streams, even when the app is closed.
-Each call opens a new local connection. A cancellation closes only that connection.
+`rivet mcp` keeps one connection open while the app is available. This lets the window show an idle agent.
+If the bridge starts offline, it answers discovery itself and tries a fresh connection for each later call.
 A restart cannot replay a call. The bridge saves nothing and never opens the keychain.
 The app uses its existing session and server permissions.
 
@@ -110,5 +134,6 @@ and the 2025-11-25 and 2025-06-18 handshakes.
 Tokio handles streams, deadlines and JSON-RPC. Each agent gets four concurrent calls and 60 calls per minute.
 The app accepts 32 connections, queues 16 calls and admits at most 240 calls per minute across connections.
 Rune takes at most two calls per frame and calls `actions::run_json` without a queue lock.
-A dropped receiver stops the wait and signals the window to cancel any download.
-The switch closes the queue, listener and connections. A new listener gets a new queue.
+A dropped receiver wakes the window to cancel the call.
+Stop all agents closes the queue, listener and connections. It drops questions, cancels HTTP requests and discards late replies.
+A new listener gets a new queue.
