@@ -1,6 +1,6 @@
 //! Retention controls, legal holds and the two streams of preserved items.
 
-use rivet_core::compliance::{HoldTarget, ReleaseHold};
+use rivet_core::compliance::{HoldTarget, PreservationReason, RetentionPolicy};
 use rivet_core::workspace::Role;
 use rune::{El, TextEdit, Tx};
 use rune_kit::Kit;
@@ -32,6 +32,16 @@ pub(super) fn view(app: &App, home: &Home, p: &Settings, k: &Kit) -> El {
             })
             .key("retention-channel"),
         );
+    for c in channels(home, p, "") {
+        if let Some(policy) = c.retention {
+            let period = match policy {
+                RetentionPolicy::Forever => "Keep forever".to_owned(),
+                RetentionPolicy::Days(1) => "1 day".into(),
+                RetentionPolicy::Days(n) => format!("{n} days"),
+            };
+            body = body.child(note(k, &format!("#{} · Channel rule · {period}", c.name)).key(format!("rule-{}", c.id)));
+        }
+    }
     if p.role != Role::Owner {
         return body;
     }
@@ -41,12 +51,12 @@ pub(super) fn view(app: &App, home: &Home, p: &Settings, k: &Kit) -> El {
         "Keep separate copies of edited or deleted content.",
         widgets::secondary(k, "New hold", |app: &mut App, tx: &mut Tx| app.edit_hold(None, tx)).key("hold-new"),
     ));
-    if p.holds.is_empty() && !p.busy && p.error.is_none() {
-        return body.child(note(k, "No legal holds."));
+    if p.holds.is_empty() && !p.busy && p.error.is_none() && home.connection != crate::app::Connection::Offline {
+        return body.child(note(k, "No legal holds.").key("holds-empty"));
     }
     let rows = p.holds.iter().map(|h| {
         let hold = h.id;
-        let name = h.name.clone();
+
         let mut buttons = line();
         if h.is_active() {
             buttons = buttons
@@ -63,20 +73,7 @@ pub(super) fn view(app: &App, home: &Home, p: &Settings, k: &Kit) -> El {
                     widgets::quiet(k, "Edit", move |app: &mut App, tx: &mut Tx| app.edit_hold(Some(hold), tx))
                         .key(format!("hold-edit-{hold}")),
                 )
-                .child(
-                    widgets::quiet(k, "Release", move |app: &mut App| {
-                        if let Some(p) = &mut app.workspace_settings {
-                            p.ask(
-                                format!("Release “{name}”?"),
-                                "Rivet deletes the kept copies unless another hold protects them. You cannot undo this action.",
-                                "Release hold",
-                                format!("hold-release-{hold}"),
-                                move |app| app.save_settings(ReleaseHold { hold }),
-                            );
-                        }
-                    })
-                    .key(format!("hold-release-{hold}")),
-                );
+                .child(widgets::quiet(k, "Release", move |app: &mut App| app.ask_release(hold)).key(format!("hold-release-{hold}")));
         } else {
             buttons = buttons.child(note(k, "Released"));
         }
@@ -95,7 +92,9 @@ fn period(p: &Settings, k: &Kit) -> El {
     let mut body = stack();
     let channel = p.editor == Some(Editor::Channel);
     if channel {
-        body = body.child(choice(k, "retention-inherit", "Use workspace default", p.data.inherit, |p| p.data.inherit = !p.data.inherit));
+        body = body.child(super::archives::option(k, "retention-inherit", "Use workspace default", p.data.inherit, |p| {
+            p.data.inherit = !p.data.inherit
+        }));
     }
     if !channel || !p.data.inherit {
         let value = if channel { &p.data.channel_days } else { &p.data.days };
@@ -189,6 +188,16 @@ fn hold(home: &Home, p: &Settings, k: &Kit, new: bool) -> El {
     body.child(widgets::primary(k, "Save hold", App::ask_hold).key("hold-save"))
 }
 
+/// Explains why a copy exists even when the original has disappeared.
+fn reason(value: PreservationReason) -> &'static str {
+    match value {
+        PreservationReason::Edited => "Before an edit",
+        PreservationReason::Deleted => "Deleted",
+        PreservationReason::Expired => "Expired",
+        PreservationReason::ChannelDeleted => "Channel deleted",
+    }
+}
+
 /// Shows preserved messages and file names only inside the active hold.
 fn items(app: &App, home: &Home, p: &Settings, k: &Kit) -> El {
     let mut body = stack().child(caption(k, "Kept items"));
@@ -200,13 +209,26 @@ fn items(app: &App, home: &Home, p: &Settings, k: &Kit) -> El {
             body = body.child(
                 stack()
                     .key(format!("kept-message-{}", m.id))
-                    .child(caption(k, &format!("{} · {}", home.member_name(m.author), time::date_long(m.captured_at, &app.zone))))
+                    .child(caption(
+                        k,
+                        &format!("{} · {} · {}", home.member_name(m.author), reason(m.reason), time::date_long(m.captured_at, &app.zone)),
+                    ))
                     .child(note(k, &m.text)),
             );
         }
         for f in &items.files {
             body = body.child(
-                caption(k, &format!("{} · {}", f.name, time::date_long(f.captured_at, &app.zone))).key(format!("kept-file-{}", f.id)),
+                caption(
+                    k,
+                    &format!(
+                        "{} · {} · {} · {}",
+                        f.name,
+                        home.member_name(f.uploaded_by),
+                        reason(f.reason),
+                        time::date_long(f.captured_at, &app.zone)
+                    ),
+                )
+                .key(format!("kept-file-{}", f.id)),
             );
         }
         if items.next_file.is_some() || items.next_message.is_some() {

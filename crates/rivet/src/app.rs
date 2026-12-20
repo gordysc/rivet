@@ -177,6 +177,8 @@ pub struct Home {
     pub store: Store,
     /// Whether what's shown is live.
     pub connection: Connection,
+    /// A local ZIP transfer can continue while the reader changes settings sections.
+    pub(crate) archive: Option<crate::actions::data::Transfer>,
     /// `true` while showing a workspace loaded from disk before the gateway catches up.
     pub showing_cached: bool,
     /// When the server last confirmed what's on screen, shown in the calm offline notice.
@@ -269,6 +271,7 @@ impl Home {
             bookmarks: bookmarks::Bookmarks::default(),
             news: Default::default(),
             connection: Connection::Connecting,
+            archive: None,
             showing_cached: false,
             synced_at: None,
             cache: None,
@@ -775,6 +778,11 @@ impl App {
     /// Brings what pages derive up to date, and marks what's been seen as read. Call it last in any
     /// handler that changed something; it's cheap when nothing did.
     pub fn changed(&mut self) {
+        if let Some(home) = &mut self.home
+            && home.archive.as_ref().is_some_and(|t| t.role != home.store.me().role || !crate::workspace_settings::allowed(home, self.now))
+        {
+            home.archive = None;
+        }
         let arrived = self.home.as_ref().and_then(|home| home.heading_to.filter(|id| home.store.channel(*id).is_some()));
         if let Some(channel) = arrived {
             // This calls `changed` again, once: opening a channel clears `heading_to`.
@@ -812,6 +820,7 @@ impl App {
     /// Moves the clock on, expiring old notices and hover cards, and firing due backoff retries and search debounces.
     pub fn tick(&mut self, now: Timestamp) {
         self.now = now;
+        self.poll_archives();
         crate::ui::blocks::expire(self);
         self.toasts.retain(|toast| toast.until > now);
         if let Some(home) = &mut self.home {
@@ -1038,6 +1047,7 @@ impl App {
             home.drafts = old.drafts;
             home.composers = old.composers;
             home.attach = old.attach;
+            home.archive = old.archive;
             if home.store.me().id == old.store.me().id {
                 home.blocks = old.blocks;
                 // Drafts stay, so a command that still runs must keep its draft locked.

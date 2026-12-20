@@ -15,6 +15,7 @@ pub mod apps;
 pub mod blocks;
 pub mod channels;
 pub mod commands;
+pub mod data;
 pub mod emoji;
 pub mod files;
 pub mod groups;
@@ -516,6 +517,29 @@ pub const ACTIONS: &[ActionSpec] = &[
     spec::<workspaces::LeaveWorkspaceView>(),
     spec::<workspaces::ListMembers>(),
     spec::<workspaces::GetMember>(),
+    // Workspace data
+    spec::<rivet_core::imports::ListImports>(),
+    spec::<rivet_core::imports::GetImport>(),
+    spec::<rivet_core::imports::CheckImport>(),
+    spec::<rivet_core::imports::StopImport>(),
+    spec::<rivet_core::imports::DeleteImport>(),
+    spec::<rivet_core::compliance::ListExports>(),
+    spec::<rivet_core::compliance::GetExport>(),
+    spec::<rivet_core::compliance::StartExport>(),
+    spec::<rivet_core::compliance::CancelExport>(),
+    spec::<rivet_core::compliance::DeleteExport>(),
+    spec::<rivet_core::compliance::SetChannelRetention>(),
+    spec::<rivet_core::compliance::ListHolds>(),
+    spec::<rivet_core::compliance::ListHoldItems>(),
+    spec::<rivet_core::compliance::CreateHold>(),
+    spec::<rivet_core::compliance::UpdateHold>(),
+    spec::<rivet_core::compliance::ReleaseHold>(),
+    spec::<data::SetRetention>(),
+    spec::<data::StartImport>(),
+    spec::<data::ContinueImport>(),
+    spec::<data::UploadImport>(),
+    spec::<data::DownloadExport>(),
+    spec::<data::CancelTransfer>(),
     // Channels and channel members
     spec::<channels::ListChannels>(),
     spec::<channels::BrowseChannels>(),

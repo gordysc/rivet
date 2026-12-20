@@ -154,7 +154,11 @@ pub fn upload(api: Api, name: String, source: UploadSource) -> (UploadHandle, mp
     let (events_tx, events_rx) = mpsc::channel(EVENT_BUFFER);
     // `tokio::spawn` requires a `Send + 'static` future so the runtime can poll it on any worker.
     let task = tokio::spawn(async move {
-        let outcome = run_upload(api, name, source, events_tx.clone()).await;
+        let progress = events_tx.clone();
+        let outcome = run_upload(api, "files", name, source, move |p| {
+            let _ = progress.try_send(UploadEvent::Progress(p));
+        })
+        .await;
         let _ = events_tx.send(UploadEvent::Finished(outcome)).await;
     });
     (UploadHandle { task }, events_rx)
@@ -175,8 +179,35 @@ impl Api {
     }
 }
 
-/// Opens the source, streams chunks to `/files`, and decodes the server's [`File`] response.
-async fn run_upload(api: Api, name: String, source: UploadSource, events: mpsc::Sender<UploadEvent>) -> Result<File, ApiError> {
+/// Streams a Slack ZIP to the workspace import endpoint. Drop the future to stop the transfer.
+///
+/// # Errors
+///
+/// Returns an error if the path is unreadable, the connection fails or the server refuses the archive.
+///
+/// # Panics
+///
+/// The caller must poll this future on a Tokio runtime.
+pub async fn upload_import(
+    api: Api,
+    path: PathBuf,
+    progress: impl Fn(UploadProgress) + Send + 'static,
+) -> Result<rivet_core::imports::WorkspaceImport, ApiError> {
+    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+        return Err(ApiError::invalid("Choose a ZIP archive from Slack."));
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    run_upload(api, "imports", name, UploadSource::Path(path), progress).await
+}
+
+/// The route determines the type of record the server returns after it stores the bytes.
+async fn run_upload<T: serde::de::DeserializeOwned>(
+    api: Api,
+    route: &str,
+    name: String,
+    source: UploadSource,
+    progress: impl Fn(UploadProgress) + Send + 'static,
+) -> Result<T, ApiError> {
     // Check required workspace auth locally before opening files or touching the network.
     let token = api.token().ok_or_else(|| ApiError::new(ErrorCode::Unauthenticated, "Sign in first."))?.expose().to_owned();
     let workspace = api.workspace().ok_or_else(|| ApiError::invalid("Choose a workspace first."))?;
@@ -187,26 +218,26 @@ async fn run_upload(api: Api, name: String, source: UploadSource, events: mpsc::
             let meta = tokio::fs::metadata(&path)
                 .await
                 .map_err(|_| ApiError::invalid("Couldn't read that file. Check that it still exists and try again."))?;
-            if meta.is_dir() {
-                return Err(ApiError::invalid("Folders can't be uploaded. Choose files instead."));
+            if !meta.is_file() {
+                return Err(ApiError::invalid("Choose a regular file to upload."));
             }
             let total = meta.len();
             let file = TokioFile::open(&path)
                 .await
                 .map_err(|_| ApiError::invalid("Couldn't open that file. Check your permissions and try again."))?;
-            let _ = events.try_send(UploadEvent::Progress(UploadProgress { sent: 0, total }));
-            tokio::spawn(stream_file(file, total, chunk_tx, events))
+            progress(UploadProgress { sent: 0, total });
+            tokio::spawn(stream_file(file, total, chunk_tx, progress))
         }
         UploadSource::Bytes(bytes) => {
             let total = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-            let _ = events.try_send(UploadEvent::Progress(UploadProgress { sent: 0, total }));
-            tokio::spawn(stream_bytes(bytes, total, chunk_tx, events))
+            progress(UploadProgress { sent: 0, total });
+            tokio::spawn(stream_bytes(bytes, total, chunk_tx, progress))
         }
     };
     // Guard ensures the file/bytes producer stops as soon as `run_upload` exits or is aborted.
     let _reader_guard = AbortOnDrop(reader);
 
-    let mut url = api.endpoint(&["files"]);
+    let mut url = api.endpoint(&[route]);
     url.query_pairs_mut().append_pair("name", &name);
 
     let body = reqwest::Body::wrap_stream(PieceStream { pieces: chunk_rx, done: false });
@@ -243,7 +274,7 @@ async fn run_upload(api: Api, name: String, source: UploadSource, events: mpsc::
 
 /// Reads `file` in [`CHUNK_BYTES`] pieces and feeds them into `tx`, reporting progress without
 /// blocking the transfer when `events` is full.
-async fn stream_file(mut file: TokioFile, total: u64, tx: mpsc::Sender<Piece>, events: mpsc::Sender<UploadEvent>) {
+async fn stream_file(mut file: TokioFile, total: u64, tx: mpsc::Sender<Piece>, progress: impl Fn(UploadProgress)) {
     let mut sent: u64 = 0;
     let mut last_reported: u64 = 0;
     let report_step = (total / 100).max(CHUNK_BYTES as u64);
@@ -261,7 +292,7 @@ async fn stream_file(mut file: TokioFile, total: u64, tx: mpsc::Sender<Piece>, e
                 sent = sent.saturating_add(u64::try_from(n).unwrap_or(0));
                 if sent >= total || sent.saturating_sub(last_reported) >= report_step {
                     last_reported = sent;
-                    let _ = events.try_send(UploadEvent::Progress(UploadProgress { sent, total: total.max(sent) }));
+                    progress(UploadProgress { sent, total: total.max(sent) });
                 }
             }
             Err(error) => {
@@ -273,12 +304,12 @@ async fn stream_file(mut file: TokioFile, total: u64, tx: mpsc::Sender<Piece>, e
     let _ = tx.send(Piece::End).await;
 
     if sent != last_reported {
-        let _ = events.try_send(UploadEvent::Progress(UploadProgress { sent, total: total.max(sent) }));
+        progress(UploadProgress { sent, total: total.max(sent) });
     }
 }
 
 /// Feeds an in-memory byte slice in [`CHUNK_BYTES`] pieces into `tx` with progress updates.
-async fn stream_bytes(bytes: Arc<[u8]>, total: u64, tx: mpsc::Sender<Piece>, events: mpsc::Sender<UploadEvent>) {
+async fn stream_bytes(bytes: Arc<[u8]>, total: u64, tx: mpsc::Sender<Piece>, progress: impl Fn(UploadProgress)) {
     let mut sent: u64 = 0;
     let mut last_reported: u64 = 0;
     let report_step = (total / 100).max(CHUNK_BYTES as u64);
@@ -290,13 +321,13 @@ async fn stream_bytes(bytes: Arc<[u8]>, total: u64, tx: mpsc::Sender<Piece>, eve
         sent = sent.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
         if sent >= total || sent.saturating_sub(last_reported) >= report_step {
             last_reported = sent;
-            let _ = events.try_send(UploadEvent::Progress(UploadProgress { sent, total }));
+            progress(UploadProgress { sent, total });
         }
     }
     let _ = tx.send(Piece::End).await;
 
     if sent != last_reported {
-        let _ = events.try_send(UploadEvent::Progress(UploadProgress { sent, total }));
+        progress(UploadProgress { sent, total });
     }
 }
 

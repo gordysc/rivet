@@ -466,3 +466,414 @@ fn audit_describes_event_and_export_actions_and_shows_unknown_codes() {
         assert!(elements.iter().any(|el| el.text.as_deref().is_some_and(|text| text.contains(label))), "{action}");
     }
 }
+
+/// A demotion invalidates a prepared import and hides the private export choices.
+#[test]
+fn archive_access_tracks_role_changes() {
+    let mut rt = window("settings-imports-confirm");
+    assert!(rt.state.has_blocking_dialog());
+    role(&mut rt, Role::Admin);
+    assert!(!rt.state.settings_dialog_open());
+    assert!(rt.find("settings-Imports").is_none());
+    assert!(rt.state.backend.take_call("imports.start").is_none());
+    press(&mut rt, "settings-Exports");
+    let call = rt.state.backend.take_call("exports.list").unwrap();
+    rt.update(|app, _| call.deliver(app, Ok(rivet_core::compliance::ListExportsOutput { exports: vec![], next: None })));
+    press(&mut rt, "export-new");
+    assert!(rt.find("export-private").is_none());
+    assert!(rt.find("export-held").is_none());
+    assert!(rt.find("export-files").is_some());
+    role(&mut rt, Role::Member);
+    assert!(rt.state.workspace_settings.is_none());
+}
+
+/// Each Escape dismisses exactly one layer without sending an import request.
+#[test]
+fn escape_keeps_the_import_draft_until_leaving_the_editor() {
+    let mut rt = window("settings-imports-confirm");
+    rt.set_viewport((1280.0, 1400.0), 1.0);
+    escape(&mut rt);
+    assert!(rt.find("import-check").is_some());
+    press(&mut rt, "import-start");
+    assert!(rt.state.settings_dialog_open());
+    escape(&mut rt);
+    escape(&mut rt);
+    assert!(rt.find("import-choose").is_some());
+    assert!(rt.state.backend.take_call("imports.start").is_none());
+}
+
+/// Unverified matches require a deliberate choice before an owner can start.
+#[test]
+fn import_review_sends_only_confirmed_choices() {
+    let mut rt = window("settings-imports-review");
+    rt.set_viewport((1280.0, 1400.0), 1.0);
+    press(&mut rt, "import-start");
+    assert!(!rt.state.settings_dialog_open());
+    assert!(rt.state.backend.take_call("imports.start").is_none());
+    press(&mut rt, "import-skip");
+    press(&mut rt, "import-remote");
+    press(&mut rt, "import-start");
+    press(&mut rt, "settings-confirm");
+    let call = rt.state.backend.take_call("imports.start").unwrap();
+    assert_eq!(call.request["skip_unverified_matches"], true);
+    assert_eq!(call.request["download_files"], true);
+    assert!(call.request["slack_token"].is_null());
+    rt.update(|app, _| call.deliver_err(app, ApiError::forbidden("Only an owner can import.")));
+    settle(&mut rt);
+    assert!(rt.find("import-check").is_none());
+    assert!(rt.find("settings-retry").is_some());
+}
+
+/// Stopping and resuming operate on the existing job.
+#[test]
+fn stopping_and_resuming_use_the_same_import_id() {
+    let id = rivet_core::ImportId(uuid::Uuid::from_u128(8));
+    let mut rt = window("settings-imports-running");
+    press(&mut rt, &format!("import-stop-{id}"));
+    assert_eq!(rt.state.backend.take_call("imports.stop").unwrap().request["import"], id.to_string());
+    let mut rt = window("settings-imports-stopped");
+    press(&mut rt, "import-start");
+    press(&mut rt, "settings-confirm");
+    assert_eq!(rt.state.backend.take_call("imports.continue").unwrap().request["import"], id.to_string());
+}
+
+/// Progress updates never replace the open date range or widen a selected scope.
+#[test]
+fn export_progress_keeps_typed_dates_and_options() {
+    let mut rt = window("settings-exports-running");
+    rt.set_viewport((1280.0, 1400.0), 1.0);
+    press(&mut rt, "export-new");
+    press(&mut rt, "settings-input-Start date");
+    for ch in "2026-01-03".chars() {
+        rt.key(KeyEvent::from(Key::Text(ch.to_string())));
+        rt.frame(0.0);
+    }
+    press(&mut rt, "export-held");
+    rt.update(|app, _| app.tick(app.now));
+    let call = rt.state.backend.take_call("exports.get").unwrap();
+    rt.update(|app, _| {
+        let job = rivet_core::compliance::WorkspaceExport {
+            id: serde_json::from_value(call.request["export"].clone()).unwrap(),
+            status: rivet_core::compliance::ExportStatus::Ready,
+            updated_at: app.now,
+            ..rivet_core::samples::workspace_export()
+        };
+        call.deliver(app, Ok(job));
+    });
+    press(&mut rt, "export-some");
+    press(&mut rt, "export-start");
+    assert!(!rt.state.settings_dialog_open());
+    press(&mut rt, "export-all");
+    press(&mut rt, "export-start");
+    assert!(rt.state.backend.take_call("exports.start").is_none());
+    press(&mut rt, "settings-confirm");
+    let call = rt.state.backend.take_call("exports.start").unwrap();
+    assert_eq!(call.request["from"], "2026-01-03");
+    assert_eq!(call.request["include_held"], true);
+    assert_eq!(call.request["include_private"], false);
+}
+
+/// A download refusal clears earlier results. A late answer cannot reopen a page.
+#[test]
+fn export_refusal_and_navigation_hide_private_history() {
+    let id = rivet_core::ExportId(uuid::Uuid::from_u128(9));
+    let mut rt = window("settings-exports-finished");
+    press(&mut rt, &format!("export-download-{id}"));
+    let call = rt.state.backend.take_call("exports.download").unwrap();
+    rt.update(|app, _| call.deliver_err(app, ApiError::forbidden("You cannot download this archive.")));
+    settle(&mut rt);
+    assert!(rt.find(&format!("export-{id}")).is_none());
+    press(&mut rt, "settings-retry");
+    let call = rt.state.backend.take_call("exports.list").unwrap();
+    press(&mut rt, "settings-General");
+    rt.update(|app, _| call.deliver_err(app, ApiError::forbidden("Access denied.")));
+    settle(&mut rt);
+    assert!(rt.find("problem").is_none());
+    assert!(rt.find("settings-save").is_some());
+}
+
+/// Cancel and delete both require confirmation, and each targets the selected archive.
+#[test]
+fn export_removal_requires_confirmation() {
+    let id = rivet_core::ExportId(uuid::Uuid::from_u128(9));
+    for (scene, verb) in [("running", "cancel"), ("finished", "delete")] {
+        let mut rt = window(&format!("settings-exports-{scene}"));
+        let button = format!("export-{verb}-{id}");
+        let method = format!("exports.{verb}");
+        press(&mut rt, &button);
+        escape(&mut rt);
+        assert!(rt.state.backend.take_call(&method).is_none());
+        press(&mut rt, &button);
+        press(&mut rt, "settings-confirm");
+        assert_eq!(rt.state.backend.take_call(&method).unwrap().request["export"], id.to_string());
+    }
+}
+
+/// Preserved records disappear immediately when the server refuses the owner.
+#[test]
+fn held_items_and_release_obey_owner_checks() {
+    let id = rivet_core::LegalHoldId(uuid::Uuid::from_u128(6));
+    let mut rt = window("settings-release");
+    escape(&mut rt);
+    assert!(rt.state.backend.take_call("holds.release").is_none());
+    press(&mut rt, &format!("hold-items-{id}"));
+    let call = rt.state.backend.take_call("holds.items").unwrap();
+    rt.update(|app, _| call.deliver_err(app, ApiError::forbidden("Owners only.")));
+    settle(&mut rt);
+    assert!(rt.find("hold-new").is_none());
+    assert!(rt.find("settings-retry").is_some());
+    let mut rt = window("settings-release");
+    press(&mut rt, "settings-confirm");
+    assert_eq!(rt.state.backend.take_call("holds.release").unwrap().request["hold"], id.to_string());
+}
+
+/// Offline data sections show a reason and cannot submit a request.
+#[test]
+fn offline_data_sections_block_writes() {
+    for (scene, button, method) in [
+        ("imports", "import-choose", "imports.check"),
+        ("exports", "export-new", "exports.start"),
+        ("data", "retention-save", "workspaces.updateSettings"),
+    ] {
+        let mut rt = window(&format!("settings-{scene}-offline"));
+        assert!(rt.find("settings-offline").is_some());
+        press(&mut rt, button);
+        assert!(!rt.state.settings_dialog_open());
+        assert!(rt.state.backend.take_call(method).is_none());
+    }
+}
+
+/// The transfer controls remain interactive while the form is busy.
+#[test]
+fn cancelling_a_zip_upload_never_starts_an_import() {
+    let mut rt = window("settings-imports-upload");
+    press(&mut rt, "archive-cancel");
+    assert!(rt.find("archive-transfer").is_none());
+    assert!(rt.state.backend.take_call("imports.check").is_none());
+    assert!(rt.state.backend.take_call("imports.start").is_none());
+}
+
+/// A channel hold requires an explicit confirmation and retains its scope.
+#[test]
+fn channel_hold_confirmation_preserves_the_target() {
+    let mut rt = window("settings-hold-form");
+    let channel = rt.state.home.as_ref().unwrap().store.channels().find(|e| e.channel.name == "launch-mk2").unwrap().channel.id;
+    press(&mut rt, "hold-save");
+    assert!(rt.state.backend.take_call("holds.create").is_none());
+    press(&mut rt, "settings-confirm");
+    let call = rt.state.backend.take_call("holds.create").unwrap();
+    assert_eq!(call.request["target"], serde_json::json!(rivet_core::compliance::HoldTarget::Channel(channel)));
+}
+
+/// Choosing the workspace default removes the channel override.
+#[test]
+fn restoring_inheritance_is_distinct_from_keeping_messages_forever() {
+    let mut rt = window("settings-channel-rule");
+    press(&mut rt, "retention-inherit");
+    press(&mut rt, "retention-save");
+    assert!(rt.state.backend.take_call("channels.setRetention").is_none());
+    press(&mut rt, "settings-confirm");
+    let call = rt.state.backend.take_call("channels.setRetention").unwrap();
+    assert!(call.request["retention"].is_null());
+}
+
+/// Progress polling shares the action's access checks, uses background reads and ignores old visits.
+#[test]
+fn import_progress_uses_action_access_checks_and_background_reads() {
+    use rivet_core::imports::{ImportProgress, ImportStatus, WorkspaceImport};
+    let id = rivet_core::ImportId(uuid::Uuid::from_u128(8));
+    let job = |me, now, status| WorkspaceImport {
+        id,
+        requested_by: me,
+        status,
+        archive_name: "northwind-slack.zip".into(),
+        archive_size_bytes: 1024,
+        slack_team_id: "T0082".into(),
+        download_files: false,
+        progress: ImportProgress::default(),
+        check: None,
+        report: None,
+        failure_reason: None,
+        created_at: now,
+        updated_at: now,
+        started_at: None,
+        finished_at: None,
+        stopped_by: None,
+        stopped_at: None,
+    };
+
+    // Polling uses `Backend::read` and discards late replies after leaving the section.
+    let mut rt = window("settings-imports-running");
+    rt.update(|app, _| app.tick(app.now));
+    let poll = rt.state.backend.take_call("imports.get").unwrap();
+    assert!(!poll.refreshes_window());
+    press(&mut rt, "settings-General");
+    rt.update(|app, _| poll.deliver_err(app, ApiError::forbidden("Owners only.")));
+    settle(&mut rt);
+    assert!(rt.find("problem").is_none());
+    assert!(rt.find("settings-save").is_some());
+
+    // Losing ownership before a progress reply arrives rejects the answer through the action guard.
+    let mut rt = window("settings-imports-running");
+    rt.update(|app, _| app.tick(app.now));
+    let poll = rt.state.backend.take_call("imports.get").unwrap();
+    assert!(!poll.refreshes_window());
+    rt.update(|app, _| {
+        let home = app.home.as_mut().unwrap();
+        let mut member = home.store.me().clone();
+        member.role = Role::Admin;
+        home.store.apply(EventSeq(home.store.seq().0 + 1), Event::MemberUpdated { member });
+    });
+    rt.update(|app, _| {
+        let me = app.home.as_ref().unwrap().store.me().id;
+        let now = app.now;
+        poll.deliver(app, Ok(job(me, now, ImportStatus::Completed)));
+    });
+    settle(&mut rt);
+    assert!(rt.find(&format!("import-{id}")).is_none());
+    assert!(rt.find("settings-retry").is_some());
+}
+
+/// The UI passes a pasted Slack token to the shared import path without exposing it in the action.
+#[test]
+fn import_start_passes_pasted_token_through_shared_path() {
+    let mut rt = window("settings-imports-review");
+    rt.set_viewport((1280.0, 1600.0), 1.0);
+    let secret = Secret::new(uuid::Uuid::new_v4().to_string());
+    let clipboard = rune::clipboard::memory();
+    clipboard.set_offer(rune::ClipboardOffer::new().text(secret.expose()));
+    rt.use_clipboard(&clipboard);
+    press(&mut rt, "import-skip");
+    press(&mut rt, "import-remote");
+    press(&mut rt, "import-token");
+    assert!(rt.state.workspace_settings.as_ref().unwrap().has_secret());
+    press(&mut rt, "import-start");
+    press(&mut rt, "settings-confirm");
+    let call = rt.state.backend.take_call("imports.start").unwrap();
+    assert_eq!(call.request["slack_token"].as_str(), Some(secret.expose()));
+    assert_eq!(call.request["download_files"], true);
+    assert_eq!(call.request["skip_unverified_matches"], true);
+}
+
+/// Failed uploads and downloads show an error notice after navigation, unless cancelled or stale.
+#[test]
+fn transfer_failures_report_after_navigation_only_for_active_session() {
+    use rivet_core::compliance::ExportDownload;
+    use rivet_core::imports::{ImportProgress, ImportStatus, WorkspaceImport};
+    use rivet_core::{AccountId, ErrorCode, ExportId, ImportId};
+
+    let export_id = ExportId(uuid::Uuid::from_u128(9));
+    let link = |now| ExportDownload {
+        path: Secret::new(format!("/exports/{export_id}/download/tok")),
+        expires_at: now,
+        size_bytes: 42,
+        file_name: "export.zip".into(),
+    };
+    let sample_import = |me, now| WorkspaceImport {
+        id: ImportId::new(),
+        requested_by: me,
+        status: ImportStatus::Uploaded,
+        archive_name: "northwind-slack.zip".into(),
+        archive_size_bytes: 1024,
+        slack_team_id: String::new(),
+        download_files: false,
+        progress: ImportProgress::default(),
+        check: None,
+        report: None,
+        failure_reason: None,
+        created_at: now,
+        updated_at: now,
+        started_at: None,
+        finished_at: None,
+        stopped_by: None,
+        stopped_at: None,
+    };
+
+    // Export download link failure after leaving the section shows an error notice.
+    let mut rt = window("settings-exports-finished");
+    press(&mut rt, &format!("export-download-{export_id}"));
+    let call = rt.state.backend.take_call("exports.download").unwrap();
+    press(&mut rt, "settings-General");
+    rt.update(|app, _| call.deliver_err(app, ApiError::new(ErrorCode::Unreachable, "Could not reach the server.")));
+    settle(&mut rt);
+    assert!(rt.state.toasts.iter().any(|t| t.error && t.text.contains("Export download failed")));
+
+    // Streaming export download failure after leaving the section shows an error notice.
+    let mut rt = window("settings-exports-finished");
+    press(&mut rt, &format!("export-download-{export_id}"));
+    let call = rt.state.backend.take_call("exports.download").unwrap();
+    rt.update(|app, _| call.deliver(app, Ok(link(app.now))));
+    let transfer = rt.state.backend.take_archive().unwrap();
+    assert_eq!(transfer.export, Some(export_id));
+    press(&mut rt, "settings-General");
+    rt.update(|app, _| transfer.deliver_err(app, ApiError::new(ErrorCode::Unreachable, "Connection lost.")));
+    settle(&mut rt);
+    assert!(rt.state.toasts.iter().any(|t| t.error && t.text.contains("Export download failed")));
+
+    // ZIP upload failure after leaving the section shows an error notice.
+    let mut rt = window("settings-imports-empty");
+    press(&mut rt, "import-choose");
+    rt.resolve_file_dialog(Some(std::path::PathBuf::from("slack-export.zip"))).unwrap();
+    settle(&mut rt);
+    let transfer = rt.state.backend.take_archive().unwrap();
+    assert!(transfer.export.is_none());
+    press(&mut rt, "settings-General");
+    rt.update(|app, _| transfer.deliver_err(app, ApiError::new(ErrorCode::Unreachable, "Connection lost.")));
+    settle(&mut rt);
+    assert!(rt.state.toasts.iter().any(|t| t.error && t.text.contains("ZIP upload failed")));
+
+    // Cancelling an upload or download ourselves says nothing, even after leaving its section.
+    let mut rt = window("settings-imports-empty");
+    press(&mut rt, "import-choose");
+    rt.resolve_file_dialog(Some(std::path::PathBuf::from("slack-export.zip"))).unwrap();
+    settle(&mut rt);
+    let transfer = rt.state.backend.take_archive().unwrap();
+    press(&mut rt, "settings-Exports");
+    press(&mut rt, "archive-cancel");
+    rt.update(|app, _| transfer.deliver_err(app, ApiError::invalid("The transfer stopped.")));
+    settle(&mut rt);
+    assert!(rt.state.toasts.is_empty());
+
+    let mut rt = window("settings-exports-finished");
+    press(&mut rt, &format!("export-download-{export_id}"));
+    let call = rt.state.backend.take_call("exports.download").unwrap();
+    rt.update(|app, _| call.deliver(app, Ok(link(app.now))));
+    let transfer = rt.state.backend.take_archive().unwrap();
+    press(&mut rt, "settings-Imports");
+    press(&mut rt, "archive-cancel");
+    rt.update(|app, _| transfer.deliver_err(app, ApiError::invalid("The transfer stopped.")));
+    settle(&mut rt);
+    assert!(rt.state.toasts.is_empty());
+
+    // Late answers from an old workspace or another account are discarded silently.
+    let mut rt = window("settings-imports-empty");
+    press(&mut rt, "import-choose");
+    rt.resolve_file_dialog(Some(std::path::PathBuf::from("slack-export.zip"))).unwrap();
+    settle(&mut rt);
+    let transfer = rt.state.backend.take_archive().unwrap();
+    rt.update(|app, _| {
+        let mut other = rivet_core::samples::boot();
+        other.workspace.id = WorkspaceId::new();
+        other.members[0].role = Role::Owner;
+        app.show(rivet_client::store::Store::new(other).unwrap());
+    });
+    rt.update(|app, _| transfer.deliver_err(app, ApiError::new(ErrorCode::Unreachable, "Connection lost.")));
+    settle(&mut rt);
+    assert!(rt.state.toasts.is_empty());
+
+    let mut rt = window("settings-imports-empty");
+    press(&mut rt, "import-choose");
+    rt.resolve_file_dialog(Some(std::path::PathBuf::from("slack-export.zip"))).unwrap();
+    settle(&mut rt);
+    let transfer = rt.state.backend.take_archive().unwrap();
+    rt.update(|app, _| {
+        let me = app.home.as_ref().unwrap().store.me().id;
+        let now = app.now;
+        let mut other = app.account.clone().unwrap();
+        other.id = AccountId::new();
+        app.account = Some(other);
+        transfer.deliver(app, Ok(sample_import(me, now)));
+    });
+    settle(&mut rt);
+    assert!(rt.state.toasts.is_empty());
+}

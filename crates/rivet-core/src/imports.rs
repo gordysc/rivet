@@ -22,6 +22,7 @@ pub const MAX_CHECK_MATCHED_USERS: usize = 500;
 pub const MAX_CHECK_CHANNEL_CLASHES: usize = 500;
 
 /// Lifecycle state of a workspace Slack import job.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -51,6 +52,7 @@ impl ImportStatus {
 }
 
 /// Current stage of a running or paused workspace import.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImportPhase {
@@ -68,6 +70,7 @@ pub enum ImportPhase {
 }
 
 /// Live progress counters reported while an import runs, is stopped, or completes.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportProgress {
     /// Stage the worker is currently executing or stopped at.
@@ -112,6 +115,7 @@ pub struct ImportProgress {
 }
 
 /// Category of a non-fatal warning or skipped item recorded during an import check or run.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImportIssueKind {
@@ -142,6 +146,7 @@ pub enum ImportIssueKind {
 /// One safe diagnostic line in an [`ImportCheck`] or [`ImportReport`].
 ///
 /// Never carries message text, emails, or secret tokens.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportIssue {
     /// Coarse category of the warning or skip.
@@ -153,6 +158,7 @@ pub struct ImportIssue {
 }
 
 /// How an import resolves a Slack channel whose normalized name clashes with an existing channel.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClashResolution {
@@ -165,6 +171,7 @@ pub enum ClashResolution {
 }
 
 /// A Slack user whose email matches an existing verified member of this workspace.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MatchedUser {
     /// Slack user identifier from `users.json`.
@@ -178,6 +185,7 @@ pub struct MatchedUser {
 /// An existing workspace member whose unverified account email matches a Slack user in `users.json`.
 ///
 /// Rivet never grants Slack channels or direct messages to an account with an unverified email.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnverifiedUserMatch {
     /// Slack user identifier from `users.json`.
@@ -189,6 +197,7 @@ pub struct UnverifiedUserMatch {
 }
 
 /// A Slack channel whose name clashes with an existing channel in this workspace.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelClash {
     /// Slack channel identifier from `channels.json` or `groups.json`.
@@ -208,6 +217,7 @@ pub struct ChannelClash {
 }
 
 /// Summary counts discovered during a dry-run [`CheckImport`] scan.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportCheckCounts {
     /// Non-bot users in `users.json`.
@@ -246,6 +256,7 @@ pub struct ImportCheckCounts {
 }
 
 /// Dry-run inspection result produced by `imports.check` before anything is written to the workspace.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportCheck {
     /// Slack team identifier detected in `users.json` (used to deduplicate reruns).
@@ -286,6 +297,7 @@ pub struct ImportCheck {
 }
 
 /// Cumulative and final summary of what an import wrote and what it skipped, without message text.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportReport {
     /// Existing workspace members matched by email.
@@ -351,6 +363,7 @@ pub struct ImportReport {
 /// Metadata, progress, check output, and final report for one workspace Slack import.
 ///
 /// Never contains a Slack download token or message text.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceImport {
     /// Import job ID, ordered newest first.
@@ -380,26 +393,32 @@ pub struct WorkspaceImport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
     /// When the archive was uploaded.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When the import record last changed.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
     /// When a worker first began importing data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub started_at: Option<Timestamp>,
     /// When the import completed or failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub finished_at: Option<Timestamp>,
     /// Owner who stopped the import, if stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_by: Option<MemberId>,
     /// When the import was stopped, if stopped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub stopped_at: Option<Timestamp>,
 }
 
 /// Runs a dry-run check on an uploaded Slack export archive without writing workspace data.
 ///
 /// Owners only; closed to bots.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CheckImport {
     /// The uploaded import to inspect.
@@ -435,6 +454,7 @@ method!(StartImport, "imports.start" => WorkspaceImport);
 /// Lists workspace Slack imports newest first.
 ///
 /// Owners only; closed to bots.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ListImports {
     /// Cursor from the previous page's `next` field.
@@ -447,6 +467,7 @@ pub struct ListImports {
 method!(ListImports, "imports.list" => ListImportsOutput);
 
 /// One page of workspace Slack imports.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListImportsOutput {
     /// Matching imports, newest first.
@@ -459,6 +480,7 @@ pub struct ListImportsOutput {
 /// Fetches the current status, progress, check output, and report of one import.
 ///
 /// Owners only; closed to bots.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GetImport {
     /// The import to inspect.
@@ -469,6 +491,7 @@ method!(GetImport, "imports.get" => WorkspaceImport);
 /// Stops a pending or running workspace import cleanly at its current saved position.
 ///
 /// Owners only; closed to bots.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StopImport {
     /// The import to stop.
@@ -493,6 +516,7 @@ method!(ContinueImport, "imports.continue" => WorkspaceImport);
 ///
 /// Existing Slack-to-Rivet ID mappings are kept so later imports with newer archives still skip
 /// already-imported items. Owners only; closed to bots.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeleteImport {
     /// The inactive import to delete.

@@ -364,12 +364,59 @@ async fn run_download(
 ) -> Result<PathBuf, ApiError> {
     let token = api.token().ok_or_else(|| ApiError::new(ErrorCode::Unauthenticated, "Sign in first."))?.expose().to_owned();
     let workspace = api.workspace().ok_or_else(|| ApiError::invalid("Choose a workspace first."))?;
-    let safe_name = safe_download_name(&file_name);
-
     let id_str = file.to_string();
     let url = api.endpoint(&["files", &id_str]);
-    let mut response =
+    let response =
         api.http().get(url).bearer_auth(token).header(WORKSPACE_HEADER, workspace.to_string()).send().await.map_err(transport_error)?;
+
+    save_response(response, destination, file_name, expected_size, |p| {
+        let _ = events.try_send(DownloadEvent::Progress(p));
+    })
+    .await
+}
+
+/// Saves an export with the same filename and placement rules as a shared file.
+///
+/// # Errors
+///
+/// Returns an error if the link is invalid or expired, the transfer stops or the file cannot be saved.
+///
+/// # Panics
+///
+/// The caller must poll this future on a Tokio runtime.
+pub async fn download_export(
+    api: Api,
+    export: rivet_core::ExportId,
+    link: rivet_core::compliance::ExportDownload,
+    dest_dir: PathBuf,
+    progress: impl Fn(DownloadProgress),
+) -> Result<PathBuf, ApiError> {
+    // Build the URL from the configured origin. Never follow an address supplied in the answer.
+    let id = export.to_string();
+    let token = link
+        .path
+        .expose()
+        .strip_prefix(&format!("/exports/{id}/download/"))
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
+        .ok_or_else(|| ApiError::invalid("The download link is invalid. Request a new one."))?;
+    let url = api.endpoint(&["exports", &id, "download", token]);
+    let response = api.http().get(url).send().await.map_err(transport_error)?;
+    if !response.status().is_success() || response.content_length().is_some_and(|n| n != link.size_bytes) {
+        return Err(ApiError::invalid("The archive is unavailable. Refresh the export list and try again."));
+    }
+    save_response(response, dest_dir.into(), link.file_name, Some(link.size_bytes), progress).await
+}
+
+/// Writes each chunk to a temporary file before placing it in the destination folder.
+/// The guard removes that file when the transfer fails or stops.
+async fn save_response(
+    mut response: reqwest::Response,
+    destination: Destination,
+    file_name: String,
+    expected_size: Option<u64>,
+    progress: impl Fn(DownloadProgress),
+) -> Result<PathBuf, ApiError> {
+    let safe_name = safe_download_name(&file_name);
 
     let status = response.status();
     if !status.is_success() {
@@ -393,7 +440,7 @@ async fn run_download(
         .map_err(|_| ApiError::invalid("Cannot create the file. Check the download folder and permissions."))?;
     let mut out = tokio::fs::File::from_std(file);
 
-    let _ = events.try_send(DownloadEvent::Progress(DownloadProgress { received: 0, total }));
+    progress(DownloadProgress { received: 0, total });
     let mut received: u64 = 0;
     let mut last_reported: u64 = 0;
     let report_step = total.map_or(PROGRESS_STEP_BYTES, |t| (t / 100).max(PROGRESS_STEP_BYTES));
@@ -407,10 +454,13 @@ async fn run_download(
         received = received.saturating_add(chunk.len() as u64);
         if received.saturating_sub(last_reported) >= report_step || total.is_some_and(|t| received >= t) {
             last_reported = received;
-            let _ = events.try_send(DownloadEvent::Progress(DownloadProgress { received, total }));
+            progress(DownloadProgress { received, total });
         }
     }
 
+    if total.is_some_and(|size| size != received) {
+        return Err(ApiError::new(ErrorCode::Unreachable, "The download ended early. Try again."));
+    }
     out.flush().await.map_err(|_| ApiError::invalid("Couldn't finish saving the file. Check available disk space and try again."))?;
     let _ = out.sync_all().await;
     drop(out);

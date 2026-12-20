@@ -1,6 +1,7 @@
 //! Workspace administration. A page owns its drafts, confirmations and one-time credentials.
 
 mod access;
+mod archives;
 mod audit;
 mod data;
 mod identity;
@@ -33,6 +34,10 @@ pub enum Section {
     SignIn,
     /// Retention and legal holds.
     Data,
+    /// Owner-only Slack ZIP review and import history.
+    Imports,
+    /// Public exports for admins and all exports for owners.
+    Exports,
     /// Owner-only history.
     Audit,
 }
@@ -52,6 +57,10 @@ pub(crate) enum Editor {
     Hold(Option<rivet_core::LegalHoldId>),
     /// Inspect the content that a hold protects.
     Items(rivet_core::LegalHoldId),
+    /// Inspect the report or configure an import.
+    Import(rivet_core::ImportId),
+    /// Choose the scope of a new export.
+    Export,
     /// Choose a channel and its retention period.
     Channel,
 }
@@ -163,6 +172,10 @@ pub struct Settings {
     pub(crate) token_name: TextEdit,
     /// Optional token end date.
     pub(crate) token_end: TextEdit,
+    /// Archive history and unsaved options.
+    pub(crate) archives: archives::Archives,
+    /// A refused data request hides previously visible records until a fresh visit.
+    pub(crate) refused: bool,
     /// Retention and hold forms.
     pub(crate) data: data::Data,
     /// Active and released holds.
@@ -212,6 +225,8 @@ impl Settings {
             tokens: Vec::new(),
             token_name: TextEdit::default(),
             token_end: TextEdit::default(),
+            archives: archives::Archives::new(),
+            refused: false,
             data: data::Data::new(ws.settings.message_retention),
             holds: Vec::new(),
             items: None,
@@ -224,7 +239,7 @@ impl Settings {
     /// Whether the server has confirmed access to this section.
     pub(crate) fn permits(&self, section: Section) -> bool {
         match section {
-            Section::Audit => self.role == Role::Owner,
+            Section::Audit | Section::Imports => self.role == Role::Owner,
             Section::SignIn => self.provider.is_some(),
             _ => true,
         }
@@ -285,7 +300,9 @@ impl Settings {
     /// Whether the one-time credential dialog owns a real secret.
     #[must_use]
     pub fn has_secret(&self) -> bool {
-        self.reveal.as_ref().is_some_and(|r| r.value.is_some()) || self.provider.as_ref().is_some_and(Provider::has_draft_secret)
+        self.archives.token.is_some()
+            || self.reveal.as_ref().is_some_and(|r| r.value.is_some())
+            || self.provider.as_ref().is_some_and(Provider::has_draft_secret)
     }
 
     /// Returns the cursor the next audit request will use.
@@ -360,6 +377,8 @@ impl App {
             Section::Invites => self.load_invites(),
             Section::SignIn => self.load_tokens(),
             Section::Audit => self.load_audit(),
+            Section::Imports => self.load_imports(),
+            Section::Exports => self.load_exports(),
             Section::Data if home.store.me().role == Role::Owner => self.load_holds(),
             _ => {}
         }
@@ -422,11 +441,24 @@ impl App {
                 self.select_settings(Section::Members)
             }
             Event::MemberUpdated { .. } if page.section == Section::Invites && !page.in_use() => self.select_settings(Section::Invites),
+            Event::ChannelLeft { channel } | Event::ChannelDeleted { channel } if page.section == Section::Data => {
+                page.public_channels.retain(|c| c.id != *channel);
+                if page.data.channel == Some(*channel) || page.data.target == Some(rivet_core::compliance::HoldTarget::Channel(*channel)) {
+                    page.question = None;
+                    page.data.channel = None;
+                    page.data.target = None;
+                    page.error = Some("That channel is unavailable. Choose another channel.".into());
+                }
+            }
+            Event::ChannelLeft { channel } | Event::ChannelDeleted { channel } if page.section == Section::Exports => {
+                page.public_channels.retain(|c| c.id != *channel);
+                if page.archives.export.channels.contains(channel) {
+                    page.question = None;
+                    page.error = Some("A selected channel is unavailable. Review the selection before you export.".into());
+                }
+            }
             Event::ChannelLeft { channel } | Event::ChannelDeleted { channel }
-                if page.data.channel == Some(*channel)
-                    || page.access.channels.contains(channel)
-                    || page.public_channels.iter().any(|c| c.id == *channel)
-                    || page.data.target == Some(rivet_core::compliance::HoldTarget::Channel(*channel)) =>
+                if page.access.channels.contains(channel) || page.public_channels.iter().any(|c| c.id == *channel) =>
             {
                 let section = page.section;
                 self.select_settings(section)
@@ -453,6 +485,7 @@ impl App {
             page.busy = false;
             page.error = None;
             page.items = None;
+            page.archives.reset_form();
             page.data.channel = None;
             page.access = Default::default();
             page.provider = page.provider.take().map(Provider::reset);
@@ -476,7 +509,16 @@ impl App {
     fn begin_settings(&mut self) -> Option<Uuid> {
         let home = self.home.as_ref()?;
         let page = self.workspace_settings.as_mut()?;
-        if page.busy || !allowed(home, self.now) || page.workspace != home.store.workspace().id || page.role != home.store.me().role {
+        if page.is_data_section() && home.connection == crate::app::Connection::Offline {
+            page.error = Some("Reconnect to load or change workspace data.".into());
+            return None;
+        }
+        if page.refused
+            || page.busy
+            || !allowed(home, self.now)
+            || page.workspace != home.store.workspace().id
+            || page.role != home.store.me().role
+        {
             return None;
         }
         page.request = Uuid::new_v4();
@@ -502,7 +544,7 @@ impl App {
             match answer {
                 Ok(output) => done(app, output),
                 Err(error) => {
-                    page.error = Some(error.message);
+                    page.fail_data_request(error);
                 }
             }
         });
@@ -511,6 +553,33 @@ impl App {
     /// Reloads the affected list after a write with no one-time credential.
     pub(crate) fn save_settings<M: Method>(&mut self, method: M) {
         self.settings_call(method, |app, _| app.settings_saved(None));
+    }
+
+    /// Runs an admin data request through its registered action path for the current visit.
+    pub(crate) fn data_call<M: crate::actions::data::DataRequest>(
+        &mut self,
+        request: M,
+        done: impl FnOnce(&mut App, M::Output) + Send + 'static,
+    ) {
+        let Some(id) = self.begin_settings() else { return };
+        crate::actions::data::dispatch_request(self, request, crate::actions::ReadTarget::Window, move |app, answer| {
+            app.finish_data_call(id, answer, done);
+        });
+    }
+
+    /// Reloads the active admin data section after a write through its registered action path.
+    pub(crate) fn save_data<M: crate::actions::data::DataRequest>(&mut self, request: M) {
+        self.data_call(request, |app, _| app.settings_saved(None));
+    }
+
+    /// Applies one foreground admin data answer only while its settings visit is still current.
+    pub(crate) fn finish_data_call<T>(&mut self, id: Uuid, answer: Result<T, rivet_core::ApiError>, done: impl FnOnce(&mut App, T)) {
+        let Some(page) = self.current_settings(id) else { return };
+        page.busy = false;
+        match answer {
+            Ok(output) => done(self, output),
+            Err(error) => page.fail_data_request(error),
+        }
     }
 
     /// Drops the old form before displaying the one-time result.

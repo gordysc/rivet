@@ -1,12 +1,13 @@
 //! Retention policies and owner-only legal holds.
 
-use rivet_core::admin::UpdateWorkspaceSettings;
 use rivet_core::channel::Channel;
 use rivet_core::compliance::{self, HoldTarget, RetentionPolicy};
 use rivet_core::{ChannelId, LegalHoldId};
 use rune::{TextEdit, Tx};
 
 use super::Editor;
+use crate::actions::ReadTarget;
+use crate::actions::data;
 use crate::app::{App, Home};
 
 /// One retention editor and the current hold draft.
@@ -95,20 +96,41 @@ impl App {
         let detail = format!("{scope} {} Legal holds keep separate copies. You cannot undo deletions.", policy_label(policy));
         p.ask(format!("Change retention for {name}?"), detail, "Change retention", "retention-save", move |app| {
             if let Some(channel) = channel {
-                app.save_settings(compliance::SetChannelRetention { channel, retention: (!inherit).then_some(policy) });
+                app.save_data(compliance::SetChannelRetention { channel, retention: (!inherit).then_some(policy) });
             } else {
-                app.save_settings(UpdateWorkspaceSettings { message_retention: Some(policy), ..Default::default() });
+                app.save_retention(policy);
             }
+        });
+    }
+
+    /// Saves the workspace default retention period through the shared action path.
+    fn save_retention(&mut self, retention: RetentionPolicy) {
+        let Some(id) = self.begin_settings() else { return };
+        data::dispatch_set_retention(self, data::SetRetention { retention }, ReadTarget::Window, move |app, answer| {
+            app.finish_data_call(id, answer, |app, _| app.settings_saved(None));
         });
     }
 
     /// Holds have no gateway events. Fetch the list after every change.
     pub(crate) fn load_holds(&mut self) {
-        self.settings_call(compliance::ListHolds { include_released: true }, |app, out| {
+        self.data_call(compliance::ListHolds { include_released: true }, |app, out| {
             if let Some(p) = &mut app.workspace_settings {
                 p.holds = out.holds;
             }
         });
+    }
+
+    /// Requires confirmation before the server can discard preserved copies.
+    pub(crate) fn ask_release(&mut self, hold: LegalHoldId) {
+        let Some(p) = &mut self.workspace_settings else { return };
+        let Some(case) = p.holds.iter().find(|h| h.id == hold && h.is_active()) else { return };
+        p.ask(
+            format!("Release “{}”?", case.name),
+            "Rivet deletes the kept copies unless another hold protects them. You cannot undo this action.",
+            "Release hold",
+            format!("hold-release-{hold}"),
+            move |app| app.save_data(compliance::ReleaseHold { hold }),
+        );
     }
 
     /// Copies an existing name and reason without changing the target.
@@ -147,9 +169,9 @@ impl App {
             "hold-save",
             move |app| {
                 if let Some(hold) = id {
-                    app.save_settings(compliance::UpdateHold { hold, name: Some(name), reason: Some(reason) })
+                    app.save_data(compliance::UpdateHold { hold, name: Some(name), reason: Some(reason) })
                 } else {
-                    app.save_settings(compliance::CreateHold { name, reason, target })
+                    app.save_data(compliance::CreateHold { name, reason, target })
                 }
             },
         );
@@ -161,7 +183,7 @@ impl App {
         let Some(Editor::Items(hold)) = p.editor else { return };
         let after_message = p.items.as_ref().and_then(|i| i.next_message);
         let after_file = p.items.as_ref().and_then(|i| i.next_file);
-        self.settings_call(compliance::ListHoldItems { hold, after_message, after_file, limit: None }, move |app, out| {
+        self.data_call(compliance::ListHoldItems { hold, after_message, after_file, limit: None }, move |app, out| {
             let Some(p) = &mut app.workspace_settings else { return };
             if let Some(items) = &mut p.items {
                 if after_message.is_some() {

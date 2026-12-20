@@ -21,6 +21,13 @@ pub(crate) fn show(app: &mut App, scene: &str) {
         member.role = Role::Admin;
         home.store.apply(EventSeq(1001), Event::MemberUpdated { member });
     }
+    if matches!(scene, "data" | "release" | "channel-rule") {
+        let channel = home.store.channels().find(|e| e.channel.name == "launch-mk2").map(|e| e.channel.clone());
+        if let Some(mut channel) = channel {
+            channel.retention = Some(rivet_core::compliance::RetentionPolicy::Days(30));
+            home.store.apply(EventSeq(home.store.seq().0 + 1), Event::ChannelUpdated { channel });
+        }
+    }
     let ws = home.store.workspace();
     let me = home.store.me().id;
     let now = app.now;
@@ -53,7 +60,8 @@ pub(crate) fn show(app: &mut App, scene: &str) {
         "members" | "large" => Section::Members,
         "invites" | "empty" | "loading" | "error" => Section::Invites,
         "sign-in" | "secret" => Section::SignIn,
-        "data" | "retention" | "admin" => Section::Data,
+        "data" | "retention" | "admin" | "hold-form" | "hold-items" | "release" | "channel-rule" | "data-empty" | "data-loading"
+        | "data-error" | "data-offline" => Section::Data,
         "audit" => Section::Audit,
         _ => Section::General,
     };
@@ -121,9 +129,51 @@ pub(crate) fn show(app: &mut App, scene: &str) {
                 });
             }
         }
-        "retention" | "data" => {
+        "retention" | "data" | "release" | "channel-rule" | "hold-form" | "hold-items" => {
             p.data.days = TextEdit::new("90");
             if let Some(channel) = home.store.channels().find(|e| e.channel.name == "launch-mk2") {
+                if scene == "channel-rule" {
+                    p.editor = Some(super::Editor::Channel);
+                    p.data.channel = Some(channel.channel.id);
+                    p.data.channel_days = TextEdit::new("30");
+                }
+                if scene == "hold-form" {
+                    p.editor = Some(super::Editor::Hold(None));
+                    p.data.name = TextEdit::new("Launch review");
+                    p.data.reason = TextEdit::new("Keep design records for the review.");
+                    p.data.target = Some(HoldTarget::Channel(channel.channel.id));
+                    p.data.search = TextEdit::new("launch");
+                    p.origin = "hold-new".into();
+                }
+                if scene == "hold-items" {
+                    use rivet_core::compliance::{HoldItemsPage, PreservationReason, PreservedFile};
+                    let hold = LegalHoldId(Uuid::from_u128(6));
+                    p.editor = Some(super::Editor::Items(hold));
+                    p.origin = format!("hold-items-{hold}");
+                    p.items = Some(HoldItemsPage {
+                        messages: vec![],
+                        files: vec![PreservedFile {
+                            id: rivet_core::PreservedFileId(Uuid::from_u128(13)),
+                            file: rivet_core::FileId(Uuid::from_u128(14)),
+                            message: None,
+                            channel: Some(channel.channel.id),
+                            author: Some(me),
+                            uploaded_by: me,
+                            name: "Launch plan.pdf".into(),
+                            size: 76000,
+                            media_type: "application/pdf".into(),
+                            kind: rivet_core::file::FileKind::Pdf,
+                            width: None,
+                            height: None,
+                            has_thumbnail: false,
+                            file_created_at: now,
+                            reason: PreservationReason::Deleted,
+                            captured_at: now,
+                        }],
+                        next_file: None,
+                        next_message: None,
+                    });
+                }
                 p.holds.push(LegalHold {
                     id: LegalHoldId(Uuid::from_u128(6)),
                     name: "Launch review".into(),
@@ -139,8 +189,184 @@ pub(crate) fn show(app: &mut App, scene: &str) {
         }
         _ => {}
     }
+    if scene == "data-loading" {
+        p.busy = true;
+    }
+    if scene == "data-error" {
+        p.error = Some("Cannot load legal holds. Try again.".into());
+    }
+    if scene == "data-offline" {
+        home.connection = crate::app::Connection::Offline;
+    }
     app.workspace_settings = Some(p);
+    if scene == "release" {
+        app.ask_release(LegalHoldId(Uuid::from_u128(6)));
+    }
     if scene == "retention" {
         app.ask_retention();
+    }
+}
+
+/// Uses the same form and confirmation callbacks as the live workspace.
+pub(crate) fn archive(app: &mut App, scene: &str) {
+    use super::Editor;
+    use rivet_core::compliance::{ExportProgress, ExportStatus, WorkspaceExport};
+    use rivet_core::imports::{
+        ImportCheck, ImportCheckCounts, ImportIssue, ImportIssueKind, ImportPhase, ImportProgress, ImportReport, ImportStatus,
+        UnverifiedUserMatch, WorkspaceImport,
+    };
+    use rivet_core::{ExportId, ImportId};
+    let (Some(p), Some(home)) = (&mut app.workspace_settings, &mut app.home) else { return };
+    let now = app.now;
+    let me = home.store.me().id;
+    let Some((kind, state)) = scene.split_once('-') else { return };
+    p.section = if kind == "imports" { Section::Imports } else { Section::Exports };
+    match state {
+        "upload" => {
+            home.archive = Some(crate::actions::data::Transfer::example(home.store.me().role));
+            p.busy = true;
+            return;
+        }
+        "empty" => return,
+        "loading" => {
+            p.busy = true;
+            return;
+        }
+        "offline" => {
+            home.connection = crate::app::Connection::Offline;
+            return;
+        }
+        "error" => {
+            p.error = Some("Cannot load the archive history. Try again.".into());
+            return;
+        }
+        _ => {}
+    }
+    if kind == "imports" {
+        let id = ImportId(Uuid::from_u128(8));
+        let status = match state {
+            "running" => ImportStatus::Running,
+            "stopped" => ImportStatus::Stopped,
+            "report" => ImportStatus::Completed,
+            _ => ImportStatus::Checked,
+        };
+        let check = ImportCheck {
+            slack_team_id: "T0082".into(),
+            counts: ImportCheckCounts {
+                users: 36,
+                bots: 2,
+                public_channels: 12,
+                private_channels: 4,
+                dms: 23,
+                messages: 8742,
+                files_in_archive: 37,
+                files_remote: 2,
+                ..Default::default()
+            },
+            unverified_matches_total: 1,
+            unverified_matches: vec![UnverifiedUserMatch {
+                slack_id: "U041".into(),
+                member_id: me,
+                display_name: home.member_name(me).into(),
+            }],
+            ..Default::default()
+        };
+        let report = ImportReport {
+            users_created: 36,
+            bots_created: 2,
+            channels_created: 39,
+            messages_imported: 8742,
+            files_imported: 37,
+            files_failed: 2,
+            issues: vec![ImportIssue {
+                kind: ImportIssueKind::FileFailed,
+                location: "launch-mk2".into(),
+                reason: "Slack could not supply two linked files.".into(),
+            }],
+            ..Default::default()
+        };
+        p.archives.imports.push(WorkspaceImport {
+            id,
+            requested_by: me,
+            status,
+            archive_name: "northwind-slack.zip".into(),
+            archive_size_bytes: 72600000,
+            slack_team_id: check.slack_team_id.clone(),
+            download_files: false,
+            progress: ImportProgress {
+                phase: ImportPhase::Messages,
+                day_files_done: 84,
+                day_files_total: 120,
+                messages_imported: 6119,
+                files_imported: 26,
+                ..Default::default()
+            },
+            check: Some(check),
+            report: (state == "report").then_some(report),
+            failure_reason: None,
+            created_at: now,
+            updated_at: now,
+            started_at: None,
+            finished_at: None,
+            stopped_by: None,
+            stopped_at: None,
+        });
+        if matches!(state, "review" | "confirm" | "report" | "stopped") {
+            p.editor = Some(Editor::Import(id));
+            p.origin = format!("import-review-{id}");
+        }
+        if state == "confirm" {
+            p.archives.skip = true;
+            app.ask_import();
+        }
+    } else if matches!(state, "form" | "confirm") {
+        p.editor = Some(Editor::Export);
+        p.origin = "export-new".into();
+        p.archives.export.include_files = true;
+        p.archives.export.include_private = true;
+        if state == "confirm" {
+            app.ask_export();
+        }
+    } else {
+        let ready = state == "finished";
+        let job = WorkspaceExport {
+            id: ExportId(Uuid::from_u128(9)),
+            requested_by: me,
+            status: if ready { ExportStatus::Ready } else { ExportStatus::Running },
+            from: None,
+            to: None,
+            channels: vec![],
+            include_private: false,
+            include_files: true,
+            include_held: false,
+            snapshot_at: now,
+            progress: ExportProgress {
+                channels_done: if ready { 12 } else { 7 },
+                channels_total: 12,
+                messages_written: 5241,
+                files_written: 35,
+                bytes_written: 42000000,
+            },
+            size_bytes: ready.then_some(42000000),
+            failure_reason: None,
+            created_at: now,
+            updated_at: now,
+            started_at: Some(now),
+            finished_at: ready.then_some(now),
+            cancelled_by: None,
+            cancelled_at: None,
+            expires_at: ready.then(|| now.checked_add(SignedDuration::from_hours(48)).unwrap_or(now)),
+        };
+        if ready {
+            p.archives.exports.push(WorkspaceExport {
+                id: ExportId(Uuid::from_u128(10)),
+                status: ExportStatus::Failed,
+                failure_reason: Some("The ZIP exceeded the size limit. Choose fewer channels.".into()),
+                expires_at: None,
+                size_bytes: None,
+                ..job.clone()
+            });
+        }
+        p.archives.exports.push(job);
     }
 }
