@@ -840,7 +840,7 @@ fn note(app: &App, home: &Home, k: &Kit, message: &Message) -> El {
     let what = match message.kind {
         MessageKind::Joined => "joined".to_owned(),
         MessageKind::Left => "left".to_owned(),
-        MessageKind::Text | MessageKind::Notice => home.plain(&message.text),
+        MessageKind::Text | MessageKind::Action | MessageKind::Notice => home.plain(&message.text),
     };
     let clock = time::clock(message.created_at, &app.zone);
     let gutter = if compact { k.text_size(COMPACT_GUTTER) } else { GUTTER };

@@ -33,6 +33,12 @@ pub const DEFAULT_MAIL_PER_IP: u32 = 200;
 pub const DEFAULT_WEBHOOK_PER_MINUTE: u32 = 60;
 /// Default per-SCIM-token request cap per 1-minute window.
 pub const DEFAULT_SCIM_PER_MINUTE: u32 = 300;
+/// Default per-member slash command invocation cap per 1-minute window.
+pub const DEFAULT_COMMAND_INVOKE_PER_MINUTE: u32 = 60;
+/// Default per-member interactive block action cap per 1-minute window.
+pub const DEFAULT_INTERACTION_ACT_PER_MINUTE: u32 = 120;
+/// Default per-response-token request cap per 1-minute window.
+pub const DEFAULT_APP_RESPONSE_PER_MINUTE: u32 = 60;
 
 /// How long to wait on Redis before falling back to local memory.
 const REDIS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -91,6 +97,12 @@ pub struct LimitRules {
     pub webhook: Rule,
     /// SCIM 2.0 provisioning requests, per SCIM token ID.
     pub scim_token: Rule,
+    /// Slash command invocations, per workspace member.
+    pub command_invoke: Rule,
+    /// Interactive message actions and modal submissions, per workspace member.
+    pub interaction_act: Rule,
+    /// Delayed app response URL posts, per response token ID.
+    pub app_response: Rule,
 }
 
 impl Default for LimitRules {
@@ -105,6 +117,9 @@ impl Default for LimitRules {
             code_verify: Rule { max: 10, window: Duration::from_secs(15 * 60) },
             webhook: Rule { max: DEFAULT_WEBHOOK_PER_MINUTE, window: Duration::from_secs(60) },
             scim_token: Rule { max: DEFAULT_SCIM_PER_MINUTE, window: Duration::from_secs(60) },
+            command_invoke: Rule { max: DEFAULT_COMMAND_INVOKE_PER_MINUTE, window: Duration::from_secs(60) },
+            interaction_act: Rule { max: DEFAULT_INTERACTION_ACT_PER_MINUTE, window: Duration::from_secs(60) },
+            app_response: Rule { max: DEFAULT_APP_RESPONSE_PER_MINUTE, window: Duration::from_secs(60) },
         }
     }
 }
@@ -142,6 +157,12 @@ pub enum Bucket {
     Webhook,
     /// SCIM 2.0 requests, keyed by SCIM token ID.
     ScimToken,
+    /// Slash command invocations, keyed by member ID.
+    CommandInvoke,
+    /// Interactive block actions and modal submits, keyed by member ID.
+    InteractionAct,
+    /// Delayed response URL posts, keyed by response token ID.
+    AppResponse,
 }
 
 impl Bucket {
@@ -157,6 +178,9 @@ impl Bucket {
             Self::CodeVerify => "code_verify",
             Self::Webhook => "webhook",
             Self::ScimToken => "scim_token",
+            Self::CommandInvoke => "command_invoke",
+            Self::InteractionAct => "interaction_act",
+            Self::AppResponse => "app_response",
         }
     }
 
@@ -172,6 +196,9 @@ impl Bucket {
             Self::CodeVerify => rules.code_verify,
             Self::Webhook => rules.webhook,
             Self::ScimToken => rules.scim_token,
+            Self::CommandInvoke => rules.command_invoke,
+            Self::InteractionAct => rules.interaction_act,
+            Self::AppResponse => rules.app_response,
         }
     }
 }

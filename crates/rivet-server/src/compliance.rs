@@ -30,6 +30,7 @@ use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::get;
 use jiff::{SignedDuration, Timestamp};
+use rivet_core::blocks::Block;
 use rivet_core::channel::{Channel, ChannelKind, Membership};
 use rivet_core::compliance::{
     CreateHold, DEFAULT_HOLD_ITEMS_PAGE, HoldItemsPage, HoldTarget, LegalHold, ListHoldItems, ListHolds, ListHoldsOutput,
@@ -48,6 +49,7 @@ use rivet_core::{
 };
 use serde_json::{Map, Value, json};
 use sqlx::PgConnection;
+use sqlx::types::Json;
 use tokio::time::{self, MissedTickBehavior};
 use tracing::Instrument as _;
 use uuid::Uuid;
@@ -217,6 +219,8 @@ struct PreservedMessageRow {
     kind: MessageKind,
     /// Preserved body text.
     text: String,
+    /// Preserved interactive blocks.
+    blocks: Json<Vec<Block>>,
     /// Thread root ID when the message was a reply.
     thread_id: Option<MessageId>,
     /// Whether a reply also showed in the channel timeline.
@@ -231,6 +235,8 @@ struct PreservedMessageRow {
     forwarded_created_at: Option<jiff_sqlx::Timestamp>,
     /// Forwarded original text, if any.
     forwarded_text: Option<String>,
+    /// Forwarded original interactive blocks, if any.
+    forwarded_blocks: Option<Json<Vec<Block>>>,
     /// Original message creation timestamp.
     message_created_at: jiff_sqlx::Timestamp,
     /// Original message edit timestamp before this snapshot, if any.
@@ -250,9 +256,14 @@ impl From<PreservedMessageRow> for PreservedMessage {
             row.forwarded_created_at,
             row.forwarded_text,
         ) {
-            (Some(message), Some(channel), Some(author), Some(created_at), Some(text)) => {
-                Some(PreservedForwarded { message, channel, author, created_at: created_at.to_jiff(), text })
-            }
+            (Some(message), Some(channel), Some(author), Some(created_at), Some(text)) => Some(PreservedForwarded {
+                message,
+                channel,
+                author,
+                created_at: created_at.to_jiff(),
+                text,
+                blocks: row.forwarded_blocks.map_or_else(Vec::new, |b| b.0),
+            }),
             _ => None,
         };
         Self {
@@ -263,6 +274,7 @@ impl From<PreservedMessageRow> for PreservedMessage {
             seq: row.seq,
             kind: row.kind,
             text: row.text,
+            blocks: row.blocks.0,
             thread: row.thread_id,
             broadcast: row.broadcast,
             forwarded,
@@ -657,8 +669,8 @@ async fn list_hold_items(app: App, actor: Actor, req: ListHoldItems) -> Result<H
     let mut msg_rows: Vec<PreservedMessageRow> = match target {
         HoldTarget::Channel(channel_id) => {
             sqlx::query_as(
-                "select id, message_id, channel_id, author_id, seq, kind, text, thread_id, broadcast,
-                        forwarded_message_id, forwarded_channel_id, forwarded_author_id, forwarded_created_at, forwarded_text,
+                "select id, message_id, channel_id, author_id, seq, kind, text, blocks, thread_id, broadcast,
+                        forwarded_message_id, forwarded_channel_id, forwarded_author_id, forwarded_created_at, forwarded_text, forwarded_blocks,
                         message_created_at, message_edited_at, reason, captured_at
                    from preserved_messages
                   where workspace_id = $1
@@ -676,8 +688,8 @@ async fn list_hold_items(app: App, actor: Actor, req: ListHoldItems) -> Result<H
         }
         HoldTarget::Member(member_id) => {
             sqlx::query_as(
-                "select id, message_id, channel_id, author_id, seq, kind, text, thread_id, broadcast,
-                        forwarded_message_id, forwarded_channel_id, forwarded_author_id, forwarded_created_at, forwarded_text,
+                "select id, message_id, channel_id, author_id, seq, kind, text, blocks, thread_id, broadcast,
+                        forwarded_message_id, forwarded_channel_id, forwarded_author_id, forwarded_created_at, forwarded_text, forwarded_blocks,
                         message_created_at, message_edited_at, reason, captured_at
                    from preserved_messages
                   where workspace_id = $1
@@ -925,11 +937,11 @@ async fn insert_preserved_message(
     let fwd = msg.forwarded.as_deref();
     sqlx::query(
         "insert into preserved_messages (
-             id, workspace_id, message_id, channel_id, author_id, seq, kind, text, thread_id, broadcast,
-             forwarded_message_id, forwarded_channel_id, forwarded_author_id, forwarded_created_at, forwarded_text,
+             id, workspace_id, message_id, channel_id, author_id, seq, kind, text, blocks, thread_id, broadcast,
+             forwarded_message_id, forwarded_channel_id, forwarded_author_id, forwarded_created_at, forwarded_text, forwarded_blocks,
              message_created_at, message_edited_at, reason, captured_at
          )
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)",
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)",
     )
     .bind(PreservedMessageId::new())
     .bind(workspace)
@@ -939,6 +951,7 @@ async fn insert_preserved_message(
     .bind(msg.seq)
     .bind(msg.kind)
     .bind(&msg.text)
+    .bind(Json(&msg.blocks))
     .bind(msg.thread)
     .bind(msg.broadcast)
     .bind(fwd.map(|f| f.message))
@@ -946,6 +959,7 @@ async fn insert_preserved_message(
     .bind(fwd.map(|f| f.author))
     .bind(fwd.map(|f| jiff_sqlx::Timestamp::from(f.created_at)))
     .bind(fwd.map(|f| f.text.as_str()))
+    .bind(fwd.map(|f| Json(&f.blocks)))
     .bind(jiff_sqlx::Timestamp::from(msg.created_at))
     .bind(msg.edited_at.map(jiff_sqlx::Timestamp::from))
     .bind(reason)
@@ -1196,12 +1210,12 @@ pub(crate) async fn preserve_channel_on_delete(change: &mut Change, channel: Cha
         let snapshot_ids: Vec<PreservedMessageId> = (0..msg_ids.len()).map(|_| PreservedMessageId::new()).collect();
         sqlx::query(
             "insert into preserved_messages (
-                 id, workspace_id, message_id, channel_id, author_id, seq, kind, text, thread_id, broadcast,
-                 forwarded_message_id, forwarded_channel_id, forwarded_author_id, forwarded_created_at, forwarded_text,
+                 id, workspace_id, message_id, channel_id, author_id, seq, kind, text, blocks, thread_id, broadcast,
+                 forwarded_message_id, forwarded_channel_id, forwarded_author_id, forwarded_created_at, forwarded_text, forwarded_blocks,
                  message_created_at, message_edited_at, reason, captured_at
              )
-             select batch.snapshot_id, m.workspace_id, m.id, m.channel_id, m.author_id, m.seq, m.kind, m.text, m.thread_id, m.broadcast,
-                    m.forwarded_message_id, m.forwarded_channel_id, m.forwarded_author_id, m.forwarded_created_at, m.forwarded_text,
+             select batch.snapshot_id, m.workspace_id, m.id, m.channel_id, m.author_id, m.seq, m.kind, m.text, m.blocks, m.thread_id, m.broadcast,
+                    m.forwarded_message_id, m.forwarded_channel_id, m.forwarded_author_id, m.forwarded_created_at, m.forwarded_text, m.forwarded_blocks,
                     m.created_at, m.edited_at, 'channel_deleted', $3
                from unnest($1::uuid[], $2::uuid[]) as batch(message_id, snapshot_id)
                join messages m on m.id = batch.message_id",
@@ -1627,6 +1641,8 @@ struct ExpiredMessageRow {
     kind: MessageKind,
     /// Message body text.
     text: String,
+    /// Interactive blocks attached to the message.
+    blocks: Json<Vec<Block>>,
     /// Thread root ID if this is a reply.
     thread_id: Option<MessageId>,
     /// Whether a reply also showed in the channel timeline.
@@ -1649,6 +1665,8 @@ struct ExpiredMessageRow {
     forwarded_created_at: Option<jiff_sqlx::Timestamp>,
     /// Forwarded original text, if any.
     forwarded_text: Option<String>,
+    /// Forwarded original blocks, if any.
+    forwarded_blocks: Option<Json<Vec<Block>>>,
     /// Whether this top-level root still has at least one non-deleted reply newer than the cutoff.
     has_live_newer_reply: bool,
 }
@@ -1894,9 +1912,9 @@ async fn enforce_retention_in_change(
     // Order replies before roots so expired replies are removed before their parent root, avoiding
     // unnecessary tombstoning when an entire thread has expired.
     let candidates: Vec<ExpiredMessageRow> = sqlx::query_as(
-        "select m.id, m.seq, m.author_id, m.kind, m.text, m.thread_id, m.broadcast, m.mentions_everyone,
+        "select m.id, m.seq, m.author_id, m.kind, m.text, m.blocks, m.thread_id, m.broadcast, m.mentions_everyone,
                 m.created_at, m.edited_at, m.deleted_at,
-                m.forwarded_message_id, m.forwarded_channel_id, m.forwarded_author_id, m.forwarded_created_at, m.forwarded_text,
+                m.forwarded_message_id, m.forwarded_channel_id, m.forwarded_author_id, m.forwarded_created_at, m.forwarded_text, m.forwarded_blocks,
                 (m.thread_id is null and exists (
                     select 1 from messages r
                      where r.thread_id = m.id
@@ -2017,11 +2035,11 @@ async fn enforce_retention_in_change(
         if is_held && row.deleted_at.is_none() {
             sqlx::query(
                 "insert into preserved_messages (
-                     id, workspace_id, message_id, channel_id, author_id, seq, kind, text, thread_id, broadcast,
-                     forwarded_message_id, forwarded_channel_id, forwarded_author_id, forwarded_created_at, forwarded_text,
+                     id, workspace_id, message_id, channel_id, author_id, seq, kind, text, blocks, thread_id, broadcast,
+                     forwarded_message_id, forwarded_channel_id, forwarded_author_id, forwarded_created_at, forwarded_text, forwarded_blocks,
                      message_created_at, message_edited_at, reason, captured_at
                  )
-                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, 'expired', $18)",
+                 values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 'expired', $20)",
             )
             .bind(PreservedMessageId::new())
             .bind(workspace)
@@ -2031,6 +2049,7 @@ async fn enforce_retention_in_change(
             .bind(row.seq)
             .bind(row.kind)
             .bind(&row.text)
+            .bind(Json(&row.blocks.0))
             .bind(row.thread_id)
             .bind(row.broadcast)
             .bind(row.forwarded_message_id)
@@ -2038,6 +2057,7 @@ async fn enforce_retention_in_change(
             .bind(row.forwarded_author_id)
             .bind(row.forwarded_created_at)
             .bind(row.forwarded_text.as_deref())
+            .bind(row.forwarded_blocks.as_ref().map(|b| Json(&b.0)))
             .bind(row.created_at)
             .bind(row.edited_at)
             .bind(now_sql)
@@ -2127,12 +2147,14 @@ async fn enforce_retention_in_change(
         .await?;
     }
 
-    // 2. Files & forwarded files: remove forward links first so files shared only inside this batch
-    //    are deleted, while files still referenced by another kept message stay intact.
-    let released_forwards: Vec<FileId> = sqlx::query_scalar("delete from forwarded_files where message_id = any($1) returning file_id")
+    // 2. Files, block images & forwarded files: remove forward and block links first so files
+    //    shared only inside this batch are deleted, while files still referenced by another kept
+    //    message stay intact.
+    let mut released_forwards: Vec<FileId> = sqlx::query_scalar("delete from forwarded_files where message_id = any($1) returning file_id")
         .bind(&all_ids)
         .fetch_all(change.db())
         .await?;
+    released_forwards.extend(crate::apps::blocks::clear_for_messages(change.db(), &all_ids).await?);
 
     sqlx::query(
         "update files f
@@ -2140,6 +2162,7 @@ async fn enforce_retention_in_change(
           where f.message_id = any($1)
             and (
                 exists (select 1 from forwarded_files ff where ff.file_id = f.id)
+                or exists (select 1 from message_block_files mbf where mbf.file_id = f.id)
                 or exists (select 1 from scheduled_message_files smf where smf.file_id = f.id)
                 or exists (select 1 from workspaces w where w.icon_file_id = f.id)
             )",
@@ -2160,6 +2183,7 @@ async fn enforce_retention_in_change(
               where f.id = any($1)
                 and f.message_id is null
                 and not exists (select 1 from forwarded_files ff where ff.file_id = f.id)
+                and not exists (select 1 from message_block_files mbf where mbf.file_id = f.id)
                 and not exists (select 1 from scheduled_message_files smf where smf.file_id = f.id)
                 and not exists (select 1 from workspaces w where w.icon_file_id = f.id)
              returning storage_key, thumbnail_key",
@@ -2266,11 +2290,13 @@ async fn enforce_retention_in_change(
         sqlx::query(
             "update messages
                 set text = '',
+                    blocks = '[]'::jsonb,
                     forwarded_message_id = null,
                     forwarded_channel_id = null,
                     forwarded_author_id = null,
                     forwarded_created_at = null,
                     forwarded_text = null,
+                    forwarded_blocks = null,
                     mentions_everyone = false,
                     has_link = false,
                     deleted_at = $2
@@ -2298,7 +2324,7 @@ async fn enforce_retention_in_change(
             set last_seq = coalesce(
                 (select max(seq) from messages
                   where channel_id = $1
-                    and kind = 'text'
+                    and kind in ('text', 'action')
                     and deleted_at is null
                     and (thread_id is null or broadcast)),
                 0

@@ -374,8 +374,17 @@ async fn bot_tokens_enforce_scopes_deny_by_default_and_isolate_channels_and_work
 
     // Missing scopes are refused clearly.
     assert_eq!(
-        bot.refused(Post { channel: general, text: "nope".into(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: vec![] })
-            .await,
+        bot.refused(Post {
+            channel: general,
+            text: "nope".into(),
+            thread: None,
+            broadcast: false,
+            nonce: Uuid::new_v4(),
+            files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new()
+        })
+        .await,
         ErrorCode::Forbidden
     );
     assert_eq!(
@@ -430,6 +439,8 @@ async fn bot_tokens_enforce_scopes_deny_by_default_and_isolate_channels_and_work
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![secret_file.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -493,9 +504,9 @@ async fn bot_tokens_enforce_scopes_deny_by_default_and_isolate_channels_and_work
 
     // `messages:write` lets the bot post, edit, and delete its OWN messages, never someone else's.
     let bot_msg = bot.post(general, "Initial").await;
-    let edited = bot.call(EditMessage { message: bot_msg.id, text: "Updated".into() }).await.unwrap();
+    let edited = bot.call(EditMessage { message: bot_msg.id, text: "Updated".into(), blocks: None }).await.unwrap();
     assert_eq!(edited.text, "Updated");
-    assert_eq!(bot.refused(EditMessage { message: ada_msg.id, text: "Hijack".into() }).await, ErrorCode::Forbidden);
+    assert_eq!(bot.refused(EditMessage { message: ada_msg.id, text: "Hijack".into(), blocks: None }).await, ErrorCode::Forbidden);
     assert_eq!(bot.refused(DeleteMessage { message: ada_msg.id }).await, ErrorCode::Forbidden);
     bot.call(DeleteMessage { message: bot_msg.id }).await.unwrap();
 
@@ -518,6 +529,8 @@ async fn bot_tokens_enforce_scopes_deny_by_default_and_isolate_channels_and_work
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![owner_file.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();

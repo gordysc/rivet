@@ -259,6 +259,7 @@ fn message(n: u128, channel: u128, author: u128, minutes: i64, text: &str) -> Me
         seq: EventSeq(1_000 - minutes.min(999)),
         author: member_id(author),
         text: text.into(),
+        blocks: Vec::new(),
         kind: MessageKind::Text,
         thread: None,
         broadcast: false,
@@ -666,6 +667,8 @@ pub fn offline_scene(app: &mut App) {
         broadcast: false,
         nonce: id(4, n),
         files: Vec::new(),
+        kind: Default::default(),
+        blocks: Vec::new(),
     };
     if let Some(home) = &mut app.home {
         home.connection = Connection::Offline;
@@ -1342,6 +1345,7 @@ fn demo_pins() -> Vec<Pin> {
             author: member_id(YUKI),
             created_at: ago(180),
             text: "Packaging sign-off is locked for Monday's print run.".into(),
+            blocks: Vec::new(),
             files: vec![files[1].clone()],
         }));
         Pin { channel: channel_id(LAUNCH), message, pinned_by: member_id(INGRID), pinned_at: ago(95) }

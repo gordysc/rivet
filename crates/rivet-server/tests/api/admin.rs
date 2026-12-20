@@ -481,6 +481,8 @@ async fn workspace_settings_icon_and_enforcement(db: PgPool) {
                 broadcast: false,
                 nonce: Uuid::new_v4(),
                 files: vec![png.id],
+                kind: Default::default(),
+                blocks: Vec::new()
             })
             .await,
         ErrorCode::Conflict
@@ -511,12 +513,14 @@ async fn workspace_settings_icon_and_enforcement(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new()
         })
         .await,
         ErrorCode::Forbidden
     );
     let bobs_msg = bob.post(general, "plain hello").await;
-    assert_eq!(bob.refused(EditMessage { message: bobs_msg.id, text: "now <!here>".into() }).await, ErrorCode::Forbidden);
+    assert_eq!(bob.refused(EditMessage { message: bobs_msg.id, text: "now <!here>".into(), blocks: None }).await, ErrorCode::Forbidden);
     assert!(admin.post(general, "admins can <!channel>").await.text.contains("<!channel>"));
 
     // Owner-only policies block Admins from acting AND from lowering the policy back.
@@ -535,16 +539,19 @@ async fn workspace_settings_icon_and_enforcement(db: PgPool) {
     owner.call(UpdateWorkspaceSettings { message_edit_window: Some(EditWindow::Seconds(60)), ..Default::default() }).await.unwrap();
     let timed = bob.post(general, "v1").await;
     clock.advance(Duration::from_secs(30));
-    assert_eq!(bob.call(EditMessage { message: timed.id, text: "v2".into() }).await.unwrap().text, "v2");
+    assert_eq!(bob.call(EditMessage { message: timed.id, text: "v2".into(), blocks: None }).await.unwrap().text, "v2");
     clock.advance(Duration::from_secs(31));
-    assert_eq!(bob.refused(EditMessage { message: timed.id, text: "v3".into() }).await, ErrorCode::Forbidden);
+    assert_eq!(bob.refused(EditMessage { message: timed.id, text: "v3".into(), blocks: None }).await, ErrorCode::Forbidden);
 
     owner.call(UpdateWorkspaceSettings { message_edit_window: Some(EditWindow::Never), ..Default::default() }).await.unwrap();
     let fresh = bob.post(general, "immutable").await;
-    assert_eq!(bob.refused(EditMessage { message: fresh.id, text: "changed".into() }).await, ErrorCode::Forbidden);
+    assert_eq!(bob.refused(EditMessage { message: fresh.id, text: "changed".into(), blocks: None }).await, ErrorCode::Forbidden);
 
     owner.call(UpdateWorkspaceSettings { message_edit_window: Some(EditWindow::Always), ..Default::default() }).await.unwrap();
-    assert_eq!(bob.call(EditMessage { message: fresh.id, text: "editable again".into() }).await.unwrap().text, "editable again");
+    assert_eq!(
+        bob.call(EditMessage { message: fresh.id, text: "editable again".into(), blocks: None }).await.unwrap().text,
+        "editable again"
+    );
 }
 
 /// Verifies owner-only audit log paging, formula-safe CSV export, and absence of secrets.
@@ -665,6 +672,8 @@ async fn deactivated_and_expired_guests_excluded_from_search_threads_and_icon_se
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![shared_file.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -690,6 +699,8 @@ async fn deactivated_and_expired_guests_excluded_from_search_threads_and_icon_se
         broadcast: false,
         nonce: Uuid::new_v4(),
         files: vec![],
+        kind: Default::default(),
+        blocks: Vec::new(),
     })
     .await
     .unwrap();
@@ -758,6 +769,8 @@ async fn deactivated_and_expired_guests_excluded_from_search_threads_and_icon_se
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -769,6 +782,8 @@ async fn deactivated_and_expired_guests_excluded_from_search_threads_and_icon_se
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -815,6 +830,8 @@ async fn guest_channel_and_role_changes_sync_threads_unread_and_saved(db: PgPool
         broadcast: false,
         nonce: Uuid::new_v4(),
         files: vec![],
+        kind: Default::default(),
+        blocks: Vec::new(),
     })
     .await
     .unwrap();
@@ -825,6 +842,8 @@ async fn guest_channel_and_role_changes_sync_threads_unread_and_saved(db: PgPool
         broadcast: false,
         nonce: Uuid::new_v4(),
         files: vec![],
+        kind: Default::default(),
+        blocks: Vec::new(),
     })
     .await
     .unwrap();
@@ -836,6 +855,8 @@ async fn guest_channel_and_role_changes_sync_threads_unread_and_saved(db: PgPool
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -851,6 +872,8 @@ async fn guest_channel_and_role_changes_sync_threads_unread_and_saved(db: PgPool
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -864,6 +887,8 @@ async fn guest_channel_and_role_changes_sync_threads_unread_and_saved(db: PgPool
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -905,6 +930,8 @@ async fn guest_channel_and_role_changes_sync_threads_unread_and_saved(db: PgPool
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -967,6 +994,8 @@ async fn guest_channel_and_role_changes_sync_threads_unread_and_saved(db: PgPool
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -978,6 +1007,8 @@ async fn guest_channel_and_role_changes_sync_threads_unread_and_saved(db: PgPool
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();

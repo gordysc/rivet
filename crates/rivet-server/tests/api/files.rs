@@ -22,7 +22,16 @@ use crate::harness::{Person, serve_temp, server_pool};
 
 /// Builds a [`Post`] carrying `files` with a fresh random nonce.
 fn post_with_files(channel: ChannelId, text: &str, files: Vec<FileId>) -> Post {
-    Post { channel, text: text.into(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files }
+    Post {
+        channel,
+        text: text.into(),
+        thread: None,
+        broadcast: false,
+        nonce: Uuid::new_v4(),
+        files,
+        kind: Default::default(),
+        blocks: Vec::new(),
+    }
 }
 
 /// Counts regular files left anywhere under `root`.
@@ -337,8 +346,16 @@ async fn attachment_rules_and_nonce_retries(db: PgPool) {
     assert_eq!(ada.refused(post_with_files(general, "", too_many)).await, ErrorCode::Invalid);
 
     // Retrying the same nonce with the same file succeeds idempotently without attaching twice.
-    let retryable =
-        Post { channel: general, text: String::new(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: vec![adas_file.id] };
+    let retryable = Post {
+        channel: general,
+        text: String::new(),
+        thread: None,
+        broadcast: false,
+        nonce: Uuid::new_v4(),
+        files: vec![adas_file.id],
+        kind: Default::default(),
+        blocks: Vec::new(),
+    };
     let sends = (0..4).map(|_| ada.call(retryable.clone()));
     let results = futures_util::future::join_all(sends).await;
     let first = results[0].as_ref().unwrap();
@@ -353,9 +370,9 @@ async fn attachment_rules_and_nonce_retries(db: PgPool) {
     assert_eq!(ada.refused(post_with_files(general, "again", vec![adas_file.id])).await, ErrorCode::Conflict);
 
     // Editing a message with files to empty text is allowed.
-    let edited = ada.call(EditMessage { message: first.id, text: "caption".into() }).await.unwrap();
+    let edited = ada.call(EditMessage { message: first.id, text: "caption".into(), blocks: None }).await.unwrap();
     assert_eq!(edited.text, "caption");
-    let cleared = ada.call(EditMessage { message: first.id, text: String::new() }).await.unwrap();
+    let cleared = ada.call(EditMessage { message: first.id, text: String::new(), blocks: None }).await.unwrap();
     assert!(cleared.text.is_empty());
     assert_eq!(cleared.files.len(), 1);
 }

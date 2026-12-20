@@ -564,6 +564,7 @@ impl MemberPatch {
 
 /// One entry in a [`Timeline`]: either a message from the server or one still being sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(clippy::large_enum_variant, reason = "nearly every timeline item is a confirmed message")]
 pub enum Item {
     /// Confirmed by the server.
     Message(Message),
@@ -1734,7 +1735,11 @@ impl Store {
                     }
                 }
             }
-            Signal::Unknown => {}
+            Signal::EphemeralMessage { .. }
+            | Signal::ModalOpened { .. }
+            | Signal::ModalUpdated { .. }
+            | Signal::ModalClosed { .. }
+            | Signal::Unknown => {}
         }
     }
 
@@ -5645,7 +5650,16 @@ mod tests {
 
         // Case 1: post_started -> HTTP post_finished -> gateway Event::MessagePosted.
         let nonce1 = Uuid::new_v4();
-        let post1 = Post { channel: general, text: "hello".into(), thread: None, broadcast: false, nonce: nonce1, files: Vec::new() };
+        let post1 = Post {
+            channel: general,
+            text: "hello".into(),
+            thread: None,
+            broadcast: false,
+            nonce: nonce1,
+            files: Vec::new(),
+            kind: Default::default(),
+            blocks: Vec::new(),
+        };
         store.post_started(&post1, ts(10));
         assert_eq!(texts(store.timeline(general).unwrap()), ["pending:hello"]);
 
@@ -5660,7 +5674,16 @@ mod tests {
 
         // Case 2: post_started -> gateway Event::MessagePosted -> HTTP post_finished (reverse order).
         let nonce2 = Uuid::new_v4();
-        let post2 = Post { channel: general, text: "world".into(), thread: None, broadcast: false, nonce: nonce2, files: Vec::new() };
+        let post2 = Post {
+            channel: general,
+            text: "world".into(),
+            thread: None,
+            broadcast: false,
+            nonce: nonce2,
+            files: Vec::new(),
+            kind: Default::default(),
+            blocks: Vec::new(),
+        };
         store.post_started(&post2, ts(11));
         assert_eq!(texts(store.timeline(general).unwrap()), ["hello", "pending:world"]);
 
@@ -5689,7 +5712,16 @@ mod tests {
         );
 
         let nonce = Uuid::new_v4();
-        let post = Post { channel: general, text: "retry me".into(), thread: None, broadcast: false, nonce, files: Vec::new() };
+        let post = Post {
+            channel: general,
+            text: "retry me".into(),
+            thread: None,
+            broadcast: false,
+            nonce,
+            files: Vec::new(),
+            kind: Default::default(),
+            blocks: Vec::new(),
+        };
         store.post_started(&post, ts(10));
         assert_eq!(texts(store.timeline(general).unwrap()), ["pending:retry me"]);
 
@@ -6077,7 +6109,16 @@ mod tests {
 
         // Pending post started before page loads still appears once Latest page is added.
         let nonce = Uuid::new_v4();
-        let post = Post { channel: target_channel, text: "early".into(), thread: None, broadcast: false, nonce, files: Vec::new() };
+        let post = Post {
+            channel: target_channel,
+            text: "early".into(),
+            thread: None,
+            broadcast: false,
+            nonce,
+            files: Vec::new(),
+            kind: Default::default(),
+            blocks: Vec::new(),
+        };
         store.post_started(&post, ts(11));
         store.add_page(
             History { channel: target_channel, thread: None, from: Anchor::Latest, limit: 20 },
@@ -6365,7 +6406,16 @@ mod tests {
         );
 
         let nonce = Uuid::new_v4();
-        let post = Post { channel: general, text: "ephemeral".into(), thread: None, broadcast: false, nonce, files: Vec::new() };
+        let post = Post {
+            channel: general,
+            text: "ephemeral".into(),
+            thread: None,
+            broadcast: false,
+            nonce,
+            files: Vec::new(),
+            kind: Default::default(),
+            blocks: Vec::new(),
+        };
         store.post_started(&post, ts(6));
 
         // Confirmed over gateway at seq 6, then deleted at seq 7.
@@ -7057,7 +7107,16 @@ mod tests {
         let dm_nonce = Uuid::new_v4();
 
         old.post_started(
-            &Post { channel: general, text: "still failed".into(), thread: None, broadcast: false, nonce: failed_nonce, files: Vec::new() },
+            &Post {
+                channel: general,
+                text: "still failed".into(),
+                thread: None,
+                broadcast: false,
+                nonce: failed_nonce,
+                files: Vec::new(),
+                kind: Default::default(),
+                blocks: Vec::new(),
+            },
             ts(10),
         );
         old.post_failed(failed_nonce, ApiError::new(ErrorCode::Unreachable, "offline"));
@@ -7069,6 +7128,8 @@ mod tests {
                 broadcast: false,
                 nonce: landed_nonce,
                 files: Vec::new(),
+                kind: Default::default(),
+                blocks: Vec::new(),
             },
             ts(11),
         );
@@ -7081,11 +7142,22 @@ mod tests {
                 broadcast: false,
                 nonce: inflight_nonce,
                 files: Vec::new(),
+                kind: Default::default(),
+                blocks: Vec::new(),
             },
             ts(12),
         );
         old.post_started(
-            &Post { channel: dm, text: "lost channel".into(), thread: None, broadcast: false, nonce: dm_nonce, files: Vec::new() },
+            &Post {
+                channel: dm,
+                text: "lost channel".into(),
+                thread: None,
+                broadcast: false,
+                nonce: dm_nonce,
+                files: Vec::new(),
+                kind: Default::default(),
+                blocks: Vec::new(),
+            },
             ts(13),
         );
 
@@ -7845,7 +7917,16 @@ mod tests {
         let nonce = Uuid::new_v4();
         let file = FileId::new();
         store.post_started(
-            &Post { channel: general, text: "broadcast reply".into(), thread: Some(root), broadcast: true, nonce, files: vec![file] },
+            &Post {
+                channel: general,
+                text: "broadcast reply".into(),
+                thread: Some(root),
+                broadcast: true,
+                nonce,
+                files: vec![file],
+                kind: Default::default(),
+                blocks: Vec::new(),
+            },
             ts(10),
         );
         let info = store.pending_send(nonce).expect("pending send tracked");
@@ -8200,6 +8281,7 @@ mod tests {
             created_at: ts(4),
             text: format!("<!here> <@{}> secret note", me.id),
             files: vec![file],
+            blocks: Vec::new(),
         }));
 
         // Mentions inside `forwarded.text` do not arrive in `mentions` and must not notify or increment unreads.

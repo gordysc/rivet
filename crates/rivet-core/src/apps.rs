@@ -8,6 +8,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::account::Secret;
+use crate::blocks::Block;
 use crate::channel::ChannelKind;
 use crate::workspace::Role;
 use crate::{ApiError, AppEventId, BotAppId, BotTokenId, ChannelId, Empty, MemberId, MessageId, WebhookId, WorkspaceId, method};
@@ -66,11 +67,17 @@ pub enum BotScope {
     /// Upload files and rename or delete the bot's own files.
     #[serde(rename = "files:write")]
     FilesWrite,
+    /// Register and receive workspace slash commands.
+    #[serde(rename = "commands")]
+    Commands,
+    /// Receive interactive block actions and modal callbacks, and open or update modals.
+    #[serde(rename = "interactions")]
+    Interactions,
 }
 
 impl BotScope {
     /// Every defined bot scope, in canonical order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::ChannelsRead,
         Self::MessagesRead,
         Self::MessagesWrite,
@@ -78,6 +85,8 @@ impl BotScope {
         Self::PeopleRead,
         Self::FilesRead,
         Self::FilesWrite,
+        Self::Commands,
+        Self::Interactions,
     ];
 
     /// The wire and database name of this scope, such as `"messages:write"`.
@@ -91,6 +100,8 @@ impl BotScope {
             Self::PeopleRead => "people:read",
             Self::FilesRead => "files:read",
             Self::FilesWrite => "files:write",
+            Self::Commands => "commands",
+            Self::Interactions => "interactions",
         }
     }
 
@@ -104,6 +115,8 @@ impl BotScope {
             Self::PeopleRead => 1 << 4,
             Self::FilesRead => 1 << 5,
             Self::FilesWrite => 1 << 6,
+            Self::Commands => 1 << 7,
+            Self::Interactions => 1 << 8,
         }
     }
 }
@@ -126,6 +139,8 @@ impl FromStr for BotScope {
             "people:read" => Ok(Self::PeopleRead),
             "files:read" => Ok(Self::FilesRead),
             "files:write" => Ok(Self::FilesWrite),
+            "commands" => Ok(Self::Commands),
+            "interactions" => Ok(Self::Interactions),
             _ => Err(ApiError::invalid("That isn't a recognised app scope.")),
         }
     }
@@ -634,6 +649,9 @@ pub struct AppEventMessage {
     pub author_id: MemberId,
     /// Message text in Rivet mrkdwn.
     pub text: String,
+    /// Interactive blocks attached to this message, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<Block>,
     /// Root message ID when this message is a thread reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<MessageId>,
@@ -1129,6 +1147,7 @@ mod tests {
             channel_id: ChannelId::new(),
             author_id: MemberId::new(),
             text: "Deploy v2".into(),
+            blocks: Vec::new(),
             thread_id: None,
             broadcast: false,
             created_at: now,

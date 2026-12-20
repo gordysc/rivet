@@ -1614,7 +1614,16 @@ impl App {
             home.manual_unread.remove(&place.channel);
         }
         let nonce = Uuid::new_v4();
-        let post = Post { channel: place.channel, text, thread: place.thread, broadcast, nonce, files: file_ids };
+        let post = Post {
+            channel: place.channel,
+            text,
+            thread: place.thread,
+            broadcast,
+            nonce,
+            files: file_ids,
+            kind: Default::default(),
+            blocks: Vec::new(),
+        };
         home.attach.record_pending(nonce, files);
         home.store.post_started(&post, now);
         if let Some(transcript) = home.transcript_at(place) {
@@ -1658,8 +1667,19 @@ impl App {
                 broadcast: p.broadcast,
                 nonce,
                 files: if p.files.is_empty() { attach_files } else { p.files },
+                kind: Default::default(),
+                blocks: Vec::new(),
             },
-            None => Post { channel: place.channel, text, thread: place.thread, broadcast: false, nonce, files: attach_files },
+            None => Post {
+                channel: place.channel,
+                text,
+                thread: place.thread,
+                broadcast: false,
+                nonce,
+                files: attach_files,
+                kind: Default::default(),
+                blocks: Vec::new(),
+            },
         };
         self.post(post);
         self.changed();
@@ -1771,7 +1791,7 @@ impl App {
         // Record the event sequence before sending so a stale edit reply cannot overwrite a newer
         // gateway update that arrives first.
         let since = home.store.seq();
-        self.backend.call(Edit { message, text }, move |app, answer| {
+        self.backend.call(Edit { message, text, blocks: None }, move |app, answer| {
             app.edit_finished(session, since, submitted_raw, submitted_trimmed, answer);
         });
     }

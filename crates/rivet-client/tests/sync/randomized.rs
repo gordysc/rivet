@@ -88,7 +88,16 @@ impl Run {
     /// Queues Ada's successful answers and discards failed sends after marking them failed.
     async fn post(&mut self, who: usize, (channel, thread): View, broadcast: bool, mention: bool) -> Result<Message, ErrorCode> {
         let nonce = Uuid::from_u128(self.rng.random());
-        let request = Post { channel, thread, broadcast, text: self.text(mention), nonce, files: Vec::new() };
+        let request = Post {
+            channel,
+            thread,
+            broadcast,
+            text: self.text(mention),
+            nonce,
+            files: Vec::new(),
+            kind: Default::default(),
+            blocks: Vec::new(),
+        };
         if who == 0 {
             self.live.post_started(&request, Timestamp::UNIX_EPOCH);
         }
@@ -147,7 +156,7 @@ impl Run {
         let first = self.post(1, view, false, mention).await.unwrap();
         eprintln!("Bob posts {} with mention={mention}, then toggles it", first.seq);
         self.page(view).await;
-        let edit = Edit { message: first.id, text: self.text(!mention) };
+        let edit = Edit { message: first.id, text: self.text(!mention), blocks: None };
         let edited = self.people[1].call(edit).await.unwrap();
         self.page(view).await;
         while !self.held.is_empty() {
@@ -171,7 +180,7 @@ impl Run {
         let root = self.post(1, (other, None), false, false).await.unwrap();
         let old = self.post(1, (edited, None), false, false).await.unwrap();
         self.page((edited, None)).await;
-        let edit = Edit { message: old.id, text: self.text(false) };
+        let edit = Edit { message: old.id, text: self.text(false), blocks: None };
         self.people[1].call(edit).await.unwrap();
         let sent = self.post(0, (deleted, None), false, false).await.unwrap();
         self.people[0].call(Delete { message: sent.id }).await.unwrap();
@@ -238,7 +247,7 @@ impl Run {
                 5 | 6 if !target.deleted => {
                     let add = !target.text.contains("<@");
                     eprintln!("edit {} mention={add}", target.seq);
-                    let edit = Edit { message, text: self.text(add) };
+                    let edit = Edit { message, text: self.text(add), blocks: None };
                     messages[index] = self.people[author].call(edit).await.unwrap();
                 }
                 7 if !target.deleted => {

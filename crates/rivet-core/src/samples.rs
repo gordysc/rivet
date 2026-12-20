@@ -97,6 +97,7 @@ pub fn message(text: &str) -> Message {
         seq: EventSeq(1),
         author: MEMBER,
         text: text.into(),
+        blocks: Vec::new(),
         kind: MessageKind::Text,
         thread: None,
         broadcast: false,

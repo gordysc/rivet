@@ -7,6 +7,7 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::blocks::Block;
 use crate::channel::Channel;
 use crate::file::FileKind;
 use crate::message::MessageKind;
@@ -266,6 +267,9 @@ pub struct PreservedForwarded {
     pub created_at: Timestamp,
     /// Text of the original message at forward time.
     pub text: String,
+    /// Blocks of the original message at forward time, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<Block>,
 }
 
 /// One message version preserved in the hold vault, reachable only to workspace owners.
@@ -285,6 +289,9 @@ pub struct PreservedMessage {
     pub kind: MessageKind,
     /// Preserved message body.
     pub text: String,
+    /// Preserved interactive blocks attached to the message, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<Block>,
     /// Thread root ID when this message was a reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread: Option<MessageId>,

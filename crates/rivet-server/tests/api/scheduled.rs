@@ -120,7 +120,9 @@ async fn scheduled_lifecycle_files_threads_dms_guests_and_privacy(db: PgPool) {
             thread: None,
             broadcast: false,
             nonce: Uuid::new_v4(),
-            files: vec![f1.id]
+            files: vec![f1.id],
+            kind: Default::default(),
+            blocks: Vec::new()
         })
         .await,
         ErrorCode::Conflict
@@ -941,6 +943,8 @@ async fn channel_delete_fails_scheduled_and_unlinks_reminders(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![ada_file.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();

@@ -1,7 +1,7 @@
 //! Personal saved messages, visible only to the member who saved them.
 
 use jiff::Timestamp;
-use rivet_core::message::{Message, MessageKind};
+use rivet_core::message::Message;
 use rivet_core::saved::{DueChange, List, ListOutput, MAX_PAGE, Remove, Save, SavedItem, SavedState, Update};
 use rivet_core::workspace::Role;
 use rivet_core::{ApiError, ChannelId, Empty, Event, EventSeq, MessageId};
@@ -79,7 +79,7 @@ async fn save(app: App, actor: Actor, req: Save) -> Result<SavedItem> {
     let req_due = req.due_at.map(pg_timestamp).transpose()?;
     let (mut change, actor) = Change::begin(&app, actor).await?;
     let message = messages::find(change.db(), &actor, req.message).await?;
-    if message.kind != MessageKind::Text {
+    if !message.kind.is_user() {
         return Err(ApiError::invalid("Only regular messages can be saved.").into());
     }
 

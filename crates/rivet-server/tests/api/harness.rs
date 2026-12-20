@@ -307,7 +307,18 @@ impl Person {
 
     /// Posts a plain text message in `channel`.
     pub async fn post(&self, channel: ChannelId, text: &str) -> Message {
-        self.call(Post { channel, text: text.into(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: vec![] }).await.unwrap()
+        self.call(Post {
+            channel,
+            text: text.into(),
+            thread: None,
+            broadcast: false,
+            nonce: Uuid::new_v4(),
+            files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new(),
+        })
+        .await
+        .unwrap()
     }
 
     /// Uploads raw bytes via `POST /files?name=...`.

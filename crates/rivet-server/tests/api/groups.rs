@@ -636,7 +636,7 @@ async fn group_mentions_notify_channel_members_once_and_reuse_direct_mention_pat
             break;
         }
     }
-    owner.call(EditMessage { message: plain_msg.id, text: format!("plain update for {tag}") }).await.unwrap();
+    owner.call(EditMessage { message: plain_msg.id, text: format!("plain update for {tag}"), blocks: None }).await.unwrap();
     loop {
         let (_, ev) = bob_ws.event().await;
         if let Event::MembershipUpdated { channel, membership } = ev
@@ -646,7 +646,7 @@ async fn group_mentions_notify_channel_members_once_and_reuse_direct_mention_pat
             break;
         }
     }
-    owner.call(EditMessage { message: plain_msg.id, text: "plain update resolved".into() }).await.unwrap();
+    owner.call(EditMessage { message: plain_msg.id, text: "plain update resolved".into(), blocks: None }).await.unwrap();
     loop {
         let (_, ev) = bob_ws.event().await;
         if let Event::MembershipUpdated { channel, membership } = ev
@@ -668,6 +668,8 @@ async fn group_mentions_notify_channel_members_once_and_reuse_direct_mention_pat
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();

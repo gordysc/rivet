@@ -539,7 +539,7 @@ async fn all_workspace_event_types_deliver_signed_public_payloads(db: PgPool) {
     // 1. Message posted mentioning the bot -> both `message.posted` and `app.mention`.
     let posted = owner.post(general, &format!("Hey <@{}> ship it", app.bot_member)).await;
     // 2. Edit the message -> `message.edited`.
-    owner.call(EditMessage { message: posted.id, text: format!("Hey <@{}> shipped!", app.bot_member) }).await.unwrap();
+    owner.call(EditMessage { message: posted.id, text: format!("Hey <@{}> shipped!", app.bot_member), blocks: None }).await.unwrap();
     // 3. Thread reply updates the root's reply count, which must NOT trigger a fake `message.edited`.
     let reply = owner
         .call(PostMessage {
@@ -549,6 +549,8 @@ async fn all_workspace_event_types_deliver_signed_public_payloads(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -975,7 +977,7 @@ async fn bot_never_receives_its_own_messages_or_webhook_posts(db: PgPool) {
     let created_token = owner.call(CreateToken { app: app.id, name: "Bot".into() }).await.unwrap();
     let bot = bot_client(&owner, created_token.token);
     let bot_msg = bot.post(general, &format!("Self ping <@{}>", app.bot_member)).await;
-    bot.call(EditMessage { message: bot_msg.id, text: "Self edited".into() }).await.unwrap();
+    bot.call(EditMessage { message: bot_msg.id, text: "Self edited".into(), blocks: None }).await.unwrap();
     bot.call(React { message: bot_msg.id, emoji: "wave".into(), on: true }).await.unwrap();
     bot.call(React { message: bot_msg.id, emoji: "wave".into(), on: false }).await.unwrap();
     bot.call(DeleteMessage { message: bot_msg.id }).await.unwrap();

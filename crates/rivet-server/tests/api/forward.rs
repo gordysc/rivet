@@ -156,7 +156,7 @@ async fn forward_snapshot_chained_nonce_threads_mentions_and_access(db: PgPool) 
 
     // 3. Editing and then deleting the original message does not change the forwarded snapshot,
     // and forwarding a deleted message is refused.
-    ada.call(Edit { message: orig.id, text: "edited original".into() }).await.unwrap();
+    ada.call(Edit { message: orig.id, text: "edited original".into(), blocks: None }).await.unwrap();
     ada.call(DeleteMessage { message: orig.id }).await.unwrap();
     assert_eq!(
         ada.refused(Forward {
@@ -233,6 +233,8 @@ async fn forward_files_guest_privacy_original_deletion_sweep_and_global_file_del
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![f1.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -244,6 +246,8 @@ async fn forward_files_guest_privacy_original_deletion_sweep_and_global_file_del
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![f2.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -406,6 +410,8 @@ async fn channel_delete_with_mixed_files_and_forward_channel_delete(db: PgPool) 
         broadcast: false,
         nonce: Uuid::new_v4(),
         files: vec![f_drop_1.id],
+        kind: Default::default(),
+        blocks: Vec::new(),
     })
     .await
     .unwrap();
@@ -417,6 +423,8 @@ async fn channel_delete_with_mixed_files_and_forward_channel_delete(db: PgPool) 
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![f_keep_1.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -441,6 +449,8 @@ async fn channel_delete_with_mixed_files_and_forward_channel_delete(db: PgPool) 
         broadcast: false,
         nonce: Uuid::new_v4(),
         files: vec![f_drop_2.id],
+        kind: Default::default(),
+        blocks: Vec::new(),
     })
     .await
     .unwrap();
@@ -452,6 +462,8 @@ async fn channel_delete_with_mixed_files_and_forward_channel_delete(db: PgPool) 
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![f_keep_2.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -528,6 +540,8 @@ async fn forward_file_name_snapshot_search_and_files_list(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![plan.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -590,7 +604,7 @@ async fn forward_file_name_snapshot_search_and_files_list(db: PgPool) {
     assert_eq!(by_bob.iter().map(|h| h.message.id).collect::<Vec<_>>(), [chained.id]);
 
     // `has:link` and `has:file` match forwarded content, even after editing commentary text.
-    ada.call(Edit { message: fwd.id, text: "edited commentary".into() }).await.unwrap();
+    ada.call(Edit { message: fwd.id, text: "edited commentary".into(), blocks: None }).await.unwrap();
     let link_hits = bob
         .call(SearchMessages { query: "has:link in:#general".into(), sort: Sort::Newest, zone: None, after: None, limit: None })
         .await
