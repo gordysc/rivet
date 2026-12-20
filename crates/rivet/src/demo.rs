@@ -1728,20 +1728,51 @@ pub fn set_status_emoji_search_scene(app: &mut App) {
     app.emoji_picker_query_changed();
 }
 
+/// Opens the "Edit profile" dialog on Maya's profile and hands it to `change`.
+fn edit_profile(app: &mut App, change: impl FnOnce(&mut profile::EditProfileDialog)) {
+    let Some(home) = &app.home else { return };
+    let mut dialog = profile::EditProfileDialog::new(home.store.me(), &app.zone);
+    change(&mut dialog);
+    app.profile.edit_dialog = Some(dialog);
+}
+
 /// The "Edit profile" dialog pre-filled with Maya's profile details.
 pub fn edit_profile_scene(app: &mut App) {
-    if let Some(home) = &app.home {
-        let me = home.store.me();
-        app.profile.edit_dialog = Some(profile::EditProfileDialog {
-            display_name: TextEdit::new(me.display_name.clone()),
-            full_name: TextEdit::new(me.full_name.clone()),
-            title: TextEdit::new(me.title.clone()),
-            pronouns: TextEdit::new(me.pronouns.clone()),
-            phone: TextEdit::new(me.phone.clone()),
-            time_zone: TextEdit::new(me.time_zone.clone().unwrap_or_default()),
-            error: None,
-        });
-    }
+    edit_profile(app, |_| {});
+}
+
+/// The "Edit profile" dialog with its time zone picker open on a search.
+pub fn edit_profile_zones_scene(app: &mut App) {
+    edit_profile(app, |dialog| {
+        let current = dialog.time_zone.clone();
+        dialog.zone_picker.step(rune_kit::ComboboxEvent::Toggle { current: current.as_deref() });
+        *dialog.zone_picker.search_mut() = TextEdit::new("ist");
+        dialog.zone_picker.step(rune_kit::ComboboxEvent::Edited);
+    });
+}
+
+/// The "Edit profile" dialog after a save with no display name and too long a title.
+pub fn edit_profile_error_scene(app: &mut App) {
+    edit_profile(app, |dialog| {
+        dialog.display_name = TextEdit::default();
+        dialog.title = TextEdit::new("Product lead ".repeat(20));
+        dialog.time_zone = None;
+        dialog.tried = true;
+    });
+}
+
+/// The "Edit profile" dialog asking what to do with unsaved edits.
+pub fn edit_profile_discard_scene(app: &mut App) {
+    edit_profile(app, |dialog| {
+        dialog.title = TextEdit::new("Head of product");
+        dialog.confirm_discard = true;
+    });
+}
+
+/// The "Edit profile" dialog at 150% text size, where the preview has no room in a small window.
+pub fn edit_profile_large_text_scene(app: &mut App) {
+    edit_profile_scene(app);
+    app.preferences.text_size = 150;
 }
 
 /// Channel details dialog at 150% text size for verifying large-text layout in small windows.
