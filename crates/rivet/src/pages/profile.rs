@@ -7,14 +7,12 @@
 use jiff::civil::Time;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use rivet_client::store::{MemberPatch, PendingId};
+use rivet_client::store::MemberPatch;
+use rivet_core::MemberId;
 use rivet_core::member::{
-    DndSchedule, MAX_DISPLAY_NAME, MAX_FULL_NAME, MAX_PHONE, MAX_PRONOUNS, MAX_TITLE, Member, SetDnd, Status, Update, UpdateProfile,
-    Weekday,
+    DndSchedule, MAX_DISPLAY_NAME, MAX_FULL_NAME, MAX_PHONE, MAX_PRONOUNS, MAX_TITLE, Member, Status, Update, UpdateProfile, Weekday,
 };
-use rivet_core::presence;
 use rivet_core::workspace::Role;
-use rivet_core::{MemberId, WorkspaceId};
 use rune::{El, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::shell::toolbar_height;
 use rune_kit::{
@@ -245,28 +243,14 @@ impl App {
     /// Optimistically sets whether the reader appears away on all devices, undoing it on refusal.
     pub fn set_away(&mut self, away: bool) {
         self.profile.close_self_menu();
-        let Some(home) = &mut self.home else { return };
-        let workspace = home.store.workspace().id;
-        let pending_id = home.store.begin_away(away);
-        self.backend.call(presence::Set { away }, move |app, answer| {
-            if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
-                return;
-            }
-            match answer {
-                Ok(_) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.finish_away(pending_id);
-                    }
-                }
-                Err(error) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.fail_pending(pending_id);
-                    }
-                    app.toast_error(error.message);
-                }
+        let Some(workspace) = self.home.as_ref().map(|home| home.store.workspace().id) else { return };
+        crate::actions::profile::dispatch_presence(self, away, move |app, answer| {
+            if let Err(error) = answer
+                && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+            {
+                app.toast_error(error.message);
             }
         });
-        self.changed();
     }
 
     /// Optimistically updates the reader's ad-hoc notification pause via `members.setDnd`,
@@ -275,22 +259,17 @@ impl App {
         self.profile.close_self_menu();
         self.notifications.custom_pause_open = false;
         self.notifications.custom_pause_error = None;
-        let Some(home) = &mut self.home else { return };
-        let next_pause = match &pause_until {
-            Update::Keep => return,
-            Update::Clear => None,
-            Update::Set(until) => Some(*until),
-        };
-        let workspace = home.store.workspace().id;
-        let me = home.store.me().id;
-        let Some(pending_id) = home.store.begin_member_update(me, MemberPatch { paused_until: Some(next_pause), ..MemberPatch::default() })
-        else {
+        if pause_until.is_keep() {
             return;
-        };
-        self.backend.call(SetDnd { pause_until, schedule: Update::Keep }, move |app, answer| {
-            apply_member_answer(app, workspace, pending_id, answer);
+        }
+        let Some(workspace) = self.home.as_ref().map(|home| home.store.workspace().id) else { return };
+        crate::actions::profile::dispatch_dnd(self, pause_until, Update::Keep, move |app, answer| {
+            if let Err(error) = answer
+                && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+            {
+                app.toast_error(error.message);
+            }
         });
-        self.changed();
     }
 
     /// Opens the "Edit profile" dialog pre-filled with the reader's current profile fields.
@@ -359,12 +338,15 @@ impl App {
             ..MemberPatch::default()
         };
         let workspace = home.store.workspace().id;
-        let Some(pending_id) = home.store.begin_member_update(current.id, patch) else { return };
+        let member_id = current.id;
         self.profile.edit_dialog = None;
-        self.backend.call(request, move |app, answer| {
-            apply_member_answer(app, workspace, pending_id, answer);
+        crate::actions::profile::dispatch_update_profile(self, member_id, request, patch, move |app, answer| {
+            if let Err(error) = answer
+                && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+            {
+                app.toast_error(error.message);
+            }
         });
-        self.changed();
     }
 }
 
@@ -402,32 +384,6 @@ fn validate_profile(display_name: &str, full_name: &str, title: &str, pronouns: 
         return Some("Use an IANA time zone name, such as America/New_York.".into());
     }
     None
-}
-
-/// Settles an optimistic member mutation via [`rivet_client::store::Store::finish_member_update`]
-/// on success or [`rivet_client::store::Store::fail_pending`] with an error notice on refusal.
-pub(crate) fn apply_member_answer(
-    app: &mut App,
-    workspace: WorkspaceId,
-    pending_id: PendingId,
-    answer: Result<Member, rivet_core::ApiError>,
-) {
-    if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
-        return;
-    }
-    match answer {
-        Ok(member) => {
-            if let Some(home) = &mut app.home {
-                home.store.finish_member_update(pending_id, member);
-            }
-        }
-        Err(error) => {
-            if let Some(home) = &mut app.home {
-                home.store.fail_pending(pending_id);
-            }
-            app.toast_error(error.message);
-        }
-    }
 }
 
 /// Whether a message menu, emoji picker, or sidebar overlay is open, which suppresses hover cards.

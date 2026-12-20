@@ -8,10 +8,8 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
-use rivet_core::channel::{ChannelEntry, MarkRead, SetPreferences};
-use rivet_core::sections::{
-    BuiltInGroup, Create, Delete, MoveChannel, Reorder, Section, SectionSort, Update, UpdateBuiltIn, check_emoji, check_name,
-};
+use rivet_core::channel::ChannelEntry;
+use rivet_core::sections::{BuiltInGroup, Create, Section, SectionSort, check_emoji, check_name};
 use rivet_core::{ChannelId, SectionId};
 use rune::{TextEdit, Tx};
 use rune_kit::{SortableMove, SortableState};
@@ -377,52 +375,20 @@ impl App {
 
         if let Some(id) = editing {
             // Update optimistically and close the dialog at once; undo with a toast on server refusal.
-            let Some(home) = &mut self.home else { return };
-            home.sidebar.dialog = None;
-            let Some((previous, started_at)) =
-                home.store.sections_mut().set_local_section(id, Some(name.clone()), Some(emoji.clone()), None, None)
-            else {
-                return;
-            };
-            let request = Update {
-                section: id,
-                name: Some(name.clone()),
-                // Send `Some("")` to clear an emoji on the server, since `None` leaves it unchanged.
-                emoji: Some(emoji.clone().unwrap_or_default()),
-                collapsed: None,
-                sort: None,
-            };
-            self.backend.call(request, move |app, answer| match answer {
-                Ok(updated) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.sections_mut().apply_updated_at(updated.seq, updated.section.meta());
-                    }
-                }
-                Err(error) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.sections_mut().rollback_section(
-                            id,
-                            started_at,
-                            Some((&name, previous.name)),
-                            Some((emoji.as_deref(), previous.emoji)),
-                            None,
-                            None,
-                        );
-                    }
-                    app.toast_error(error.message);
-                }
-            });
+            if let Some(home) = &mut self.home {
+                home.sidebar.dialog = None;
+            }
+            crate::actions::sections::dispatch_update(self, id, Some(name), Some(emoji), None, None, |app, answer| app.report(answer));
         } else {
             if let Some(dialog) = self.home.as_mut().and_then(|home| home.sidebar.dialog.as_mut()) {
                 dialog.busy = true;
                 dialog.error = None;
             }
             let request = Create { name, emoji, sort: SectionSort::Alphabetical };
-            self.backend.call(request, move |app, answer| match answer {
+            crate::actions::sections::dispatch_create(self, request, move |app, answer| match answer {
                 Ok(created) => {
                     let id = created.section.id;
                     let still_exists = if let Some(home) = &mut app.home {
-                        home.store.sections_mut().apply_updated_at(created.seq, created.section.meta());
                         home.sidebar.dialog = None;
                         home.store.sections().section(id).is_some()
                     } else {
@@ -446,91 +412,30 @@ impl App {
 
     /// Toggles a custom section's collapsed state immediately and syncs it to the server.
     pub fn toggle_custom_section_collapsed(&mut self, id: SectionId) {
-        let Some(home) = &mut self.home else { return };
-        let Some(current) = home.store.sections().section(id) else { return };
-        let next = !current.collapsed;
-        let Some((previous, started_at)) = home.store.sections_mut().set_local_section(id, None, None, Some(next), None) else { return };
-        self.backend.call(Update { section: id, name: None, emoji: None, collapsed: Some(next), sort: None }, move |app, answer| {
-            match answer {
-                Ok(updated) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.sections_mut().apply_updated_at(updated.seq, updated.section.meta());
-                    }
-                }
-                Err(error) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.sections_mut().rollback_section(id, started_at, None, None, Some((next, previous.collapsed)), None);
-                    }
-                    app.toast_error(error.message);
-                }
-            }
-        });
+        let Some(next) = self.home.as_ref().and_then(|home| home.store.sections().section(id)).map(|s| !s.collapsed) else { return };
+        crate::actions::sections::dispatch_update(self, id, None, None, Some(next), None, |app, answer| app.report(answer));
     }
 
     /// Changes a custom section's sort order immediately and syncs it to the server.
     pub fn set_custom_section_sort(&mut self, id: SectionId, sort: SectionSort) {
-        let Some(home) = &mut self.home else { return };
-        if home.store.sections().section(id).is_none_or(|s| s.sort == sort) {
+        if self.home.as_ref().and_then(|home| home.store.sections().section(id)).is_none_or(|s| s.sort == sort) {
             return;
         }
-        let Some((previous, started_at)) = home.store.sections_mut().set_local_section(id, None, None, None, Some(sort)) else { return };
-        self.backend.call(Update { section: id, name: None, emoji: None, collapsed: None, sort: Some(sort) }, move |app, answer| {
-            match answer {
-                Ok(updated) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.sections_mut().apply_updated_at(updated.seq, updated.section.meta());
-                    }
-                }
-                Err(error) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.sections_mut().rollback_section(id, started_at, None, None, None, Some((sort, previous.sort)));
-                    }
-                    app.toast_error(error.message);
-                }
-            }
-        });
+        crate::actions::sections::dispatch_update(self, id, None, None, None, Some(sort), |app, answer| app.report(answer));
     }
 
     /// Toggles a built-in group's collapsed state immediately and syncs it to the server.
     pub fn toggle_built_in_collapsed(&mut self, group: BuiltInGroup) {
-        let Some(home) = &mut self.home else { return };
-        let next = !home.store.sections().built_in(group).collapsed;
-        let (previous, started_at) = home.store.sections_mut().set_local_built_in(group, Some(next), None);
-        self.backend.call(UpdateBuiltIn { group, collapsed: Some(next), sort: None }, move |app, answer| match answer {
-            Ok(updated) => {
-                if let Some(home) = &mut app.home {
-                    home.store.sections_mut().apply_built_in_updated_at(updated.seq, updated.section);
-                }
-            }
-            Err(error) => {
-                if let Some(home) = &mut app.home {
-                    home.store.sections_mut().rollback_built_in(group, started_at, Some((next, previous.collapsed)), None);
-                }
-                app.toast_error(error.message);
-            }
-        });
+        let Some(next) = self.home.as_ref().map(|home| !home.store.sections().built_in(group).collapsed) else { return };
+        crate::actions::sections::dispatch_update_built_in(self, group, Some(next), None, |app, answer| app.report(answer));
     }
 
     /// Changes a built-in group's sort order immediately and syncs it to the server.
     pub fn set_built_in_sort(&mut self, group: BuiltInGroup, sort: SectionSort) {
-        let Some(home) = &mut self.home else { return };
-        if home.store.sections().built_in(group).sort == sort {
+        if self.home.as_ref().is_none_or(|home| home.store.sections().built_in(group).sort == sort) {
             return;
         }
-        let (previous, started_at) = home.store.sections_mut().set_local_built_in(group, None, Some(sort));
-        self.backend.call(UpdateBuiltIn { group, collapsed: None, sort: Some(sort) }, move |app, answer| match answer {
-            Ok(updated) => {
-                if let Some(home) = &mut app.home {
-                    home.store.sections_mut().apply_built_in_updated_at(updated.seq, updated.section);
-                }
-            }
-            Err(error) => {
-                if let Some(home) = &mut app.home {
-                    home.store.sections_mut().rollback_built_in(group, started_at, None, Some((sort, previous.sort)));
-                }
-                app.toast_error(error.message);
-            }
-        });
+        crate::actions::sections::dispatch_update_built_in(self, group, None, Some(sort), |app, answer| app.report(answer));
     }
 
     /// Asks the user to confirm before deleting custom section `id`.
@@ -549,47 +454,25 @@ impl App {
 
     /// Deletes custom section `id` immediately and restores it with a notice if the server refuses.
     pub fn delete_section(&mut self, id: SectionId) {
-        let Some(home) = &mut self.home else { return };
-        let Some((removed, started_at)) = home.store.sections_mut().delete_section_local(id) else { return };
-        self.backend.call(Delete { section: id }, move |app, answer| {
-            if let Err(error) = answer {
-                if let Some(home) = &mut app.home {
-                    let joined: Vec<ChannelId> = home.store.channels().map(|e| e.channel.id).collect();
-                    home.store.sections_mut().rollback_deleted(removed, started_at, |ch| joined.contains(&ch));
-                }
-                app.toast_error(error.message);
-            }
-        });
+        if self.home.as_ref().and_then(|home| home.store.sections().section(id)).is_none() {
+            return;
+        }
+        crate::actions::sections::dispatch_delete(self, id, |app, answer| app.report(answer));
     }
 
     /// Reorders custom section `id` to `to_index` immediately and syncs the new order to the server.
     pub fn reorder_custom_section(&mut self, id: SectionId, to_index: usize) {
-        let Some(home) = &mut self.home else { return };
+        let Some(home) = &self.home else { return };
         let prev_order: Vec<SectionId> = home.store.sections().custom().iter().map(|s| s.id).collect();
         let Some(from_index) = prev_order.iter().position(|&sid| sid == id) else { return };
         let clamped = to_index.min(prev_order.len().saturating_sub(1));
         if from_index == clamped {
             return;
         }
-        let mut next_order = prev_order.clone();
+        let mut next_order = prev_order;
         let moved = next_order.remove(from_index);
         next_order.insert(clamped, moved);
-
-        let (previous_order, started_at) = home.store.sections_mut().reorder_local(&next_order);
-        let sent_order = next_order.clone();
-        self.backend.call(Reorder { order: next_order }, move |app, answer| match answer {
-            Ok(output) => {
-                if let Some(home) = &mut app.home {
-                    home.store.sections_mut().apply_reordered_at(output.seq, &output.order);
-                }
-            }
-            Err(error) => {
-                if let Some(home) = &mut app.home {
-                    home.store.sections_mut().rollback_reordered(&sent_order, &previous_order, started_at);
-                }
-                app.toast_error(error.message);
-            }
-        });
+        crate::actions::sections::dispatch_reorder(self, next_order, |app, answer| app.report(answer));
     }
 
     /// Moves custom section `id` up (`delta = -1`) or down (`delta = 1`) by one slot.
@@ -613,27 +496,14 @@ impl App {
             self.set_channel_starred(channel, false);
         }
 
-        let Some(home) = &mut self.home else { return };
-        let Some(undo) = home.store.sections_mut().move_channel_local(channel, target, position) else {
+        if self.home.as_ref().is_none_or(|home| {
+            let current = home.store.sections().section_for(channel);
+            current == target && position.is_none()
+        }) {
             return;
-        };
+        }
         let pos_u32 = position.and_then(|p| u32::try_from(p).ok());
-        self.backend.call(MoveChannel { channel, section: target, position: pos_u32 }, move |app, answer| match answer {
-            Ok(output) => {
-                if let Some(home) = &mut app.home {
-                    let joined: Vec<ChannelId> = home.store.channels().map(|e| e.channel.id).collect();
-                    home.store
-                        .sections_mut()
-                        .apply_channel_moved_at(output.seq, channel, output.section, &output.order, |id| joined.contains(&id));
-                }
-            }
-            Err(error) => {
-                if let Some(home) = &mut app.home {
-                    home.store.sections_mut().rollback_channel_move(undo);
-                }
-                app.toast_error(error.message);
-            }
-        });
+        crate::actions::sections::dispatch_move_channel(self, channel, target, pos_u32, |app, answer| app.report(answer));
     }
 
     /// Moves `channel` up (`delta = -1`) or down (`delta = 1`) inside a by-hand custom section.
@@ -750,54 +620,26 @@ impl App {
 
     /// Stars or unstars `channel` immediately and syncs via `channels.setPreferences`.
     pub fn set_channel_starred(&mut self, channel: ChannelId, starred: bool) {
-        let Some(home) = &mut self.home else { return };
-        if home.store.channel(channel).is_none_or(|e| e.membership.starred == starred) {
+        if self.home.as_ref().and_then(|home| home.store.channel(channel)).is_none_or(|e| e.membership.starred == starred) {
             return;
         }
-        let Some(pending_id) = home.store.begin_channel_starred(channel, starred) else { return };
-        self.backend.call(SetPreferences { channel, muted: None, starred: Some(starred) }, move |app, answer| match answer {
-            Ok(_) => {
-                if let Some(home) = &mut app.home {
-                    home.store.finish_channel_starred(pending_id);
-                }
-            }
-            Err(error) => {
-                if let Some(home) = &mut app.home {
-                    home.store.fail_pending(pending_id);
-                }
-                app.toast_error(error.message);
-            }
-        });
+        crate::actions::channels::dispatch_set_preferences(self, channel, None, Some(starred), |app, answer| app.report(answer));
     }
 
     /// Mutes or unmutes `channel` immediately and syncs via `channels.setPreferences`.
     pub fn set_channel_muted(&mut self, channel: ChannelId, muted: bool) {
-        let Some(home) = &mut self.home else { return };
-        if home.store.channel(channel).is_none_or(|e| e.membership.muted == muted) {
+        if self.home.as_ref().and_then(|home| home.store.channel(channel)).is_none_or(|e| e.membership.muted == muted) {
             return;
         }
-        let Some(pending_id) = home.store.begin_channel_muted(channel, muted) else { return };
-        self.backend.call(SetPreferences { channel, muted: Some(muted), starred: None }, move |app, answer| match answer {
-            Ok(_) => {
-                if let Some(home) = &mut app.home {
-                    home.store.finish_channel_muted(pending_id);
-                }
-            }
-            Err(error) => {
-                if let Some(home) = &mut app.home {
-                    home.store.fail_pending(pending_id);
-                }
-                app.toast_error(error.message);
-            }
-        });
+        crate::actions::channels::dispatch_set_preferences(self, channel, Some(muted), None, |app, answer| app.report(answer));
     }
 
     /// Marks `channel` read up to its newest message immediately and syncs via `channels.markRead`.
     pub fn mark_channel_read_now(&mut self, channel: ChannelId) {
-        let Some(home) = &mut self.home else { return };
-        let Some((newest, already_read)) = home
-            .store
-            .channel(channel)
+        let Some((newest, already_read)) = self
+            .home
+            .as_ref()
+            .and_then(|home| home.store.channel(channel))
             .map(|e| (e.channel.last_seq, e.membership.last_read >= e.channel.last_seq && e.membership.mentions == 0))
         else {
             return;
@@ -805,27 +647,7 @@ impl App {
         if already_read {
             return;
         }
-        let Some(pending_id) = home.store.begin_mark_read(channel, newest) else { return };
-        home.manual_unread.remove(&channel);
-        home.read_told.insert(channel, newest);
-        self.on_channel_marked_read(channel);
-        self.sync_notifications_shell();
-        self.backend.call(MarkRead { channel, seq: newest }, move |app, answer| match answer {
-            Ok(_) => {
-                if let Some(home) = &mut app.home {
-                    home.store.finish_mark_read(pending_id);
-                }
-            }
-            Err(error) => {
-                if let Some(home) = &mut app.home {
-                    home.store.fail_pending(pending_id);
-                    if home.read_told.get(&channel) == Some(&newest) {
-                        home.read_told.remove(&channel);
-                    }
-                }
-                app.toast_error(error.message);
-            }
-        });
+        crate::actions::channels::dispatch_mark_read(self, channel, newest, |app, answer| app.report(answer));
     }
 
     /// Asks the user to confirm before leaving `channel`.

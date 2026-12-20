@@ -184,7 +184,8 @@ impl Density {
 }
 
 /// Which section of the Preferences dialog is active.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Section {
     /// Colour mode, theme, and message layout.
     #[default]

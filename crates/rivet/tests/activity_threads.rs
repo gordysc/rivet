@@ -372,9 +372,9 @@ fn live_event_during_inflight_load_triggers_followup_refresh() {
     let mut runtime = window("channel");
     let (ch, other) = {
         let home = runtime.state.home.as_ref().unwrap();
-        let ch = home.store.channels().next().unwrap().channel.clone();
+        let ch = home.channel().expect("open channel").clone();
         let me = home.store.me().id;
-        let other = home.store.members().find(|m| m.id != me).unwrap().id;
+        let other = home.store.members().filter(|m| m.id != me).map(|m| m.id).min().expect("another member");
         (ch, other)
     };
     runtime.state.backend.clear_pending();
@@ -427,9 +427,9 @@ fn live_event_during_inflight_load_triggers_followup_refresh() {
     let mut trt = window("channel");
     let (tch, t_other) = {
         let home = trt.state.home.as_ref().unwrap();
-        let ch = home.store.channels().next().unwrap().channel.clone();
+        let ch = home.channel().expect("open channel").clone();
         let me = home.store.me().id;
-        let other = home.store.members().find(|m| m.id != me).unwrap().id;
+        let other = home.store.members().filter(|m| m.id != me).map(|m| m.id).min().expect("another member");
         (ch, other)
     };
     trt.state.backend.clear_pending();
@@ -481,9 +481,9 @@ fn live_refresh_merges_first_page_without_losing_later_pages_cursor_or_selection
     let mut runtime = window("channel");
     let (ch, other) = {
         let home = runtime.state.home.as_ref().unwrap();
-        let ch = home.store.channels().next().unwrap().channel.clone();
+        let ch = home.channel().expect("open channel").clone();
         let me = home.store.me().id;
-        let other = home.store.members().find(|m| m.id != me).unwrap().id;
+        let other = home.store.members().filter(|m| m.id != me).map(|m| m.id).min().expect("another member");
         (ch, other)
     };
     let p1_a = make_activity_item(&ch, other, 1_100, "p1 newest");
@@ -574,9 +574,9 @@ fn live_refresh_merges_first_page_without_losing_later_pages_cursor_or_selection
     let mut trt = window("channel");
     let (tch, t_other) = {
         let home = trt.state.home.as_ref().unwrap();
-        let ch = home.store.channels().next().unwrap().channel.clone();
+        let ch = home.channel().expect("open channel").clone();
         let me = home.store.me().id;
-        let other = home.store.members().find(|m| m.id != me).unwrap().id;
+        let other = home.store.members().filter(|m| m.id != me).map(|m| m.id).min().expect("another member");
         (ch, other)
     };
     let t_p1 = make_thread_entry(&tch, t_other, 1_050, 1_100, "thread page 1");
