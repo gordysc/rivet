@@ -1,4 +1,4 @@
-//! The Later page: one workspace view for Saved items, Reminders, Scheduled messages, and Drafts,
+//! The Later page: one workspace view for Saved items, Reminders, Scheduled messages, Drafts, and Sent,
 //! plus the sidebar row that opens it.
 
 use jiff::Timestamp;
@@ -6,11 +6,12 @@ use rivet_client::store::SavedRecord;
 use rivet_core::reminders::Reminder;
 use rivet_core::saved::{self, DueChange, SavedState};
 use rivet_core::scheduled::{ScheduledMessage, ScheduledStatus};
-use rivet_core::search::{DEFAULT_PAGE as SEARCH_DEFAULT_PAGE, MessageHit, Messages as SearchMessages, Sort as SearchSort};
+use rivet_core::search::MessageHit;
 use rune::{El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::shell::SidebarRow;
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, ScrollBar, SegmentedControl, SegmentedLook};
 
+use crate::actions::later::{ListSentMessages, dispatch_list_sent};
 use crate::app::{App, Home, Place};
 use crate::compose;
 use crate::later::{self, LaterRetry, LaterTab, ReminderReplace};
@@ -912,7 +913,6 @@ impl App {
     /// Fetches the first page of messages sent by the signed-in member via `search.messages`
     /// (`from:me`, newest first).
     pub fn load_sent(&mut self) {
-        let zone = self.zone.iana_name().map(str::to_owned);
         let Some(home) = &mut self.home else { return };
         home.later.sent_gen = home.later.sent_gen.wrapping_add(1);
         let generation = home.later.sent_gen;
@@ -921,36 +921,29 @@ impl App {
         home.later.sent_error = None;
         home.later.sent_more_error = None;
 
-        self.backend.call(
-            SearchMessages { query: "from:me".into(), zone, sort: SearchSort::Newest, after: None, limit: Some(SEARCH_DEFAULT_PAGE) },
-            move |app, answer| {
-                let Some(home) = &mut app.home else { return };
-                if home.later.sent_gen != generation {
-                    return;
+        dispatch_list_sent(self, ListSentMessages::default(), Some(generation), move |app, answer| {
+            let Some(home) = &mut app.home else { return };
+            if home.later.sent_gen != generation {
+                return;
+            }
+            home.later.sent_loading = false;
+            match answer {
+                Ok(page) => {
+                    home.later.sent_hits = page.hits;
+                    home.later.sent_next = page.next;
+                    home.later.sent_error = None;
                 }
-                home.later.sent_loading = false;
-                match answer {
-                    Ok(page) => {
-                        for hit in &page.hits {
-                            home.files.record_message_origins(&hit.message);
-                        }
-                        home.later.sent_hits = page.hits;
-                        home.later.sent_next = page.next;
-                        home.later.sent_error = None;
-                    }
-                    Err(error) => {
-                        home.later.sent_hits.clear();
-                        home.later.sent_next = None;
-                        home.later.sent_error = Some(error.message);
-                    }
+                Err(error) => {
+                    home.later.sent_hits.clear();
+                    home.later.sent_next = None;
+                    home.later.sent_error = Some(error.message);
                 }
-            },
-        );
+            }
+        });
     }
 
     /// Loads the next page of sent messages on scroll or "Show more".
     pub fn load_more_sent(&mut self) {
-        let zone = self.zone.iana_name().map(str::to_owned);
         let Some(home) = &mut self.home else { return };
         if !home.later.open
             || home.later.tab != LaterTab::Sent
@@ -964,37 +957,27 @@ impl App {
         let generation = home.later.sent_gen;
         home.later.sent_loading_more = true;
 
-        self.backend.call(
-            SearchMessages {
-                query: "from:me".into(),
-                zone,
-                sort: SearchSort::Newest,
-                after: Some(after),
-                limit: Some(SEARCH_DEFAULT_PAGE),
-            },
-            move |app, answer| {
-                let Some(home) = &mut app.home else { return };
-                if home.later.sent_gen != generation {
-                    return;
-                }
-                home.later.sent_loading_more = false;
-                match answer {
-                    Ok(page) => {
-                        for hit in page.hits {
-                            home.files.record_message_origins(&hit.message);
-                            if home.later.sent_hits.iter().all(|old| old.message.id != hit.message.id) {
-                                home.later.sent_hits.push(hit);
-                            }
+        dispatch_list_sent(self, ListSentMessages { after: Some(after), limit: None }, Some(generation), move |app, answer| {
+            let Some(home) = &mut app.home else { return };
+            if home.later.sent_gen != generation {
+                return;
+            }
+            home.later.sent_loading_more = false;
+            match answer {
+                Ok(page) => {
+                    for hit in page.hits {
+                        if home.later.sent_hits.iter().all(|old| old.message.id != hit.message.id) {
+                            home.later.sent_hits.push(hit);
                         }
-                        home.later.sent_next = page.next;
-                        home.later.sent_more_error = None;
                     }
-                    Err(error) => {
-                        home.later.sent_more_error = Some(error.message);
-                    }
+                    home.later.sent_next = page.next;
+                    home.later.sent_more_error = None;
                 }
-            },
-        );
+                Err(error) => {
+                    home.later.sent_more_error = Some(error.message);
+                }
+            }
+        });
     }
 
     /// Retries loading the next page of sent messages after a pagination failure.

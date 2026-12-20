@@ -9,6 +9,7 @@
 //! action finishes, and receives an [`ActionError`] immediately if the workspace switches, the
 //! account signs out, or the window closes, so no caller waits forever.
 
+pub mod activity;
 pub mod apps;
 pub mod channels;
 pub mod emoji;
@@ -519,6 +520,10 @@ pub const ACTIONS: &[ActionSpec] = &[
     spec::<messages::UpdateSaved>(),
     spec::<messages::RemoveSaved>(),
     spec::<messages::RemoveLinkPreview>(),
+    // Activity
+    spec::<activity::ListActivity>(),
+    spec::<activity::MarkActivityRead>(),
+    spec::<activity::MarkAllActivityRead>(),
     // Threads
     spec::<threads::ListThreads>(),
     spec::<threads::GetThread>(),
@@ -532,7 +537,7 @@ pub const ACTIONS: &[ActionSpec] = &[
     spec::<files::DownloadFile>(),
     spec::<files::RenameFile>(),
     spec::<files::DeleteFile>(),
-    // Reminders, scheduled messages, and drafts
+    // Reminders, scheduled messages, drafts, and sent messages
     spec::<later::ListReminders>(),
     spec::<later::CreateReminder>(),
     spec::<later::CompleteReminder>(),
@@ -545,6 +550,7 @@ pub const ACTIONS: &[ActionSpec] = &[
     spec::<later::ListDrafts>(),
     spec::<later::SetDraft>(),
     spec::<later::ClearDraft>(),
+    spec::<later::ListSentMessages>(),
     // Search
     spec::<search::SearchMessages>(),
     spec::<search::SearchFiles>(),
@@ -656,6 +662,55 @@ pub(crate) fn require_workspace(app: &App) -> Result<WorkspaceId, ActionError> {
         return Ok(home.store.workspace().id);
     }
     if app.account.is_none() { Err(ActionError::signed_out()) } else { Err(ActionError::no_workspace()) }
+}
+
+/// The window owns page state and read receipts. A query from an action only needs its answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadTarget {
+    /// Update the window after the page receives its answer.
+    Window,
+    /// Leave the visible page and read positions alone.
+    Action,
+}
+
+impl ReadTarget {
+    /// Sends the same request for either caller. Only a window request runs [`App::changed`].
+    fn dispatch<M: Method>(self, app: &mut App, request: M, done: impl FnOnce(&mut App, Result<M::Output, ApiError>) + Send + 'static) {
+        let Some(workspace) = app.home.as_ref().map(|home| home.store.workspace().id) else { return };
+        // A replacement store can start its page counters at the same values as the old one.
+        let deliver = move |app: &mut App, answer| {
+            if app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace) {
+                done(app, answer);
+            }
+        };
+        match self {
+            Self::Window => app.backend.call(request, deliver),
+            Self::Action => app.backend.query(request, deliver),
+        }
+    }
+}
+
+/// Registers one caller for a workspace request and returns its single-use reply handler.
+///
+/// A missing workspace fails the caller immediately. The tracker also answers if the session ends
+/// before the backend can deliver the reply.
+fn workspace_callback<T: Send + 'static>(
+    app: &mut App,
+    done: impl FnOnce(Result<T, ActionError>) + Send + 'static,
+) -> Option<impl FnOnce(&mut App, Result<T, ApiError>) + Send + 'static> {
+    let workspace = match require_workspace(app) {
+        Ok(id) => id,
+        Err(error) => {
+            done(Err(error));
+            return None;
+        }
+    };
+    let (id, completion) = app.actions.register(Some(workspace), done);
+    // Move the guard into the callback so cancellation and delivery share one result slot.
+    Some(move |app: &mut App, answer: Result<T, ApiError>| {
+        app.actions.finish(id);
+        completion.resolve(answer.map_err(ActionError::from));
+    })
 }
 
 /// Helper for workspace-scoped API calls that need a single `Backend::call` and workspace-guarded

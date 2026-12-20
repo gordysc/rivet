@@ -1,14 +1,15 @@
 //! Actions for followed threads and reading thread replies.
 
 use rivet_core::message::{Anchor, History, HistoryOutput, MAX_PAGE};
-use rivet_core::thread::{Follow, Get, GetOutput, List, ListOutput, MarkRead, ThreadState, Unfollow};
-use rivet_core::{ChannelId, EventSeq, MessageId};
+use rivet_core::thread::{Follow, Get, GetOutput, List, ListOutput, MarkRead, ThreadEntry, ThreadState, Unfollow};
+use rivet_core::{ApiError, ChannelId, EventSeq, MessageId, Method};
 use serde::{Deserialize, Serialize};
 
 use crate::actions::messages::dispatch_history;
 use crate::actions::no_secret::impl_no_secret;
-use crate::actions::{Action, ActionError, Effect, call_workspace_api, require_workspace};
+use crate::actions::{Action, ActionError, Effect, ReadTarget, require_workspace, workspace_callback};
 use crate::app::App;
+use crate::files::FilesState;
 
 /// Default page size when [`GetThreadMessages::limit`] is omitted.
 const DEFAULT_THREAD_PAGE: u16 = 60;
@@ -32,20 +33,9 @@ impl Action for ListThreads {
     type Output = ListOutput;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        let req = List { cursor: self.cursor, limit: self.limit };
-        let req_for_store = req.clone();
-        call_workspace_api(
-            app,
-            req,
-            move |app, answer| {
-                let output = answer.map_err(ActionError::from)?;
-                if let Some(home) = &mut app.home {
-                    let _ = home.store.add_threads_page(req_for_store, output.clone());
-                }
-                Ok(output)
-            },
-            done,
-        );
+        if let Some(reply) = workspace_callback(app, done) {
+            dispatch_list(app, List { cursor: self.cursor, limit: self.limit }, ReadTarget::Action, reply);
+        }
     }
 }
 
@@ -66,19 +56,9 @@ impl Action for GetThread {
     type Output = GetOutput;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        let (channel, thread) = (self.channel, self.thread);
-        call_workspace_api(
-            app,
-            Get { channel, thread },
-            move |app, answer| {
-                let output = answer.map_err(ActionError::from)?;
-                if let Some(home) = &mut app.home {
-                    let _ = home.store.add_thread(channel, thread, output.clone());
-                }
-                Ok(output)
-            },
-            done,
-        );
+        if let Some(reply) = workspace_callback(app, done) {
+            dispatch_get(app, Get { channel: self.channel, thread: self.thread }, ReadTarget::Action, reply);
+        }
     }
 }
 
@@ -120,7 +100,7 @@ impl Action for GetThreadMessages {
         let limit = self.limit.unwrap_or(DEFAULT_THREAD_PAGE).clamp(1, MAX_PAGE);
         let req = History { channel: self.channel, thread: Some(self.thread), from: self.from, limit };
         let (id, completion) = app.actions.register(Some(workspace), done);
-        dispatch_history(app, req, move |app, answer| {
+        dispatch_history(app, req, ReadTarget::Action, move |app, answer| {
             app.actions.finish(id);
             completion.resolve(answer.map(|(page, _)| page).map_err(ActionError::from));
         });
@@ -144,7 +124,9 @@ impl Action for FollowThread {
     type Output = ThreadState;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        call_workspace_api(app, Follow { channel: self.channel, thread: self.thread }, |_, answer| answer.map_err(ActionError::from), done);
+        if let Some(reply) = workspace_callback(app, done) {
+            dispatch_state(app, Follow { channel: self.channel, thread: self.thread }, reply);
+        }
     }
 }
 
@@ -165,12 +147,9 @@ impl Action for UnfollowThread {
     type Output = ThreadState;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        call_workspace_api(
-            app,
-            Unfollow { channel: self.channel, thread: self.thread },
-            |_, answer| answer.map_err(ActionError::from),
-            done,
-        );
+        if let Some(reply) = workspace_callback(app, done) {
+            dispatch_unfollow(app, Unfollow { channel: self.channel, thread: self.thread }, reply);
+        }
     }
 }
 
@@ -193,11 +172,86 @@ impl Action for MarkThreadRead {
     type Output = ThreadState;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        call_workspace_api(
-            app,
-            MarkRead { channel: self.channel, thread: self.thread, seq: self.seq },
-            |_, answer| answer.map_err(ActionError::from),
-            done,
-        );
+        if let Some(reply) = workspace_callback(app, done) {
+            dispatch_state(app, MarkRead { channel: self.channel, thread: self.thread, seq: self.seq }, reply);
+        }
     }
+}
+
+/// Fetches a page for the caller. The window alone owns the cursor in the store.
+pub(crate) fn dispatch_list(
+    app: &mut App,
+    request: List,
+    target: ReadTarget,
+    done: impl FnOnce(&mut App, Result<ListOutput, ApiError>) + Send + 'static,
+) {
+    let generation = app.home.as_ref().map(|home| home.threads_page.request_gen);
+    target.dispatch(app, request, move |app, answer| {
+        let Some(home) = &mut app.home else { return };
+        // A new window load supersedes only older window requests. Each action gets its own page.
+        if target == ReadTarget::Window && Some(home.threads_page.request_gen) != generation {
+            return;
+        }
+        if let Ok(page) = &answer {
+            for entry in &page.threads {
+                record_origins(&mut home.files, entry);
+            }
+        }
+        done(app, answer);
+    });
+}
+
+/// Fetches one thread. Only a stale preview reload can replace the entry in the window.
+pub(crate) fn dispatch_get(
+    app: &mut App,
+    request: Get,
+    target: ReadTarget,
+    done: impl FnOnce(&mut App, Result<GetOutput, ApiError>) + Send + 'static,
+) {
+    target.dispatch(app, request, move |app, answer| {
+        if let Ok(output) = &answer
+            && let Some(entry) = &output.thread
+            && let Some(home) = &mut app.home
+        {
+            record_origins(&mut home.files, entry);
+        }
+        done(app, answer);
+    });
+}
+
+/// Tracks attachments even when the member has never opened the channel or the thread pane.
+fn record_origins(files: &mut FilesState, entry: &ThreadEntry) {
+    files.record_message_origins(&entry.root);
+    for reply in &entry.replies {
+        files.record_message_origins(reply);
+    }
+}
+
+/// Changes the follow or read state. The gateway supplies the new unread total with the update.
+pub(crate) fn dispatch_state(
+    app: &mut App,
+    request: impl Method<Output = ThreadState>,
+    done: impl FnOnce(&mut App, Result<ThreadState, ApiError>) + Send + 'static,
+) {
+    app.backend.call(request, done);
+}
+
+/// Clears the selection only if the member still has the same thread selected after success.
+pub(crate) fn dispatch_unfollow(
+    app: &mut App,
+    request: Unfollow,
+    done: impl FnOnce(&mut App, Result<ThreadState, ApiError>) + Send + 'static,
+) {
+    let thread = request.thread;
+    let workspace = app.home.as_ref().map(|home| home.store.workspace().id);
+    dispatch_state(app, request, move |app, answer| {
+        if answer.is_ok()
+            && let Some(home) = &mut app.home
+            && Some(home.store.workspace().id) == workspace
+            && home.threads_page.selected == Some(thread)
+        {
+            home.threads_page.selected = None;
+        }
+        done(app, answer);
+    });
 }

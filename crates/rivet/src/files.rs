@@ -1973,10 +1973,8 @@ impl App {
         self.start_text_fetch(file_id, file_size, limit);
     }
 
-    /// Records every known [`FileOrigin`] for `file_id` from loaded timelines, threads, pins,
-    /// Later saved items, the viewer, the file browser, channel details, and search results.
-    /// Scans already-loaded workspace state (store timelines, pins, saved items, details, file
-    /// browser, search) and records any origins for `file_id` into [`FilesState`].
+    /// Records each [`FileOrigin`] for `file_id` from timelines, threads, pins, saved and sent messages,
+    /// the viewer, the file browser, channel details, and search results.
     pub(crate) fn sync_known_origins_for(&mut self, file_id: FileId) {
         let mut found: Vec<FileOrigin> = Vec::new();
         for item in &self.file_browser.items {

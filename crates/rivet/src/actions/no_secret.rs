@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use jiff::civil::Time;
+use rivet_core::activity::{ActivityFilter, ActivityItemRef, ListOutput as ActivityListOutput, MarkReadOutput};
 use rivet_core::apps::{BotApp, BotScope, BotTokenInfo, ListOutput as AppsListOutput, TokenList, WebhookInfo, WebhookList};
 use rivet_core::channel::{
     BrowseEntry, BrowseFilter, BrowseOutput, Channel, ChannelEntry, ChannelKind, MembersOutput as ChannelMembersOutput, Membership,
@@ -155,6 +156,11 @@ impl NoSecret for SavedState {}
 impl NoSecret for DueChange {}
 impl NoSecret for SavedItem {}
 impl NoSecret for SavedListOutput {}
+
+impl NoSecret for ActivityFilter {}
+impl NoSecret for ActivityItemRef {}
+impl NoSecret for ActivityListOutput {}
+impl NoSecret for MarkReadOutput {}
 
 impl NoSecret for ThreadState {}
 impl NoSecret for FollowedThread {}

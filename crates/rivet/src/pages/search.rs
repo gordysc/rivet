@@ -15,6 +15,7 @@ use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, ScrollBar, SegmentedControl, Spinner, TextInput,
 };
 
+use crate::actions::ReadTarget;
 use crate::app::{App, Home};
 use crate::attach::format_bytes;
 use crate::find::{
@@ -190,6 +191,7 @@ impl App {
         crate::actions::search::dispatch_messages(
             self,
             Messages { query: raw.clone(), zone: zone.clone(), sort, after: None, limit: Some(SEARCH_PAGE) },
+            ReadTarget::Window,
             move |app| app.search.is_open() && app.search.request_gen == generation,
             move |app, answer| {
                 if !app.search.is_open() || app.search.request_gen != generation {
@@ -283,6 +285,7 @@ impl App {
                 crate::actions::search::dispatch_messages(
                     self,
                     Messages { query, zone, sort, after: Some(after), limit: Some(SEARCH_PAGE) },
+                    ReadTarget::Window,
                     move |app| app.search.is_open() && app.search.request_gen == generation,
                     move |app, answer| {
                         if !app.search.is_open() || app.search.request_gen != generation {

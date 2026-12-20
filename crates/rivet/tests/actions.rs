@@ -14,6 +14,7 @@ use std::time::Duration;
 use jiff::SignedDuration;
 use jiff::civil::Time;
 use jiff::tz::TimeZone;
+use rivet::actions::activity::*;
 use rivet::actions::apps::*;
 use rivet::actions::channels::*;
 use rivet::actions::emoji::*;
@@ -33,6 +34,7 @@ use rivet::app::{App, Place};
 use rivet::backend::Backend;
 use rivet::cache::{CacheStore, KeyProvider};
 use rivet::demo;
+use rivet::later::LaterTab;
 use rivet::pages::details;
 use rivet::preferences::{Appearance, Density, EmojiSkinTone, Section as PrefSection, ThemeId};
 use rivet_cache::CacheLimits;
@@ -40,6 +42,7 @@ use rivet_client::api::Api;
 use rivet_client::gateway::Update as GatewayUpdate;
 use rivet_client::session::SavedState as AppSavedState;
 use rivet_core::account::{Account, Secret};
+use rivet_core::activity::{ActivityFilter, ListOutput as ActivityListOutput, MarkReadOutput};
 use rivet_core::apps::{BotScope, ListOutput as AppsListOutput, TokenList, WebhookList};
 use rivet_core::channel::{BrowseFilter, BrowseOutput, MembersOutput as ChannelMembersOutput};
 use rivet_core::drafts::{ClearOutput, ListOutput as DraftsListOutput, SetOutput};
@@ -132,6 +135,10 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("saved.update", Effect::Write),
     ("saved.remove", Effect::Write),
     ("links.remove_preview", Effect::Write),
+    // Activity
+    ("activity.list", Effect::Read),
+    ("activity.mark_read", Effect::Write),
+    ("activity.mark_all_read", Effect::Write),
     // Threads
     ("threads.list", Effect::Read),
     ("threads.get", Effect::Read),
@@ -145,7 +152,7 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("files.download", Effect::Write),
     ("files.rename", Effect::Write),
     ("files.delete", Effect::Destroy),
-    // Reminders, scheduled messages, and drafts
+    // Reminders, scheduled messages, drafts, and sent messages
     ("reminders.list", Effect::Read),
     ("reminders.create", Effect::Write),
     ("reminders.complete", Effect::Write),
@@ -158,6 +165,7 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("drafts.list", Effect::Read),
     ("drafts.set", Effect::Write),
     ("drafts.clear", Effect::Write),
+    ("messages.sent", Effect::Read),
     // Search
     ("search.messages", Effect::Read),
     ("search.files", Effect::Read),
@@ -585,7 +593,7 @@ fn files_later_search_sections_groups_emoji_profile_prefs_apps_and_window_action
     app.backend.take_call("files.delete").expect("files.delete").deliver(&mut app, Ok(Empty {}));
     assert!(take_result(&slot).is_ok());
 
-    // Reminders, scheduled messages, and drafts.
+    // Reminders, scheduled messages, drafts, and sent messages.
     let reminder = Reminder {
         id: ReminderId::new(),
         text: "Follow up".into(),
@@ -1435,4 +1443,290 @@ fn download_file_found_through_search_files_and_cancel_on_lost_channel() {
     app.backend.take_call("files.list").expect("files.list").deliver_err(&mut app, ApiError::forbidden("You can't list files here."));
     assert_eq!(take_result(&list_slot).expect_err("refused files.list").code, ActionErrorCode::Api(ErrorCode::Forbidden));
     assert_eq!(app.home.as_ref().expect("home").files.origin_for(found_file.id), origins_before);
+}
+
+/// Checks the page targets and the distinction between one read item and a workspace cutoff.
+#[test]
+fn activity_writes_and_window_actions_use_the_same_pages() {
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+    take_result(&start(&mut app, OpenPage { page: WorkspacePage::Activity })).expect("open activity");
+    assert!(app.home.as_ref().unwrap().activity.open);
+    let load = app.backend.take_call("activity.list").expect("load activity");
+    let mut sample = demo::app(Backend::null());
+    demo::activity_unread_scene(&mut sample);
+    let items = sample.home.unwrap().activity.items;
+    let item = items[0].item_ref();
+    let total = items.len() as i64;
+    let seq = app.home.as_ref().unwrap().store.seq();
+    load.deliver(&mut app, Ok(ActivityListOutput { items, next: None, last_read: EventSeq::ZERO, unread_activity: total, seq }));
+
+    let one = start(&mut app, MarkActivityRead { item });
+    let call = app.backend.take_call("activity.markRead").unwrap();
+    assert_eq!(call.request["item"], serde_json::json!(item));
+    assert!(call.request["seq"].is_null());
+    let output = MarkReadOutput { last_read: EventSeq::ZERO, unread_activity: total - 1, seq: EventSeq(seq.0 + 1) };
+    call.deliver(&mut app, Ok(output));
+    assert_eq!(take_result(&one).unwrap(), output);
+    let home = app.home.as_ref().unwrap();
+    assert_eq!(home.store.unread_activity(), total - 1);
+    assert!(!home.activity.items.iter().find(|row| row.item_ref() == item).unwrap().unread);
+    assert!(home.activity.items.iter().any(|row| row.unread));
+
+    let all = start(&mut app, MarkAllActivityRead {});
+    let call = app.backend.take_call("activity.markRead").unwrap();
+    assert_eq!(call.request["seq"], serde_json::json!(seq));
+    assert!(call.request["item"].is_null());
+    let output = MarkReadOutput { last_read: seq, unread_activity: 0, seq: EventSeq(seq.0 + 2) };
+    call.deliver(&mut app, Ok(output));
+    assert_eq!(take_result(&all).unwrap(), output);
+    let home = app.home.as_ref().unwrap();
+    assert_eq!(home.store.unread_activity(), 0);
+    assert!(home.activity.items.iter().all(|row| !row.unread));
+
+    take_result(&start(&mut app, OpenPage { page: WorkspacePage::Threads })).expect("open threads");
+    let home = app.home.as_ref().unwrap();
+    assert!(home.threads_page.open && !home.activity.open);
+    assert_eq!(app.backend.pending_count("threads.list"), 1);
+    let page = WorkspacePage::Later { tab: Some(LaterPageTab::Sent) };
+    take_result(&start(&mut app, OpenPage { page })).expect("open sent");
+    let home = app.home.as_ref().unwrap();
+    assert!(home.later.open && !home.threads_page.open);
+    assert_eq!(home.later.tab, LaterTab::Sent);
+    let sent = app.backend.take_call("search.messages").expect("load sent");
+    assert_eq!(sent.request["query"], "from:me");
+    assert_eq!(sent.request["sort"], "newest");
+}
+
+/// A filtered query and a second caller get independent answers during a silent refresh.
+#[test]
+fn activity_actions_leave_the_refresh_queue_and_unread_count_alone() {
+    let mut app = demo::app(Backend::null());
+    demo::activity_scene(&mut app);
+    app.backend.clear_pending();
+    let home = app.home.as_mut().unwrap();
+    let unread = home.store.unread_activity();
+    assert!(unread > 0);
+    let selected = home.activity.items[0].item_ref();
+    home.activity.selected = Some(selected);
+    let generation = home.activity.request_gen;
+    let page = ActivityListOutput {
+        items: home.activity.items.clone(),
+        next: home.activity.next.clone(),
+        last_read: home.store.activity_last_read(),
+        unread_activity: unread,
+        seq: home.store.seq(),
+    };
+    app.refresh_activity();
+    let refresh = app.backend.take_call("activity.list").unwrap();
+    app.refresh_activity();
+    app.refresh_activity();
+
+    let input = ListActivity { filter: ActivityFilter::Reactions, unread_only: true, cursor: Some("older".into()), limit: Some(3) };
+    let first = start(&mut app, input);
+    let first_call = app.backend.take_call("activity.list").unwrap();
+    assert_eq!(first_call.request["filter"], "reactions");
+    assert_eq!(first_call.request["unread_only"], true);
+    assert_eq!(first_call.request["cursor"], "older");
+    assert_eq!(first_call.request["limit"], 3);
+    let second = start(&mut app, ListActivity::default());
+    let second_call = app.backend.take_call("activity.list").unwrap();
+    // A newer snapshot for another caller must not advance the visible read position.
+    let seq = EventSeq(page.seq.0 + 10);
+    second_call.deliver(&mut app, Ok(ActivityListOutput { items: vec![], next: None, last_read: seq, unread_activity: 0, seq }));
+    assert_eq!(take_result(&second).unwrap().seq, seq);
+    assert!(first.lock().unwrap().is_none());
+    first_call.deliver_err(&mut app, ApiError::forbidden("Access denied."));
+    assert_eq!(take_result(&first).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Forbidden));
+    let home = app.home.as_ref().unwrap();
+    assert_eq!(home.store.unread_activity(), unread);
+    assert_eq!(home.store.activity_last_read(), page.last_read);
+    assert_eq!(home.activity.filter, ActivityFilter::All);
+    assert!(!home.activity.unread_only);
+    assert_eq!(home.activity.request_gen, generation);
+    assert_eq!(home.activity.selected, Some(selected));
+    assert_eq!(home.activity.next, page.next);
+    assert!(home.activity.open && home.activity.refreshing && home.activity.pending_refresh);
+    assert!(home.activity.error.is_none());
+
+    refresh.deliver(&mut app, Ok(page.clone()));
+    let queued = app.backend.take_call("activity.list").expect("one queued refresh");
+    queued.deliver(&mut app, Ok(page));
+    let state = &app.home.as_ref().unwrap().activity;
+    assert!(!state.refreshing && !state.pending_refresh);
+    assert_eq!(state.selected, Some(selected));
+    assert_eq!(app.backend.pending_count("activity.list"), 0);
+    assert_eq!(app.backend.pending_count("activity.markRead"), 0);
+    assert!(first.lock().unwrap().is_none() && second.lock().unwrap().is_none());
+}
+
+/// A thread query cannot replace the visible cursor, clear a preview, or mark a thread read.
+#[test]
+fn thread_queries_leave_the_visible_list_intact_during_refresh() {
+    let mut app = demo::app(Backend::null());
+    demo::threads_scene(&mut app);
+    app.backend.clear_pending();
+    let home = app.home.as_mut().unwrap();
+    let entry = home.store.followed_threads().into_iter().find(|entry| entry.unread > 0).unwrap().clone();
+    let thread = entry.root.id;
+    let channel = entry.channel.id;
+    let unread = home.store.unread_threads();
+    let seq = home.store.seq();
+    home.threads_page.selected = Some(thread);
+    app.refresh_threads();
+    let refresh = app.backend.take_call("threads.list").unwrap();
+    app.refresh_threads();
+
+    let list = start(&mut app, ListThreads { cursor: Some("older".into()), limit: Some(1) });
+    let call = app.backend.take_call("threads.list").unwrap();
+    assert_eq!(call.request["cursor"], "older");
+    let later = EventSeq(seq.0 + 10);
+    let mut result = entry.clone();
+    let mut file = samples::file();
+    file.id = FileId::new();
+    let file_id = file.id;
+    result.replies[0].files.push(file);
+    call.deliver(&mut app, Ok(ThreadsListOutput { threads: vec![result], next: Some("private".into()), unread_threads: 0, seq: later }));
+    assert_eq!(take_result(&list).unwrap().next.as_deref(), Some("private"));
+    let get = start(&mut app, GetThread { channel, thread });
+    let call = app.backend.take_call("threads.get").unwrap();
+    assert_eq!(call.request["thread"], serde_json::json!(thread));
+    call.deliver(&mut app, Ok(ThreadGetOutput { thread: None, unread_threads: 0, seq: later }));
+    assert!(take_result(&get).unwrap().thread.is_none());
+
+    let home = app.home.as_ref().unwrap();
+    assert!(home.threads_page.open && home.threads_page.refreshing && home.threads_page.pending_refresh);
+    assert_eq!(home.threads_page.selected, Some(thread));
+    assert_eq!(home.store.unread_threads(), unread);
+    assert_eq!(home.store.followed_thread(thread).unwrap().unread, entry.unread);
+    assert_eq!(home.files.origin_for(file_id).unwrap().thread, Some(thread));
+    assert!(home.store.threads_next().is_none());
+    assert_eq!(app.backend.pending_count("threads.markRead"), 0);
+    let page = ThreadsListOutput { threads: vec![entry], next: Some("window".into()), unread_threads: unread, seq };
+    refresh.deliver(&mut app, Ok(page.clone()));
+    let queued = app.backend.take_call("threads.list").expect("queued refresh");
+    queued.deliver(&mut app, Ok(page));
+    let home = app.home.as_ref().unwrap();
+    assert_eq!(home.store.threads_next(), Some("window"));
+    assert!(!home.threads_page.refreshing && !home.threads_page.pending_refresh);
+    assert_eq!(app.backend.pending_count("threads.list"), 0);
+}
+
+/// A sent query records file origins and leaves both the visible conversation and read receipts alone.
+#[test]
+fn sent_query_keeps_the_channel_unread_and_the_sent_tab_closed() {
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+    let home = app.home.as_mut().unwrap();
+    let channel = home.channel().unwrap().clone();
+    let seq = EventSeq(home.store.seq().0 + 1);
+    let mut message = samples::message("");
+    message.id = MessageId::new();
+    message.channel = channel.id;
+    message.seq = seq;
+    message.author = home.store.members().map(|member| member.id).filter(|id| *id != home.store.me().id).min().unwrap();
+    // Leave a new message in view until the next window update. A query must not trigger that update.
+    home.store.apply(seq, Event::MessagePosted { message, mentions: Default::default(), nonce: None });
+    home.transcript.follow();
+    let generation = home.later.sent_gen;
+    let mut sent = samples::message("");
+    sent.channel = channel.id;
+    sent.author = home.store.me().id;
+    let file = samples::file();
+    let file_id = file.id;
+    sent.files.push(file);
+    let hit = rivet_core::search::MessageHit {
+        message: sent,
+        channel: channel.clone(),
+        excerpt: Excerpt { text: String::new(), highlights: vec![] },
+    };
+
+    let slot = start(&mut app, ListSentMessages { after: Some("older".into()), limit: Some(2) });
+    let call = app.backend.take_call("search.messages").unwrap();
+    assert_eq!(call.request["query"], "from:me");
+    assert_eq!(call.request["sort"], "newest");
+    assert_eq!(call.request["after"], "older");
+    assert_eq!(call.request["limit"], 2);
+    call.deliver(&mut app, Ok(MessagesOutput { hits: vec![hit], next: Some("next".into()) }));
+    assert_eq!(take_result(&slot).unwrap().next.as_deref(), Some("next"));
+    let home = app.home.as_ref().unwrap();
+    assert_eq!(home.files.origin_for(file_id).unwrap().channel, channel.id);
+    assert_eq!(home.later.sent_gen, generation);
+    assert!(!home.later.open && home.later.sent_hits.is_empty());
+    assert_eq!(home.channel().unwrap().id, channel.id);
+    assert!(home.store.unread(channel.id).has_unread);
+    assert_eq!(app.backend.pending_count("channels.markRead"), 0);
+    app.changed();
+    assert_eq!(app.backend.pending_count("channels.markRead"), 1);
+}
+
+/// Switching workspaces answers each caller once, even if the old replies arrive afterwards.
+#[test]
+fn stale_activity_and_sent_answers_cannot_reach_the_new_workspace() {
+    let mut app = demo::app(Backend::null());
+    demo::later_sent_scene(&mut app);
+    let hits = app.home.as_ref().unwrap().later.sent_hits.clone();
+    let file = hits.iter().flat_map(|hit| &hit.message.files).next().expect("sent attachment").id;
+    app.backend.clear_pending();
+    let mark = start(&mut app, MarkAllActivityRead {});
+    let old_mark = app.backend.take_call("activity.markRead").unwrap();
+    let sent = start(&mut app, ListSentMessages::default());
+    let old_sent = app.backend.take_call("search.messages").unwrap();
+
+    let mut boot = samples::boot();
+    boot.workspace.id = WorkspaceId::new();
+    let workspace = boot.workspace.id;
+    let open = start(&mut app, OpenWorkspace { workspace });
+    app.backend.take_call("workspaces.boot").unwrap().deliver(&mut app, Ok(boot));
+    assert_eq!(take_result(&open).unwrap().workspace.id, workspace);
+    assert_eq!(take_result(&mark).unwrap_err().code, ActionErrorCode::WorkspaceChanged);
+    assert_eq!(take_result(&sent).unwrap_err().code, ActionErrorCode::WorkspaceChanged);
+
+    let before = app.home.as_ref().unwrap().store.activity_last_read();
+    old_mark.deliver(&mut app, Ok(MarkReadOutput { last_read: EventSeq(9000), unread_activity: 0, seq: EventSeq(9001) }));
+    old_sent.deliver(&mut app, Ok(MessagesOutput { hits, next: None }));
+    assert!(mark.lock().unwrap().is_none() && sent.lock().unwrap().is_none());
+    let home = app.home.as_ref().unwrap();
+    assert_eq!(home.store.activity_last_read(), before);
+    assert!(!home.later.open && home.later.sent_hits.is_empty());
+    assert!(home.files.origin_for(file).is_none());
+}
+
+/// An old Sent page cannot restore a file origin or take the cursor from a newer request.
+#[test]
+fn sent_pagination_ignores_old_generations_and_concurrent_actions() {
+    let mut app = demo::app(Backend::null());
+    demo::later_sent_scene(&mut app);
+    app.backend.clear_pending();
+    let mut hit = app.home.as_ref().unwrap().later.sent_hits[0].clone();
+    let mut file = samples::file();
+    file.id = FileId::new();
+    let file_id = file.id;
+    hit.message.files = vec![file];
+
+    app.load_sent();
+    let old = app.backend.take_call("search.messages").unwrap();
+    app.load_sent();
+    let current = app.backend.take_call("search.messages").unwrap();
+    old.deliver(&mut app, Ok(MessagesOutput { hits: vec![hit.clone()], next: None }));
+    let home = app.home.as_ref().unwrap();
+    assert!(home.later.sent_loading);
+    assert!(home.files.origin_for(file_id).is_none());
+    current.deliver(&mut app, Ok(MessagesOutput { hits: vec![hit.clone()], next: Some("older".into()) }));
+    app.load_more_sent();
+    let more = app.backend.take_call("search.messages").unwrap();
+    assert_eq!(more.request["after"], "older");
+    let action = start(&mut app, ListSentMessages::default());
+    app.backend.take_call("search.messages").unwrap().deliver(&mut app, Ok(MessagesOutput { hits: vec![], next: None }));
+    assert!(take_result(&action).unwrap().hits.is_empty());
+    let home = app.home.as_ref().unwrap();
+    assert!(home.later.sent_loading_more);
+    assert_eq!(home.later.sent_next.as_deref(), Some("older"));
+    assert!(home.files.origin_for(file_id).is_some());
+    let mut older = hit.clone();
+    older.message.id = MessageId::new();
+    more.deliver(&mut app, Ok(MessagesOutput { hits: vec![hit, older], next: None }));
+    let later = &app.home.as_ref().unwrap().later;
+    assert_eq!(later.sent_hits.len(), 2);
+    assert!(!later.sent_loading_more && later.sent_next.is_none());
 }

@@ -26,7 +26,7 @@ use rune_kit::shell::PaneState;
 use rune_kit::{ImageZoom, SortableState};
 use uuid::Uuid;
 
-use crate::actions::{ActionError, ActionTracker};
+use crate::actions::{ActionError, ActionTracker, ReadTarget};
 use crate::activity::ActivityPageState;
 use crate::attach::{AttachState, UploadState};
 use crate::backend::Backend;
@@ -1895,7 +1895,9 @@ impl App {
         }
         let request = History { channel: place.channel, thread: place.thread, from, limit: PAGE };
         let req_copy = request.clone();
-        crate::actions::messages::dispatch_history(self, request, move |app, answer| app.loaded(place, &req_copy, answer));
+        crate::actions::messages::dispatch_history(self, request, ReadTarget::Window, move |app, answer| {
+            app.loaded(place, &req_copy, answer);
+        });
         true
     }
 

@@ -77,6 +77,14 @@ Rivet defines every desktop action in one table: `crates/rivet/src/actions/mod.r
 | `saved.remove` | `write` | Remove a message from saved items. |
 | `links.remove_preview` | `write` | Remove one or all link previews from a message. |
 
+### Activity
+
+| Name | Effect | Description |
+| --- | --- | --- |
+| `activity.list` | `read` | List personal activity, newest first. Filter by mentions, thread replies, or reactions and optionally show only unread items. |
+| `activity.mark_read` | `write` | Mark one activity item read by its kind and message ID. Return the new unread total. |
+| `activity.mark_all_read` | `write` | Mark all activity read through the current workspace position, across all filters and devices. |
+
 ### Threads
 
 | Name | Effect | Description |
@@ -98,7 +106,7 @@ Rivet defines every desktop action in one table: `crates/rivet/src/actions/mod.r
 | `files.rename` | `write` | Rename an uploaded workspace file. |
 | `files.delete` | `destroy` | Permanently delete a workspace file. |
 
-### Reminders, scheduled messages, and drafts
+### Reminders, scheduled messages, drafts, and sent messages
 
 | Name | Effect | Description |
 | --- | --- | --- |
@@ -114,6 +122,7 @@ Rivet defines every desktop action in one table: `crates/rivet/src/actions/mod.r
 | `drafts.list` | `read` | List synced unsent drafts across channels and threads. |
 | `drafts.set` | `write` | Save a synced draft for a channel or thread. |
 | `drafts.clear` | `write` | Clear a synced draft for a channel or thread. |
+| `messages.sent` | `read` | List messages and replies you sent in readable channels, newest first. |
 
 ### Search
 
@@ -204,7 +213,7 @@ Rivet defines every desktop action in one table: `crates/rivet/src/actions/mod.r
 | `window.close_thread` | `window` | Close the right-hand thread pane in this window. |
 | `window.open_profile` | `window` | Open a workspace member's profile pane in this window. |
 | `window.close_profile` | `window` | Close the right-hand profile pane in this window. |
-| `window.open_page` | `window` | Open a workspace page such as Search, Channel browser, People, Files, or Later. |
+| `window.open_page` | `window` | Open Activity, Threads, Search, Channel browser, People, Files, or a Later tab such as Sent. |
 | `window.open_channel_details` | `window` | Open the Channel details dialog for a specific channel. |
 | `window.open_preferences` | `window` | Open Preferences at a specific section, or close it when section is omitted. |
 | `window.toggle_sidebar` | `window` | Show, hide, or toggle the channel sidebar in this window. |
