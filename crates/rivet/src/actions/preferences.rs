@@ -146,7 +146,7 @@ impl Action for GetPreferences {
     type Output = Preferences;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        done(Ok(app.preferences));
+        done(Ok(app.preferences.clone()));
     }
 }
 
@@ -287,7 +287,7 @@ impl Action for SetPreferences {
         if previews_changed {
             app.request_preview_images();
         }
-        done(Ok(app.preferences));
+        done(Ok(app.preferences.clone()));
     }
 }
 
