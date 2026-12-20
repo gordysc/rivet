@@ -190,6 +190,43 @@ impl Change {
         Ok(())
     }
 
+    /// Logs several events in order in a single `INSERT` statement, reserving consecutive positions.
+    ///
+    /// # Errors
+    ///
+    /// When event serialization or the database fails.
+    pub async fn log_many(&mut self, entries: &[(Audience, Event)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut seqs = Vec::with_capacity(entries.len());
+        let mut kinds = Vec::with_capacity(entries.len());
+        let mut ids = Vec::with_capacity(entries.len());
+        let mut payloads = Vec::with_capacity(entries.len());
+        for (audience, event) in entries {
+            let payload = serde_json::to_string(event).context("couldn't write an event as JSON")?;
+            let (kind, id) = audience.columns();
+            seqs.push(self.reserve());
+            kinds.push(kind);
+            ids.push(id);
+            payloads.push(payload);
+        }
+        sqlx::query(
+            "insert into events (workspace_id, seq, audience, audience_id, payload)
+             select $1, t.seq, t.audience, t.audience_id, t.payload::json
+               from unnest($2::bigint[], $3::text[], $4::uuid[], $5::text[])
+                 as t(seq, audience, audience_id, payload)",
+        )
+        .bind(self.workspace)
+        .bind(&seqs)
+        .bind(&kinds)
+        .bind(&ids)
+        .bind(&payloads)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
     /// Makes the changes real, and has every server send the new events.
     ///
     /// # Errors

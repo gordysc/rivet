@@ -18,8 +18,8 @@ use std::collections::{HashMap, HashSet};
 
 use jiff::Timestamp;
 use rivet_core::activity::{
-    ActivityFilter, ActivityItem, ActivityItemRef, ActivityKind, DEFAULT_PAGE, List, ListOutput, MAX_EXCERPT_CHARS, MAX_PAGE, MarkRead,
-    MarkReadOutput, MentionKind,
+    ActivityFilter, ActivityItem, ActivityItemRef, ActivityKind, DEFAULT_PAGE, List, ListOutput, MAX_EXCERPT_CHARS, MAX_PAGE,
+    MAX_UNREAD_COUNT, MarkRead, MarkReadOutput, MentionKind,
 };
 use rivet_core::channel::Channel;
 use rivet_core::event::Mentions;
@@ -57,7 +57,8 @@ pub async fn boot_state(db: &mut PgConnection, workspace: WorkspaceId, member: M
     Ok((last_read, unread))
 }
 
-/// Counts unread activity items for `member` across channels they may currently read.
+/// Counts unread activity items for `member` across channels they may currently read, stopping at
+/// [`MAX_UNREAD_COUNT`].
 ///
 /// Uses `activity_items_member_seq` for personal items with `seq > last_read` and
 /// `messages_channel_everyone_live` per joined channel for `@channel`/`@here`/`@everyone`
@@ -75,83 +76,98 @@ pub async fn unread_count(
 ) -> Result<i64> {
     let personal: i64 = sqlx::query_scalar(
         "select count(*)
-           from activity_items a
-           join channels c on c.id = a.channel_id
-           join messages m on m.id = a.message_id
-          where a.member_id = $1
-            and a.workspace_id = $2
-            and a.seq > $3
-            and c.workspace_id = $2
-            and m.deleted_at is null
-            and (
-                ($4 and c.kind = 'public')
-                or exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $1)
-            )
-            and (
-                a.kind <> 'thread_reply'
-                or exists(
-                    select from thread_follows tf
-                     where tf.member_id = $1
-                       and tf.thread_id = a.thread_id
-                       and tf.following
-                )
-            )
-            and not exists(
-                select from activity_reads ar
-                 where ar.member_id = $1
-                   and ar.kind = a.kind
-                   and ar.message_id = a.message_id
-            )",
+           from (
+               select 1
+                 from activity_items a
+                 join channels c on c.id = a.channel_id
+                 join messages m on m.id = a.message_id
+                where a.member_id = $1
+                  and a.workspace_id = $2
+                  and a.seq > $3
+                  and c.workspace_id = $2
+                  and m.deleted_at is null
+                  and (
+                      ($4 and c.kind = 'public')
+                      or exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $1)
+                  )
+                  and (
+                      a.kind <> 'thread_reply'
+                      or exists(
+                          select from thread_follows tf
+                           where tf.member_id = $1
+                             and tf.thread_id = a.thread_id
+                             and tf.following
+                      )
+                  )
+                  and not exists(
+                      select from activity_reads ar
+                       where ar.member_id = $1
+                         and ar.kind = a.kind
+                         and ar.message_id = a.message_id
+                  )
+                limit $5
+           ) capped",
     )
     .bind(member)
     .bind(workspace)
     .bind(last_read)
     .bind(is_regular)
+    .bind(MAX_UNREAD_COUNT)
     .fetch_one(&mut *db)
     .await?;
 
+    if personal >= MAX_UNREAD_COUNT {
+        return Ok(MAX_UNREAD_COUNT);
+    }
+
+    let remaining = MAX_UNREAD_COUNT - personal;
     let everyone: i64 = sqlx::query_scalar(
         "select count(*)
-           from channel_members cm
-           join channels c on c.id = cm.channel_id
-           join messages m
-             on m.channel_id = cm.channel_id
-            and m.mentions_everyone
-            and m.deleted_at is null
-            and m.seq > greatest($3, cm.joined_seq)
-            and m.author_id <> $1
-          where cm.member_id = $1
-            and c.workspace_id = $2
-            and not exists(
-                select from mentions mn
-                 where mn.member_id = $1
-                   and mn.message_id = m.id
-            )
-            and not exists(
-                select from activity_reads ar
-                 where ar.member_id = $1
-                   and ar.kind = 'mention'
-                   and ar.message_id = m.id
-            )",
+           from (
+               select 1
+                 from channel_members cm
+                 join channels c on c.id = cm.channel_id
+                 join messages m
+                   on m.channel_id = cm.channel_id
+                  and m.mentions_everyone
+                  and m.deleted_at is null
+                  and m.seq > greatest($3, cm.joined_seq)
+                  and m.author_id <> $1
+                where cm.member_id = $1
+                  and c.workspace_id = $2
+                  and not exists(
+                      select from mentions mn
+                       where mn.member_id = $1
+                         and mn.message_id = m.id
+                  )
+                  and not exists(
+                      select from activity_reads ar
+                       where ar.member_id = $1
+                         and ar.kind = 'mention'
+                         and ar.message_id = m.id
+                  )
+                limit $4
+           ) capped",
     )
     .bind(member)
     .bind(workspace)
     .bind(last_read)
+    .bind(remaining)
     .fetch_one(&mut *db)
     .await?;
 
-    Ok(personal.saturating_add(everyone))
+    Ok(personal.saturating_add(everyone).min(MAX_UNREAD_COUNT))
 }
 
-/// Member row returned when notifying affected human members of an activity count change.
+/// One active human member's read cursor and capped unread count computed in bulk.
 #[derive(Debug, sqlx::FromRow)]
-struct NotifyMemberRow {
+struct MemberUnreadRow {
     /// Target member ID.
     member_id: MemberId,
-    /// Member's current workspace role (determines public-channel readability).
-    role: Role,
     /// Member's current global activity read position.
     activity_last_read: EventSeq,
+    /// Capped unread activity total across readable channels.
+    unread_activity: i64,
 }
 
 /// Logs [`Event::ActivityUpdated`] for one active non-bot member inside an open [`Change`].
@@ -168,30 +184,114 @@ async fn log_updated(
     change.log(Audience::Member(member), &event).await
 }
 
-/// Looks up active human members in `targets` and logs [`Event::ActivityUpdated`] to each one.
-async fn notify_members(change: &mut Change, workspace: WorkspaceId, targets: &[MemberId], now: Timestamp) -> Result<()> {
+/// Computes capped unread activity counts for all active human members in `targets` in one
+/// set-based query and logs their [`Event::ActivityUpdated`] events in a single batch insert.
+///
+/// # Errors
+///
+/// When the database query or batch event insert fails.
+pub(crate) async fn notify_members(change: &mut Change, workspace: WorkspaceId, targets: &[MemberId], now: Timestamp) -> Result<()> {
     if targets.is_empty() {
         return Ok(());
     }
-    let rows: Vec<NotifyMemberRow> = sqlx::query_as(
-        "select id as member_id, role, activity_last_read
-           from members
-          where workspace_id = $1
-            and id = any($2)
-            and not is_bot
-            and deactivated_at is null
-            and (role <> 'guest' or guest_expires_at is null or guest_expires_at > $3)
-          order by id",
+    let rows: Vec<MemberUnreadRow> = sqlx::query_as(
+        "with eligible as (
+            select m.id as member_id,
+                   (m.role <> 'guest') as is_regular,
+                   m.activity_last_read
+              from members m
+             where m.workspace_id = $1
+               and m.id = any($2)
+               and not m.is_bot
+               and m.deactivated_at is null
+               and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $3)
+        )
+        select e.member_id,
+               e.activity_last_read,
+               least(personal.cnt + everyone.cnt, $4) as unread_activity
+          from eligible e
+          cross join lateral (
+              select count(*) as cnt
+                from (
+                    select 1
+                      from activity_items a
+                      join channels c on c.id = a.channel_id
+                      join messages msg on msg.id = a.message_id
+                     where a.member_id = e.member_id
+                       and a.workspace_id = $1
+                       and a.seq > e.activity_last_read
+                       and c.workspace_id = $1
+                       and msg.deleted_at is null
+                       and (
+                           (e.is_regular and c.kind = 'public')
+                           or exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = e.member_id)
+                       )
+                       and (
+                           a.kind <> 'thread_reply'
+                           or exists(
+                               select from thread_follows tf
+                                where tf.member_id = e.member_id
+                                  and tf.thread_id = a.thread_id
+                                  and tf.following
+                           )
+                       )
+                       and not exists(
+                           select from activity_reads ar
+                            where ar.member_id = e.member_id
+                              and ar.kind = a.kind
+                              and ar.message_id = a.message_id
+                       )
+                     limit $4
+                ) p
+          ) personal
+          cross join lateral (
+              select count(*) as cnt
+                from (
+                    select 1
+                      from channel_members cm
+                      join channels c on c.id = cm.channel_id
+                      join messages msg
+                        on msg.channel_id = cm.channel_id
+                       and msg.mentions_everyone
+                       and msg.deleted_at is null
+                       and msg.seq > greatest(e.activity_last_read, cm.joined_seq)
+                       and msg.author_id <> e.member_id
+                     where cm.member_id = e.member_id
+                       and c.workspace_id = $1
+                       and personal.cnt < $4
+                       and not exists(
+                           select from mentions mn
+                            where mn.member_id = e.member_id
+                              and mn.message_id = msg.id
+                       )
+                       and not exists(
+                           select from activity_reads ar
+                            where ar.member_id = e.member_id
+                              and ar.kind = 'mention'
+                              and ar.message_id = msg.id
+                       )
+                     limit greatest($4 - personal.cnt, 0)
+                ) ev
+          ) everyone
+         order by e.member_id",
     )
     .bind(workspace)
     .bind(targets)
     .bind(jiff_sqlx::Timestamp::from(now))
+    .bind(MAX_UNREAD_COUNT)
     .fetch_all(change.db())
     .await?;
-    for row in rows {
-        log_updated(change, workspace, row.member_id, row.role > Role::Guest, row.activity_last_read, None).await?;
-    }
-    Ok(())
+
+    let entries: Vec<(Audience, Event)> = rows
+        .into_iter()
+        .map(|row| {
+            (
+                Audience::Member(row.member_id),
+                Event::ActivityUpdated { last_read: row.activity_last_read, unread_activity: row.unread_activity, read_item: None },
+            )
+        })
+        .collect();
+    change.log_many(&entries).await
 }
 
 /// Records activity items for a newly posted text message (direct/group mentions and followed
@@ -522,29 +622,204 @@ pub async fn on_message_edited(change: &mut Change, edited: &EditedActivity<'_>)
     Ok(())
 }
 
-/// Removes all activity rows for a deleted message and notifies members who held an unread item
-/// for it so their unread badges refresh cleanly.
+/// Parameters describing a deleted message for cleaning up and refreshing activity counts.
+pub struct DeletedActivity {
+    /// Workspace owning the message.
+    pub workspace: WorkspaceId,
+    /// Channel holding the message.
+    pub channel: ChannelId,
+    /// Deleted message ID.
+    pub message_id: MessageId,
+    /// Original workspace event position of the message.
+    pub msg_seq: EventSeq,
+    /// Author of the message.
+    pub author: MemberId,
+    /// Whether the message carried `@channel`, `@here`, or `@everyone` before deletion.
+    pub old_everyone: bool,
+    /// Current server timestamp for active-member checks.
+    pub now: Timestamp,
+}
+
+/// Removes all activity rows for a deleted message and notifies every member whose unread count
+/// may have dropped (both `activity_items` holders and unread `@channel`/`@here` recipients).
 ///
 /// # Errors
 ///
 /// When the database fails.
-pub async fn on_message_deleted(change: &mut Change, workspace: WorkspaceId, message_id: MessageId, now: Timestamp) -> Result<()> {
-    let affected: Vec<MemberId> = sqlx::query_scalar(
+pub async fn on_message_deleted(change: &mut Change, deleted: &DeletedActivity) -> Result<()> {
+    let mut affected: HashSet<MemberId> = sqlx::query_scalar(
         "delete from activity_items a
           where a.message_id = $1
          returning a.member_id",
     )
-    .bind(message_id)
+    .bind(deleted.message_id)
     .fetch_all(change.db())
-    .await?;
-    sqlx::query("delete from activity_reads where message_id = $1").bind(message_id).execute(change.db()).await?;
+    .await?
+    .into_iter()
+    .collect();
+
+    // Collect unread `@channel`/`@here`/`@everyone` recipients before removing `activity_reads` so
+    // members who already individually read this broadcast are skipped.
+    if deleted.old_everyone {
+        let broadcast_affected: Vec<MemberId> = sqlx::query_scalar(
+            "select cm.member_id
+               from channel_members cm
+               join members m on m.id = cm.member_id
+              where cm.channel_id = $1
+                and cm.member_id <> $2
+                and not m.is_bot
+                and m.deactivated_at is null
+                and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $4)
+                and $3 > greatest(m.activity_last_read, cm.joined_seq)
+                and not exists(
+                    select from activity_reads ar
+                     where ar.member_id = cm.member_id
+                       and ar.kind = 'mention'
+                       and ar.message_id = $5
+                )",
+        )
+        .bind(deleted.channel)
+        .bind(deleted.author)
+        .bind(deleted.msg_seq)
+        .bind(jiff_sqlx::Timestamp::from(deleted.now))
+        .bind(deleted.message_id)
+        .fetch_all(change.db())
+        .await?;
+        affected.extend(broadcast_affected);
+    }
+
+    sqlx::query("delete from activity_reads where message_id = $1").bind(deleted.message_id).execute(change.db()).await?;
 
     if !affected.is_empty() {
-        let mut unique: Vec<MemberId> = affected.into_iter().collect::<HashSet<_>>().into_iter().collect();
+        let mut unique: Vec<MemberId> = affected.into_iter().collect();
         unique.sort_unstable();
-        notify_members(change, workspace, &unique, now).await?;
+        notify_members(change, deleted.workspace, &unique, deleted.now).await?;
     }
     Ok(())
+}
+
+/// Collects every active human member who currently holds at least one unread activity item
+/// (personal or `@channel`/`@here`/`@everyone`) inside `channel`.
+///
+/// Call this inside a [`Change`] before `delete from channels`, then pass the returned list to
+/// [`notify_members`] after the delete so affected unread badges refresh in bulk.
+///
+/// # Errors
+///
+/// When the database query fails.
+pub(crate) async fn affected_by_channel_delete(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    channel: ChannelId,
+    now: Timestamp,
+) -> Result<Vec<MemberId>> {
+    let affected: Vec<MemberId> = sqlx::query_scalar(
+        "select a.member_id
+           from activity_items a
+           join channels c on c.id = a.channel_id
+           join members m on m.id = a.member_id
+           join messages msg on msg.id = a.message_id
+          where a.channel_id = $2
+            and a.workspace_id = $1
+            and a.seq > m.activity_last_read
+            and msg.deleted_at is null
+            and not m.is_bot
+            and m.deactivated_at is null
+            and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $3)
+            and (
+                (m.role <> 'guest' and c.kind = 'public')
+                or exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = a.member_id)
+            )
+            and (
+                a.kind <> 'thread_reply'
+                or exists(
+                    select from thread_follows tf
+                     where tf.member_id = a.member_id
+                       and tf.thread_id = a.thread_id
+                       and tf.following
+                )
+            )
+            and not exists(
+                select from activity_reads ar
+                 where ar.member_id = a.member_id
+                   and ar.kind = a.kind
+                   and ar.message_id = a.message_id
+            )
+         union
+         select cm.member_id
+           from channel_members cm
+           join members m on m.id = cm.member_id
+          where cm.channel_id = $2
+            and m.workspace_id = $1
+            and not m.is_bot
+            and m.deactivated_at is null
+            and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $3)
+            and exists(
+                select from messages msg
+                 where msg.channel_id = cm.channel_id
+                   and msg.mentions_everyone
+                   and msg.deleted_at is null
+                   and msg.author_id <> cm.member_id
+                   and msg.seq > greatest(m.activity_last_read, cm.joined_seq)
+                   and not exists(
+                       select from activity_reads ar
+                        where ar.member_id = cm.member_id
+                          and ar.kind = 'mention'
+                          and ar.message_id = msg.id
+                   )
+            )
+          order by member_id",
+    )
+    .bind(workspace)
+    .bind(channel)
+    .bind(jiff_sqlx::Timestamp::from(now))
+    .fetch_all(db)
+    .await?;
+    Ok(affected)
+}
+
+/// Collects active regular members outside `channel` who held unread activity items in it before
+/// it became private.
+///
+/// # Errors
+///
+/// When the database query fails.
+pub(crate) async fn affected_by_make_private(db: &mut PgConnection, workspace: WorkspaceId, channel: ChannelId) -> Result<Vec<MemberId>> {
+    let affected: Vec<MemberId> = sqlx::query_scalar(
+        "select distinct a.member_id
+           from activity_items a
+           join members m on m.id = a.member_id
+           join messages msg on msg.id = a.message_id
+          where a.channel_id = $2
+            and a.workspace_id = $1
+            and a.seq > m.activity_last_read
+            and msg.deleted_at is null
+            and not m.is_bot
+            and m.deactivated_at is null
+            and m.role <> 'guest'
+            and not exists(select from channel_members cm where cm.channel_id = $2 and cm.member_id = a.member_id)
+            and (
+                a.kind <> 'thread_reply'
+                or exists(
+                    select from thread_follows tf
+                     where tf.member_id = a.member_id
+                       and tf.thread_id = a.thread_id
+                       and tf.following
+                )
+            )
+            and not exists(
+                select from activity_reads ar
+                 where ar.member_id = a.member_id
+                   and ar.kind = a.kind
+                   and ar.message_id = a.message_id
+            )
+          order by a.member_id",
+    )
+    .bind(workspace)
+    .bind(channel)
+    .fetch_all(db)
+    .await?;
+    Ok(affected)
 }
 
 /// Updates the single grouped reaction activity item for `message_author` when `reactor` adds or
@@ -713,7 +988,7 @@ pub async fn on_channel_invite(
 }
 
 /// Recomputes and emits [`Event::ActivityUpdated`] for `member` after they lose access to a
-/// channel, unfollow a thread, or are downgraded to guest.
+/// channel, follow or unfollow a thread, or are downgraded to guest.
 ///
 /// # Errors
 ///
@@ -1317,7 +1592,8 @@ async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<MarkReadOutp
         };
         if item_seq <= current_read {
             let unread_activity = unread_count(change.db(), actor.workspace, actor.member, is_regular, current_read).await?;
-            return Ok(MarkReadOutput { last_read: current_read, unread_activity });
+            let seq = change.position();
+            return Ok(MarkReadOutput { last_read: current_read, unread_activity, seq });
         }
         let inserted = sqlx::query(
             "insert into activity_reads (member_id, kind, message_id, seq, read_at)
@@ -1332,19 +1608,24 @@ async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<MarkReadOutp
         .execute(change.db())
         .await?;
         let unread_activity = unread_count(change.db(), actor.workspace, actor.member, is_regular, current_read).await?;
-        if inserted.rows_affected() > 0 {
+        let seq = if inserted.rows_affected() > 0 {
             let event = Event::ActivityUpdated { last_read: current_read, unread_activity, read_item: Some(item) };
             change.log(Audience::Member(actor.member), &event).await?;
+            let seq = change.position();
             change.commit().await?;
-        }
-        return Ok(MarkReadOutput { last_read: current_read, unread_activity });
+            seq
+        } else {
+            change.position()
+        };
+        return Ok(MarkReadOutput { last_read: current_read, unread_activity, seq });
     }
 
     // Reading ahead of the log would hide activity nobody has created yet.
     let target = req.seq.unwrap_or_else(|| change.position()).clamp(EventSeq::ZERO, change.position());
     if target <= current_read {
         let unread_activity = unread_count(change.db(), actor.workspace, actor.member, is_regular, current_read).await?;
-        return Ok(MarkReadOutput { last_read: current_read, unread_activity });
+        let seq = change.position();
+        return Ok(MarkReadOutput { last_read: current_read, unread_activity, seq });
     }
 
     sqlx::query("update members set activity_last_read = $2 where id = $1").bind(actor.member).bind(target).execute(change.db()).await?;
@@ -1357,8 +1638,9 @@ async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<MarkReadOutp
     let unread_activity = unread_count(change.db(), actor.workspace, actor.member, is_regular, target).await?;
     let event = Event::ActivityUpdated { last_read: target, unread_activity, read_item: None };
     change.log(Audience::Member(actor.member), &event).await?;
+    let seq = change.position();
     change.commit().await?;
-    Ok(MarkReadOutput { last_read: target, unread_activity })
+    Ok(MarkReadOutput { last_read: target, unread_activity, seq })
 }
 
 #[cfg(test)]

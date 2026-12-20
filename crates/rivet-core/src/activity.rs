@@ -22,6 +22,9 @@ pub const MAX_PAGE: u16 = 50;
 /// Maximum Unicode scalar values included in [`ActivityItem::excerpt`].
 pub const MAX_EXCERPT_CHARS: usize = 200;
 
+/// Maximum unread activity count returned by the server; higher totals stop at this cap.
+pub const MAX_UNREAD_COUNT: i64 = 1_000;
+
 /// Category of one entry in a member's activity feed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -202,7 +205,8 @@ pub struct ListOutput {
     pub next: Option<String>,
     /// Position up to which all activity is marked read for the caller at [`Self::seq`].
     pub last_read: EventSeq,
-    /// Total unread activity items across readable channels at [`Self::seq`].
+    /// Total unread activity items across readable channels at [`Self::seq`], capped at
+    /// [`MAX_UNREAD_COUNT`].
     pub unread_activity: i64,
     /// Workspace event log position that this snapshot reflects.
     pub seq: EventSeq,
@@ -228,8 +232,11 @@ method!(MarkRead, "activity.markRead" => MarkReadOutput);
 pub struct MarkReadOutput {
     /// Position up to which all activity is now marked read.
     pub last_read: EventSeq,
-    /// Total unread activity items across readable channels now.
+    /// Total unread activity items across readable channels now, capped at [`MAX_UNREAD_COUNT`].
     pub unread_activity: i64,
+    /// Workspace event log position that this response reflects.
+    #[serde(default)]
+    pub seq: EventSeq,
 }
 
 #[cfg(test)]

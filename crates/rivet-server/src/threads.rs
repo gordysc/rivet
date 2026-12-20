@@ -1027,6 +1027,7 @@ async fn follow(app: App, actor: Actor, req: Follow) -> Result<ThreadState> {
     let unread_threads = unread_count(change.db(), actor.workspace, actor.member, actor.role > Role::Guest).await?;
     let event = Event::ThreadUpdated { channel: req.channel, thread: req.thread, state, unread_threads };
     change.log(Audience::Member(actor.member), &event).await?;
+    crate::activity::on_access_changed(&mut change, actor.workspace, actor.member, app.now()).await?;
     change.commit().await?;
     Ok(state)
 }

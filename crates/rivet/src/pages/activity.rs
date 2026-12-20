@@ -53,6 +53,7 @@ pub fn sidebar_row(_app: &App, home: &Home, ui: &Ui<'_>) -> El {
         let pill_h = k.text_size(18.0);
         let pill = row()
             .key("activity-count")
+            .label(label.clone())
             .h(pill_h)
             .min_w(pill_h)
             .px(5.0)
@@ -65,7 +66,13 @@ pub fn sidebar_row(_app: &App, home: &Home, ui: &Ui<'_>) -> El {
 
     let mut el = item.build(k).key("sidebar-activity").help(format!("Activity ({hint})"));
     if count > 0 {
-        let desc = if count == 1 { "1 unread activity item".to_owned() } else { format!("{count} unread activity items") };
+        let desc = if count > 99 {
+            "99+ unread activity items".to_owned()
+        } else if count == 1 {
+            "1 unread activity item".to_owned()
+        } else {
+            format!("{count} unread activity items")
+        };
         el = el.description(desc);
     }
     el
@@ -83,6 +90,8 @@ pub fn toolbar(_app: &App, home: &Home, ui: &Ui<'_>) -> Toolbar {
         None
     } else if unread == 0 {
         Some("All caught up".to_owned())
+    } else if unread > 99 {
+        Some("99+ unread".to_owned())
     } else if unread == 1 {
         Some("1 unread".to_owned())
     } else {
@@ -106,7 +115,7 @@ pub fn toolbar(_app: &App, home: &Home, ui: &Ui<'_>) -> Toolbar {
                 .min_w(0.0),
         );
     if let Some(sub) = subtitle {
-        title = title.child(text(sub).font(k.ty.ui).color(k.c.text_muted).truncate());
+        title = title.child(text(sub.clone()).key("activity-subtitle").label(sub).font(k.ty.ui).color(k.c.text_muted).truncate());
     }
 
     let mut bar = Toolbar::new().leading(title);

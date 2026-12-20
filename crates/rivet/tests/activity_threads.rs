@@ -4,11 +4,17 @@
 use rivet::app::Place;
 use rivet::later::LaterTab;
 use rivet::launch::{DEFAULT_SIZE, SCENES, spec};
-use rivet_core::activity::{ActivityFilter, ActivityItemRef, ActivityKind, List as ActivityList, ListOutput, MarkRead, MarkReadOutput};
-use rivet_core::message::Post;
+use rivet_client::gateway::Update;
+use rivet_core::activity::{
+    ActivityFilter, ActivityItem, ActivityItemRef, ActivityKind, List as ActivityList, ListOutput, MAX_UNREAD_COUNT, MarkRead,
+    MarkReadOutput, MentionKind,
+};
+use rivet_core::message::{Message, MessageKind, Post, ThreadSummary};
 use rivet_core::search::{Excerpt, MessageHit, Messages as SearchMessages, MessagesOutput};
-use rivet_core::thread::{List as ThreadList, MarkRead as MarkThreadRead, Unfollow};
-use rivet_core::{ApiError, ErrorCode, EventSeq, Method};
+use rivet_core::thread::{
+    List as ThreadList, ListOutput as ThreadListOutput, MarkRead as MarkThreadRead, ThreadEntry, ThreadState, Unfollow,
+};
+use rivet_core::{ApiError, ErrorCode, Event, EventSeq, MessageId, Method, samples};
 use rune::{App, Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 
 /// Opens a headless window initialized to the named demo scene.
@@ -129,7 +135,7 @@ fn activity_filters_mark_read_keyboard_and_error_retry() {
     press(&mut runtime, &read_btn);
     let mark_one = runtime.state.backend.take_call(MarkRead::NAME).expect("mark one read");
     assert_eq!(mark_one.request["item"]["message"], first_ref.message.to_string());
-    runtime.update(|s, _| mark_one.deliver(s, Ok(MarkReadOutput { last_read: EventSeq(990), unread_activity: 2 })));
+    runtime.update(|s, _| mark_one.deliver(s, Ok(MarkReadOutput { last_read: EventSeq(990), unread_activity: 2, seq: EventSeq(1_002) })));
     settle(&mut runtime);
     assert!(!runtime.state.home.as_ref().unwrap().activity.items[0].unread);
     assert_eq!(runtime.state.home.as_ref().unwrap().store.unread_activity(), 2);
@@ -138,7 +144,7 @@ fn activity_filters_mark_read_keyboard_and_error_retry() {
     press(&mut runtime, "activity-mark-all-read");
     let mark_all = runtime.state.backend.take_call(MarkRead::NAME).expect("mark all read");
     assert!(mark_all.request["item"].is_null());
-    runtime.update(|s, _| mark_all.deliver(s, Ok(MarkReadOutput { last_read: EventSeq(1_001), unread_activity: 0 })));
+    runtime.update(|s, _| mark_all.deliver(s, Ok(MarkReadOutput { last_read: EventSeq(1_001), unread_activity: 0, seq: EventSeq(1_003) })));
     settle(&mut runtime);
     assert_eq!(runtime.state.home.as_ref().unwrap().store.unread_activity(), 0);
     assert!(runtime.find("activity-count").is_none());
@@ -267,4 +273,371 @@ fn later_sent_tab_loads_and_opens_messages() {
 
     press(&mut runtime, &format!("sent-open-{msg_id}"));
     assert!(!runtime.state.home.as_ref().unwrap().later.open);
+}
+
+/// Builds a synthetic [`ActivityItem`] in `channel` at `seq` for refresh and paging tests.
+fn make_activity_item(channel: &rivet_core::channel::Channel, actor: rivet_core::MemberId, seq: i64, text: &str) -> ActivityItem {
+    ActivityItem {
+        kind: ActivityKind::Mention,
+        seq: EventSeq(seq),
+        channel: channel.clone(),
+        message: MessageId::new(),
+        thread: None,
+        actor,
+        created_at: jiff::Timestamp::UNIX_EPOCH,
+        excerpt: text.into(),
+        unread: true,
+        mention: Some(MentionKind::Direct),
+        reactions: Vec::new(),
+        file_count: 0,
+    }
+}
+
+/// Builds a synthetic [`ThreadEntry`] in `channel` with one reply at `reply_seq`.
+fn make_thread_entry(
+    channel: &rivet_core::channel::Channel,
+    author: rivet_core::MemberId,
+    root_seq: i64,
+    reply_seq: i64,
+    text: &str,
+) -> ThreadEntry {
+    let root_id = MessageId::new();
+    let reply = Message {
+        id: MessageId::new(),
+        channel: channel.id,
+        seq: EventSeq(reply_seq),
+        author,
+        kind: MessageKind::Text,
+        thread: Some(root_id),
+        broadcast: false,
+        files: Vec::new(),
+        previews: Vec::new(),
+        forwarded: None,
+        created_at: jiff::Timestamp::UNIX_EPOCH,
+        deleted: false,
+        ..samples::message("reply")
+    };
+    let root = Message {
+        id: root_id,
+        channel: channel.id,
+        seq: EventSeq(root_seq),
+        author,
+        kind: MessageKind::Text,
+        thread: None,
+        broadcast: false,
+        files: Vec::new(),
+        previews: Vec::new(),
+        forwarded: None,
+        created_at: jiff::Timestamp::UNIX_EPOCH,
+        deleted: false,
+        replies: Some(ThreadSummary {
+            count: 1,
+            last_seq: EventSeq(reply_seq),
+            last_at: jiff::Timestamp::UNIX_EPOCH,
+            members: vec![author],
+        }),
+        ..samples::message(text)
+    };
+    ThreadEntry { channel: channel.clone(), root, replies: vec![reply], last_read: EventSeq(root_seq), unread: 1, has_mention: false }
+}
+
+/// Verifies unread totals above 99 render as `99+` in the Activity sidebar badge and toolbar.
+#[test]
+fn activity_displays_99_plus_above_99() {
+    let mut runtime = window("activity");
+    runtime.update(|s, _| {
+        s.apply(Update::Event {
+            seq: EventSeq(2_000),
+            event: Event::ActivityUpdated { last_read: EventSeq(10), unread_activity: MAX_UNREAD_COUNT, read_item: None },
+        });
+    });
+    settle(&mut runtime);
+
+    assert_eq!(runtime.state.home.as_ref().unwrap().store.unread_activity(), MAX_UNREAD_COUNT);
+    let elements = runtime.elements();
+    let badge = elements.iter().find(|el| el.key.as_deref() == Some("activity-count")).expect("activity-count badge present");
+    assert_eq!(badge.label.as_deref(), Some("99+"));
+    let subtitle = elements.iter().find(|el| el.key.as_deref() == Some("activity-subtitle")).expect("activity-subtitle present");
+    assert_eq!(subtitle.label.as_deref(), Some("99+ unread"));
+    let raw_thousand = elements.iter().any(|el| el.label.as_deref().is_some_and(|l| l.contains("1000")));
+    assert!(!raw_thousand, "raw capped count must not be displayed above 99");
+}
+
+/// Verifies that live events arriving while an initial Activity or Threads load is in flight are
+/// remembered and trigger one silent follow-up refresh when the in-flight load ends.
+#[test]
+fn live_event_during_inflight_load_triggers_followup_refresh() {
+    // 1. Activity: live event arrives while `load_activity` is in flight.
+    let mut runtime = window("channel");
+    let (ch, other) = {
+        let home = runtime.state.home.as_ref().unwrap();
+        let ch = home.store.channels().next().unwrap().channel.clone();
+        let me = home.store.me().id;
+        let other = home.store.members().find(|m| m.id != me).unwrap().id;
+        (ch, other)
+    };
+    runtime.state.backend.clear_pending();
+
+    press(&mut runtime, "sidebar-activity");
+    let initial = runtime.state.backend.take_call(ActivityList::NAME).expect("initial activity.list");
+    assert!(runtime.state.home.as_ref().unwrap().activity.loading);
+
+    // Live ActivityUpdated arrives while `initial` is still in flight.
+    runtime.update(|s, _| {
+        s.apply(Update::Event {
+            seq: EventSeq(2_000),
+            event: Event::ActivityUpdated { last_read: EventSeq::ZERO, unread_activity: 2, read_item: None },
+        });
+    });
+    settle(&mut runtime);
+    assert!(runtime.state.home.as_ref().unwrap().activity.pending_refresh);
+    assert!(runtime.state.backend.take_call(ActivityList::NAME).is_none(), "must coalesce while load is in flight");
+
+    // Delivering `initial` must immediately trigger the coalesced silent follow-up refresh.
+    let item1 = make_activity_item(&ch, other, 1_990, "first");
+    let item2 = make_activity_item(&ch, other, 2_000, "second");
+    runtime.update(|s, _| {
+        initial.deliver(
+            s,
+            Ok(ListOutput { items: vec![item1.clone()], next: None, last_read: EventSeq::ZERO, unread_activity: 1, seq: EventSeq(1_990) }),
+        );
+    });
+    settle(&mut runtime);
+    assert!(!runtime.state.home.as_ref().unwrap().activity.loading);
+    assert!(runtime.state.home.as_ref().unwrap().activity.refreshing);
+    let followup = runtime.state.backend.take_call(ActivityList::NAME).expect("follow-up activity.list must fire");
+    runtime.update(|s, _| {
+        followup.deliver(
+            s,
+            Ok(ListOutput {
+                items: vec![item2.clone(), item1],
+                next: None,
+                last_read: EventSeq::ZERO,
+                unread_activity: 2,
+                seq: EventSeq(2_000),
+            }),
+        );
+    });
+    settle(&mut runtime);
+    assert!(!runtime.state.home.as_ref().unwrap().activity.refreshing);
+    assert_eq!(runtime.state.home.as_ref().unwrap().activity.items[0].message, item2.message);
+
+    // 2. Threads: live ThreadUpdated arrives while `load_threads` is in flight.
+    let mut trt = window("channel");
+    let (tch, t_other) = {
+        let home = trt.state.home.as_ref().unwrap();
+        let ch = home.store.channels().next().unwrap().channel.clone();
+        let me = home.store.me().id;
+        let other = home.store.members().find(|m| m.id != me).unwrap().id;
+        (ch, other)
+    };
+    trt.state.backend.clear_pending();
+
+    press(&mut trt, "sidebar-threads");
+    let t_initial = trt.state.backend.take_call(ThreadList::NAME).expect("initial threads.list");
+    assert!(trt.state.home.as_ref().unwrap().threads_page.loading);
+
+    let entry1 = make_thread_entry(&tch, t_other, 1_900, 1_910, "first thread");
+    let entry2 = make_thread_entry(&tch, t_other, 1_950, 2_000, "second thread");
+    trt.update(|s, _| {
+        s.apply(Update::Event {
+            seq: EventSeq(2_000),
+            event: Event::ThreadUpdated {
+                channel: tch.id,
+                thread: entry2.root.id,
+                state: ThreadState { following: true, last_read: EventSeq(1_950), unread: 1, has_mention: false },
+                unread_threads: 2,
+            },
+        });
+    });
+    settle(&mut trt);
+    assert!(trt.state.home.as_ref().unwrap().threads_page.pending_refresh);
+    assert!(trt.state.backend.take_call(ThreadList::NAME).is_none());
+
+    trt.update(|s, _| {
+        t_initial.deliver(s, Ok(ThreadListOutput { threads: vec![entry1.clone()], next: None, unread_threads: 1, seq: EventSeq(1_910) }));
+    });
+    settle(&mut trt);
+    assert!(!trt.state.home.as_ref().unwrap().threads_page.loading);
+    assert!(trt.state.home.as_ref().unwrap().threads_page.refreshing);
+    let t_followup = trt.state.backend.take_call(ThreadList::NAME).expect("follow-up threads.list must fire");
+    trt.update(|s, _| {
+        t_followup.deliver(
+            s,
+            Ok(ThreadListOutput { threads: vec![entry2.clone(), entry1], next: None, unread_threads: 2, seq: EventSeq(2_000) }),
+        );
+    });
+    settle(&mut trt);
+    assert!(!trt.state.home.as_ref().unwrap().threads_page.refreshing);
+    assert!(trt.state.home.as_ref().unwrap().store.followed_thread(entry2.root.id).is_some());
+}
+
+/// Verifies that a live refresh merges page 1 without losing scrolled later pages, cursor, or
+/// selection, and without showing the loading state — on both Activity and Threads.
+#[test]
+fn live_refresh_merges_first_page_without_losing_later_pages_cursor_or_selection() {
+    // 1. Activity page: load page 1 + page 2, select an item on page 2, then trigger a live refresh.
+    let mut runtime = window("channel");
+    let (ch, other) = {
+        let home = runtime.state.home.as_ref().unwrap();
+        let ch = home.store.channels().next().unwrap().channel.clone();
+        let me = home.store.me().id;
+        let other = home.store.members().find(|m| m.id != me).unwrap().id;
+        (ch, other)
+    };
+    let p1_a = make_activity_item(&ch, other, 1_100, "p1 newest");
+    let p1_b = make_activity_item(&ch, other, 1_090, "p1 second");
+    let p2_a = make_activity_item(&ch, other, 1_080, "p2 first");
+    let p2_b = make_activity_item(&ch, other, 1_070, "p2 second");
+    let p1_new = make_activity_item(&ch, other, 1_110, "live brand new");
+
+    runtime.state.backend.clear_pending();
+    press(&mut runtime, "sidebar-activity");
+    let call_p1 = runtime.state.backend.take_call(ActivityList::NAME).expect("page 1");
+    runtime.update(|s, _| {
+        call_p1.deliver(
+            s,
+            Ok(ListOutput {
+                items: vec![p1_a.clone(), p1_b.clone()],
+                next: Some("1090:cur1".into()),
+                last_read: EventSeq::ZERO,
+                unread_activity: 4,
+                seq: EventSeq(1_100),
+            }),
+        );
+    });
+    settle(&mut runtime);
+
+    // Load page 2 (auto-triggered by scroll tail gap or triggered explicitly) and select `p2_a`.
+    let call_p2 = runtime.state.backend.take_call(ActivityList::NAME).unwrap_or_else(|| {
+        runtime.update(|s, _| s.load_more_activity());
+        settle(&mut runtime);
+        runtime.state.backend.take_call(ActivityList::NAME).expect("page 2")
+    });
+    runtime.update(|s, _| {
+        call_p2.deliver(
+            s,
+            Ok(ListOutput {
+                items: vec![p2_a.clone(), p2_b.clone()],
+                next: Some("1070:cur2".into()),
+                last_read: EventSeq::ZERO,
+                unread_activity: 4,
+                seq: EventSeq(1_100),
+            }),
+        );
+    });
+    settle(&mut runtime);
+    runtime.update(|s, _| {
+        s.home.as_mut().unwrap().activity.selected = Some(p2_a.item_ref());
+    });
+    settle(&mut runtime);
+    assert_eq!(runtime.state.home.as_ref().unwrap().activity.items.len(), 4);
+    runtime.state.backend.clear_pending();
+
+    // Live ActivityUpdated triggers a silent refresh (no loading spinner!).
+    runtime.update(|s, _| {
+        s.apply(Update::Event {
+            seq: EventSeq(1_110),
+            event: Event::ActivityUpdated { last_read: EventSeq::ZERO, unread_activity: 5, read_item: None },
+        });
+    });
+    settle(&mut runtime);
+    assert!(!runtime.state.home.as_ref().unwrap().activity.loading, "live refresh must not set loading");
+    assert!(runtime.find("activity-loading").is_none(), "loading screen must not show on live refresh");
+    assert!(runtime.state.home.as_ref().unwrap().activity.refreshing);
+
+    let refresh_call = runtime.state.backend.take_call(ActivityList::NAME).expect("silent refresh page 1");
+    assert!(refresh_call.request["cursor"].is_null(), "live refresh must request page 1");
+    runtime.update(|s, _| {
+        refresh_call.deliver(
+            s,
+            Ok(ListOutput {
+                items: vec![p1_new.clone(), p1_a.clone()],
+                next: Some("1100:cur1_new".into()),
+                last_read: EventSeq::ZERO,
+                unread_activity: 5,
+                seq: EventSeq(1_110),
+            }),
+        );
+    });
+    settle(&mut runtime);
+
+    let act = &runtime.state.home.as_ref().unwrap().activity;
+    assert!(!act.loading && !act.refreshing);
+    let ids: Vec<MessageId> = act.items.iter().map(|i| i.message).collect();
+    assert_eq!(ids, vec![p1_new.message, p1_a.message, p1_b.message, p2_a.message, p2_b.message]);
+    assert_eq!(act.next.as_deref(), Some("1070:cur2"), "page 2 cursor must be preserved");
+    assert_eq!(act.selected, Some(p2_a.item_ref()), "selection on page 2 must be preserved");
+
+    // 2. Threads page: load page 1 + page 2, select thread on page 2, then reconnect refresh.
+    let mut trt = window("channel");
+    let (tch, t_other) = {
+        let home = trt.state.home.as_ref().unwrap();
+        let ch = home.store.channels().next().unwrap().channel.clone();
+        let me = home.store.me().id;
+        let other = home.store.members().find(|m| m.id != me).unwrap().id;
+        (ch, other)
+    };
+    let t_p1 = make_thread_entry(&tch, t_other, 1_050, 1_100, "thread page 1");
+    let t_p2 = make_thread_entry(&tch, t_other, 1_020, 1_080, "thread page 2");
+    let t_new = make_thread_entry(&tch, t_other, 1_105, 1_110, "thread brand new");
+
+    trt.state.backend.clear_pending();
+    press(&mut trt, "sidebar-threads");
+    let tp1 = trt.state.backend.take_call(ThreadList::NAME).expect("threads page 1");
+    trt.update(|s, _| {
+        tp1.deliver(
+            s,
+            Ok(ThreadListOutput { threads: vec![t_p1.clone()], next: Some("1100:tcur1".into()), unread_threads: 2, seq: EventSeq(1_100) }),
+        );
+    });
+    settle(&mut trt);
+
+    let tp2 = trt.state.backend.take_call(ThreadList::NAME).unwrap_or_else(|| {
+        trt.update(|s, _| s.load_more_threads());
+        settle(&mut trt);
+        trt.state.backend.take_call(ThreadList::NAME).expect("threads page 2")
+    });
+    trt.update(|s, _| {
+        tp2.deliver(
+            s,
+            Ok(ThreadListOutput { threads: vec![t_p2.clone()], next: Some("1080:tcur2".into()), unread_threads: 2, seq: EventSeq(1_100) }),
+        );
+    });
+    settle(&mut trt);
+    trt.update(|s, _| {
+        s.home.as_mut().unwrap().threads_page.selected = Some(t_p2.root.id);
+    });
+    settle(&mut trt);
+    trt.state.backend.clear_pending();
+
+    // Reconnect triggers silent refresh without loading state, preserving page 2, cursor, and selection.
+    trt.update(|s, _| s.apply(Update::Online { active: Vec::new() }));
+    settle(&mut trt);
+    assert!(!trt.state.home.as_ref().unwrap().threads_page.loading);
+    assert!(trt.find("threads-loading").is_none());
+    assert!(trt.state.home.as_ref().unwrap().threads_page.refreshing);
+
+    let t_refresh = trt.state.backend.take_call(ThreadList::NAME).expect("silent threads refresh");
+    assert!(t_refresh.request["cursor"].is_null(), "reconnect refresh must request page 1");
+    trt.update(|s, _| {
+        t_refresh.deliver(
+            s,
+            Ok(ThreadListOutput {
+                threads: vec![t_new.clone(), t_p1.clone()],
+                next: Some("1100:tcur1_new".into()),
+                unread_threads: 3,
+                seq: EventSeq(1_110),
+            }),
+        );
+    });
+    settle(&mut trt);
+
+    let home = trt.state.home.as_ref().unwrap();
+    assert!(!home.threads_page.loading && !home.threads_page.refreshing);
+    assert!(home.store.followed_thread(t_new.root.id).is_some());
+    assert!(home.store.followed_thread(t_p1.root.id).is_some());
+    assert!(home.store.followed_thread(t_p2.root.id).is_some(), "page 2 thread must be preserved");
+    assert_eq!(home.store.threads_next(), Some("1080:tcur2"), "page 2 thread cursor must be preserved");
+    assert_eq!(home.threads_page.selected, Some(t_p2.root.id), "selected thread on page 2 must be preserved");
 }

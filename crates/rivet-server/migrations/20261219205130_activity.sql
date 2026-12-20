@@ -6,8 +6,29 @@
 alter table members
     add column activity_last_read bigint not null default 0;
 
+-- Start existing members caught up to the workspace's current log position so historical messages
+-- do not appear unread after the upgrade.
+update members m
+   set activity_last_read = w.event_seq
+  from workspaces w
+ where w.id = m.workspace_id;
+
 alter table channel_members
     add column joined_seq bigint not null default 0;
+
+-- Best-effort join position from existing channel messages so broadcast @channel/@here messages
+-- posted before a member joined stay out of their activity feed.
+update channel_members cm
+   set joined_seq = coalesce((
+       select max(m.seq)
+         from messages m
+        where m.channel_id = cm.channel_id
+          and (
+              m.created_at < cm.joined_at
+              or (m.kind = 'joined' and m.author_id = cm.member_id)
+              or (m.created_at = cm.joined_at and m.seq <= cm.last_read and m.author_id <> cm.member_id)
+          )
+   ), 0);
 
 alter table reactions
     add column seq bigint not null default 0;

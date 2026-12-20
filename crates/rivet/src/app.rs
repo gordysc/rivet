@@ -974,10 +974,10 @@ impl App {
                     self.reload_stale_thread(ch, root);
                 }
                 if activity_open {
-                    self.load_activity();
+                    self.refresh_activity();
                 }
                 if threads_open {
-                    self.load_threads();
+                    self.refresh_threads();
                 }
             }
             Update::Offline { .. } => home.connection = Connection::Offline,
@@ -1050,6 +1050,9 @@ impl App {
         }
         if let Some((channel, thread)) = applied.reload_thread {
             self.reload_stale_thread(channel, thread);
+        }
+        if applied.threads {
+            self.on_threads_store_event();
         }
         if applied.activity || applied.reload_activity {
             self.on_activity_store_event(applied.activity, applied.reload_activity);

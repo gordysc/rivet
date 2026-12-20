@@ -302,7 +302,8 @@ pub enum Event {
     ActivityUpdated {
         /// Position up to which all activity is marked read for this member.
         last_read: EventSeq,
-        /// Total unread activity items across readable channels now.
+        /// Total unread activity items across readable channels now, capped at
+        /// [`MAX_UNREAD_COUNT`](crate::activity::MAX_UNREAD_COUNT).
         unread_activity: i64,
         /// Single activity item just marked read, when only one item changed.
         #[serde(default, skip_serializing_if = "Option::is_none")]

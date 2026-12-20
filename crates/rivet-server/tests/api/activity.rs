@@ -2,20 +2,31 @@
 //! grouped reactions, channel invitations, access control, deletion, read sync, and pagination.
 
 use rivet_core::account::{Secret, SignIn, SignInOutput};
-use rivet_core::activity::{ActivityFilter, ActivityItemRef, ActivityKind, List, MarkRead, MentionKind};
+use rivet_core::activity::{ActivityFilter, ActivityItemRef, ActivityKind, List, MAX_UNREAD_COUNT, MarkRead, MentionKind};
 use rivet_core::admin::Deactivate;
 use rivet_core::apps::{BotScope, Create as CreateApp, CreateToken};
-use rivet_core::channel::{Create as CreateChannel, Invite, Join, Leave, Remove};
+use rivet_core::channel::{Create as CreateChannel, Delete as DeleteChannel, Invite, Join, Leave, Remove};
 use rivet_core::group::{Create as CreateGroup, SetMembers as SetGroupMembers};
 use rivet_core::message::{Delete, Edit, Message, Post, React};
-use rivet_core::thread::Unfollow;
+use rivet_core::thread::{Follow, Unfollow};
 use rivet_core::workspace::Role;
-use rivet_core::{ChannelId, ErrorCode, Event, MessageId};
+use rivet_core::{ChannelId, ErrorCode, Event, EventSeq, MessageId};
 use rivet_server::bus::Bus;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::harness::{PASSWORD, Person, serve};
+use crate::harness::{Gateway, PASSWORD, Person, serve};
+
+/// Waits for the next `Event::ActivityUpdated` on `gw`, skipping unrelated preceding events.
+async fn next_activity_updated(gw: &mut Gateway) -> (EventSeq, EventSeq, i64, Option<ActivityItemRef>) {
+    for _ in 0..16 {
+        let (seq, ev) = gw.event().await;
+        if let Event::ActivityUpdated { last_read, unread_activity, read_item } = ev {
+            return (seq, last_read, unread_activity, read_item);
+        }
+    }
+    panic!("expected Event::ActivityUpdated");
+}
 
 /// Posts a reply to `thread` in `channel`.
 async fn reply(person: &Person, channel: ChannelId, thread: MessageId, text: &str) -> Message {
@@ -286,8 +297,9 @@ async fn read_position_syncs_across_two_gateways(db: PgPool) {
     let out1 = bob1.call(MarkRead { seq: None, item: Some(m2_ref) }).await.unwrap();
     assert_eq!(out1.unread_activity, 2);
 
-    let (_, ev1) = gw1.event().await;
+    let (ev1_seq, ev1) = gw1.event().await;
     let (_, ev2) = gw2.event().await;
+    assert_eq!(out1.seq, ev1_seq);
     assert_eq!(ev1, Event::ActivityUpdated { last_read: out1.last_read, unread_activity: 2, read_item: Some(m2_ref) });
     assert_eq!(ev2, ev1);
 
@@ -300,8 +312,10 @@ async fn read_position_syncs_across_two_gateways(db: PgPool) {
     assert_eq!(out2.unread_activity, 0);
     assert!(out2.last_read >= m3.seq);
 
-    let (_, ev1) = gw1.event().await;
+    let (ev2_seq, ev1) = gw1.event().await;
     let (_, ev2) = gw2.event().await;
+    assert_eq!(out2.seq, ev2_seq);
+    assert!(out2.seq > out1.seq);
     assert_eq!(ev1, Event::ActivityUpdated { last_read: out2.last_read, unread_activity: 0, read_item: None });
     assert_eq!(ev2, ev1);
 
@@ -375,4 +389,313 @@ async fn activity_paginates_newest_first_without_gaps_or_duplicates(db: PgPool) 
 
     // Invalid cursors are rejected cleanly.
     assert_eq!(bob.refused(List { cursor: Some("not-a-cursor".into()), ..List::default() }).await, ErrorCode::Invalid);
+}
+
+/// Verifies that editing a message to add `@channel` notifies multiple members in bulk, giving
+/// each member their own exact unread activity count while skipping members already past it.
+#[sqlx::test]
+async fn edit_adding_at_channel_notifies_each_member_with_their_exact_unread_count(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let carol = ada.invite("Carol", Role::Member).await;
+    let dave = ada.invite("Dave", Role::Member).await;
+    let eve = ada.invite("Eve", Role::Member).await;
+    let general = ada.channel("general").await;
+
+    // Give each member a distinct starting unread activity count:
+    // Bob: 1, Carol: 0, Dave: 2, Eve: 0 (caught up after `target` is posted).
+    let _bob_mention = ada.post(general, &format!("hi <@{}>", bob.member())).await;
+    let _dave_mention = ada.post(general, &format!("hi <@{}>", dave.member())).await;
+    let dave_msg = dave.post(general, "shipping fix").await;
+    ada.call(React { message: dave_msg.id, emoji: "rocket".into(), on: true }).await.unwrap();
+
+    // Ada posts a plain message before Eve marks all read.
+    let target = ada.post(general, "release notes draft").await;
+    eve.call(MarkRead::default()).await.unwrap();
+
+    assert_eq!(bob.boot().await.unread_activity, 1);
+    assert_eq!(carol.boot().await.unread_activity, 0);
+    assert_eq!(dave.boot().await.unread_activity, 2);
+    assert_eq!(eve.boot().await.unread_activity, 0);
+
+    let mut gw_bob = bob.listen().await;
+    let mut gw_carol = carol.listen().await;
+    let mut gw_dave = dave.listen().await;
+
+    // Editing `target` to add `@channel` must deliver exact per-member unread counts in bulk.
+    ada.call(Edit { message: target.id, text: "<!channel> release notes live".into() }).await.unwrap();
+
+    let (_, _, bob_unread, _) = next_activity_updated(&mut gw_bob).await;
+    let (_, _, carol_unread, _) = next_activity_updated(&mut gw_carol).await;
+    let (_, _, dave_unread, _) = next_activity_updated(&mut gw_dave).await;
+    assert_eq!(bob_unread, 2);
+    assert_eq!(carol_unread, 1);
+    assert_eq!(dave_unread, 3);
+
+    assert_eq!(bob.boot().await.unread_activity, 2);
+    assert_eq!(carol.boot().await.unread_activity, 1);
+    assert_eq!(dave.boot().await.unread_activity, 3);
+    assert_eq!(eve.boot().await.unread_activity, 0);
+
+    gw_bob.close().await;
+    gw_carol.close().await;
+    gw_dave.close().await;
+}
+
+/// Verifies `unread_count` stops at [`MAX_UNREAD_COUNT`] across boot, `activity.list`, and live
+/// reaction updates.
+#[sqlx::test]
+async fn unread_count_stops_at_max_unread_count(db: PgPool) {
+    let address = serve(db.clone(), Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let general = ada.channel("general").await;
+    let ws_id = ada.workspace.as_ref().unwrap().workspace.id;
+    let base_seq = bob.boot().await.seq.0;
+
+    // Seed `MAX_UNREAD_COUNT + 15` unread mention rows in one set-based SQL statement.
+    let total = MAX_UNREAD_COUNT + 15;
+    sqlx::query(
+        "with seeded as (
+            insert into messages (id, workspace_id, channel_id, seq, author_id, kind, text, nonce)
+            select gen_random_uuid(), $1, $2, $3 + g, $4, 'text', 'ping', gen_random_uuid()
+              from generate_series(1, $6) as g
+            returning id, seq
+        )
+        insert into activity_items (workspace_id, member_id, channel_id, kind, message_id, actor_id, seq)
+        select $1, $5, $2, 'mention', s.id, $4, s.seq from seeded s",
+    )
+    .bind(ws_id)
+    .bind(general)
+    .bind(base_seq)
+    .bind(ada.member())
+    .bind(bob.member())
+    .bind(total)
+    .execute(&db)
+    .await
+    .unwrap();
+    sqlx::query("update workspaces set event_seq = $2 where id = $1").bind(ws_id).bind(base_seq + total).execute(&db).await.unwrap();
+
+    assert_eq!(bob.boot().await.unread_activity, MAX_UNREAD_COUNT);
+    assert_eq!(bob.call(List::default()).await.unwrap().unread_activity, MAX_UNREAD_COUNT);
+
+    // Reacting to Bob's message under the workspace lock also caps at `MAX_UNREAD_COUNT`.
+    let bob_msg = bob.post(general, "status update").await;
+    let mut gw_bob = bob.listen().await;
+    ada.call(React { message: bob_msg.id, emoji: "thumbsup".into(), on: true }).await.unwrap();
+    let (_, _, unread, _) = next_activity_updated(&mut gw_bob).await;
+    assert_eq!(unread, MAX_UNREAD_COUNT);
+    gw_bob.close().await;
+}
+
+/// Verifies `20261219205130_activity.sql` backfills `members.activity_last_read` from
+/// `workspaces.event_seq` and `channel_members.joined_seq` from existing channel messages so old
+/// `@channel` messages never appear unread or from before a member joined.
+#[sqlx::test(migrations = false)]
+async fn activity_migration_backfills_last_read_and_joined_seq(db: PgPool) {
+    use rivet_core::{MemberId, WorkspaceId};
+    use sqlx::Executor as _;
+
+    // Apply every migration prior to `20261219205130_activity.sql`.
+    static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+    for migration in MIGRATOR.iter().filter(|m| m.version < 20261219205130) {
+        db.execute(migration.sql.as_ref()).await.unwrap();
+    }
+
+    let (org, ws, ada_acc, bob_acc, ada_id, bob_id) =
+        (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let (ch_general, ch_same_tick, ch_joined_notice) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+
+    sqlx::query("insert into organizations (id, name) values ($1, 'Acme')").bind(org).execute(&db).await.unwrap();
+    sqlx::query("insert into workspaces (id, org_id, name, slug, event_seq) values ($1, $2, 'Acme', 'acme', 50)")
+        .bind(ws)
+        .bind(org)
+        .execute(&db)
+        .await
+        .unwrap();
+    for (acc, email, name) in [(ada_acc, "ada@example.com", "Ada"), (bob_acc, "bob@example.com", "Bob")] {
+        sqlx::query("insert into accounts (id, email, name) values ($1, $2, $3)")
+            .bind(acc)
+            .bind(email)
+            .bind(name)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    for (id, acc, role, name) in [(ada_id, ada_acc, "owner", "Ada"), (bob_id, bob_acc, "member", "Bob")] {
+        sqlx::query("insert into members (id, workspace_id, account_id, role, display_name, full_name) values ($1, $2, $3, $4, $5, $5)")
+            .bind(id)
+            .bind(ws)
+            .bind(acc)
+            .bind(role)
+            .bind(name)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+    for (id, name, last_seq) in [(ch_general, "general", 25_i64), (ch_same_tick, "same-tick", 15), (ch_joined_notice, "joined-notice", 18)]
+    {
+        sqlx::query("insert into channels (id, workspace_id, kind, name, last_seq) values ($1, $2, 'public', $3, $4)")
+            .bind(id)
+            .bind(ws)
+            .bind(name)
+            .bind(last_seq)
+            .execute(&db)
+            .await
+            .unwrap();
+    }
+
+    // Bob joined #general after seq 10 and read up to seq 25.
+    sqlx::query(
+        "insert into channel_members (channel_id, member_id, last_read, joined_at)
+         values ($1, $2, 25, '2026-01-01T11:00:00Z'::timestamptz),
+                ($3, $2, 15, '2026-01-01T10:00:00Z'::timestamptz),
+                ($4, $2, 18, '2026-01-01T10:00:00Z'::timestamptz)",
+    )
+    .bind(ch_general)
+    .bind(bob_id)
+    .bind(ch_same_tick)
+    .bind(ch_joined_notice)
+    .execute(&db)
+    .await
+    .unwrap();
+
+    // Seed messages before and after Bob joined.
+    for (channel, seq, author, kind, everyone, ts) in [
+        (ch_general, 10_i64, ada_id, "text", true, "2026-01-01T10:00:00Z"),
+        (ch_general, 25, ada_id, "text", true, "2026-01-01T12:00:00Z"),
+        (ch_same_tick, 15, ada_id, "text", true, "2026-01-01T10:00:00Z"),
+        (ch_joined_notice, 12, ada_id, "text", true, "2026-01-01T09:00:00Z"),
+        (ch_joined_notice, 18, bob_id, "joined", false, "2026-01-01T10:00:00Z"),
+    ] {
+        sqlx::query(
+            "insert into messages (id, workspace_id, channel_id, seq, author_id, kind, text, mentions_everyone, nonce, created_at)
+             values ($1, $2, $3, $4, $5, $6, '<!channel> hello', $7, $8, $9::timestamptz)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(ws)
+        .bind(channel)
+        .bind(seq)
+        .bind(author)
+        .bind(kind)
+        .bind(everyone)
+        .bind(Uuid::now_v7())
+        .bind(ts)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+
+    // Now run the activity migration.
+    db.execute(include_str!("../../migrations/20261219205130_activity.sql")).await.unwrap();
+
+    let bob_last_read: i64 =
+        sqlx::query_scalar("select activity_last_read from members where id = $1").bind(bob_id).fetch_one(&db).await.unwrap();
+    assert_eq!(bob_last_read, 50, "existing members start caught up to workspaces.event_seq");
+
+    let joined_seq = async |channel: Uuid| -> i64 {
+        sqlx::query_scalar("select joined_seq from channel_members where channel_id = $1 and member_id = $2")
+            .bind(channel)
+            .bind(bob_id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    assert_eq!(joined_seq(ch_general).await, 10, "pre-join @channel sets joined_seq, post-join seq 25 does not");
+    assert_eq!(joined_seq(ch_same_tick).await, 15, "same-timestamp @channel covered by last_read sets joined_seq");
+    assert_eq!(joined_seq(ch_joined_notice).await, 18, "member's own joined notice sets joined_seq");
+
+    let mut conn = db.acquire().await.unwrap();
+    let unread =
+        rivet_server::activity::unread_count(&mut conn, WorkspaceId(ws), MemberId(bob_id), true, EventSeq(bob_last_read)).await.unwrap();
+    assert_eq!(unread, 0, "no historical @channel message is unread after the upgrade");
+}
+
+/// Verifies deleting an `@channel` message and deleting a channel both emit updated unread counts
+/// for members who had unread items (including pure `@channel` broadcasts with no `activity_items`
+/// row).
+#[sqlx::test]
+async fn deleting_at_channel_message_and_deleting_channel_update_unread_badges(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let carol = ada.invite("Carol", Role::Member).await;
+    let general = ada.channel("general").await;
+
+    // 1. Deleting an `@channel` message notifies members who had it unread without an activity_items row.
+    let broadcast = ada.post(general, "<!channel> fire drill").await;
+    assert_eq!(bob.boot().await.unread_activity, 1);
+    assert_eq!(carol.boot().await.unread_activity, 1);
+
+    let mut gw_bob = bob.listen().await;
+    let mut gw_carol = carol.listen().await;
+
+    ada.call(Delete { message: broadcast.id }).await.unwrap();
+    let (_, _, bob_after_del, _) = next_activity_updated(&mut gw_bob).await;
+    let (_, _, carol_after_del, _) = next_activity_updated(&mut gw_carol).await;
+    assert_eq!(bob_after_del, 0);
+    assert_eq!(carol_after_del, 0);
+    assert_eq!(bob.boot().await.unread_activity, 0);
+    assert_eq!(carol.boot().await.unread_activity, 0);
+
+    // 2. Deleting a channel notifies members with unread `@channel` and/or personal activity in it.
+    let alerts = ada.call(CreateChannel { name: "alerts".into(), purpose: String::new(), private: false }).await.unwrap().channel.id;
+    bob.call(Join { channel: alerts }).await.unwrap();
+    carol.call(Join { channel: alerts }).await.unwrap();
+    let _alerts_all = ada.post(alerts, "<!channel> deploy starting").await;
+    let _alerts_bob = ada.post(alerts, &format!("check logs <@{}>", bob.member())).await;
+    assert_eq!(bob.boot().await.unread_activity, 2);
+    assert_eq!(carol.boot().await.unread_activity, 1);
+
+    // Drain any events before deleting the channel by opening fresh gateways at the current seq.
+    gw_bob.close().await;
+    gw_carol.close().await;
+    let mut gw_bob = bob.listen().await;
+    let mut gw_carol = carol.listen().await;
+
+    ada.call(DeleteChannel { channel: alerts }).await.unwrap();
+    let (_, _, bob_after_ch_del, _) = next_activity_updated(&mut gw_bob).await;
+    let (_, _, carol_after_ch_del, _) = next_activity_updated(&mut gw_carol).await;
+    assert_eq!(bob_after_ch_del, 0);
+    assert_eq!(carol_after_ch_del, 0);
+    assert_eq!(bob.boot().await.unread_activity, 0);
+    assert_eq!(carol.boot().await.unread_activity, 0);
+
+    gw_bob.close().await;
+    gw_carol.close().await;
+}
+
+/// Verifies `threads.follow` emits `Event::ActivityUpdated` when re-following makes earlier unread
+/// `thread_reply` items visible again.
+#[sqlx::test]
+async fn following_thread_again_updates_activity_unread_count(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let general = ada.channel("general").await;
+
+    let root = bob.post(general, "release checklist").await;
+    let rep = reply(&ada, general, root.id, "added verification step").await;
+    assert_eq!(bob.boot().await.unread_activity, 1);
+
+    let mut gw_bob = bob.listen().await;
+
+    // Unfollowing hides the reply and drops unread_activity to 0.
+    bob.call(Unfollow { channel: general, thread: root.id }).await.unwrap();
+    let (_, _, after_unfollow, _) = next_activity_updated(&mut gw_bob).await;
+    assert_eq!(after_unfollow, 0);
+    assert_eq!(bob.boot().await.unread_activity, 0);
+
+    // Following again makes the earlier unread thread_reply visible again and raises unread_activity to 1.
+    bob.call(Follow { channel: general, thread: root.id }).await.unwrap();
+    let (_, _, after_follow, _) = next_activity_updated(&mut gw_bob).await;
+    assert_eq!(after_follow, 1);
+    assert_eq!(bob.boot().await.unread_activity, 1);
+
+    let threads_activity = bob.call(List { filter: ActivityFilter::Threads, ..List::default() }).await.unwrap();
+    assert_eq!(threads_activity.items.len(), 1);
+    assert_eq!(threads_activity.items[0].message, rep.id);
+
+    gw_bob.close().await;
 }

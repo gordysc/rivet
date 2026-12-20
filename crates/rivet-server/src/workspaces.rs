@@ -238,15 +238,17 @@ pub(crate) async fn add_member_with_guest(
     let first_name = account.name.split_whitespace().next().unwrap_or(&account.name);
     let expires_sql = (role == Role::Guest).then_some(guest_expires_at).flatten().map(jiff_sqlx::Timestamp::from);
     let now_sql = jiff_sqlx::Timestamp::from(now);
+    let activity_last_read = change.position();
     let added: sqlx::Result<Option<MemberRow>> = sqlx::query_as(concat!(
-        "insert into members (id, workspace_id, account_id, role, display_name, full_name, guest_expires_at)
-         values ($1, $2, $3, $4, $5, $6, $7)
+        "insert into members (id, workspace_id, account_id, role, display_name, full_name, guest_expires_at, activity_last_read)
+         values ($1, $2, $3, $4, $5, $6, $7, $9)
          on conflict (workspace_id, account_id) do update
             set deactivated_at = null,
                 deactivated_by = null,
                 left_voluntarily = false,
                 role = excluded.role,
-                guest_expires_at = excluded.guest_expires_at
+                guest_expires_at = excluded.guest_expires_at,
+                activity_last_read = greatest(members.activity_last_read, excluded.activity_last_read)
           where members.deactivated_at is not null
              or (members.role = 'guest' and members.guest_expires_at is not null and members.guest_expires_at <= $8)
          returning ",
@@ -260,6 +262,7 @@ pub(crate) async fn add_member_with_guest(
     .bind(&account.name)
     .bind(expires_sql)
     .bind(now_sql)
+    .bind(activity_last_read)
     .fetch_optional(change.db())
     .await;
     let member = added?.ok_or_else(|| ApiError::conflict("You're already in that workspace."))?.into_member(now);

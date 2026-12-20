@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use rivet_core::activity::{ActivityItem, ActivityItemRef, ActivityKind, ListOutput, MAX_EXCERPT_CHARS, MarkReadOutput};
+use rivet_core::activity::{ActivityItem, ActivityItemRef, ActivityKind, ListOutput, MAX_EXCERPT_CHARS, MAX_UNREAD_COUNT, MarkReadOutput};
 use rivet_core::channel::{Channel, ChannelEntry};
 use rivet_core::event::Mentions;
 use rivet_core::message::{Message, MessageKind};
@@ -107,18 +107,17 @@ impl ActivityStore {
         }
 
         if let Some(item_ref) = read_item {
-            if let Some(cached) = self.items.get_mut(&item_ref) {
-                let item_seq = cached.seq;
-                self.read_items.insert(item_ref, item_seq.max(seq));
-                if cached.unread {
-                    cached.unread = false;
+            if seq > self.last_read {
+                let prev = self.read_items.get(&item_ref).copied();
+                let next = prev.map_or(seq, |s| s.max(seq));
+                if prev != Some(next) {
+                    self.read_items.insert(item_ref, next);
                     changed = true;
                 }
-            } else {
-                self.read_items.insert(item_ref, seq);
-                changed = true;
             }
-            self.live_unread.remove(&item_ref.message);
+            if self.live_unread.get(&item_ref.message).is_some_and(|&(_, msg_seq)| msg_seq <= seq) {
+                self.live_unread.remove(&item_ref.message);
+            }
         }
 
         if seq > self.unread_at {
@@ -161,7 +160,7 @@ impl ActivityStore {
 
         if seq > self.last_read && seq > self.unread_at && !self.live_unread.contains_key(&message.id) {
             self.live_unread.insert(message.id, (message.channel, seq));
-            self.unread_activity = self.unread_activity.saturating_add(1);
+            self.unread_activity = self.unread_activity.saturating_add(1).min(MAX_UNREAD_COUNT);
             self.last_unread_change = self.last_unread_change.max(seq);
             return (true, true);
         }
@@ -309,17 +308,29 @@ impl ActivityStore {
     }
 
     /// Applies an immediate `activity.markRead` RPC answer before its matching gateway event arrives.
+    ///
+    /// Ignores `output.unread_activity` when the store already knows a newer event position, never
+    /// rolls back `last_read`, and records per-item reads at `output.seq` so a late answer cannot
+    /// mark a newer reaction read or overwrite a newer read position.
     pub(crate) fn apply_mark_read(&mut self, item: Option<ActivityItemRef>, output: MarkReadOutput) {
         if output.last_read > self.last_read {
             self.last_read = output.last_read;
             self.prune_covered();
         }
         if let Some(item_ref) = item {
-            let item_seq = self.items.get(&item_ref).map_or(self.unread_at.max(self.last_read), |entry| entry.seq);
-            self.read_items.insert(item_ref, item_seq);
-            self.live_unread.remove(&item_ref.message);
+            if output.seq > self.last_read {
+                self.read_items.entry(item_ref).and_modify(|s| *s = (*s).max(output.seq)).or_insert(output.seq);
+            }
+            if self.live_unread.get(&item_ref.message).is_some_and(|&(_, msg_seq)| msg_seq <= output.seq) {
+                self.live_unread.remove(&item_ref.message);
+            }
         }
-        self.unread_activity = output.unread_activity.max(0);
+        if output.seq >= self.last_unread_change && output.seq >= self.unread_at {
+            self.unread_activity = output.unread_activity.clamp(0, MAX_UNREAD_COUNT);
+            self.unread_at = output.seq;
+            self.last_unread_change = self.last_unread_change.max(output.seq);
+            self.live_unread.retain(|_, &mut (_, msg_seq)| msg_seq > output.seq);
+        }
         self.sync_cached_unread();
     }
 
@@ -431,7 +442,7 @@ mod tests {
 
         // Marking one item read clears only that item and updates count.
         let m1_ref = ActivityItemRef { kind: ActivityKind::Mention, message: m1 };
-        store.apply_mark_read(Some(m1_ref), MarkReadOutput { last_read: EventSeq(5), unread_activity: 1 });
+        store.apply_mark_read(Some(m1_ref), MarkReadOutput { last_read: EventSeq(5), unread_activity: 1, seq: EventSeq(13) });
         assert_eq!(store.unread_activity(), 1);
         assert!(!store.is_item_unread(m1_ref, EventSeq(7)));
         assert!(store.is_item_unread(ActivityItemRef { kind: ActivityKind::Mention, message: m2 }, EventSeq(9)));
@@ -470,5 +481,52 @@ mod tests {
         assert!(store.add_page(false, &HashMap::new(), &stale_page, false));
         assert!(store.items().is_empty());
         assert_eq!(store.unread_activity(), 0);
+    }
+
+    /// Verifies late `activity.markRead` HTTP answers never undo a newer `ActivityUpdated`,
+    /// a live mention, a higher `last_read`, or a newer reaction on the same message.
+    #[test]
+    fn late_mark_read_answer_never_undoes_newer_events_or_reactions() {
+        let me = MemberId::new();
+        let other = MemberId::new();
+        let ch = samples::channel();
+        let joined = HashMap::from([(ch.id, samples::channel_entry(ch.clone()))]);
+
+        let reacted_msg = MessageId::new();
+        let reaction_ref = ActivityItemRef { kind: ActivityKind::Reaction, message: reacted_msg };
+        let mut store = ActivityStore::new(EventSeq(5), 1, EventSeq(10));
+
+        // Load a reaction item bumped to seq 15 after a fresh reaction arrived, and apply an
+        // authoritative `ActivityUpdated` at seq 15 with unread = 2 and last_read = 12.
+        let mut fresh_reaction = sample_item(ch.clone(), reacted_msg, EventSeq(15), true);
+        fresh_reaction.kind = ActivityKind::Reaction;
+        let page = ListOutput { items: vec![fresh_reaction], next: None, last_read: EventSeq(12), unread_activity: 2, seq: EventSeq(15) };
+        store.add_page(false, &joined, &page, true);
+        store.on_activity_updated(EventSeq(15), EventSeq(12), 2, None);
+
+        // A late HTTP answer from seq 11 (before the fresh reaction and before last_read = 12)
+        // arrives out of order: it must not lower unread_activity, roll back last_read, or mark
+        // the seq-15 reaction read.
+        store.apply_mark_read(Some(reaction_ref), MarkReadOutput { last_read: EventSeq(5), unread_activity: 0, seq: EventSeq(11) });
+        assert_eq!(store.unread_activity(), 2);
+        assert_eq!(store.last_read(), EventSeq(12));
+        assert!(store.is_item_unread(reaction_ref, EventSeq(15)));
+
+        // A live mention arrives at seq 16, raising unread_activity to 3.
+        let mut msg = samples::message("ping");
+        msg.id = MessageId::new();
+        msg.channel = ch.id;
+        msg.author = other;
+        msg.seq = EventSeq(16);
+        let mentions = Mentions { members: vec![me], groups: Vec::new(), everyone: false };
+        let (changed, _) = store.on_message_posted(EventSeq(16), me, &msg, &mentions, false);
+        assert!(changed);
+        assert_eq!(store.unread_activity(), 3);
+
+        // A late markRead HTTP answer from seq 15 (older than live mention seq 16) must NOT wipe
+        // out the live mention's unread count.
+        store.apply_mark_read(None, MarkReadOutput { last_read: EventSeq(14), unread_activity: 0, seq: EventSeq(15) });
+        assert_eq!(store.unread_activity(), 3);
+        assert_eq!(store.last_read(), EventSeq(14));
     }
 }

@@ -74,7 +74,13 @@ pub fn sidebar_row(_app: &App, home: &Home, ui: &Ui<'_>) -> El {
 
     let mut el = item.build(k).key("sidebar-threads").help(format!("Threads ({hint})"));
     if count > 0 {
-        let desc = if count == 1 { "1 unread thread".to_owned() } else { format!("{count} unread threads") };
+        let desc = if count > 99 {
+            "99+ unread threads".to_owned()
+        } else if count == 1 {
+            "1 unread thread".to_owned()
+        } else {
+            format!("{count} unread threads")
+        };
         el = el.description(desc);
     }
     el
@@ -93,6 +99,8 @@ pub fn toolbar(_app: &App, home: &Home, ui: &Ui<'_>) -> Toolbar {
         None
     } else if unread == 0 {
         Some("All caught up".to_owned())
+    } else if unread > 99 {
+        Some("99+ unread".to_owned())
     } else if unread == 1 {
         Some("1 unread".to_owned())
     } else {

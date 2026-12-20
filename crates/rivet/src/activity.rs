@@ -1,6 +1,8 @@
 //! Workspace state and backend actions for the Activity page.
 
-use rivet_core::activity::{ActivityFilter, ActivityItem, ActivityItemRef, DEFAULT_PAGE, List, MarkRead};
+use std::collections::HashSet;
+
+use rivet_core::activity::{ActivityFilter, ActivityItem, ActivityItemRef, DEFAULT_PAGE, List, ListOutput, MarkRead};
 use rune::Tx;
 
 use crate::app::{App, Place};
@@ -20,8 +22,13 @@ pub struct ActivityPageState {
     pub items: Vec<ActivityItem>,
     /// Cursor for loading the next page, or `None` at the end.
     pub next: Option<String>,
-    /// `true` while the first page for the current filter is loading.
+    /// `true` while the initial page (or a filter reset) is loading.
     pub loading: bool,
+    /// `true` while a silent background refresh of page 1 is in flight.
+    pub refreshing: bool,
+    /// `true` when an activity event arrived while a load or refresh was already in flight,
+    /// queuing one silent follow-up refresh when the in-flight request completes.
+    pub pending_refresh: bool,
     /// `true` while a subsequent page is loading on scroll or "Show more".
     pub loading_more: bool,
     /// Error message when loading the first page failed.
@@ -30,7 +37,8 @@ pub struct ActivityPageState {
     pub more_error: Option<String>,
     /// Currently selected row for keyboard movement (`Up`/`Down`/`Home`/`End`/`Enter`).
     pub selected: Option<ActivityItemRef>,
-    /// Monotonic counter so late responses from earlier filters or pages are ignored.
+    /// Monotonic counter incremented on filter/reset loads so stale responses are ignored without
+    /// canceling concurrent pagination during a background refresh.
     pub request_gen: u64,
 }
 
@@ -39,6 +47,49 @@ impl ActivityPageState {
     pub fn close(&mut self) {
         self.open = false;
         self.selected = None;
+        self.pending_refresh = false;
+    }
+
+    /// Merges a fresh page 1 into [`Self::items`] without losing already-loaded later pages,
+    /// pagination cursor, or selection.
+    pub fn merge_first_page(&mut self, page: ListOutput) {
+        self.error = None;
+        if page.next.is_none() {
+            self.items = page.items;
+            self.next = None;
+            return;
+        }
+        let Some(cutoff) = page.items.last().map(|item| (item.seq, item.kind.as_str(), item.message)) else {
+            self.items = page.items;
+            self.next = page.next;
+            return;
+        };
+        // Only stitch older loaded pages onto page 1 when the existing list overlaps the new head
+        // window; if a full page of new items arrived while offline, replace so no gap forms.
+        let has_overlap = self.items.iter().any(|old| (old.seq, old.kind.as_str(), old.message) >= cutoff);
+        if !has_overlap {
+            self.items = page.items;
+            self.next = page.next;
+            return;
+        }
+        let fresh_refs: HashSet<ActivityItemRef> = page.items.iter().map(ActivityItem::item_ref).collect();
+        let mut merged = page.items;
+        let mut kept_older = false;
+        for old in std::mem::take(&mut self.items) {
+            if fresh_refs.contains(&old.item_ref()) {
+                continue;
+            }
+            let old_key = (old.seq, old.kind.as_str(), old.message);
+            if old_key < cutoff {
+                merged.push(old);
+                kept_older = true;
+            }
+        }
+        sort_items_desc(&mut merged);
+        self.items = merged;
+        if !kept_older {
+            self.next = page.next;
+        }
     }
 
     /// Reconciles visible rows against live [`Store`](rivet_client::store::Store) state: updates
@@ -138,7 +189,8 @@ impl App {
         self.load_activity();
     }
 
-    /// Fetches the first page of activity for the current filter and unread toggle.
+    /// Fetches the first page of activity for the current filter and unread toggle, resetting any
+    /// previously loaded pages.
     pub fn load_activity(&mut self) {
         let Some(home) = &mut self.home else { return };
         home.activity.request_gen = home.activity.request_gen.wrapping_add(1);
@@ -146,30 +198,95 @@ impl App {
         let filter = home.activity.filter;
         let unread_only = home.activity.unread_only;
         home.activity.loading = true;
+        home.activity.refreshing = false;
+        home.activity.pending_refresh = false;
         home.activity.loading_more = false;
         home.activity.error = None;
         home.activity.more_error = None;
 
         self.backend.call(List { filter, unread_only, cursor: None, limit: Some(DEFAULT_PAGE) }, move |app, answer| {
-            let Some(home) = &mut app.home else { return };
-            if home.activity.request_gen != generation {
-                return;
+            let follow_up = {
+                let Some(home) = &mut app.home else { return };
+                if home.activity.request_gen != generation {
+                    return;
+                }
+                home.activity.loading = false;
+                match answer {
+                    Ok(page) => {
+                        let replace = filter == ActivityFilter::All && !unread_only;
+                        home.store.add_activity_page(&page, replace);
+                        home.activity.items = page.items;
+                        home.activity.next = page.next;
+                        home.activity.error = None;
+                        home.activity.sync_from_store(&home.store);
+                    }
+                    Err(error) => {
+                        home.activity.items.clear();
+                        home.activity.next = None;
+                        home.activity.error = Some(error.message);
+                    }
+                }
+                if home.activity.pending_refresh && home.activity.open {
+                    home.activity.pending_refresh = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if follow_up {
+                app.refresh_activity();
             }
-            home.activity.loading = false;
-            match answer {
-                Ok(page) => {
-                    let replace = filter == ActivityFilter::All && !unread_only;
-                    home.store.add_activity_page(&page, replace);
-                    home.activity.items = page.items;
-                    home.activity.next = page.next;
-                    home.activity.error = None;
-                    home.activity.sync_from_store(&home.store);
+        });
+    }
+
+    /// Silently refreshes page 1 of activity in the background and merges it into loaded rows
+    /// without showing the loading state or losing scrolled pages, cursor, or selection.
+    ///
+    /// If a load or refresh is already in flight, marks [`ActivityPageState::pending_refresh`] so
+    /// one follow-up refresh runs as soon as it finishes.
+    pub fn refresh_activity(&mut self) {
+        let Some(home) = &mut self.home else { return };
+        if !home.activity.open {
+            return;
+        }
+        if home.activity.loading || home.activity.refreshing {
+            home.activity.pending_refresh = true;
+            return;
+        }
+        let generation = home.activity.request_gen;
+        let filter = home.activity.filter;
+        let unread_only = home.activity.unread_only;
+        home.activity.refreshing = true;
+        home.activity.pending_refresh = false;
+
+        self.backend.call(List { filter, unread_only, cursor: None, limit: Some(DEFAULT_PAGE) }, move |app, answer| {
+            let follow_up = {
+                let Some(home) = &mut app.home else { return };
+                if home.activity.request_gen != generation {
+                    return;
                 }
-                Err(error) => {
-                    home.activity.items.clear();
-                    home.activity.next = None;
-                    home.activity.error = Some(error.message);
+                home.activity.refreshing = false;
+                match answer {
+                    Ok(page) => {
+                        home.store.add_activity_page(&page, false);
+                        home.activity.merge_first_page(page);
+                        home.activity.sync_from_store(&home.store);
+                    }
+                    Err(error) => {
+                        if home.activity.items.is_empty() {
+                            home.activity.error = Some(error.message);
+                        }
+                    }
                 }
+                if home.activity.pending_refresh && home.activity.open {
+                    home.activity.pending_refresh = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if follow_up {
+                app.refresh_activity();
             }
         });
     }
@@ -201,6 +318,7 @@ impl App {
                             home.activity.items.push(item);
                         }
                     }
+                    sort_items_desc(&mut home.activity.items);
                     home.activity.next = page.next;
                     home.activity.more_error = None;
                     home.activity.sync_from_store(&home.store);
@@ -267,16 +385,16 @@ impl App {
 
     /// Reconciles the open Activity page after a gateway event changed activity state.
     pub(crate) fn on_activity_store_event(&mut self, changed: bool, reload: bool) {
-        let should_reload = if let Some(home) = &mut self.home {
+        let should_refresh = if let Some(home) = &mut self.home {
             if changed {
                 home.activity.sync_from_store(&home.store);
             }
-            home.activity.open && reload && !home.activity.loading
+            home.activity.open && reload
         } else {
             false
         };
-        if should_reload {
-            self.load_activity();
+        if should_refresh {
+            self.refresh_activity();
         }
     }
 
@@ -301,4 +419,10 @@ impl App {
             home.threads_page.close();
         }
     }
+}
+
+/// Orders activity items newest first by `(seq, kind, message)` matching the server cursor order.
+fn sort_items_desc(items: &mut Vec<ActivityItem>) {
+    items.sort_by(|a, b| b.seq.cmp(&a.seq).then_with(|| b.kind.as_str().cmp(a.kind.as_str())).then_with(|| b.message.cmp(&a.message)));
+    items.dedup_by(|a, b| a.item_ref() == b.item_ref());
 }

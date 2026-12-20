@@ -1003,7 +1003,19 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     .await?;
     sqlx::query("delete from mentions where message_id = $1").bind(before.id).execute(change.db()).await?;
     sqlx::query("delete from reactions where message_id = $1").bind(before.id).execute(change.db()).await?;
-    crate::activity::on_message_deleted(&mut change, actor.workspace, before.id, now).await?;
+    crate::activity::on_message_deleted(
+        &mut change,
+        &crate::activity::DeletedActivity {
+            workspace: actor.workspace,
+            channel: before.channel,
+            message_id: before.id,
+            msg_seq: before.seq,
+            author: before.author,
+            old_everyone,
+            now,
+        },
+    )
+    .await?;
     links::clear_on_delete(&mut change, before.id).await?;
     crate::pins::drop_for_message(&mut change, before.channel, before.id).await?;
     let message = fetch(change.db(), before.id).await?;

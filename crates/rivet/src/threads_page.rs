@@ -15,6 +15,11 @@ pub struct ThreadsPageState {
     pub return_focus: Option<String>,
     /// `true` while the first `threads.list` page is loading.
     pub loading: bool,
+    /// `true` while a silent background refresh of page 1 is in flight.
+    pub refreshing: bool,
+    /// `true` when a thread event or reconnect arrived while a load or refresh was already in
+    /// flight, queuing one silent follow-up refresh when it finishes.
+    pub pending_refresh: bool,
     /// `true` while a subsequent `threads.list` page is loading.
     pub loading_more: bool,
     /// Error message when loading the first page failed.
@@ -32,6 +37,7 @@ impl ThreadsPageState {
     pub fn close(&mut self) {
         self.open = false;
         self.selected = None;
+        self.pending_refresh = false;
     }
 }
 
@@ -80,27 +86,116 @@ impl App {
         home.threads_page.request_gen = home.threads_page.request_gen.wrapping_add(1);
         let generation = home.threads_page.request_gen;
         home.threads_page.loading = true;
+        home.threads_page.refreshing = false;
+        home.threads_page.pending_refresh = false;
         home.threads_page.loading_more = false;
         home.threads_page.error = None;
         home.threads_page.more_error = None;
 
         let request = List { cursor: None, limit: Some(DEFAULT_PAGE) };
         self.backend.call(request.clone(), move |app, answer| {
-            let Some(home) = &mut app.home else { return };
-            if home.threads_page.request_gen != generation {
-                return;
-            }
-            home.threads_page.loading = false;
-            match answer {
-                Ok(page) => {
-                    home.store.add_threads_page(request, page);
-                    home.threads_page.error = None;
+            let follow_up = {
+                let Some(home) = &mut app.home else { return };
+                if home.threads_page.request_gen != generation {
+                    return;
                 }
-                Err(error) => {
-                    home.threads_page.error = Some(error.message);
+                home.threads_page.loading = false;
+                match answer {
+                    Ok(page) => {
+                        home.store.add_threads_page(request, page);
+                        home.threads_page.error = None;
+                        if let Some(sel) = home.threads_page.selected
+                            && home.store.followed_thread(sel).is_none()
+                        {
+                            home.threads_page.selected = None;
+                        }
+                    }
+                    Err(error) => {
+                        home.threads_page.error = Some(error.message);
+                    }
                 }
+                if home.threads_page.pending_refresh && home.threads_page.open {
+                    home.threads_page.pending_refresh = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if follow_up {
+                app.refresh_threads();
             }
         });
+    }
+
+    /// Silently refreshes page 1 of followed threads in the background without showing the loading
+    /// state or losing already-loaded later pages, cursor, or selection.
+    ///
+    /// If a load or refresh is already in flight, marks [`ThreadsPageState::pending_refresh`] so
+    /// one follow-up refresh runs once it finishes.
+    pub fn refresh_threads(&mut self) {
+        let Some(home) = &mut self.home else { return };
+        if !home.threads_page.open {
+            return;
+        }
+        if home.threads_page.loading || home.threads_page.refreshing {
+            home.threads_page.pending_refresh = true;
+            return;
+        }
+        let generation = home.threads_page.request_gen;
+        home.threads_page.refreshing = true;
+        home.threads_page.pending_refresh = false;
+
+        let request = List { cursor: None, limit: Some(DEFAULT_PAGE) };
+        self.backend.call(request.clone(), move |app, answer| {
+            let follow_up = {
+                let Some(home) = &mut app.home else { return };
+                if home.threads_page.request_gen != generation {
+                    return;
+                }
+                home.threads_page.refreshing = false;
+                match answer {
+                    Ok(page) => {
+                        home.store.add_threads_page(request, page);
+                        home.threads_page.error = None;
+                        if let Some(sel) = home.threads_page.selected
+                            && home.store.followed_thread(sel).is_none()
+                        {
+                            home.threads_page.selected = None;
+                        }
+                    }
+                    Err(error) => {
+                        if home.store.followed_threads().is_empty() {
+                            home.threads_page.error = Some(error.message);
+                        }
+                    }
+                }
+                if home.threads_page.pending_refresh && home.threads_page.open {
+                    home.threads_page.pending_refresh = false;
+                    true
+                } else {
+                    false
+                }
+            };
+            if follow_up {
+                app.refresh_threads();
+            }
+        });
+    }
+
+    /// Reconciles the open Threads page after a gateway event changed followed-thread state.
+    pub(crate) fn on_threads_store_event(&mut self) {
+        let Some(home) = &mut self.home else { return };
+        if !home.threads_page.open {
+            return;
+        }
+        if let Some(sel) = home.threads_page.selected
+            && home.store.followed_thread(sel).is_none()
+        {
+            home.threads_page.selected = None;
+        }
+        if home.threads_page.loading || home.threads_page.refreshing {
+            home.threads_page.pending_refresh = true;
+        }
     }
 
     /// Loads the next page of followed threads when scrolling near the end or pressing "Show more".
