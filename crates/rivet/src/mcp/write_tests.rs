@@ -163,6 +163,53 @@ fn a_question_names_people() {
     assert!(app.agents.question.as_ref().unwrap().detail.contains(&member.display_name));
 }
 
+/// A name stands for an ID at any depth. One that fits nothing, several items or a hidden channel doesn't.
+#[test]
+fn names_stand_for_ids() {
+    let (mut app, wait, channel) = window(Level::Act);
+    let home = app.home.as_ref().unwrap();
+    let name = home.channel().unwrap().name.to_uppercase();
+    let mut people = home.store.members().cloned();
+    let (first, mut second) = (people.next().unwrap(), people.next().unwrap());
+    drop(people);
+
+    let _sent = call(&mut app, &wait, "messages.send", json!({"channel":format!("#{name}"),"text":"#nowhere"}));
+    let post = app.backend.take_call("messages.post").unwrap();
+    assert_eq!((&post.request["channel"], &post.request["text"]), (&json!(channel), &json!("#nowhere")));
+
+    let people = json!({"channel":name,"members":[format!("@{}", first.display_name)]});
+    let _invited = call(&mut app, &wait, "channels.invite", people.clone());
+    assert!(app.agents.question.as_ref().unwrap().detail.contains(&first.id.to_string()));
+    answer(&mut app, false);
+
+    // The kind of a share target says what its name belongs to.
+    let share = |kind| json!({"list":uuid::Uuid::new_v4(),"target":{"kind":kind,"id":name},"access":"view"});
+    let _shared = call(&mut app, &wait, "lists.share", share("channel"));
+    assert!(app.agents.question.as_ref().unwrap().detail.contains(&channel.to_string()));
+    answer(&mut app, false);
+    assert_eq!(error(&mut call(&mut app, &wait, "lists.share", share("member"))), missing());
+
+    second.display_name.clone_from(&first.display_name);
+    let store = &mut app.home.as_mut().unwrap().store;
+    store.apply(rivet_core::EventSeq(store.seq().0 + 1), rivet_core::event::Event::MemberUpdated { member: second });
+    assert_eq!(error(&mut call(&mut app, &wait, "channels.invite", people)).code, ActionErrorCode::SeveralMatches);
+    assert!(app.agents.question.is_none());
+
+    app.agents.book.channels.insert(channel);
+    assert_eq!(error(&mut call(&mut app, &wait, "messages.send", json!({"channel":name,"text":"a"}))), missing());
+    assert_eq!(error(&mut call(&mut app, &wait, "messages.history", json!({"channel":name}))), missing());
+}
+
+/// Agents read about names in the schemas, and no client can refuse a name for its format.
+#[test]
+fn schemas_offer_names() {
+    let schema = protocol::input_schema(crate::actions::find("channels.invite").unwrap()).unwrap();
+    for id in ["ChannelId", "MemberId"] {
+        let definition = &schema["$defs"][id];
+        assert!(definition["description"].as_str().unwrap().contains("name") && definition["format"].is_null(), "{id}");
+    }
+}
+
 /// An agent can join a public channel that it found. The question names the channel.
 #[test]
 fn an_agent_joins_a_channel_that_it_found() {

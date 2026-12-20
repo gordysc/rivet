@@ -83,6 +83,11 @@ static TOOLS: LazyLock<Vec<(&ActionSpec, Value)>> = LazyLock::new(|| {
         .collect()
 });
 
+/// The input schema of an action that agents can call.
+pub(super) fn input_schema(spec: &ActionSpec) -> Option<&'static Value> {
+    TOOLS.iter().find(|(entry, _)| entry.name == spec.name).map(|(_, tool)| &tool["inputSchema"])
+}
+
 /// Formats a JSON-RPC protocol error. Messages never contain request text.
 fn error(id: &Value, code: i32, message: &'static str) -> Value {
     json!({"jsonrpc":"2.0", "id":id, "error":{"code":code, "message":message}})
@@ -152,7 +157,11 @@ fn answer(result: Result<Value, ActionError>, effect: Effect) -> Value {
         Err(err)
             if matches!(
                 err.code,
-                ActionErrorCode::NotAllowed | ActionErrorCode::Asking | ActionErrorCode::ResultHidden | ActionErrorCode::Unsure
+                ActionErrorCode::NotAllowed
+                    | ActionErrorCode::Asking
+                    | ActionErrorCode::ResultHidden
+                    | ActionErrorCode::Unsure
+                    | ActionErrorCode::SeveralMatches
             ) =>
         {
             failure(&err.message)
@@ -436,6 +445,8 @@ impl Session {
         if self.calls.len() >= 4 || !self.rate.admit(60) {
             return Some(error(&id, -32000, "Too many calls. Try again later."));
         }
+        // The window reads a schema for each call. Build them here, so that it never waits for that.
+        LazyLock::force(&TOOLS);
         let token = token.cloned();
         let arguments = params.as_object_mut()?.remove("arguments").unwrap_or_else(|| json!({}));
         let client = self.client.clone().unwrap_or_else(|| "Unnamed agent".into());

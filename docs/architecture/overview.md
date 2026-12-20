@@ -120,6 +120,10 @@ Rivet withholds the server cursor if filtering removes rows. A cursor can identi
 When the person hides channels, thread and Activity counts cover only visible items on the page.
 A failed read gives a fixed message. A failed change gives the reason that the window shows. Both result formats identify workspace text as untrusted content that other people can write.
 
+An agent can use a name where an action takes the ID of a conversation, a member or a group, such as `#general` or `@design`.
+The window looks up the name before it checks permission, so a question shows the real target. `mcp/names.rs` finds these fields in the schema of each action.
+The call fails if nothing has the name, or if several items have it. A hidden conversation counts as absent.
+
 A change can carry an `idempotency_key`. A repeated call with the same key returns the first result.
 The window remembers the last 64 keys until it closes. For messages the server also refuses the repeat, so it holds after a restart.
 If nobody knows whether a change was made, the repeat fails and asks the agent to check.

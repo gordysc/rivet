@@ -7,6 +7,7 @@ mod local;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod local;
+mod names;
 mod peer;
 mod policy;
 mod protocol;
@@ -48,6 +49,7 @@ pub(crate) fn schemas<A: Action>() -> (Schema, Schema) {
     let mut input = schemars::schema_for!(A);
     let mut result = output.root_schema_for::<Output<A::Output>>();
     read::schemas(A::NAME, &mut input, &mut result);
+    names::schemas(&mut input);
     if A::EFFECT != Effect::Read {
         input.ensure_object().entry("properties").or_insert_with(|| serde_json::json!({}))[catalog::KEY] = serde_json::json!({
             "type":"string", "minLength":1, "maxLength":KEY_CHARS,
@@ -447,6 +449,13 @@ fn run(app: &mut App, mut job: Job, approval: Option<(Level, Target, String)>) {
         } else {
             refused(level)
         };
+        let _ = job.reply.send(Err(error));
+        return;
+    }
+    // The question, the record of repeats and the gate below then see the same IDs as the action.
+    if let Some(schema) = protocol::input_schema(job.spec)
+        && let Err(error) = names::resolve(app, schema, &mut job.arguments)
+    {
         let _ = job.reply.send(Err(error));
         return;
     }

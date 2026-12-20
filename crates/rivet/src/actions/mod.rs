@@ -123,6 +123,8 @@ pub enum ActionErrorCode {
     ResultHidden,
     /// An earlier call with the same key has no known result.
     Unsure,
+    /// A name in the input fits more than one item.
+    SeveralMatches,
 }
 
 /// Error returned to an action caller when an action fails or is cancelled.
