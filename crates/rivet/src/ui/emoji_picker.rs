@@ -1,4 +1,4 @@
-//! Floating unified emoji picker popover for message reactions and the message composer.
+//! The shared emoji picker for reactions, messages and bookmarks.
 //!
 //! Uses [`El::virtual_rows`] so only the visible rows of the 1,800+ emoji catalog are built each
 //! frame, keeping open time and scrolling smooth even at large text scales.
@@ -36,6 +36,7 @@ pub fn overlay(app: &App, home: &Home, ui: &mut Ui<'_>) {
     let ideal_w = (GRID_COLS as f32) * tile_size + ((GRID_COLS - 1) as f32) * TILE_GAP + 28.0;
     let picker_w = ideal_w.min((ui.width - 24.0).max(280.0));
     let max_grid_h = match picker.target {
+        PickerTarget::Bookmark => (ui.height - 240.0).clamp(110.0, 260.0),
         PickerTarget::Composer(_) => (ui.height - 210.0).clamp(150.0, 320.0),
         // A message hover bar can sit near the vertical midpoint of a compact 520px window, so
         // keep the reaction picker short enough to fit cleanly without clipping off-screen.
@@ -62,6 +63,7 @@ pub fn overlay(app: &App, home: &Home, ui: &mut Ui<'_>) {
     let title = match picker.target {
         PickerTarget::Reaction { .. } => "Add reaction",
         PickerTarget::Composer(_) => "Insert emoji",
+        PickerTarget::Bookmark => "Bookmark emoji",
     };
 
     let content = col()
@@ -77,9 +79,24 @@ pub fn overlay(app: &App, home: &Home, ui: &mut Ui<'_>) {
         .child(el().w_full().h(1.0).fill(k.c.border_weak))
         .child(footer);
 
+    // A second modal keeps keyboard focus above the bookmark editor, even in a short window.
+    if picker.target == PickerTarget::Bookmark {
+        rune_kit::Dialog::new("bookmark-picker", title)
+            .width(picker_w)
+            .fit()
+            .open(true)
+            .focus_return(&picker.anchor_key)
+            .on_close_tx(|s: &mut App, tx| {
+                s.close_top(tx);
+            })
+            .child(content)
+            .build(k, &mut ui.layer);
+        return;
+    }
+
     let placement = match picker.target {
         PickerTarget::Reaction { .. } => Placement::BottomEnd,
-        PickerTarget::Composer(_) => Placement::TopStart,
+        PickerTarget::Composer(_) | PickerTarget::Bookmark => Placement::TopStart,
     };
 
     ui.layer.push(
@@ -410,7 +427,7 @@ fn preview_footer(k: &Kit, home: &Home, picker: &EmojiPicker, tone: EmojiSkinTon
         .child(text(tone.sample()).font(k.text(TextStyle::new(15.0, 400.0))).a11y_hidden());
 
     let mut right = row().gap(6.0).center_y().child(tone_btn);
-    if home.store.can_add_emoji() {
+    if picker.target != PickerTarget::Bookmark && home.store.can_add_emoji() {
         right = right.child(
             widgets::quiet(k, "Add emoji", |s: &mut App, tx: &mut Tx| {
                 s.close_emoji_picker();

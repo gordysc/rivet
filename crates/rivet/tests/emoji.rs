@@ -979,3 +979,21 @@ fn open_later_page_prefetches_custom_emoji_from_active_tab() {
         );
     }
 }
+
+/// A bookmark alone can request a custom image, even if no message or status uses it.
+#[test]
+fn bookmark_requests_custom_emoji() {
+    let mut app = demo::app(Backend::null());
+    demo::bookmarks_scene(&mut app);
+    let home = app.home.as_ref().unwrap();
+    let channel = home.channel().unwrap().id;
+    let mut bookmark = home.store.bookmarks(channel).unwrap()[0].clone();
+    let emoji = sample_image_emoji("only_in_bookmarks", home.store.me().id, false);
+    let id = emoji.id;
+    bookmark.emoji = Some(emoji.name.clone());
+    let seq = home.store.seq().0;
+    app.apply(Update::Event { seq: EventSeq(seq + 1), event: Event::EmojiAdded { emoji } });
+    app.apply(Update::Event { seq: EventSeq(seq + 2), event: Event::BookmarkUpdated { bookmark } });
+    app.changed();
+    assert!(app.backend.take_emoji_fetch_by_id(id).is_some());
+}

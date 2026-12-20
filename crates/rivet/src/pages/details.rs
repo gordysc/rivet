@@ -1126,6 +1126,23 @@ fn about_tab(app: &App, home: &Home, channel: &Channel, perms: Permissions, k: &
         "details-edit-purpose",
     ));
 
+    if home.channel().is_some_and(|ch| ch.id == channel.id) && home.can_manage_bookmarks() {
+        sections = sections.child(
+            row()
+                .key("details-bookmarks")
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(text("Bookmarks").font(k.ty.ui_medium).color(k.c.text_base).grow(1.0))
+                .child(
+                    widgets::secondary(k, "Add bookmark", |s: &mut App, tx: &mut Tx| {
+                        s.open_bookmark_form(None, false, "details-add-bookmark".into(), tx);
+                    })
+                    .key("details-add-bookmark"),
+                ),
+        );
+    }
+
     // Creator and creation date card.
     let created_date = time::date_long(channel.created_at, &app.zone);
     let creator_row = match channel.created_by {
