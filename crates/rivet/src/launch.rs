@@ -30,6 +30,8 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("loading", demo::loading_scene),
     ("older-failed", demo::older_failed_scene),
     ("empty-channel", demo::empty_channel_scene),
+    ("new-channel", demo::new_channel_scene),
+    ("no-channels", demo::no_channels_scene),
     ("offline", demo::offline_scene),
     ("offline-cached", demo::offline_cached_scene),
     ("writing", demo::writing_scene),

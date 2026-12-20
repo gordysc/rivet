@@ -1404,3 +1404,94 @@ fn profile_editor_transient_state_matrix() {
         }
     }
 }
+
+/// Gives the reader another role, as an admin in another window would.
+fn become_role(runtime: &mut Runtime<rivet::app::App>, role: Role) {
+    let mut me = runtime.state.home.as_ref().expect("signed in").store.me().clone();
+    me.role = role;
+    deliver_event(runtime, Event::MemberUpdated { member: me });
+}
+
+/// A new channel offers to add people, and waits to learn who is in it before it lists anyone.
+#[test]
+fn a_new_channel_offers_to_add_people() {
+    let mut runtime = window("new-channel", DEFAULT_SIZE);
+    let (channel_id, peer) = open_channel_and_peer(&runtime);
+    let me = runtime.state.home.as_ref().unwrap().store.me().id;
+    runtime.state.backend.clear_pending();
+
+    press(&mut runtime, "start-add-people");
+    assert_eq!(runtime.state.details.tab, details::Tab::Members);
+    assert!(runtime.state.details.adding_members.is_some(), "the picker opens, not only the list of members");
+    assert!(runtime.find("details-add-loading").is_some());
+    assert!(runtime.find(&format!("details-add-candidate-{peer}")).is_none(), "nobody knows yet if they're in it");
+
+    let call = runtime.state.backend.take_call(Members::NAME).expect("asks who is in the channel");
+    runtime.update(|s, _| call.deliver(s, Ok(MembersOutput { members: vec![me], next: None })));
+    settle(&mut runtime);
+    press(&mut runtime, &format!("details-add-candidate-{peer}"));
+    press(&mut runtime, "details-confirm-add");
+    let invite = runtime.state.backend.take_call(Invite::NAME).expect("channels.invite called");
+    assert_eq!(invite.request["channel"], channel_id.to_string());
+    assert_eq!(invite.request["members"], serde_json::json!([peer]));
+}
+
+/// A channel without a description offers to write one, and stops once it has one.
+#[test]
+fn a_new_channel_offers_to_add_a_description() {
+    let mut runtime = window("new-channel", DEFAULT_SIZE);
+    let (channel_id, _) = open_channel_and_peer(&runtime);
+
+    press(&mut runtime, "start-describe");
+    assert_eq!(runtime.state.details.tab, details::Tab::About);
+    let editing = runtime.state.details.editing.as_ref().expect("the description is open for editing");
+    assert_eq!(editing.field, details::AboutField::Purpose);
+    key(&mut runtime, Key::Escape);
+    key(&mut runtime, Key::Escape);
+    assert!(!runtime.state.details.is_open());
+
+    // The first row was drawn already, and has to be drawn again for a change by someone else.
+    let mut channel = runtime.state.home.as_ref().unwrap().store.channel(channel_id).unwrap().channel.clone();
+    channel.purpose = "Parts, lead times and prices.".into();
+    deliver_event(&mut runtime, Event::ChannelUpdated { channel });
+    assert!(runtime.find("start-describe").is_none());
+    assert!(runtime.find("start-add-people").is_some());
+}
+
+/// The start of a conversation offers nothing that the server would refuse.
+#[test]
+fn the_start_of_a_conversation_respects_permissions() {
+    // A guest can't add people or change the channel, also when they become one with it open.
+    let mut runtime = window("new-channel", DEFAULT_SIZE);
+    assert!(runtime.find("start-add-people").is_some());
+    become_role(&mut runtime, Role::Guest);
+    assert!(runtime.find("start-add-people").is_none());
+    assert!(runtime.find("start-describe").is_none());
+
+    // Nobody can be added to a direct message, and a channel that's only previewed offers to join.
+    for scene in ["direct", "channel-preview"] {
+        let runtime = window(scene, DEFAULT_SIZE);
+        assert!(runtime.find("start-add-people").is_none(), "{scene}");
+        assert!(runtime.find("start-describe").is_none(), "{scene}");
+    }
+}
+
+/// Someone in no channels can look for one or make one, and a guest gets neither button.
+#[test]
+fn being_in_no_channels_offers_a_way_into_one() {
+    let mut runtime = window("no-channels", DEFAULT_SIZE);
+    runtime.state.backend.clear_pending();
+    press(&mut runtime, "nowhere-browse");
+    assert!(runtime.state.browser.is_page());
+    assert_eq!(runtime.state.backend.pending_count(Browse::NAME), 1);
+
+    let mut runtime = window("no-channels", MIN_SIZE);
+    press(&mut runtime, "nowhere-create");
+    assert!(runtime.state.browser.is_dialog_open());
+    assert!(runtime.find("create-submit").is_some());
+
+    let mut runtime = window("no-channels", DEFAULT_SIZE);
+    become_role(&mut runtime, Role::Guest);
+    assert!(runtime.find("nowhere-browse").is_none());
+    assert!(runtime.find("nowhere-create").is_none());
+}
