@@ -8,6 +8,13 @@ license.workspace = true
 repository.workspace = true
 description = "Team chat your company runs itself."
 publish = false
+# Link all desktop integration tests into one binary instead of one per file, avoiding
+# redundant links of the full UI dependency graph.
+autotests = false
+
+[[test]]
+name = "app"
+path = "tests/main.rs"
 
 [lints]
 workspace = true
