@@ -931,6 +931,9 @@ impl App {
                 home.later.sent_loading = false;
                 match answer {
                     Ok(page) => {
+                        for hit in &page.hits {
+                            home.files.record_message_origins(&hit.message);
+                        }
                         home.later.sent_hits = page.hits;
                         home.later.sent_next = page.next;
                         home.later.sent_error = None;
@@ -978,6 +981,7 @@ impl App {
                 match answer {
                     Ok(page) => {
                         for hit in page.hits {
+                            home.files.record_message_origins(&hit.message);
                             if home.later.sent_hits.iter().all(|old| old.message.id != hit.message.id) {
                                 home.later.sent_hits.push(hit);
                             }
