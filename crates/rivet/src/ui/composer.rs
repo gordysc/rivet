@@ -6,7 +6,8 @@ use tokio::sync::oneshot;
 
 use crate::app::{App, Home, Place};
 use crate::compose::{
-    self, ComposerState, ComposerTarget, Editing, Format, HighlightColors, LinkEditor, Refining, Resizing, Suggestion, Trigger, TriggerKind,
+    self, ComposerLayout, ComposerState, ComposerTarget, Editing, Format, HighlightColors, LinkEditor, Refining, Resizing, Suggestion,
+    Trigger, TriggerKind,
 };
 use crate::pages::schedule;
 use crate::preferences::{Density, Preferences};
@@ -197,12 +198,12 @@ struct HeightLimits {
 }
 
 impl HeightLimits {
-    /// Works out the limits in a window `window_height` points tall. `chrome` is what
-    /// [`chrome_height`] returns.
-    fn new(k: &Kit, window_height: f32, chrome: f32, compact: bool) -> Self {
+    /// Works out the limits in a window `window_height` points tall. `controls` is the height in
+    /// points of everything in the composer that isn't its writing area.
+    fn new(k: &Kit, window_height: f32, controls: f32, compact: bool) -> Self {
         let min = (k.text_size(FIELD_LINE) + 2.0 * (FIELD_PADDING + field_inset(compact))).ceil();
         // Keeps the limits in order in a window too short for both, as `clamp` panics otherwise.
-        Self { min, max: (window_height * 2.0 / 3.0 - chrome).floor().max(min) }
+        Self { min, max: (window_height * 2.0 / 3.0 - controls).floor().max(min) }
     }
 
     /// Brings `height` inside the limits.
@@ -220,6 +221,10 @@ struct Resize {
     limits: HeightLimits,
     /// The height in points that the person chose, inside `limits`. `None` fits the text.
     chosen: Option<f32>,
+    /// The height in points that the writing area has now, inside `limits`.
+    height: f32,
+    /// Whether the pointer is dragging the edge.
+    dragging: bool,
 }
 
 /// Draws a channel or thread composer card and pushes its suggestion popup into `ui.layer` when
@@ -234,7 +239,10 @@ pub fn channel_view(app: &App, home: &Home, place: Place, placeholder: &str, ui:
     let has_files = home.attach.has_files(place);
     let chrome = chrome_height(ui.k, home.toolbar_visible, state.link.is_some(), has_files, compact);
     let max_h = field_max_height(ui.k, ui.height, chrome, compact);
-    let limits = HeightLimits::new(ui.k, ui.height, chrome, compact);
+    // The controls can wrap onto more rows, so use their real height once they have one.
+    let layout = app.composer_layouts.of(place);
+    let controls = if layout.bottom > 0.0 { layout.top + layout.bottom } else { chrome };
+    let limits = HeightLimits::new(ui.k, ui.height, controls, compact);
     let chosen = ui.prefs.composer_height.map(|height| limits.clamp(f32::from(height)));
     let active_option = mount_suggestions(app, home, target, edit, state, ui, compact);
     let attachments = attach::composer_strip(ui.k, home, place, ui.height, compact);
@@ -260,7 +268,13 @@ pub fn channel_view(app: &App, home: &Home, place: Place, placeholder: &str, ui:
             scheduling: home.later.is_scheduling(place),
             focused_extra: focused_rename,
             schedule_menu_open: home.later.schedule_menu == Some(place),
-            resize: Some(Resize { place, limits, chosen }),
+            resize: Some(Resize {
+                place,
+                limits,
+                chosen,
+                height: chosen.unwrap_or_else(|| limits.clamp(layout.field)),
+                dragging: app.composer_resizing.is_some_and(|resizing| resizing.place == place),
+            }),
         },
     )
 }
@@ -386,35 +400,32 @@ fn composer_card(k: &Kit, mut spec: CardSpec<'_>) -> El {
         .key(keys.field);
 
     let mut inner = col().w_full().clip_rounded((k.radius.lg - 1.0).max(0.0));
+    let mut top = col().w_full();
     if spec.toolbar_visible {
-        inner = inner.child(toolbar(k, target, keys, active, spec.compact));
+        top = top.child(toolbar(k, target, keys, active, spec.compact));
     }
     if let Some(link) = &spec.state.link {
-        inner = inner.child(link_bar(k, target, keys, link));
+        top = top.child(link_bar(k, target, keys, link));
     }
+    inner = inner.child(measured(top, &spec, |layout| &mut layout.top));
     let mut writing = col().w_full().px(4.0).py(field_inset(spec.compact));
     writing = match chosen {
         // The field fills the height, so a press anywhere in it puts the caret in the text.
         Some(height) => writing.h(height).child(field.grow(1.0).shrink().min_h(0.0)),
         None => writing.child(field),
     };
-    if let Some(Resize { place, .. }) = spec.resize {
-        writing = writing.on_layout_tx(move |s: &mut App, [_, _, _, height], tx: &mut Tx| {
-            s.composer_measured(place, height);
-            // Only a later drag reads the height, so nothing has to be drawn again.
-            tx.live_only();
-        });
-    }
-    inner = inner.child(writing);
+    inner = inner.child(measured(writing, &spec, |layout| &mut layout.field));
     if let Some(reason) = spec.error {
         inner = inner.child(col().key("edit-error").w_full().px(10.0).pb(6.0).child(widgets::problem(k, reason)));
     }
     let has_files = spec.has_files;
     let waiting_to_send = spec.waiting_to_send;
+    let mut bottom = col().w_full();
     if let Some(strip) = spec.attachments.take() {
-        inner = inner.child(strip);
+        bottom = bottom.child(strip);
     }
-    inner = inner.child(footer(k, target, keys, &spec, has_files, waiting_to_send));
+    bottom = bottom.child(footer(k, target, keys, &spec, has_files, waiting_to_send));
+    inner = inner.child(measured(bottom, &spec, |layout| &mut layout.bottom));
 
     // Inset `inner` by 1 pt so the toolbar's fill never paints over the outer 1 pt border, and
     // keep `.clip_rounded` on `inner` so the outer focus ring stays unclipped.
@@ -428,21 +439,34 @@ fn composer_card(k: &Kit, mut spec: CardSpec<'_>) -> El {
         .focus_within_ring(1.5, 0.0, k.c.border_focus.alpha(0.35))
         .child(inner);
     if let Some(resize) = spec.resize {
-        card = card.child(resize_grip(k, keys, resize, spec.state));
+        card = card.child(resize_grip(k, keys, resize));
     }
     card
+}
+
+/// Keeps the height of `part` in the [`ComposerLayout`] field that `slot` picks, when the card can
+/// be resized.
+fn measured(part: El, spec: &CardSpec<'_>, slot: fn(&mut ComposerLayout) -> &mut f32) -> El {
+    let Some(Resize { place, .. }) = spec.resize else { return part };
+    part.on_layout_tx(move |s: &mut App, [_, _, _, height], tx: &mut Tx| {
+        let kept = slot(s.composer_layouts.of_mut(place));
+        // A part that only moved changes no limit, so the page isn't drawn again for it.
+        if (*kept - height).abs() < 0.5 {
+            tx.live_only();
+        }
+        *kept = height;
+    })
 }
 
 /// Draws the strip along the card's top edge that resizes it. A small bar shows on it while the
 /// pointer or the keyboard is there.
 ///
 /// Up, Down, Page Up, Page Down, Home and End resize it from the keyboard.
-fn resize_grip(k: &Kit, keys: Keys, resize: Resize, state: &ComposerState) -> El {
-    let Resize { place, limits, chosen } = resize;
-    let height = chosen.unwrap_or_else(|| limits.clamp(state.field_height));
+fn resize_grip(k: &Kit, keys: Keys, resize: Resize) -> El {
+    let Resize { place, limits, height, dragging, .. } = resize;
     let line = k.text_size(FIELD_LINE);
     let bar = el().size(36.0, 4.0).radius(2.0).a11y_hidden();
-    let bar = if state.resizing.is_some() { bar.fill(k.c.border_focus) } else { bar.fill(k.c.icon_muted).group_opacity(0.0, 1.0) };
+    let bar = if dragging { bar.fill(k.c.border_focus) } else { bar.fill(k.c.icon_muted).group_opacity(0.0, 1.0) };
     let outside = RESIZE_GRIP / -2.0;
     row()
         .key(keys.resize)
@@ -933,18 +957,10 @@ impl App {
         }
     }
 
-    /// Remembers how tall the writing area in `place` was laid out, in points.
-    fn composer_measured(&mut self, place: Place, height: f32) {
-        if let Some(home) = &mut self.home {
-            home.composers.entry(place).or_default().field_height = height;
-        }
-    }
-
     /// Returns the height in points that the writing area in `place` has now: the one the person
     /// chose, or the one that fits the text.
     fn composer_height(&self, place: Place, limits: HeightLimits) -> f32 {
-        let measured = || self.home.as_ref().and_then(|home| home.composers.get(&place)).map_or(0.0, |state| state.field_height);
-        limits.clamp(self.preferences.composer_height.map_or_else(measured, f32::from))
+        limits.clamp(self.preferences.composer_height.map_or(self.composer_layouts.of(place).field, f32::from))
     }
 
     /// Follows a drag on the top edge of the composer in `place`. Up makes it taller. The height is
@@ -952,12 +968,10 @@ impl App {
     fn composer_resize_drag(&mut self, place: Place, limits: HeightLimits, drag: &Drag, tx: &mut Tx) {
         let from = self.composer_height(place, limits);
         let before = self.preferences.composer_height;
-        let Some(home) = &mut self.home else { return };
-        let state = home.composers.entry(place).or_default();
         match drag.phase {
-            Phase::Down => state.resizing = Some(Resizing { from, before, moved: false }),
+            Phase::Down => self.composer_resizing = Some(Resizing { place, from, before, moved: false }),
             Phase::Move => {
-                let Some(resizing) = &mut state.resizing else { return tx.live_only() };
+                let Some(resizing) = &mut self.composer_resizing else { return tx.live_only() };
                 if !resizing.moved && drag.dy.abs() <= RESIZE_SLOP {
                     return tx.live_only();
                 }
@@ -972,7 +986,7 @@ impl App {
             }
             Phase::Up => {
                 // `take` ends the drag whichever way it finished.
-                let Some(resizing) = state.resizing.take() else { return };
+                let Some(resizing) = self.composer_resizing.take() else { return };
                 if !resizing.moved {
                     return;
                 }

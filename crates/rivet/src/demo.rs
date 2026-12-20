@@ -1001,6 +1001,20 @@ pub fn composer_resized_small_scene(app: &mut App) {
     app.preferences.composer_height = Some(56);
 }
 
+/// The message box dragged as tall as it goes, with more attached files than fit on one row.
+pub fn composer_resized_files_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    if let Some(home) = &mut app.home {
+        for n in 1..=12 {
+            let name = format!("bench-log-{n}.csv");
+            let file = demo_file(20 + u128::from(n), &name, 48_120, "text/csv", FileKind::Text, MAYA);
+            home.attach.push_demo(place, Attachment::demo(n, &name, 48_120, FileKind::Text, UploadState::Ready(file), None));
+        }
+        *home.draft(place) = TextEdit::new("Every log from the burn-in batch.");
+    }
+    app.preferences.composer_height = Some(u16::MAX);
+}
+
 /// Editing your own message in place with the inline composer.
 pub fn editing_scene(app: &mut App) {
     let place = Place { channel: channel_id(GENERAL), thread: None };

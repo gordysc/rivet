@@ -279,16 +279,52 @@ pub struct ComposerState {
     pub refining: Option<Refining>,
     /// Who refined this draft, until it changes again or the person undoes it.
     pub refined: Option<Provider>,
-    /// The writing area's height in points when it was last laid out, or 0 before that. A drag
-    /// starts from it while the box still fits its text.
-    pub field_height: f32,
-    /// The drag that is resizing this composer, from its press to its release.
-    pub resizing: Option<Resizing>,
 }
 
-/// A drag on the edge of a composer. [`ComposerState::resizing`] holds it while the pointer is down.
+/// How tall the parts of a composer were when they were last laid out, in points. 0 before that.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ComposerLayout {
+    /// The formatting toolbar and the link form.
+    pub top: f32,
+    /// The writing area.
+    pub field: f32,
+    /// The attached files, and the row with the Send button.
+    pub bottom: f32,
+}
+
+/// The sizes of the composers on the page.
+///
+/// They belong to the box on the page and not to a conversation. Another conversation in the same
+/// box with the same sizes isn't laid out again, so nothing would measure it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ComposerLayouts {
+    /// The channel's composer.
+    channel: ComposerLayout,
+    /// The thread's composer.
+    thread: ComposerLayout,
+}
+
+impl ComposerLayouts {
+    /// The sizes of the box that shows `place`.
+    #[must_use]
+    pub const fn of(&self, place: Place) -> ComposerLayout {
+        if place.thread.is_some() { self.thread } else { self.channel }
+    }
+
+    /// The sizes of the box that shows `place`, to change them.
+    pub const fn of_mut(&mut self, place: Place) -> &mut ComposerLayout {
+        if place.thread.is_some() { &mut self.thread } else { &mut self.channel }
+    }
+}
+
+/// A drag on the edge of a composer, from its press to its release.
+///
+/// [`App`](crate::app::App) holds it and not [`ComposerState`], because sending the message during
+/// the drag removes that state.
 #[derive(Clone, Copy, Debug)]
 pub struct Resizing {
+    /// The conversation whose composer is dragged.
+    pub place: Place,
     /// The writing area's height in points when the drag began.
     pub from: f32,
     /// The saved height before the drag, put back if the drag is cancelled.

@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::attach::{AttachState, UploadState};
 use crate::backend::Backend;
 use crate::cache::{self, CacheStore};
-use crate::compose::{self, ComposerState, Editing};
+use crate::compose::{self, ComposerLayouts, ComposerState, Editing, Resizing};
 use crate::emoji_images::EmojiImages;
 use crate::emoji_manager::EmojiManager;
 use crate::emoji_picker::EmojiPicker;
@@ -536,6 +536,10 @@ pub struct App {
     preferences_saver: Option<saved::Saver<Preferences>>,
     /// The active Preferences section while the Preferences dialog is open.
     pub preferences_open: Option<Section>,
+    /// How tall the parts of each composer on the page are, for the limits of their size.
+    pub(crate) composer_layouts: ComposerLayouts,
+    /// The drag that is resizing a composer, while the pointer is down.
+    pub(crate) composer_resizing: Option<Resizing>,
     /// Setting up the provider that refines drafts.
     pub writing: WritingHelp,
     /// Desktop notifications, tray/badge bridge, and Preferences > Notifications state.
@@ -594,6 +598,8 @@ impl App {
             preferences: Preferences::default(),
             preferences_saver: None,
             preferences_open: None,
+            composer_layouts: ComposerLayouts::default(),
+            composer_resizing: None,
             writing: WritingHelp::default(),
             notifications: NotificationsState::default(),
             stray: TextEdit::default(),

@@ -1598,3 +1598,45 @@ fn the_keyboard_resizes_the_message_box() {
     key(&mut runtime, Key::Home);
     assert_eq!(runtime.state.preferences.composer_height, None);
 }
+
+/// Checks that rows of attached files count towards the largest size, as they take room too.
+#[test]
+fn attached_files_leave_less_room_to_write() {
+    let runtime = window("composer-resized-files", DEFAULT_SIZE);
+    assert!(height(&runtime, "attachments") > 100.0, "the files take more than one row");
+    let tallest = height(&runtime, "composer-box");
+    assert!(tallest <= DEFAULT_SIZE.1 * 2.0 / 3.0 + 4.0, "{tallest}");
+}
+
+/// Checks that the limit follows the conversation's own controls when another one takes the box.
+#[test]
+fn another_channel_keeps_the_limits_of_the_message_box() {
+    let mut runtime = window("composer-resized-files", DEFAULT_SIZE);
+    let home = runtime.state.home.as_ref().unwrap();
+    let general = home.store.channels().find(|entry| entry.channel.name == "general").unwrap().channel.id;
+    press(&mut runtime, &format!("channel-{general}"));
+    assert!(runtime.find("attachments").is_none());
+    let tallest = height(&runtime, "composer-box");
+    assert!((tallest - DEFAULT_SIZE.1 * 2.0 / 3.0).abs() <= 4.0, "{tallest}");
+}
+
+/// Checks that sending with Enter during a drag doesn't end the drag: it still follows the pointer,
+/// and Escape still puts the old size back.
+#[test]
+fn sending_during_a_drag_keeps_the_drag() {
+    let mut runtime = window("channel", DEFAULT_SIZE);
+    let place = runtime.state.home.as_ref().and_then(|home| home.transcript.place()).unwrap();
+    runtime.update(|s, _| *s.draft(place) = TextEdit::new("On my way."));
+    settle(&mut runtime);
+    press(&mut runtime, "message-field");
+    let before = height(&runtime, "composer-box");
+
+    let (x, y) = drag_down(&mut runtime, "composer-resize", -80.0);
+    key(&mut runtime, Key::Enter);
+    assert_eq!(runtime.state.draft(place).text, "", "the message was sent");
+    runtime.pointer_move(x, y - 40.0);
+    settle(&mut runtime);
+    assert!((height(&runtime, "composer-box") - before - 120.0).abs() <= 1.0, "the edge still follows the pointer");
+    key(&mut runtime, Key::Escape);
+    assert_eq!(runtime.state.preferences.composer_height, None);
+}
