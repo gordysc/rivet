@@ -1143,6 +1143,20 @@ fn about_tab(app: &App, home: &Home, channel: &Channel, perms: Permissions, k: &
         );
     }
 
+    let retention = crate::workspace_settings::retention_label(home, channel);
+    sections = sections.child(
+        col()
+            .key("details-retention")
+            .w_full()
+            .padding(14.0)
+            .gap(4.0)
+            .radius(k.radius.md)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_weak)
+            .child(text("Message retention").font(k.ty.small_medium).color(k.c.text_muted))
+            .child(text(retention).font(k.ty.ui).color(k.c.text_base).wrap()),
+    );
+
     // Creator and creation date card.
     let created_date = time::date_long(channel.created_at, &app.zone);
     let creator_row = match channel.created_by {

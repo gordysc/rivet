@@ -118,6 +118,13 @@ impl Storage {
         Self { store: Arc::new(InMemory::new()), signer: None }
     }
 
+    /// Wraps a custom [`ObjectStore`] implementation without S3 presigning, for tests that inject
+    /// delays or faults into storage operations.
+    #[must_use]
+    pub fn from_store(store: Arc<dyn ObjectStore>) -> Self {
+        Self { store, signer: None }
+    }
+
     /// A new random key under `prefix` (such as `"blobs"` or `"thumbs"`), sharded by its first
     /// two hex digits so local folders stay shallow. Contains nothing people typed.
     #[must_use]

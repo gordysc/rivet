@@ -6,7 +6,7 @@ use rune::{El, InlineImage, Link, LinkPaint, PillStyle, Pixels, Span, TextStyle,
 use rune_kit::Kit;
 
 use crate::app::App;
-use crate::link::{self, MessageLink};
+use crate::link::{self, RivetLink, SCHEME};
 use crate::theme;
 use crate::ui::emoji;
 
@@ -235,9 +235,9 @@ fn build_line(k: &Kit, names: &dyn Names, content: &[Inline]) -> Line {
     for part in content {
         match part {
             Inline::Text { text, style } => {
-                // Detect bare `rivet://` message links inside non-code text runs so pasted message
-                // links stay clickable without modifying `rivet-core`'s mrkdwn parser.
-                let found = if style.code { Vec::new() } else { link::find_in_text(text) };
+                // Detect bare `rivet://` links (workspace, channel, message, thread, or member)
+                // inside non-code text runs so pasted Rivet links stay clickable.
+                let found = if style.code { Vec::new() } else { link::find_links_in_text(text) };
                 if found.is_empty() {
                     let range = line.push(text);
                     line.style(k, range, *style);
@@ -435,8 +435,10 @@ fn hover_link(app: &mut App, id: Option<&str>, rect: Option<[f32; 4]>, _: &mut T
 fn follow(app: &mut App, id: &str, tx: &mut Tx) {
     match Target::parse(id) {
         Some(Target::Url(url)) => {
-            if let Some(parsed) = MessageLink::parse(&url) {
-                app.open_message_link(parsed, tx);
+            if let Some(parsed) = RivetLink::parse(&url) {
+                app.open_rivet_link(parsed, tx);
+            } else if url.get(..SCHEME.len() + 3).is_some_and(|p| p.eq_ignore_ascii_case("rivet://")) {
+                app.toast_error("That Rivet link isn't valid.");
             } else if tx.open_url(&url).is_err() {
                 app.toast_error("That link couldn't be opened.");
             }

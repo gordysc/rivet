@@ -1,6 +1,6 @@
 # Data retention and legal holds
 
-Rivet lets workspace administrators remove old messages on a schedule. Workspace owners can also place legal holds to preserve records during a legal matter.
+Rivet lets workspace administrators remove old messages on a schedule. Workspace owners can also place legal holds to preserve records during a legal matter. For Slack-format workspace archives, see [Workspace data exports](data-exports.md).
 
 ## Message retention
 

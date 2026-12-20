@@ -237,7 +237,18 @@ impl Change {
     /// When the database does.
     pub async fn log(&mut self, audience: Audience, event: &Event) -> Result<()> {
         let seq = self.reserve();
-        self.log_at(seq, audience, event).await
+        self.log_at_tagged(seq, audience, event, None).await
+    }
+
+    /// Logs an event at the next position with an optional outgoing app event tag (such as
+    /// `"message.edited"` or `"channel.renamed"`), disambiguating overloaded internal events.
+    ///
+    /// # Errors
+    ///
+    /// When the database does.
+    pub async fn log_tagged(&mut self, audience: Audience, event: &Event, app_event_kind: Option<&str>) -> Result<()> {
+        let seq = self.reserve();
+        self.log_at_tagged(seq, audience, event, app_event_kind).await
     }
 
     /// Logs an event at a position taken with [`reserve`](Self::reserve).
@@ -246,11 +257,20 @@ impl Change {
     ///
     /// When the database does.
     pub async fn log_at(&mut self, seq: EventSeq, audience: Audience, event: &Event) -> Result<()> {
+        self.log_at_tagged(seq, audience, event, None).await
+    }
+
+    /// Logs an event at a reserved position with an optional outgoing app event tag.
+    ///
+    /// # Errors
+    ///
+    /// When the database does.
+    async fn log_at_tagged(&mut self, seq: EventSeq, audience: Audience, event: &Event, app_event_kind: Option<&str>) -> Result<()> {
         let payload = serde_json::to_string(event).context("couldn't write an event as JSON")?;
         let (kind, id) = audience.columns();
         sqlx::query(
-            "insert into events (workspace_id, seq, audience, audience_id, payload, created_at, message_id)
-             values ($1, $2, $3, $4, $5::json, $6, $7)",
+            "insert into events (workspace_id, seq, audience, audience_id, payload, created_at, message_id, app_event_kind)
+             values ($1, $2, $3, $4, $5::json, $6, $7, $8)",
         )
         .bind(self.workspace)
         .bind(seq)
@@ -259,6 +279,7 @@ impl Change {
         .bind(payload)
         .bind(jiff_sqlx::Timestamp::from(self.now))
         .bind(event.message_id())
+        .bind(app_event_kind)
         .execute(&mut *self.tx)
         .await?;
         Ok(())

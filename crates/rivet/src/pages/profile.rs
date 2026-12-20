@@ -834,13 +834,20 @@ pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
                 .key("profile-manage-apps"),
             );
         }
-        actions = actions.child(
-            widgets::secondary(k, "Copy name", move |s: &mut App, tx: &mut Tx| {
-                tx.copy(&copy_value);
-                s.toast("App name copied.");
-            })
-            .key("profile-copy-name"),
-        );
+        actions = actions
+            .child(
+                widgets::secondary(k, "Copy link", move |s: &mut App, tx: &mut Tx| {
+                    s.copy_member_link(target, tx);
+                })
+                .key("profile-copy-link"),
+            )
+            .child(
+                widgets::secondary(k, "Copy name", move |s: &mut App, tx: &mut Tx| {
+                    tx.copy(&copy_value);
+                    s.toast("App name copied.");
+                })
+                .key("profile-copy-name"),
+            );
     } else {
         if is_me {
             actions = actions
@@ -865,13 +872,20 @@ pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
         } else if !member.deactivated {
             actions = actions.child(widgets::primary(k, "Message", move |s: &mut App| s.open_direct(vec![target])).key("profile-message"));
         }
-        actions = actions.child(
-            widgets::secondary(k, "Copy name", move |s: &mut App, tx: &mut Tx| {
-                tx.copy(&copy_value);
-                s.toast("Display name copied.");
-            })
-            .key("profile-copy-name"),
-        );
+        actions = actions
+            .child(
+                widgets::secondary(k, "Copy link", move |s: &mut App, tx: &mut Tx| {
+                    s.copy_member_link(target, tx);
+                })
+                .key("profile-copy-link"),
+            )
+            .child(
+                widgets::secondary(k, "Copy name", move |s: &mut App, tx: &mut Tx| {
+                    tx.copy(&copy_value);
+                    s.toast("Display name copied.");
+                })
+                .key("profile-copy-name"),
+            );
     }
     body = body.child(actions);
 

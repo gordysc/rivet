@@ -2,10 +2,11 @@
 Type=Application
 Name=Rivet
 Comment=Team chat your company runs itself
-Exec=rivet
+Exec=rivet %u
 Icon=dev.rivet.Rivet
 Terminal=false
 Categories=Network;InstantMessaging;Chat;
 Keywords=chat;messaging;team;slack;
+MimeType=x-scheme-handler/rivet;
 StartupNotify=true
 StartupWMClass=dev.rivet.Rivet

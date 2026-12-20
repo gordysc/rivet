@@ -31,6 +31,7 @@ use uuid::Uuid;
 
 use crate::activity::ActivityPageState;
 use crate::attach::{AttachState, UploadState};
+use crate::autostart::AutostartState;
 use crate::backend::Backend;
 use crate::cache::{self, CacheStore};
 use crate::compose::{self, ComposerState, Editing};
@@ -59,6 +60,7 @@ use crate::threads_page::ThreadsPageState;
 use crate::ui::dialogs::{Confirm, InviteCode, IssuedInvite};
 use crate::ui::emoji;
 use crate::ui::markup::{MarkupEmoji, Names};
+use crate::updater::UpdateState;
 
 /// Messages asked for at a time: about three screens.
 const PAGE: u16 = 60;
@@ -531,6 +533,8 @@ pub struct App {
     pub directory: DirectoryState,
     /// Workspace file browser page (`Ctrl+Shift+F` / `Cmd+Shift+F`).
     pub file_browser: FileBrowserState,
+    /// Administration forms and one-time credentials live only while this page is open.
+    pub workspace_settings: Option<crate::workspace_settings::Settings>,
     /// `true` when the open thread or profile pane was opened on top of an active utility page
     /// (such as opening a colleague's profile from the People directory), so it stays above the
     /// utility page in narrow windows and closes first on Escape.
@@ -559,6 +563,12 @@ pub struct App {
     pub writing: WritingHelp,
     /// Desktop notifications, tray/badge bridge, and Preferences > Notifications state.
     pub notifications: NotificationsState,
+    /// Native start-at-login state backed by a testable OS trait.
+    pub autostart: AutostartState,
+    /// Signed desktop updater state, schedule, and UI status.
+    pub updates: UpdateState,
+    /// Validated `rivet://` link waiting for cold-start loading or a workspace switch to settle.
+    pub(crate) pending_link: Option<rivet_core::links::RivetLink>,
     /// What a field edits when what it belonged to went away with its last key on the way.
     pub(crate) stray: TextEdit,
     /// Fallback sortable state if a sidebar drag handler ever fires after a workspace closes.
@@ -570,7 +580,7 @@ pub struct App {
     /// Monotonic counter identifying the newest in-flight workspace switch.
     switch_id: u64,
     /// Active workspace-switch attempt ID while `open_workspace` is booting a target workspace.
-    switching: Option<u64>,
+    pub(crate) switching: Option<u64>,
     /// Monotonic counter assigning a unique session ID to each inline message edit.
     next_edit_session: u64,
     /// Monotonic counter assigning a unique ID to each request to refine a draft.
@@ -605,6 +615,7 @@ impl App {
             search: SearchState::default(),
             directory: DirectoryState::default(),
             file_browser: FileBrowserState::default(),
+            workspace_settings: None,
             inspector_over_utility: false,
             sidebar: PaneState::new(304.0).range(240.0, 420.0),
             pane: PaneState::new(400.0).range(320.0, 640.0),
@@ -618,6 +629,9 @@ impl App {
             preferences_open: None,
             writing: WritingHelp::default(),
             notifications: NotificationsState::default(),
+            autostart: AutostartState::default(),
+            updates: UpdateState::default(),
+            pending_link: None,
             stray: TextEdit::default(),
             stray_sort: SortableState::default(),
             stray_zoom: ImageZoom::new(),
@@ -683,6 +697,7 @@ impl App {
         self.search.is_page()
             || self.browser.is_page()
             || self.directory.open
+            || self.workspace_settings.is_some()
             || self.file_browser.open
             || self.home.as_ref().is_some_and(|home| home.later.open || home.activity.open || home.threads_page.open)
     }
@@ -697,6 +712,7 @@ impl App {
     #[must_use]
     pub fn has_blocking_dialog(&self) -> bool {
         self.confirm.is_some()
+            || self.settings_dialog_open()
             || self.invite.is_some()
             || self.preferences_open.is_some()
             || self.quick_switcher.open
@@ -829,6 +845,7 @@ impl App {
             self.save();
         }
         self.tick_notifications(now);
+        self.tick_updates(now);
     }
 
     // The workspace
@@ -836,6 +853,7 @@ impl App {
     /// Shows a workspace, drawing from the encrypted disk cache at once if available, or booting
     /// from the server without disrupting any open workspace until it succeeds.
     pub fn open_workspace(&mut self, id: WorkspaceId) {
+        self.workspace_settings = None;
         self.switch_id += 1;
         let attempt = self.switch_id;
         self.switching = Some(attempt);
@@ -1006,6 +1024,7 @@ impl App {
         if !switching_workspace {
             self.on_workspace_reloaded_status();
             self.on_workspace_reloaded_files();
+            self.refresh_settings_access();
         }
         if had_cache {
             // A fresh `workspaces.boot` may have jumped over missed events; clear stale cached
@@ -1014,6 +1033,7 @@ impl App {
         }
         self.on_workspace_shown_notifications();
         self.changed();
+        self.resolve_pending_link(None);
     }
 
     /// Takes in news from the gateway.
@@ -1129,6 +1149,7 @@ impl App {
                 }
                 self.react_to(applied.clone());
                 self.sync_bookmarks();
+                self.settings_event(&notify_event);
                 self.on_files_gateway_event(&notify_event, prev_message_files);
                 if outbox_settled {
                     self.flush_outbox();
@@ -1251,6 +1272,7 @@ impl App {
         self.quick_switcher.close();
         self.search.close();
         self.directory.close();
+        self.workspace_settings = None;
         self.file_browser.reset();
         self.inspector_over_utility = false;
     }
@@ -1453,6 +1475,7 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        self.workspace_settings = None;
         if self.file_browser.open {
             self.file_browser.close();
         }
@@ -1559,6 +1582,7 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        self.workspace_settings = None;
         if self.file_browser.open {
             self.file_browser.close();
         }
@@ -2412,6 +2436,10 @@ impl App {
             // The person may have installed a tool or signed in to it since the last time.
             self.check_provider();
         }
+        if section == Section::General {
+            // Query real OS autostart state in case the person changed it outside Rivet.
+            self.refresh_autostart();
+        }
     }
 
     /// Closes the Preferences dialog.
@@ -2583,7 +2611,7 @@ impl App {
     /// 9. Create-channel, add-people, or direct-message dialog (`browser` dialogs)
     /// 10. Bookmark picker, form or menu, then the channel details editor or the people picker
     /// 11. Channel details dialog (`details`)
-    /// 12. User groups dialog, or a group card opened over it (`home.groups.manager`)
+    /// 12. Workspace settings confirmation or one-time secret, then user groups dialog, or a group card opened over it (`home.groups.manager`)
     /// 13. Forward, Remind, Schedule, or Edit-scheduled dialog (`home.later` dialogs)
     /// 14. Workspace apps dialog, stepping back one inner layer at a time (`home.apps.manager`)
     /// 15. Custom emoji management dialog, or its inner form/rename (`home.emoji_manager`)
@@ -2608,7 +2636,7 @@ impl App {
     /// 34. Full search page (`search.is_page()`)
     /// 35. Channel browser page (`browser.is_page()`)
     /// 36. People directory page (`directory.open`)
-    /// 37. File browser page (`file_browser.open`)
+    /// 37. Workspace settings editor or page, or file browser page (`file_browser.open`)
     /// 38. Activity page (`home.activity.open`)
     /// 39. Threads page (`home.threads_page.open`)
     /// 40. Later page (`home.later.open`)
@@ -2662,6 +2690,10 @@ impl App {
         }
         if self.details.is_open() {
             self.details.close_with_focus(tx);
+            return true;
+        }
+        if self.settings_dialog_open() {
+            self.close_settings_layer(tx);
             return true;
         }
         if self.close_groups_manager_top(tx) {
@@ -2722,6 +2754,10 @@ impl App {
             return true;
         }
         if self.close_standalone_group_card() {
+            return true;
+        }
+        if self.workspace_settings.is_some() && !self.inspector_visible() {
+            self.close_settings_layer(tx);
             return true;
         }
         if self.close_composer_overlays(tx) {

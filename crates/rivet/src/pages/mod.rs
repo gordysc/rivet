@@ -27,4 +27,6 @@ pub mod sign_in;
 pub mod status;
 pub mod threads;
 pub mod transcript;
+pub mod updates;
+pub mod workspace_settings;
 pub mod writing_help;

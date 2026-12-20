@@ -308,6 +308,7 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        self.workspace_settings = None;
         if self.file_browser.open {
             self.file_browser.close();
         }

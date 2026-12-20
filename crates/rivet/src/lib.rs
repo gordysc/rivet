@@ -7,9 +7,11 @@
 pub mod activity;
 pub mod app;
 pub mod attach;
+pub mod autostart;
 pub mod backend;
 pub mod cache;
 pub mod compose;
+pub mod deep_link;
 pub mod demo;
 pub mod demo_files;
 pub mod draft_sync;
@@ -20,6 +22,7 @@ pub mod files;
 pub mod find;
 pub mod icons;
 pub mod image_cache;
+pub mod instance;
 pub mod later;
 pub mod launch;
 pub mod link;
@@ -38,5 +41,7 @@ pub mod status;
 pub mod theme;
 pub mod threads_page;
 pub mod ui;
+pub mod updater;
+pub mod workspace_settings;
 
 pub use app::App;
