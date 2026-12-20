@@ -511,7 +511,7 @@ pub fn run() {
             app.preferences = preferences;
             app.agents = agents;
             if diagnostics.is_none() {
-                app.mcp = Some(crate::mcp::Service::start(mcp_runtime, mcp_window, preferences.mcp));
+                app.mcp = Some(crate::mcp::Service::start(mcp_runtime, mcp_window, app.preferences.mcp));
             }
             if let Some(port) = diagnostics {
                 app.sign_in.server = rune::TextEdit::new(format!("127.0.0.1:{port}"));

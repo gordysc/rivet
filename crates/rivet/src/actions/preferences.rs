@@ -418,6 +418,6 @@ impl Action for SetMcp {
             crate::mcp::cancel(app);
         }
         app.save_preferences();
-        done(Ok(app.preferences));
+        done(Ok(app.preferences.clone()));
     }
 }
