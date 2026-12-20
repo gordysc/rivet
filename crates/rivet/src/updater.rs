@@ -932,28 +932,31 @@ fn classify_reqwest_error(error: reqwest::Error) -> UpdateError {
 pub struct AppliedUpdate {
     /// Replaced executable path.
     pub target: PathBuf,
-    /// Optional hard-linked backup of the previous executable for rollback on spawn failure.
-    backup: Option<PathBuf>,
+    /// Hard link to the previous executable, kept until the new process starts.
+    backup: PathBuf,
 }
 
 impl AppliedUpdate {
     /// Removes the temporary backup file after the new process has started cleanly.
-    pub fn commit(mut self) {
-        if let Some(backup) = self.backup.take() {
-            let _ = fs::remove_file(backup);
-        }
+    pub fn commit(self) {
+        let _ = fs::remove_file(self.backup);
     }
 
-    /// Restores the previous executable from backup when spawning the new binary fails.
+    /// Restores the previous executable after a failed restart.
     ///
     /// # Errors
     ///
-    /// Returns an [`io::Error`] when no backup exists or renaming it back fails.
-    pub fn rollback(mut self) -> io::Result<()> {
-        let Some(backup) = self.backup.take() else {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "no backup available"));
-        };
-        fs::rename(backup, &self.target)
+    /// Returns the filesystem error if the backup cannot replace the new binary.
+    pub fn rollback(self) -> io::Result<()> {
+        fs::rename(self.backup, self.target)
+    }
+
+    /// Reports what remains on disk if the operating system cannot launch the new app.
+    fn restore_after_failed_start(self) -> String {
+        match self.rollback() {
+            Ok(()) => "The updated app couldn't start. Rivet restored the previous version. Try again later.".into(),
+            Err(_) => "Rivet couldn't start the update or restore the previous version. Reinstall Rivet before you quit.".into(),
+        }
     }
 }
 
@@ -966,7 +969,7 @@ impl AppliedUpdate {
 /// # Errors
 ///
 /// Returns [`UpdateError::WrongHash`] if `staged` no longer matches `expected_sha256`, or
-/// [`UpdateError::Install`] if copying, permissions, or atomic rename fail.
+/// [`UpdateError::Install`] if copying, permissions, backup creation, or atomic rename fails.
 pub fn apply_staged_update(staged: &Path, expected_sha256: &[u8; 32], target: &Path) -> Result<AppliedUpdate, UpdateError> {
     let staged_meta = fs::symlink_metadata(staged).map_err(|_| UpdateError::Install("The downloaded update file is missing.".into()))?;
     if !staged_meta.file_type().is_file() {
@@ -988,7 +991,6 @@ pub fn apply_staged_update(staged: &Path, expected_sha256: &[u8; 32], target: &P
     let temp_new = parent.join(format!(".rivet-update-{pid}.new"));
     let backup = parent.join(format!(".rivet-update-{pid}.bak"));
     let _ = fs::remove_file(&temp_new);
-    let _ = fs::remove_file(&backup);
 
     // Copy into the target directory so `fs::rename` is atomic on POSIX filesystems.
     if let Err(err) = copy_and_sync(staged, &temp_new) {
@@ -1006,18 +1008,18 @@ pub fn apply_staged_update(staged: &Path, expected_sha256: &[u8; 32], target: &P
         }
     }
 
-    // Best-effort hard link to the previous binary so we can roll back if relaunch fails.
-    let backup_created = fs::hard_link(target, &backup).is_ok().then_some(backup);
-
+    // Never overwrite a backup left behind by a failed rollback.
+    if fs::hard_link(target, &backup).is_err() {
+        let _ = fs::remove_file(&temp_new);
+        return Err(UpdateError::Install("Rivet couldn't back up the app. Install the update manually.".into()));
+    }
     if let Err(err) = fs::rename(&temp_new, target) {
         let _ = fs::remove_file(&temp_new);
-        if let Some(bak) = &backup_created {
-            let _ = fs::remove_file(bak);
-        }
+        let _ = fs::remove_file(&backup);
         return Err(UpdateError::Install(format!("Couldn't replace the app ({}). The old copy was kept.", err.kind())));
     }
 
-    Ok(AppliedUpdate { target: target.to_path_buf(), backup: backup_created })
+    Ok(AppliedUpdate { target: target.to_path_buf(), backup })
 }
 
 /// Computes the SHA-256 digest of a file on disk using a fixed-size streaming buffer.
@@ -1120,6 +1122,11 @@ pub enum UpdateStatus {
         /// Total expected bytes from the signed manifest.
         total: u64,
     },
+    /// Rivet is preparing the replacement and restarting. Only one install can run at a time.
+    Installing {
+        /// Version shown in the progress notice.
+        version: String,
+    },
     /// Package downloaded and verified; waiting for the person to press "Restart to update".
     ReadyToInstall {
         /// Ready version string.
@@ -1206,6 +1213,8 @@ pub struct UpdateState {
     generation: u64,
     /// Shared progress tracker updated from the background download task and read on [`App::tick`].
     download_tracker: Option<Arc<DownloadTracker>>,
+    /// Profile resolved from the command line or environment at startup.
+    pub(crate) profile: Option<String>,
     /// Hook run right before spawning the replacement binary to release the single-instance lock.
     on_before_relaunch: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -1222,6 +1231,7 @@ impl Default for UpdateState {
             dismissed_notice: None,
             generation: 0,
             download_tracker: None,
+            profile: None,
             on_before_relaunch: None,
         }
     }
@@ -1269,7 +1279,7 @@ impl UpdateState {
     #[must_use]
     pub fn shows_sidebar_notice(&self) -> bool {
         match &self.status {
-            UpdateStatus::Downloading { .. } => true,
+            UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. } => true,
             UpdateStatus::ReadyToInstall { version, .. } | UpdateStatus::ManualAvailable { version, .. } => {
                 self.dismissed_notice.as_deref() != Some(version.as_str())
             }
@@ -1299,7 +1309,13 @@ impl App {
         if !self.updates.is_configured() || !self.preferences.auto_updates {
             return;
         }
-        if matches!(self.updates.status, UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::ReadyToInstall { .. }) {
+        if matches!(
+            self.updates.status,
+            UpdateStatus::Checking
+                | UpdateStatus::Downloading { .. }
+                | UpdateStatus::Installing { .. }
+                | UpdateStatus::ReadyToInstall { .. }
+        ) {
             return;
         }
         if self.updates.next_check_at.is_some_and(|at| now >= at) {
@@ -1347,7 +1363,7 @@ impl App {
     /// Starts a signed manifest check (and background download when supported) off the UI thread.
     pub fn check_for_updates(&mut self, manual: bool) {
         let Some(config) = self.updates.config.clone() else { return };
-        if matches!(self.updates.status, UpdateStatus::Checking | UpdateStatus::Downloading { .. }) {
+        if matches!(self.updates.status, UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. }) {
             return;
         }
         let channel = self.preferences.update_channel;
@@ -1456,48 +1472,78 @@ impl App {
         );
     }
 
-    /// Replaces the running binary with the verified staged update and relaunches Rivet.
-    ///
-    /// Only runs when the person explicitly presses "Restart to update". Keeps the existing binary
-    /// untouched if replacement or relaunch fails.
+    /// Starts one background install when the person presses “Restart to update”.
     pub fn restart_to_update(&mut self) {
-        let UpdateStatus::ReadyToInstall { staged_path, sha256, .. } = &self.updates.status else {
+        let UpdateStatus::ReadyToInstall { version, staged_path, sha256 } = &self.updates.status else {
             return;
         };
         let Some(target) = self.updates.install_kind.replaceable_path().map(Path::to_path_buf) else {
             return;
         };
         let (staged, expected_hash) = (staged_path.clone(), *sha256);
+        self.updates.status = UpdateStatus::Installing { version: version.clone() };
+        self.updates.dismissed_notice = None;
+        self.backend.background(
+            move || apply_staged_update(&staged, &expected_hash, &target).map(|update| (update, staged)),
+            |app, result| match result {
+                Ok((update, staged)) => app.relaunch_update(update, staged),
+                Err(error) => app.install_failed(error.user_message()),
+            },
+        );
+    }
 
-        // Save all local state before swapping executables and quitting.
-        self.flush_save();
-        match apply_staged_update(&staged, &expected_hash, &target) {
-            Ok(applied) => {
-                // Release the single-instance lock so the new process claims primary immediately.
-                if let Some(hook) = &self.updates.on_before_relaunch {
-                    hook();
+    /// Includes edits made during installation in the final save before releasing the instance lock.
+    fn relaunch_update(&mut self, update: AppliedUpdate, staged: PathBuf) {
+        let flush = self.prepare_flush();
+        let release = self.updates.on_before_relaunch.clone();
+        let mut command = relaunch_command(&update.target, self.updates.profile.as_deref());
+        self.backend.background(
+            move || {
+                flush();
+                if let Some(release) = release {
+                    release();
                 }
-                match std::process::Command::new(&applied.target).spawn() {
-                    Ok(_) => {
-                        applied.commit();
-                        let _ = fs::remove_file(&staged);
-                        self.notifications.quit();
-                    }
-                    Err(_) => {
-                        let _ = applied.rollback();
-                        let msg = "Couldn't start the updated app. The previous version was kept.".to_owned();
-                        self.updates.status = UpdateStatus::Failed { message: msg.clone() };
-                        self.updates.dismissed_notice = None;
-                        self.toast_error(msg);
-                    }
+                if command.spawn().is_err() {
+                    return Err(update.restore_after_failed_start());
                 }
-            }
-            Err(err) => {
-                let msg = err.user_message();
-                self.updates.status = UpdateStatus::Failed { message: msg.clone() };
-                self.updates.dismissed_notice = None;
-                self.toast_error(msg);
-            }
-        }
+                update.commit();
+                let _ = fs::remove_file(staged);
+                Ok(())
+            },
+            |app, result| match result {
+                Ok(()) => app.notifications.quit(),
+                Err(message) => app.install_failed(message),
+            },
+        );
+    }
+
+    /// Keeps the window open and explains how to recover from an install failure.
+    fn install_failed(&mut self, message: String) {
+        self.updates.status = UpdateStatus::Failed { message: message.clone() };
+        self.toast_error(message);
+    }
+}
+
+/// Builds a restart command without replaying a startup link or a background launch.
+pub(crate) fn relaunch_command(target: &Path, profile: Option<&str>) -> std::process::Command {
+    let mut command = std::process::Command::new(target);
+    if let Some(name) = profile {
+        command.args(["--profile", name]);
+    }
+    command
+}
+
+#[cfg(test)]
+mod tests {
+    //! Update recovery without launching another process.
+
+    use super::*;
+
+    /// A missing backup must never produce a success message.
+    #[test]
+    fn failed_rollback_reports_recovery_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let update = AppliedUpdate { target: dir.path().join("app"), backup: dir.path().join("missing") };
+        assert!(update.restore_after_failed_start().contains("Reinstall"));
     }
 }

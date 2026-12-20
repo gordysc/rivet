@@ -3095,6 +3095,12 @@ pub fn update_downloading_scene(app: &mut App) {
     app.updates.status = UpdateStatus::Downloading { version: "0.2.0".into(), downloaded: 28_200_000, total: 44_000_000 };
 }
 
+/// The sidebar shows progress while a background worker installs the verified release.
+pub fn update_installing_scene(app: &mut App) {
+    configure_demo_updates(app);
+    app.updates.status = crate::updater::UpdateStatus::Installing { version: "0.2.0".into() };
+}
+
 /// Workspace showing a quiet sidebar notice when an update check or verification fails.
 pub fn update_failed_scene(app: &mut App) {
     use crate::updater::UpdateStatus;

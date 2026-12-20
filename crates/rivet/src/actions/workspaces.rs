@@ -385,6 +385,9 @@ fn dispatch_boot_workspace(
             }
             Err(error) => {
                 app.finish_workspace_switch_attempt(attempt);
+                if app.pending_link.is_some_and(|link| link.workspace() == id) {
+                    app.pending_link = None;
+                }
                 if matches!(error.code, ErrorCode::Forbidden | ErrorCode::NotFound) {
                     app.removed_from_workspace(id, None);
                 }
