@@ -10,6 +10,7 @@ pub mod channel;
 pub mod composer;
 pub mod details;
 pub mod directory;
+pub mod edit_profile;
 pub mod emoji_manager;
 pub mod file_viewer;
 pub mod files;

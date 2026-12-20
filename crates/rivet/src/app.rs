@@ -2781,7 +2781,8 @@ impl App {
     /// 2. Full-window file viewer (`home.files.viewer`)
     /// 3. Workspace invite dialog (`invite`)
     /// 4. Status dialog inner layer (its emoji picker, then `profile` inner: date picker popover, cancel confirmation, or scheduled-status edit view)
-    /// 5. Status or edit-profile dialog (`profile` dialogs)
+    /// 5. Edit-profile inner layer (time zone picker, or the question about unsaved edits), then the
+    ///    status or edit-profile dialog itself (`profile` dialogs)
     /// 6. Custom notification pause input, or a menu of models or efforts, inside Preferences
     ///    (`notifications.custom_pause_open`, `writing`)
     /// 7. Preferences dialog (`preferences_open`)
