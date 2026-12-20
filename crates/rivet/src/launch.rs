@@ -53,6 +53,8 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("find-channel", demo::find_scene),
     ("make-channel", demo::create_scene),
     ("new-message", demo::people_scene),
+    ("new-message-search", demo::people_search_scene),
+    ("new-message-many", demo::people_many_scene),
     ("invite", demo::invite_scene),
     ("join-invite", demo::join_invite_scene),
     ("invite-sign-in", demo::invite_sign_in_scene),
