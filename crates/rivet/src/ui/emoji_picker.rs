@@ -1,10 +1,11 @@
-//! Floating unified emoji picker popover for message reactions and the message composer.
+//! Floating unified emoji picker popover for message reactions, the message composer, and the status
+//! dialog.
 //!
 //! Uses [`El::virtual_rows`] so only the visible rows of the 1,800+ emoji catalog are built each
 //! frame, keeping open time and scrolling smooth even at large text scales.
 
 use rune::{El, GrowthSpec, Icon, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
-use rune_kit::{Kit, Placement, ScrollBar, TextInput, popover};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, ScrollBar, TextInput, popover};
 
 use crate::app::{App, Home};
 use crate::emoji_picker::{
@@ -21,15 +22,32 @@ const TILE_GAP: f32 = 4.0;
 /// Viewport height of the scrollable emoji grid at 100% text scale.
 const GRID_VIEWPORT_HEIGHT: f32 = 264.0;
 
-/// Mounts the unified emoji picker popover into `ui.layer` when [`Home::emoji_picker`] is open.
+/// Mounts the unified emoji picker popover into `ui.layer` when [`Home::emoji_picker`] is open for a
+/// reaction or a composer. [`status_overlay`] draws the status dialog's picker.
 pub fn overlay(app: &App, home: &Home, ui: &mut Ui<'_>) {
     let Some(picker) = &home.emoji_picker else { return };
-    if let PickerTarget::Reaction { place, message } = picker.target
-        && home.store.find_message(place.channel, place.thread, message).is_none()
-    {
-        return;
+    match picker.target {
+        PickerTarget::Reaction { place, message } if home.store.find_message(place.channel, place.thread, message).is_none() => {}
+        PickerTarget::Reaction { .. } | PickerTarget::Composer(_) => mount(app, home, picker, ui),
+        PickerTarget::Status { .. } => {}
     }
+}
 
+/// Mounts the unified emoji picker popover when the status dialog opened it.
+///
+/// Call it after the dialog is in `ui.layer`, so the picker is above it.
+pub fn status_overlay(app: &App, home: &Home, ui: &mut Ui<'_>) {
+    if let Some(picker) = &home.emoji_picker
+        && let PickerTarget::Status { session } = picker.target
+        && app.profile.status_dialog.as_ref().is_some_and(|dialog| dialog.session == session && dialog.shows_form())
+    {
+        mount(app, home, picker, ui);
+    }
+}
+
+/// Builds `picker` and pushes it into `ui.layer`, above a full-window layer that closes it on a press
+/// outside.
+fn mount(app: &App, home: &Home, picker: &EmojiPicker, ui: &mut Ui<'_>) {
     let k = ui.k;
     let tone = app.preferences.emoji_skin_tone;
     let tile_size = k.text_size(34.0).min(42.0);
@@ -41,6 +59,8 @@ pub fn overlay(app: &App, home: &Home, ui: &mut Ui<'_>) {
         // keep the reaction picker short enough to fit cleanly without clipping off-screen.
         PickerTarget::Reaction { .. } if ui.height < 640.0 => (ui.height * 0.48 - 134.0).clamp(108.0, 264.0),
         PickerTarget::Reaction { .. } => (ui.height - 210.0).clamp(150.0, 320.0),
+        // The status emoji button is near the top of its dialog, so the picker takes the room below it.
+        PickerTarget::Status { .. } => (ui.height - 330.0).clamp(108.0, 320.0),
     };
     let grid_h = k.text_size(GRID_VIEWPORT_HEIGHT).min(max_grid_h);
 
@@ -54,6 +74,19 @@ pub fn overlay(app: &App, home: &Home, ui: &mut Ui<'_>) {
         .on_key_preview(handle_picker_key)
         .build(k)
         .key("reaction-search");
+    let mut search_row = row().w_full().gap(6.0).center_y().child(search.grow(1.0).min_w(0.0));
+    if matches!(picker.target, PickerTarget::Status { .. })
+        && app.profile.status_dialog.as_ref().is_some_and(|dialog| !dialog.emoji.is_empty())
+    {
+        search_row = search_row.child(
+            Button::new("Remove")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut App, tx: &mut Tx| s.remove_status_emoji(tx))
+                .build(k)
+                .key("status-emoji-clear"),
+        );
+    }
 
     let categories = category_bar(k, home, picker);
     let grid = virtual_grid(app, home, picker, k, tile_size, grid_h);
@@ -62,6 +95,7 @@ pub fn overlay(app: &App, home: &Home, ui: &mut Ui<'_>) {
     let title = match picker.target {
         PickerTarget::Reaction { .. } => "Add reaction",
         PickerTarget::Composer(_) => "Insert emoji",
+        PickerTarget::Status { .. } => "Choose status emoji",
     };
 
     let content = col()
@@ -71,7 +105,7 @@ pub fn overlay(app: &App, home: &Home, ui: &mut Ui<'_>) {
         .label(title)
         .on_key_preview(handle_picker_key)
         .on_key(handle_picker_key)
-        .child(col().w_full().px(10.0).pt(10.0).pb(6.0).gap(6.0).child(search).child(categories))
+        .child(col().w_full().px(10.0).pt(10.0).pb(6.0).gap(6.0).child(search_row).child(categories))
         .child(el().w_full().h(1.0).fill(k.c.border_weak))
         .child(el().w_full().h(grid_h).child(grid))
         .child(el().w_full().h(1.0).fill(k.c.border_weak))
@@ -80,13 +114,19 @@ pub fn overlay(app: &App, home: &Home, ui: &mut Ui<'_>) {
     let placement = match picker.target {
         PickerTarget::Reaction { .. } => Placement::BottomEnd,
         PickerTarget::Composer(_) => Placement::TopStart,
+        PickerTarget::Status { .. } => Placement::BottomStart,
     };
 
-    ui.layer.push(
-        el().key("reaction-picker-scrim")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .on_press(|s: &mut App, tx: &mut Tx| s.close_emoji_picker_with_focus(tx)),
-    );
+    let mut scrim = el()
+        .key("reaction-picker-scrim")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .on_press(|s: &mut App, tx: &mut Tx| s.close_emoji_picker_with_focus(tx));
+    if matches!(picker.target, PickerTarget::Status { .. }) {
+        // A modal dialog blocks everything outside it. Tying the layer to the button inside the dialog
+        // makes it part of the dialog, so presses still reach it.
+        scrim = scrim.anchored_backdrop(picker.anchor_key.clone());
+    }
+    ui.layer.push(scrim);
     let surface = popover::raised(k, content, k.radius.md);
     ui.layer.push(popover::anchored(k, surface, &picker.anchor_key, placement, 6.0));
 }
@@ -326,6 +366,8 @@ fn emoji_tile(k: &Kit, home: &Home, entry: &PickerEntry, spec: TileSpec) -> El {
 
 /// Draws the bottom bar showing the hovered/selected emoji name, `:shortcode:`, skin-tone
 /// selector, and (when allowed) a shortcut to manage custom emoji.
+///
+/// The status dialog's picker has no such shortcut, because the dialog would cover the emoji manager.
 fn preview_footer(k: &Kit, home: &Home, picker: &EmojiPicker, tone: EmojiSkinTone) -> El {
     if picker.skin_tone_open {
         let swatches = EmojiSkinTone::ALL.into_iter().fold(row().gap(4.0).center_y(), |strip, choice| {
@@ -410,7 +452,7 @@ fn preview_footer(k: &Kit, home: &Home, picker: &EmojiPicker, tone: EmojiSkinTon
         .child(text(tone.sample()).font(k.text(TextStyle::new(15.0, 400.0))).a11y_hidden());
 
     let mut right = row().gap(6.0).center_y().child(tone_btn);
-    if home.store.can_add_emoji() {
+    if home.store.can_add_emoji() && !matches!(picker.target, PickerTarget::Status { .. }) {
         right = right.child(
             widgets::quiet(k, "Add emoji", |s: &mut App, tx: &mut Tx| {
                 s.close_emoji_picker();

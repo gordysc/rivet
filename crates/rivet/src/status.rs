@@ -25,6 +25,9 @@ use crate::ui::{emoji, time};
 /// Element key focused when the status compose form opens.
 pub const STATUS_FIELD: &str = "status-text";
 
+/// Element key of the button that opens the emoji picker in the status compose form.
+pub const STATUS_EMOJI_BUTTON: &str = "status-emoji-btn";
+
 /// Common status presets offered inside the "Set a status" dialog.
 pub(crate) const STATUS_PRESETS: [StatusPreset; 5] = [
     StatusPreset { emoji: "calendar", text: "In a meeting", clear: ClearAfter::OneHour },
@@ -32,22 +35,6 @@ pub(crate) const STATUS_PRESETS: [StatusPreset; 5] = [
     StatusPreset { emoji: "face_with_thermometer", text: "Out sick", clear: ClearAfter::Today },
     StatusPreset { emoji: "palm_tree", text: "Vacationing", clear: ClearAfter::Never },
     StatusPreset { emoji: "house_with_garden", text: "Working remotely", clear: ClearAfter::Today },
-];
-
-/// Emoji shortcodes offered in the status dialog's quick emoji picker.
-pub(crate) const STATUS_EMOJIS: [&str; 12] = [
-    "calendar",
-    "bus",
-    "face_with_thermometer",
-    "palm_tree",
-    "house_with_garden",
-    "headphones",
-    "coffee",
-    "speech_balloon",
-    "airplane",
-    "books",
-    "sparkles",
-    "tada",
 ];
 
 /// One quick-pick status suggestion.
@@ -215,8 +202,6 @@ pub struct StatusDialog {
     pub(crate) end_dt_edited: bool,
     /// Whether the status pauses notifications while active.
     pub pause_notifications: bool,
-    /// Whether the inline quick-emoji picker grid is currently expanded.
-    pub emoji_picker: bool,
     /// Scheduled status awaiting inline cancellation confirmation on the Scheduled tab.
     pub confirm_cancel: Option<ScheduledStatusId>,
     /// Whether a `members.scheduleStatus` or `members.editScheduledStatus` call is in flight.
@@ -271,9 +256,11 @@ impl StatusDialog {
     /// Order:
     /// 1. Start date-time calendar popover
     /// 2. End date-time calendar popover
-    /// 3. Inline emoji picker grid
-    /// 4. Inline cancel confirmation on the Scheduled tab
-    /// 5. Editing an existing scheduled status (returns to the Scheduled list)
+    /// 3. Inline cancel confirmation on the Scheduled tab
+    /// 4. Editing an existing scheduled status (returns to the Scheduled list)
+    ///
+    /// [`App::close_top`] closes the emoji picker before it calls this, because the picker belongs to
+    /// [`Home`](crate::app::Home).
     ///
     /// Returns `true` when an inner layer consumed Escape.
     pub fn close_inner_escape(&mut self, tx: &mut Tx) -> bool {
@@ -285,11 +272,6 @@ impl StatusDialog {
         if self.end_dt.is_picker_open() {
             self.end_dt.close_picker();
             tx.focus("status-end-dt-picker", false);
-            return true;
-        }
-        if self.emoji_picker {
-            self.emoji_picker = false;
-            tx.focus("status-emoji-btn", false);
             return true;
         }
         if let Some(id) = self.confirm_cancel.take() {
@@ -309,14 +291,18 @@ impl StatusDialog {
         false
     }
 
+    /// Whether the dialog shows the form for a status, rather than the list of scheduled ones.
+    #[must_use]
+    pub fn shows_form(&self) -> bool {
+        self.editing.is_some() || self.tab == StatusTab::Compose
+    }
+
     /// Whether any inner layer is open that must consume Escape before the dialog itself closes.
+    ///
+    /// The emoji picker isn't counted: see [`App::status_emoji_picker_open`].
     #[must_use]
     pub fn has_inner_layer(&self) -> bool {
-        self.start_dt.is_picker_open()
-            || self.end_dt.is_picker_open()
-            || self.emoji_picker
-            || self.confirm_cancel.is_some()
-            || self.editing.is_some()
+        self.start_dt.is_picker_open() || self.end_dt.is_picker_open() || self.confirm_cancel.is_some() || self.editing.is_some()
     }
 }
 
@@ -875,7 +861,6 @@ impl App {
                 preserved_end: None,
                 end_dt_edited: false,
                 pause_notifications: status.pause_notifications,
-                emoji_picker: false,
                 confirm_cancel: None,
                 saving: false,
                 text_error: None,
@@ -910,6 +895,7 @@ impl App {
 
     /// Switches the open status dialog to the Compose tab with Start set to Later.
     pub fn open_schedule_status_compose(&mut self, tx: &mut Tx) {
+        self.close_status_emoji_picker();
         let now = self.now;
         let zone = self.status_zone();
         let session = self.profile.scheduled.next_editor_session();
@@ -928,7 +914,6 @@ impl App {
             dialog.preserved_end = None;
             dialog.end_dt_edited = false;
             dialog.pause_notifications = false;
-            dialog.emoji_picker = false;
             dialog.confirm_cancel = None;
             dialog.saving = false;
             dialog.clear_errors();
@@ -938,6 +923,7 @@ impl App {
 
     /// Switches between the `Status` and `Scheduled` tabs inside the status dialog.
     pub fn select_status_tab(&mut self, tab: StatusTab, tx: &mut Tx) {
+        self.close_status_emoji_picker();
         let session = self.profile.scheduled.next_editor_session();
         if let Some(dialog) = &mut self.profile.status_dialog {
             if dialog.tab == tab && dialog.editing.is_none() {
@@ -949,7 +935,6 @@ impl App {
             dialog.preserved_start = None;
             dialog.preserved_end = None;
             dialog.end_dt_edited = false;
-            dialog.emoji_picker = false;
             dialog.confirm_cancel = None;
             dialog.saving = false;
             dialog.clear_errors();
@@ -966,6 +951,7 @@ impl App {
         let Some(existing) = self.scheduled_statuses_view().into_iter().find(|item| item.id == id) else {
             return;
         };
+        self.close_status_emoji_picker();
         let zone = self.status_zone();
         let session = self.profile.scheduled.next_editor_session();
         let start_dt = datetime_value_from_timestamp(existing.starts_at, &zone);
@@ -990,7 +976,6 @@ impl App {
             dialog.preserved_end = preserved_end;
             dialog.end_dt_edited = end_dt_edited;
             dialog.pause_notifications = existing.pause_notifications;
-            dialog.emoji_picker = false;
             dialog.confirm_cancel = None;
             dialog.saving = false;
             dialog.clear_errors();
@@ -1000,6 +985,7 @@ impl App {
 
     /// Leaves the scheduled-status edit view and returns to the Scheduled list tab.
     pub fn cancel_edit_scheduled_status(&mut self, tx: &mut Tx) {
+        self.close_status_emoji_picker();
         let session = self.profile.scheduled.next_editor_session();
         let edited = if let Some(dialog) = &mut self.profile.status_dialog {
             let id = dialog.editing.take();
@@ -1008,7 +994,6 @@ impl App {
             dialog.preserved_start = None;
             dialog.preserved_end = None;
             dialog.end_dt_edited = false;
-            dialog.emoji_picker = false;
             dialog.saving = false;
             dialog.clear_errors();
             id

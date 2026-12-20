@@ -11,13 +11,14 @@ use rivet::status::{ScheduledLoadState, datetime_value_from_timestamp};
 use rivet_client::gateway::Update;
 use rivet_client::session::SavedState;
 use rivet_client::store::Store;
+use rivet_core::emoji::{CustomEmoji, EmojiSource};
 use rivet_core::event::Event;
 use rivet_core::member::{
     CancelScheduledStatus, EditScheduledStatus, ListScheduledStatuses, Member, ScheduleStatus, ScheduledStatus, ScheduledStatusesOutput,
     SetStatus, Status,
 };
 use rivet_core::workspace::{BootOutput, Role, WorkspaceEntry};
-use rivet_core::{ApiError, Empty, ErrorCode, EventSeq, MemberId, Method, ScheduledStatusId, samples};
+use rivet_core::{ApiError, EmojiId, Empty, ErrorCode, EventSeq, MemberId, Method, ScheduledStatusId, samples};
 use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit};
 use rune_kit::{DateTimeValue, DateValue, TimeValue};
 use uuid::Uuid;
@@ -566,15 +567,111 @@ fn keyboard_escape_closes_one_layer_at_a_time_from_focused_fields() {
     settle(&mut rt);
     press(&mut rt, &format!("status-scheduled-edit-{}", s1.id));
     press(&mut rt, "status-emoji-btn");
-    assert!(rt.state.profile.status_dialog.as_ref().unwrap().emoji_picker);
+    assert!(rt.state.status_emoji_picker_open());
     send_key(&mut rt, Key::Escape);
-    assert!(!rt.state.profile.status_dialog.as_ref().unwrap().emoji_picker);
+    assert!(!rt.state.status_emoji_picker_open());
     assert_eq!(rt.state.profile.status_dialog.as_ref().unwrap().editing, Some(s1.id));
     send_key(&mut rt, Key::Escape);
     assert!(rt.state.profile.status_dialog.as_ref().unwrap().editing.is_none());
     assert_eq!(rt.state.profile.status_dialog.as_ref().unwrap().tab, StatusTab::Scheduled);
     send_key(&mut rt, Key::Escape);
     assert!(rt.state.profile.status_dialog.is_none());
+}
+
+/// Types `query` into the open emoji picker's search field.
+fn search_emoji(runtime: &mut Runtime<RivetApp>, query: &str) {
+    runtime.update(|s, _| {
+        let mut edit = TextEdit::new(query);
+        edit.focused = true;
+        *s.reaction_picker_query_mut() = edit;
+        s.emoji_picker_query_changed();
+    });
+    settle(runtime);
+}
+
+/// Clicks the tile for `shortcode` in the open emoji picker.
+fn pick_emoji(runtime: &mut Runtime<RivetApp>, shortcode: &str) {
+    let picker = runtime.state.home.as_ref().and_then(|home| home.emoji_picker.as_ref()).expect("picker is open");
+    let index = picker.layout.entries.iter().position(|entry| entry.shortcode == shortcode).expect("emoji is listed");
+    press(runtime, &format!("pick-emoji-{shortcode}-{index}"));
+}
+
+/// The status dialog's emoji button opens the full picker above the dialog, where a search finds any
+/// built-in or custom emoji, the choice is saved with the status, and "Remove" takes it off again.
+#[test]
+fn status_emoji_button_searches_every_emoji() {
+    for size in [MIN_SIZE, DEFAULT_SIZE] {
+        let (mut rt, me_id, _) = window_with(base_now(), TimeZone::UTC, Some("UTC"), size);
+        let custom = CustomEmoji {
+            id: EmojiId::new(),
+            name: "ship_it".into(),
+            source: EmojiSource::Alias { target: "rocket".into() },
+            created_by: me_id,
+            created_at: base_now(),
+        };
+        rt.update(|s, _| s.apply(Update::Event { seq: EventSeq(11), event: Event::EmojiAdded { emoji: custom } }));
+        rt.update(|s, tx| s.open_status_dialog(tx));
+        settle(&mut rt);
+
+        // A built-in emoji that no suggestion uses. The click must reach the picker through the dialog.
+        press(&mut rt, "status-emoji-btn");
+        assert!(rt.find("status-emoji-clear").is_none(), "there is no emoji to remove yet");
+        assert!(rt.state.home.as_ref().unwrap().store.can_add_emoji());
+        assert!(rt.find("picker-add-emoji").is_none(), "the emoji manager would open behind the dialog");
+        search_emoji(&mut rt, "pizza");
+        pick_emoji(&mut rt, "pizza");
+        assert!(!rt.state.status_emoji_picker_open(), "picker closes after a pick");
+        assert_eq!(rt.state.profile.status_dialog.as_ref().unwrap().emoji, "pizza");
+        let focused = rt.elements().into_iter().find(|el| el.focused).map(|el| el.path).expect("something has focus");
+        assert!(focused.contains("status-text"), "expected focus in the status text, got {focused}");
+
+        // Remove it.
+        press(&mut rt, "status-emoji-btn");
+        press(&mut rt, "status-emoji-clear");
+        assert!(!rt.state.status_emoji_picker_open());
+        assert_eq!(rt.state.profile.status_dialog.as_ref().unwrap().emoji, "");
+
+        // A press outside the picker closes only the picker.
+        press(&mut rt, "status-emoji-btn");
+        rt.pointer_move(2.0, 2.0);
+        rt.pointer_down(2.0, 2.0);
+        rt.pointer_up(2.0, 2.0);
+        settle(&mut rt);
+        assert!(!rt.state.status_emoji_picker_open());
+        assert!(rt.state.profile.status_dialog.is_some(), "the dialog stays open");
+
+        // A custom emoji, chosen with Return, is what the server gets.
+        press(&mut rt, "status-emoji-btn");
+        search_emoji(&mut rt, "ship_it");
+        send_key(&mut rt, Key::Enter);
+        assert_eq!(rt.state.profile.status_dialog.as_ref().unwrap().emoji, "ship_it");
+        rt.state.backend.clear_pending();
+        press(&mut rt, "status-save");
+        let call = rt.state.backend.take_call(SetStatus::NAME).expect("members.setStatus called");
+        assert_eq!(call.request["status"]["emoji"], "ship_it");
+    }
+}
+
+/// When the server's answer closes the dialog, the dialog's emoji picker closes too, so it can't
+/// swallow a later Escape or change another status.
+#[test]
+fn status_emoji_picker_closes_with_its_dialog() {
+    let (mut rt, _, _) = window_with(base_now(), TimeZone::UTC, Some("UTC"), DEFAULT_SIZE);
+    rt.update(|s, tx| s.open_status_dialog(tx));
+    settle(&mut rt);
+    press(&mut rt, "status-start-later");
+    rt.update(|s, _| s.profile.status_dialog.as_mut().unwrap().text = TextEdit::new("Lunch"));
+    rt.state.backend.clear_pending();
+    press(&mut rt, "status-save");
+    let call = rt.state.backend.take_call(ScheduleStatus::NAME).expect("members.scheduleStatus called");
+
+    press(&mut rt, "status-emoji-btn");
+    assert!(rt.state.status_emoji_picker_open());
+    let starts = base_now().checked_add(SignedDuration::from_hours(1)).unwrap();
+    rt.update(|s, _| call.deliver(s, Ok(sample_scheduled(1, "", "Lunch", starts, None, false))));
+    settle(&mut rt);
+    assert!(rt.state.profile.status_dialog.is_none());
+    assert!(rt.state.home.as_ref().unwrap().emoji_picker.is_none());
 }
 
 /// Another person's profile pane never shows the owner's scheduled status.

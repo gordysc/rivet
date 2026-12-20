@@ -2513,7 +2513,7 @@ impl App {
     /// 1. Confirmation dialog (`confirm`)
     /// 2. Full-window file viewer (`home.files.viewer`)
     /// 3. Workspace invite dialog (`invite`)
-    /// 4. Status dialog inner layer (`profile` inner: date picker popover, emoji picker, cancel confirmation, or scheduled-status edit view)
+    /// 4. Status dialog inner layer (its emoji picker, then `profile` inner: date picker popover, cancel confirmation, or scheduled-status edit view)
     /// 5. Status or edit-profile dialog (`profile` dialogs)
     /// 6. Custom notification pause input inside Preferences (`notifications.custom_pause_open`)
     /// 7. Preferences dialog (`preferences_open`)
@@ -2530,7 +2530,7 @@ impl App {
     /// 18. Search filter or sort menu (`search.menu`)
     /// 19. File browser filter menu (`file_browser.menu`)
     /// 20. Schedule-send menu (`home.later.schedule_menu`)
-    /// 21. Unified emoji picker (`home.emoji_picker`)
+    /// 21. Unified emoji picker for a reaction or a composer (`home.emoji_picker`)
     /// 22. Message context menu (`home.message_menu`)
     /// 23. Sidebar section dialog (`home.sidebar.dialog`)
     /// 24. Sidebar context menu (`home.sidebar.menu`)
@@ -2563,6 +2563,10 @@ impl App {
         if self.invite.is_some() {
             self.close_invite();
             tx.focus("workspace", false);
+            return true;
+        }
+        if self.status_emoji_picker_open() {
+            self.close_emoji_picker_with_focus(tx);
             return true;
         }
         if self.profile.close_inner_escape(tx) {
