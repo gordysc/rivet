@@ -91,7 +91,7 @@ enum InspectedUpload {
 impl Action for UploadFile {
     const NAME: &'static str = "files.upload";
     const DESCRIPTION: &'static str = "Upload a file from a local path to the open workspace.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Local;
     type Output = File;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -216,7 +216,8 @@ impl_no_secret!(DownloadFile { file, name, dest_dir, expected_size });
 pub struct DownloadFileOutput {
     /// Downloaded file ID.
     pub file: FileId,
-    /// Full path where the downloaded file was saved on this computer.
+    /// The typed window caller can open this path. JSON callers receive only the file ID.
+    #[serde(skip)]
     pub path: String,
 }
 impl_no_secret!(DownloadFileOutput { file, path });
@@ -228,7 +229,7 @@ impl Action for DownloadFile {
     type Output = DownloadFileOutput;
 
     fn execute_external(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        let folder = std::env::var_os("RIVET_MCP_DOWNLOAD_DIR").map(PathBuf::from);
+        let folder = app.agents.book.download_folder.clone();
         let Some(folder) = folder.filter(|p| p.is_absolute()) else {
             return done(Err(ActionError::new(super::ActionErrorCode::DownloadFolder, super::DOWNLOAD_FOLDER)));
         };

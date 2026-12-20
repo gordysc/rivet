@@ -2684,7 +2684,7 @@ impl App {
         }
     }
 
-    /// Escape first refuses any agent question. Otherwise it closes the first open item below.
+    /// Escape first refuses an agent question, then cancels a pending join, then closes the first open item below.
     /// 1. Confirmation dialog (`confirm`)
     /// 2. Full-window file viewer (`home.files.viewer`)
     /// 3. Workspace invite dialog (`invite`)

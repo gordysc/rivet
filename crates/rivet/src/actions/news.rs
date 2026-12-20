@@ -47,7 +47,11 @@ impl Action for Location {
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Position, ActionError>) + Send + 'static) {
         let Some(account) = &app.account else { return done(Err(ActionError::signed_out())) };
         let home = app.home.as_ref();
-        let pane = home.and_then(|h| h.thread.as_ref());
+        // A thread can stay open alongside another conversation. Check its own destination.
+        let pane = home.and_then(|h| {
+            let thread = h.thread.as_ref()?;
+            visible(app, Some(h.store.workspace().id), Some(thread.place()?.channel)).then_some(thread)
+        });
         let connection = match home.map(|h| h.connection) {
             None => "closed",
             Some(Connection::Connecting) => "connecting",
@@ -80,11 +84,14 @@ pub struct WaitForNews {
     /// Only posts that mention the signed-in person.
     #[serde(default)]
     pub mentions: bool,
+    /// Only replies to threads, including replies that also mention the person.
+    #[serde(default)]
+    pub replies: bool,
     /// Wait up to 50 seconds. Zero reads the latest matching live post immediately.
     #[schemars(range(max = 50))]
     pub seconds: Option<u8>,
 }
-impl_no_secret!(WaitForNews { workspace, channel, thread, mentions, seconds });
+impl_no_secret!(WaitForNews { workspace, channel, thread, mentions, replies, seconds });
 
 /// A pointer to a new message. Fetch the text with messages.history.
 #[derive(Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -173,6 +180,7 @@ impl WaitForNews {
         self.channel.is_none_or(|id| id == post.channel)
             && self.thread.is_none_or(|id| Some(id) == post.thread)
             && (!self.mentions || post.mention)
+            && (!self.replies || post.thread.is_some())
             && app
                 .home
                 .as_ref()
@@ -236,7 +244,7 @@ pub(crate) fn close(app: &mut App) {
 /// # Errors
 /// Refuses inaccessible channels and excess streams.
 pub(crate) fn subscribe(app: &mut App, stream: Subscription, access: crate::mcp::StreamAccess) -> Result<(), ActionError> {
-    if !stream.filters.iter().all(|filter| filter.available(app)) {
+    if !access.current(app) || !stream.filters.iter().all(|filter| filter.available(app)) {
         return Err(ActionError::no_workspace());
     }
     let home = app.home.as_mut().ok_or_else(ActionError::no_workspace)?;
@@ -295,8 +303,10 @@ pub(crate) fn publish(app: &mut App, event: &Event) {
     news.streams.retain(|(s, access)| {
         access.current(app)
             && !s.changes.is_closed()
+            // Validate the whole subscription before sending any part of the event.
+            && s.filters.iter().all(|filter| filter.available(app))
             && s.filters.iter().enumerate().all(|(index, f)| {
-                f.available(app) && (!post.as_ref().is_some_and(|p| f.matches(app, p)) || s.changes.try_send(index).is_ok())
+                !post.as_ref().is_some_and(|p| f.matches(app, p)) || s.changes.try_send(index).is_ok()
             })
     });
     for wait in std::mem::take(&mut news.waits) {

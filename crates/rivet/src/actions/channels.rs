@@ -73,7 +73,7 @@ impl Action for ListChannels {
         if !(1..=25).contains(&limit) {
             return done(Err(ActionError::invalid("Request between one and 25 channels.")));
         }
-        let mut page = match self.page(app, limit) {
+        let mut page = match self.page(app, limit, true) {
             Ok(page) => page,
             Err(error) => return done(Err(error)),
         };
@@ -83,6 +83,7 @@ impl Action for ListChannels {
             rivet_core::channel::UnreadCounts { channels },
             move |_, answer| {
                 let counts = answer?;
+                let requested = page.channels.len();
                 page.channels.retain_mut(|row| {
                     let Some(count) = counts.iter().find(|count| count.channel == row.channel.id) else { return false };
                     row.membership.last_read = count.last_read;
@@ -92,6 +93,10 @@ impl Action for ListChannels {
                     row.mentions = count.mentions;
                     true
                 });
+                if page.channels.len() != requested {
+                    // Membership changed while the server counted. The old offset is no longer safe.
+                    page.next_offset = None;
+                }
                 Ok(page)
             },
             done,
@@ -99,18 +104,20 @@ impl Action for ListChannels {
     }
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        done(self.page(app, self.limit.unwrap_or(usize::MAX)));
+        done(self.page(app, self.limit.unwrap_or(usize::MAX), false));
     }
 }
 
 impl ListChannels {
     /// Uses the same order for the local sidebar and for each agent page.
-    fn page(&self, app: &App, limit: usize) -> Result<ListChannelsOutput, ActionError> {
+    fn page(&self, app: &App, limit: usize, external: bool) -> Result<ListChannelsOutput, ActionError> {
         require_workspace(app)?;
         let home = app.home.as_ref().ok_or_else(ActionError::no_workspace)?;
         let mut channels: Vec<ConversationView> = home
             .store
             .channels()
+            // Count and page the same visible set. Even the unread query must omit hidden IDs.
+            .filter(|entry| !external || crate::mcp::visible(app, Some(home.store.workspace().id), Some(entry.channel.id)))
             .filter(|entry| self.include_archived || !entry.channel.archived)
             .filter_map(|entry| {
                 let unread = home.store.unread(entry.channel.id);

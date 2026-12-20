@@ -150,7 +150,7 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("threads.mark_read", Effect::Write),
     // Files
     ("files.list", Effect::Read),
-    ("files.upload", Effect::Write),
+    ("files.upload", Effect::Local),
     ("files.download", Effect::Write),
     ("files.rename", Effect::Write),
     ("files.delete", Effect::Destroy),

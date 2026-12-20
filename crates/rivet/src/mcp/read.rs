@@ -29,6 +29,30 @@ pub(crate) fn visible(app: &App, workspace: Option<WorkspaceId>, channel: Option
         })
 }
 
+/// Filter these arrays before adding display names or destinations.
+const ROWS: &[&str] = &[
+    "workspaces",
+    "members",
+    "channels",
+    "messages",
+    "threads",
+    "pins",
+    "items",
+    "hits",
+    "drafts",
+    "files",
+    "shares",
+    "expansions",
+    "reminders",
+    "statuses",
+    "groups",
+    "emoji",
+    "apps",
+    "tokens",
+    "webhooks",
+    "custom",
+];
+
 /// Lists without a server cursor use the same offset and page size.
 fn collection(name: &str) -> Option<&'static str> {
     Some(match name {
@@ -88,7 +112,15 @@ impl Page {
         }
         if matches!(
             name,
-            "messages.history" | "threads.messages" | "threads.list" | "saved.list" | "search.files" | "search.messages" | "search.quick"
+            "messages.history"
+                | "activity.list"
+                | "messages.sent"
+                | "threads.messages"
+                | "threads.list"
+                | "saved.list"
+                | "search.files"
+                | "search.messages"
+                | "search.quick"
         ) {
             let limit = if args["limit"].is_null() { 10 } else { args["limit"].as_u64().ok_or_else(invalid)?.clamp(1, 25) };
             args["limit"] = json!(limit);
@@ -108,9 +140,7 @@ impl Page {
             }
         }
     }
-}
 
-impl Page {
     /// Check the scope before applying the offset or adding links.
     pub(super) fn present(&self, app: &App, target: super::Target, name: &str, data: &mut Value) -> Result<(), ActionError> {
         if matches!(name, "messages.history" | "threads.messages" | "pins.list")
@@ -123,16 +153,39 @@ impl Page {
         {
             return Err(missing());
         }
-        // Personal lists can outlive channel membership. Filter them before calculating offsets.
-        if let Some(key) = collection(name)
-            && let Some(rows) = data.get_mut(key).and_then(Value::as_array_mut)
-        {
+        // A late reply can contain a conversation the person just lost. Filter whole rows,
+        // including excerpts and attachments, before calculating any continuation.
+        let mut changed = false;
+        for &key in ROWS {
+            let Some(rows) = data.get_mut(key).and_then(Value::as_array_mut) else { continue };
+            let before = rows.len();
             rows.retain(|row| {
                 let workspace = row["workspace"]["id"].as_str().and_then(|id| id.parse().ok()).or(target.workspace);
-                let channel = channel_id(row);
-                visible(app, workspace, channel)
-                    && channel.is_none_or(|id| app.home.as_ref().is_some_and(|h| h.store.channel(id).is_some()) || key == "pins")
+                let channel = channel_id(row).or_else(|| channel_id(&row["message"]));
+                if !visible(app, workspace, channel) {
+                    return false;
+                }
+                let Some(id) = channel else { return true };
+                // Public search hits can be outside the sidebar. Personal lists can outlive membership.
+                let joined = app.home.as_ref().is_some_and(|h| h.store.channel(id).is_some());
+                joined
+                    || (name != "channels.list"
+                        && (collection(name).is_none() || key == "pins")
+                        && (!row["channel"].is_object() || row["channel"]["kind"] == "public"))
             });
+            changed |= rows.len() != before;
+        }
+        if changed {
+            if let Some(cursor) = data.get_mut("next") {
+                *cursor = Value::Null;
+            }
+            if let Some(obj) = data.as_object_mut() {
+                obj.remove("next_offset");
+            }
+            super::policy::Book::visible_counts(data);
+            if name == "files.list" {
+                super::policy::Book::shared_files(data);
+            }
         }
         self.apply(name, data);
         present(app, target.workspace, name, data)?;
@@ -165,7 +218,7 @@ fn link(workspace: WorkspaceId, row: &Value) -> String {
             channel,
             message,
             thread: thread.and_then(|root| root.parse().ok()),
-            seq: row["seq"].as_i64().filter(|s| *s > 0).map(rivet_core::EventSeq),
+            seq: row.get("message_seq").unwrap_or(&row["seq"]).as_i64().filter(|s| *s > 0).map(rivet_core::EventSeq),
         }
         .to_url_string();
     }
@@ -202,28 +255,7 @@ fn present(app: &App, workspace: Option<WorkspaceId>, name: &str, data: &mut Val
             }
         }
     }
-    for key in [
-        "workspaces",
-        "members",
-        "channels",
-        "messages",
-        "threads",
-        "pins",
-        "items",
-        "hits",
-        "drafts",
-        "files",
-        "shares",
-        "expansions",
-        "reminders",
-        "statuses",
-        "groups",
-        "emoji",
-        "apps",
-        "tokens",
-        "webhooks",
-        "custom",
-    ] {
+    for &key in ROWS {
         if let Some(items) = data.get_mut(key).and_then(Value::as_array_mut) {
             for row in items.iter_mut() {
                 describe(app, workspace, row)?;
@@ -262,7 +294,7 @@ fn describe(app: &App, workspace: Option<WorkspaceId>, row: &mut Value) -> Resul
                 row["channel_name"] = json!(title);
             }
         }
-        for key in ["author", "uploaded_by", "pinned_by"] {
+        for key in ["author", "actor", "uploaded_by", "pinned_by"] {
             if let Some(id) = row[key].as_str().and_then(|s| s.parse::<MemberId>().ok()) {
                 row[format!("{key}_name")] = json!(home.member_name(id));
             }
@@ -405,8 +437,9 @@ mod tests {
         let home = app.home.as_ref().unwrap();
         let joined = home.channel().unwrap().id;
         let seq = home.store.seq();
-        let hidden = ChannelId::new();
-        let drafts = [hidden, joined]
+        let hidden = home.store.channels().find(|c| c.channel.id != joined).unwrap().channel.id;
+        app.agents.book.channels.insert(hidden);
+        let drafts = [ChannelId::new(), hidden, joined]
             .into_iter()
             .map(|channel| Draft { channel, thread: None, version: seq, text: String::new(), updated_at: app.now })
             .collect();

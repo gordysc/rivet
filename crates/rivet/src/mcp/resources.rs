@@ -20,6 +20,7 @@ fn filter(uri: &str) -> Option<WaitForNews> {
     let mut request = WaitForNews { workspace: Some(workspace), seconds: Some(0), ..Default::default() };
     match parts.as_slice() {
         [_, "mentions"] => request.mentions = true,
+        [_, "replies"] => request.replies = true,
         [_, "messages"] => {}
         [_, "channels", channel] => request.channel = Some(channel.parse().ok()?),
         [_, "channels", channel, "threads", root] => {
@@ -33,7 +34,7 @@ fn filter(uri: &str) -> Option<WaitForNews> {
 
 /// A resource lookup uses exactly the same window path as a zero-second wait.
 pub(super) enum Request {
-    /// The two workspace-wide feeds.
+    /// The workspace-wide feeds.
     List,
     /// Channel and thread URI patterns.
     Templates,
@@ -52,6 +53,7 @@ impl Request {
         let mut result = match self {
             Self::List => json!({"resources":[
                 {"uri":format!("{root}/messages"),"name":"Latest live post","mimeType":"application/json"},
+                {"uri":format!("{root}/replies"),"name":"Latest live reply","mimeType":"application/json"},
                 {"uri":format!("{root}/mentions"),"name":"Latest live mention","mimeType":"application/json"}
             ]}),
             Self::Templates => json!({"resourceTemplates":[
@@ -171,6 +173,10 @@ async fn watch(id: &Value, client: &str, dispatch: Dispatch, uris: Vec<Value>, f
         return;
     }
     while let Some(index) = updates.recv().await {
+        // Revocation drops the only sender. Discard queued indices from the old grant.
+        if updates.is_closed() {
+            break;
+        }
         let update = json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"_meta":meta,"uri":uris[index]}});
         if frames.send(update).await.is_err() {
             return;
@@ -266,5 +272,56 @@ mod tests {
             assert!(session.streams.is_empty());
         };
         timeout(Duration::from_secs(2), task).await.unwrap();
+    }
+
+    /// Listing, describing and reading a feed each use the same first question and grant.
+    #[tokio::test]
+    async fn resource_grants() {
+        for method in ["resources/list", "resources/templates/list", "resources/read"] {
+            let (mut app, stream) = mcp::tests::enabled();
+            let workspace = app.home.as_ref().unwrap().store.workspace().id;
+            let channel = app.home.as_ref().unwrap().channel().unwrap().id;
+            let (jobs, mut window) = mpsc::channel(1);
+            let dispatch = Some(Dispatch { jobs, window: Default::default(), program: "/opt/test".into(), stream });
+            let mut session = Session::default();
+            let uri = format!("{ROOT}{workspace}/channels/{channel}");
+            let frame = json!({"jsonrpc":"2.0","id":1,"method":method,"params":{"uri":uri,
+                "_meta":{"io.modelcontextprotocol/protocolVersion":MODERN,"io.modelcontextprotocol/clientCapabilities":{}}}});
+            for state in ["first", "hidden", "blocked"] {
+                if state == "hidden" {
+                    if method == "resources/read" {
+                        app.agents.book.channels.insert(channel);
+                    } else {
+                        app.agents.book.workspaces.insert(workspace);
+                    }
+                } else if state == "blocked" {
+                    app.agents.book.channels.clear();
+                    app.agents.book.workspaces.clear();
+                    app.agents.book.grants[0].1 = mcp::Level::Blocked;
+                }
+                assert!(session.receive(frame.clone(), &dispatch).is_none());
+                let register = async {
+                    let mcp::Request::Call(job) = window.recv().await.unwrap() else { panic!("Expected a resource request.") };
+                    run(&mut app, job, None);
+                    assert_eq!(app.agents.question.is_some(), state == "first");
+                    if state == "first" {
+                        mcp::answer(&mut app, true);
+                    }
+                };
+                let ((_, response), ()) =
+                    timeout(Duration::from_secs(2), async { tokio::join!(session.completed(), register) }).await.unwrap();
+                if state == "first" {
+                    assert!(response["result"].is_object());
+                    if method == "resources/list" {
+                        let replies = format!("{ROOT}{workspace}/replies");
+                        assert!(response["result"]["resources"].as_array().unwrap().iter().any(|r| r["uri"] == replies));
+                        assert!(filter(&replies).unwrap().replies);
+                    }
+                } else {
+                    assert_eq!(response["error"]["code"], -32602);
+                    assert!(!response.to_string().contains(&workspace.to_string()));
+                }
+            }
+        }
     }
 }

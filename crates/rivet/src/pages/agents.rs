@@ -134,6 +134,40 @@ fn hide(k: &Kit, key: String, label: String, hidden: bool, toggle: impl Fn(&mut 
         .child(switch)
 }
 
+/// Only this native picker can set the destination. Cancel leaves the previous choice intact.
+fn download_folder(app: &App, k: &Kit) -> El {
+    let folder = app.agents.book.download_folder.as_deref();
+    let choose = Button::new(if folder.is_some() { "Change folder" } else { "Choose folder" })
+        .variant(ButtonVariant::Outline)
+        .on_press(|_: &mut App, tx: &mut Tx| {
+            let options = rune::FileDialogOptions { title: "Choose a folder for agent downloads".into(), ..Default::default() };
+            tx.open_folder(options, |app: &mut App, result, _| match result {
+                Ok(Some(path)) if path.is_absolute() && path.to_str().is_some() => {
+                    app.agents.book.download_folder = Some(path);
+                    edited(app);
+                }
+                Ok(None) => {}
+                _ => app.toast_error("Cannot use that folder. Choose another folder."),
+            });
+        })
+        .build(k)
+        .key("agents-choose-folder");
+    let mut controls = row().gap(6.0).flex_wrap().child(choose);
+    if folder.is_some() {
+        controls = controls.child(
+            Button::new("Clear")
+                .on_press(|app: &mut App| {
+                    app.agents.book.download_folder = None;
+                    edited(app);
+                })
+                .build(k)
+                .key("agents-clear-folder"),
+        );
+    }
+    let detail = folder.and_then(|path| path.to_str()).unwrap_or("Downloads are off until you choose a folder.");
+    settings::setting_row(k, "Agent downloads", detail, controls)
+}
+
 /// All permission changes live in this page. The preferences action contains none of them.
 pub(crate) fn settings(app: &App, k: &Kit) -> El {
     let book = &app.agents.book;
@@ -173,10 +207,12 @@ pub(crate) fn settings(app: &App, k: &Kit) -> El {
     body = body
         .child(settings::setting_row(k, "Allow local agents", "Rivet asks before an agent can read messages, files and drafts.", switch))
         .child(settings::divider(k))
+        .child(download_folder(app, k))
+        .child(settings::divider(k))
         .child(settings::setting_row(k, "Permissions", "Rivet remembers your choices on this computer.", toggle));
     if !book.grants.is_empty() {
         body = body.child(
-            text("Ask before sending or changing, or let an agent act without asking. Rivet always asks before deletion or sharing.")
+            text("Read only prevents downloads. Ask first requires approval for each download. Act without asking allows downloads to the chosen folder.")
                 .font(k.ty.text_small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -263,6 +299,7 @@ fn open_result(app: &mut App, action: &'static str, target: Target, tx: &mut Tx)
     } else {
         use crate::later::LaterTab;
         match action.split('.').next().unwrap_or_default() {
+            "activity" => app.open_activity(tx),
             "apps" => app.open_apps(tx),
             "members" => app.open_directory(tx),
             "files" => app.open_file_browser(tx),

@@ -3625,6 +3625,7 @@ pub fn agent_connected_scene(app: &mut App) {
 /// Local choices include one hidden conversation.
 pub fn agent_settings_scene(app: &mut App) {
     agent_connected_scene(app);
+    app.agents.book.download_folder = Some("/home/maya/Downloads/Rivet".into());
     app.agents.book.channels.insert(channel_id(LAUNCH));
     agents_scene(app);
 }

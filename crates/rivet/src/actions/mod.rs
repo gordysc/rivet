@@ -50,7 +50,7 @@ const ACTION_TRANSFER_ID_BASE: u64 = 1 << 63;
 pub enum Effect {
     /// Reads data from the local store or the server without changing anything.
     Read,
-    /// Changes only what this window shows, or local preferences on this computer.
+    /// Changes only what this window shows.
     Window,
     /// Writes data for the signed-in member or workspace without messaging other people.
     Write,
@@ -60,7 +60,7 @@ pub enum Effect {
     Destroy,
     /// Changes the audience, membership or access rights.
     Access,
-    /// Only a person at this window can change these controls.
+    /// Only a person at this window can change local controls or select files to upload.
     Local,
 }
 
@@ -81,7 +81,7 @@ impl Effect {
 }
 
 /// Fixed advice never includes a path supplied by the agent.
-pub(crate) const DOWNLOAD_FOLDER: &str = "Set RIVET_MCP_DOWNLOAD_DIR to an existing absolute folder before starting Rivet.";
+pub(crate) const DOWNLOAD_FOLDER: &str = "Choose a download folder in Preferences under Agents.";
 
 /// Machine-readable reason an action did not succeed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

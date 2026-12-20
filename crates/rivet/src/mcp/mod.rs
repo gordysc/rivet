@@ -48,9 +48,9 @@ pub(crate) fn schemas<A: Action>() -> (Schema, Schema) {
     (input, result)
 }
 
-/// Only reads ship in the current tool catalog. The window checks the grant separately.
+/// The catalog offers reads and one confined write. The window checks each grant.
 fn allowed(spec: &ActionSpec) -> bool {
-    spec.effect == Effect::Read
+    spec.effect == Effect::Read || spec.name == "files.download"
 }
 
 /// The bridge has no window, saved state or logging subscriber.
@@ -389,14 +389,22 @@ fn run(app: &mut App, mut job: Job, approval: Option<(Level, Target, String)>) {
         }
         return;
     };
+    let decision = level.decide(job.spec.effect_for(&job.arguments));
+    if decision == Decision::Refuse {
+        let _ = job.reply.send(Err(missing()));
+        return;
+    }
+    if job.spec.name == "files.download"
+        && let Some(file) = job.arguments["file"].as_str().and_then(|id| id.parse().ok())
+    {
+        // A file can appear in an open timeline before the agent asks for a file listing.
+        app.sync_known_origins_for(file);
+    }
     let Some(target) = app.agents.book.target(app, job.spec, &job.arguments) else {
         let _ = job.reply.send(Err(missing()));
         return;
     };
-    // Adding a file to a post or schedule shares it with the destination.
-    let effect = job.spec.effect_for(&job.arguments);
-    let decision = level.decide(effect);
-    if decision == Decision::Refuse || approval.as_ref().is_some_and(|(old, place, _)| *old != level || *place != target) {
+    if approval.as_ref().is_some_and(|(old, place, _)| *old != level || *place != target) {
         let _ = job.reply.send(Err(missing()));
         return;
     }
@@ -459,7 +467,9 @@ fn finish(app: &mut App, mut pending: Pending) {
             }
             actions::news::cancel(app, id);
         }
-        let _ = pending.job.reply.send(Err(missing()));
+        if live(job) {
+            let _ = pending.job.reply.send(Err(missing()));
+        }
         return;
     }
     let result = match pending.result.try_recv() {

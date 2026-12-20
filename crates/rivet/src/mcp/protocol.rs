@@ -28,8 +28,8 @@ const REQUEST_BYTES: usize = 64 * 1024;
 const RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// A blocked reader cannot hold a slot indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long an action can occupy one of the four slots per agent.
-const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// A first question can take 45 seconds before the 60-second action budget starts.
+const CALL_TIMEOUT: Duration = Duration::from_secs(105);
 /// Advice for a failed connect, a lost socket or a closed window.
 const OFFLINE: &str = "Rivet is unavailable. Open Rivet and turn on MCP in Preferences > Agents.";
 
@@ -545,7 +545,7 @@ mod tests {
             assert_eq!(json!(input)["type"], "object", "{}", spec.name);
             assert_eq!(json!(output)["type"], "object", "{}", spec.name);
             let tool = TOOLS.iter().find(|tool| tool["name"] == spec.name);
-            assert_eq!(tool.is_some(), spec.effect == Effect::Read);
+            assert_eq!(tool.is_some(), spec.effect == Effect::Read || spec.name == "files.download");
             if let Some(tool) = tool {
                 assert_eq!(tool["description"], spec.description);
                 assert_eq!(tool["inputSchema"], json!(input));

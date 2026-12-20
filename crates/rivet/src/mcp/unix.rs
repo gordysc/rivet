@@ -264,7 +264,7 @@ mod tests {
             let list = response(&mut first).await;
             let tools = list["result"]["tools"].as_array().unwrap();
             assert!(tools.iter().any(|tool| tool["name"] == "preferences.get"));
-            assert!(tools.iter().all(|tool| tool["annotations"]["readOnlyHint"] == true));
+            assert!(tools.iter().all(|tool| tool["annotations"]["readOnlyHint"] == (tool["name"] != "files.download")));
             // Drain the connection notice before counting queued calls.
             poll(&mut app, &mut rune::Tx::default());
             request(&mut first, 2, "tools/call", json!({"name":"preferences.set_mcp","arguments":{"enabled":false}})).await;

@@ -110,13 +110,13 @@ pub(super) fn enabled() -> (App, Arc<Wait>) {
     (app, Arc::new(Wait { window: Default::default() }))
 }
 
-/// Every effect needs a decision at each level, even before write tools ship.
+/// Every effect needs a decision at each level, including effects outside the current catalog.
 #[test]
 fn levels() {
     use Decision::{Allow, Confirm, Refuse};
     for (level, read, write, sensitive) in [
         (Level::Blocked, Refuse, Refuse, Refuse),
-        (Level::Read, Allow, Refuse, Confirm),
+        (Level::Read, Allow, Refuse, Refuse),
         (Level::Ask, Allow, Confirm, Confirm),
         (Level::Act, Allow, Allow, Confirm),
     ] {
@@ -141,6 +141,12 @@ fn private_controls() {
     for name in [
         "preferences.set_mcp",
         "preferences.set",
+        "files.upload",
+        "updates.check",
+        "updates.download",
+        "updates.install",
+        "updates.set_channel",
+        "agents.set_download_folder",
         "agents.permissions",
         "agents.hide",
         "agents.stop",
@@ -160,7 +166,11 @@ fn private_controls() {
         assert!(actions::find(name).is_none_or(|spec| !allowed(spec) && Level::Act.decide(spec.effect) == Decision::Refuse), "{name}");
     }
     for action in actions::ACTIONS {
-        if action.name.starts_with("window.") && action.name != "window.location" {
+        if (action.name.starts_with("window.") && action.name != "window.location")
+            || action.name.starts_with("updates.")
+            || action.name.starts_with("agents.")
+        {
+            assert!(!allowed(action));
             assert_eq!(Level::Act.decide(action.effect), Decision::Refuse);
         }
     }
@@ -299,6 +309,7 @@ fn indirect_reads() {
         assert_eq!(output[key], json!([]), "{key}");
         assert!(output["next"].is_null());
     }
+    assert!(book.visible(json!({"items":[],"next":channel})).unwrap()["next"].is_null());
     let output = book
         .visible(json!({"files":[{"id":file}],"shares":[{"file":file,"channel":channel}],
         "custom":[{"channels":[channel,visible]}],"current":workspace}))
@@ -435,4 +446,233 @@ fn remembered_refusal() {
     run(&mut app, request, None);
     assert_eq!(rx.try_recv().unwrap(), Err(missing()));
     assert!(app.agents.question.is_none());
+}
+
+/// A download requires a visible share, permission to write and a folder that only the person chooses.
+#[test]
+fn confined_agent_download() {
+    let (mut app, wait) = enabled();
+    let home = app.home.as_mut().unwrap();
+    let channel = home.channel().unwrap().id;
+    let file = rivet_core::FileId::new();
+    home.files.record_origin(file, crate::files::FileOrigin { channel, message: rivet_core::MessageId::new(), thread: None, seq: None });
+    let args = json!({"file":file,"name":"report.pdf"});
+    let download = |app: &mut App, arguments| {
+        let (job, rx) = job(&wait, "files.download", arguments);
+        run(app, job, None);
+        rx
+    };
+    app.agents.book.grants.push((peer(&wait).agent, Level::Read));
+    assert_eq!(download(&mut app, args.clone()).try_recv().unwrap(), Err(missing()));
+    assert!(app.agents.question.is_none());
+    app.agents.book.grants[0].1 = Level::Act;
+    assert_eq!(download(&mut app, args.clone()).try_recv().unwrap().unwrap_err().code, actions::ActionErrorCode::DownloadFolder);
+    let dir = tempfile::tempdir().unwrap();
+    app.agents.book.download_folder = Some(dir.path().into());
+    let mut supplied = args.clone();
+    supplied["dest_dir"] = json!(".");
+    assert!(download(&mut app, supplied).try_recv().unwrap().is_err());
+    app.agents.book.channels.insert(channel);
+    assert_eq!(download(&mut app, args.clone()).try_recv().unwrap(), Err(missing()));
+    // A second share in a visible channel permits the download without exposing the first.
+    let home = app.home.as_mut().unwrap();
+    let other = home.store.channels().find(|row| row.channel.id != channel).unwrap().channel.id;
+    home.files
+        .record_origin(file, crate::files::FileOrigin { channel: other, message: rivet_core::MessageId::new(), thread: None, seq: None });
+    app.agents.book.grants[0].1 = Level::Ask;
+    let mut result = download(&mut app, args.clone());
+    assert!(app.backend.take_download_for(file).is_none());
+    answer(&mut app, true);
+    let pending = app.backend.take_download_for(file).unwrap();
+    assert_eq!(pending.dest_dir, dir.path());
+    pending.finish(&mut app, Ok(dir.path().join("report.pdf")), None);
+    poll(&mut app, &mut rune::Tx::default());
+    assert_eq!(result.try_recv().unwrap().unwrap(), json!({"file":file}));
+    let (input, output) = (actions::find("files.download").unwrap().schemas)();
+    assert!(input.get("properties").unwrap().get("dest_dir").is_none());
+    assert!(!json!(output).to_string().contains("\"path\""));
+    let (get, mut prefs) = job(&wait, "preferences.get", json!({}));
+    run(&mut app, get, None);
+    assert!(!prefs.try_recv().unwrap().unwrap().to_string().contains(&dir.path().display().to_string()));
+    let persisted = serde_json::to_value(&app.agents.book).unwrap();
+    let restored: policy::Book = serde_json::from_value(persisted.clone()).unwrap();
+    assert_eq!(restored.download_folder.as_deref(), Some(dir.path()));
+    let mut previous = persisted;
+    previous.as_object_mut().unwrap().remove("download_folder");
+    assert!(serde_json::from_value::<policy::Book>(previous).unwrap().download_folder.is_none());
+}
+
+/// Channel counts and continuation offsets describe only the visible sidebar.
+#[test]
+fn visible_channel_offsets() {
+    let (mut app, wait) = enabled();
+    app.agents.book.grants.push((peer(&wait).agent, Level::Read));
+    let mut expected: Vec<_> = app.home.as_ref().unwrap().store.channels().map(|entry| entry.channel.id).collect();
+    let hidden = expected.pop().unwrap();
+    app.agents.book.channels.insert(hidden);
+    let mut actual = Vec::new();
+    for offset in 0..expected.len() {
+        let (request, mut result) = job(&wait, "channels.list", json!({"include_archived":true,"offset":offset,"limit":1}));
+        run(&mut app, request, None);
+        let call = app.backend.take_call("channels.unreadCounts").unwrap();
+        let ids = call.request["channels"].as_array().unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_ne!(ids[0], json!(hidden));
+        let rows = json!([{"channel":ids[0],"last_read":0,"unread":1,"mentions":0}]);
+        call.deliver(&mut app, Ok(rows));
+        poll(&mut app, &mut rune::Tx::default());
+        let data = result.try_recv().unwrap().unwrap();
+        let id: rivet_core::ChannelId = serde_json::from_value(data["channels"][0]["channel"]["id"].clone()).unwrap();
+        actual.push(id);
+        assert_eq!(data["next_offset"], json!((offset + 1 < expected.len()).then_some(offset + 1)));
+    }
+    expected.sort();
+    actual.sort();
+    assert_eq!(actual, expected);
+}
+
+/// Hidden and lost channels leave no search excerpts, activity totals, continuation or links.
+#[test]
+fn search_and_activity_pages() {
+    let (mut app, wait) = enabled();
+    app.agents.book.grants.push((peer(&wait).agent, Level::Read));
+    let home = app.home.as_mut().unwrap();
+    let channels: Vec<_> = home.store.channels().take(3).map(|e| e.channel.clone()).collect();
+    let actor = home.store.me().id;
+    let hidden = channels[0].id;
+    let lost = channels[1].id;
+    let visible = channels[2].id;
+    let id = rivet_core::MessageId::new();
+    let hits: Vec<_> = channels
+        .iter()
+        .map(|channel| {
+            let mut message = rivet_core::samples::message("");
+            message.channel = channel.id;
+            message.id = id;
+            json!({"message":message,"channel":channel,"excerpt":{"text":"","highlights":[]}})
+        })
+        .collect();
+    let items: Vec<_> = channels
+        .iter()
+        .map(|channel| {
+            json!({
+                "channel":channel,"actor":actor,"message":id,"seq":12,"message_seq":8,"kind":"reaction","created_at":app.now,
+                "thread":null,"excerpt":"","unread":true,"mention":null,"reactions":[],"file_count":0
+            })
+        })
+        .collect();
+    home.files.mark_channel_lost(lost);
+    app.agents.book.channels.insert(hidden);
+    for (action, args, page, key) in [
+        ("search.messages", json!({"query":"a"}), json!({"hits":hits,"next":"opaque"}), "hits"),
+        ("activity.list", json!({}), json!({"items":items,"last_read":0,"unread_activity":3,"seq":12,"next":"opaque"}), "items"),
+    ] {
+        let (request, mut result) = job(&wait, action, args);
+        run(&mut app, request, None);
+        app.backend.take_call(action).unwrap().deliver(&mut app, Ok(page));
+        poll(&mut app, &mut rune::Tx::default());
+        let data = result.try_recv().unwrap().unwrap();
+        assert_eq!(data[key].as_array().unwrap().len(), 1);
+        assert!(data["next"].is_null());
+        let row = &data[key][0];
+        assert_eq!(row["channel"]["id"], json!(visible));
+        assert!(row["channel_name"].is_string());
+        assert!(row["link"].as_str().unwrap().contains(&id.to_string()));
+        if action == "activity.list" {
+            assert!(row["actor_name"].is_string());
+            assert_eq!(data["unread_activity"], 1);
+            assert_eq!(app.agents.book.history[0].target.seq, Some(rivet_core::EventSeq(8)));
+        }
+    }
+}
+
+/// Publish a live pointer without putting a message body in the test data.
+fn publish_reply(app: &mut App, channel: rivet_core::ChannelId) -> rivet_core::MessageId {
+    let mut message = rivet_core::samples::message("");
+    message.channel = channel;
+    message.thread = Some(rivet_core::MessageId::new());
+    message.id = rivet_core::MessageId::new();
+    let id = message.id;
+    actions::news::publish(
+        app,
+        &rivet_core::Event::MessagePosted {
+            message,
+            mentions: rivet_core::event::Mentions { everyone: true, ..Default::default() },
+            nonce: None,
+        },
+    );
+    id
+}
+
+/// Both recent and future news ignore hidden posts, even for a workspace-wide filter.
+#[test]
+fn hidden_news() {
+    let (mut app, wait) = enabled();
+    let channels: Vec<_> = app.home.as_ref().unwrap().store.channels().take(2).map(|c| c.channel.id).collect();
+    let (request, mut result) = job(&wait, "news.wait", json!({"mentions":true,"replies":true}));
+    run(&mut app, request, None);
+    assert!(app.agents.question.is_some());
+    answer(&mut app, true);
+    app.agents.book.channels.insert(channels[0]);
+    publish_reply(&mut app, channels[0]);
+    poll(&mut app, &mut rune::Tx::default());
+    assert!(matches!(result.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    let (recent, mut latest) = job(&wait, "news.wait", json!({"seconds":0}));
+    run(&mut app, recent, None);
+    assert!(latest.try_recv().unwrap().unwrap()["post"].is_null());
+    let id = publish_reply(&mut app, channels[1]);
+    poll(&mut app, &mut rune::Tx::default());
+    let post = &result.try_recv().unwrap().unwrap()["post"];
+    assert_eq!(post["message"], json!(id));
+    assert!(post["link"].as_str().unwrap().contains(&id.to_string()));
+    let (request, mut result) = job(&wait, "news.wait", json!({}));
+    run(&mut app, request, None);
+    publish_reply(&mut app, channels[1]);
+    app.agents.book.grants[0].1 = Level::Ask;
+    poll(&mut app, &mut rune::Tx::default());
+    assert_eq!(result.try_recv().unwrap(), Err(missing()));
+}
+
+/// An active stream must check each event and stop as soon as its original access ends.
+#[test]
+fn live_subscription_access() {
+    use actions::news::{Subscription, WaitForNews};
+    for change in ["block", "level", "workspace", "channel", "stop", "disconnect"] {
+        let (mut app, wait) = enabled();
+        let workspace = app.home.as_ref().unwrap().store.workspace().id;
+        let channels: Vec<_> = app.home.as_ref().unwrap().store.channels().take(2).map(|c| c.channel.id).collect();
+        let (changes, mut updates) = mpsc::channel(4);
+        let (mut request, mut result) = job(&wait, "news.wait", json!({}));
+        request.subscription = Some(Subscription {
+            filters: vec![
+                WaitForNews { mentions: true, ..Default::default() },
+                WaitForNews { channel: Some(channels[1]), replies: true, ..Default::default() },
+            ],
+            changes,
+        });
+        run(&mut app, request, None);
+        assert!(app.agents.question.is_some());
+        answer(&mut app, true);
+        assert!(result.try_recv().unwrap().is_ok());
+        app.agents.book.channels.insert(channels[0]);
+        publish_reply(&mut app, channels[0]);
+        assert!(matches!(updates.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        publish_reply(&mut app, channels[1]);
+        assert_eq!(updates.try_recv(), Ok(0));
+        assert_eq!(updates.try_recv(), Ok(1));
+        match change {
+            "block" => app.agents.book.grants[0].1 = Level::Blocked,
+            "level" => app.agents.book.grants[0].1 = Level::Ask,
+            "workspace" => {
+                app.agents.book.workspaces.insert(workspace);
+            }
+            "channel" => {
+                app.agents.book.channels.insert(channels[1]);
+            }
+            "stop" => actions::run(&mut app, actions::preferences::SetMcp { enabled: false }, |_| {}),
+            _ => drop(wait),
+        }
+        publish_reply(&mut app, channels[1]);
+        assert_eq!(updates.try_recv(), Err(mpsc::error::TryRecvError::Disconnected), "{change}");
+    }
 }

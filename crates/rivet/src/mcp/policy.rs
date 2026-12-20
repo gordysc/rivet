@@ -65,8 +65,8 @@ impl Level {
         match (self, effect) {
             (Self::Blocked, _) | (_, Effect::Window | Effect::Local) => Refuse,
             (_, Effect::Read) => Allow,
+            (Self::Read, _) => Refuse,
             (_, Effect::Destroy | Effect::Access) => Confirm,
-            (Self::Read, Effect::Write | Effect::Send) => Refuse,
             (Self::Ask, Effect::Write | Effect::Send) => Confirm,
             (Self::Act, Effect::Write | Effect::Send) => Allow,
         }
@@ -131,6 +131,8 @@ impl Target {
             &data["threads"][0]["root"],
             &data["thread"]["root"],
             &data["items"][0]["message"],
+            &data["items"][0],
+            &data["post"],
             &data["pins"][0]["message"],
             &data["shares"][0],
             data,
@@ -141,7 +143,7 @@ impl Target {
             self.channel = field(row, "channel").or_else(|| field(&row["channel"], "id"));
             self.message = field(row, "message").or_else(|| row.get("author").and_then(|_| field(row, "id")));
             self.thread = field(row, "thread");
-            self.seq = field(row, "seq");
+            self.seq = field(row, "message_seq").or_else(|| field(row, "seq"));
         }
         self
     }
@@ -156,6 +158,9 @@ pub(crate) struct Book {
     pub workspaces: HashSet<WorkspaceId>,
     /// Conversation IDs are unique across workspaces.
     pub channels: HashSet<ChannelId>,
+    /// Only the local folder picker can enable agent downloads.
+    #[serde(default)]
+    pub download_folder: Option<PathBuf>,
     /// Newest first.
     pub history: VecDeque<Entry>,
 }
@@ -217,7 +222,13 @@ impl Book {
                 target.channel = home.store.reminder(id)?.channel;
             }
             if let Some(id) = field(args, "file") {
-                target.channel = Some(home.files.origin_for(id)?.channel);
+                // A file can have several shares. Choose a stable visible one for the approval and reply.
+                target.channel = Some(
+                    home.files
+                        .share_channels(id)
+                        .filter(|&channel| home.store.channel(channel).is_some() && super::visible(app, target.workspace, Some(channel)))
+                        .min()?,
+                );
             }
             if target.channel.is_some_and(|c| self.channels.contains(&c) || home.store.channel(c).is_none()) {
                 return None;
@@ -242,7 +253,22 @@ impl Book {
         if !self.retain(&mut data) {
             return Err(missing());
         }
-        if data.get("unread_threads").is_some() && !self.channels.is_empty() {
+        if !self.channels.is_empty() {
+            Self::visible_counts(&mut data);
+        }
+        if files {
+            Self::shared_files(&mut data);
+        }
+        Ok(data)
+    }
+
+    /// Restrict totals to the returned rows whenever a global count would reveal private activity.
+    pub(super) fn visible_counts(data: &mut Value) {
+        if data.get("unread_activity").is_some() {
+            let unread = data["items"].as_array().into_iter().flatten().filter(|item| item["unread"] == true).count();
+            data["unread_activity"] = Value::from(unread);
+        }
+        if data.get("unread_threads").is_some() {
             // The server total includes threads outside this page, including excluded channels.
             let unread = data["threads"]
                 .as_array()
@@ -253,18 +279,19 @@ impl Book {
                 .count();
             data["unread_threads"] = Value::from(unread);
         }
-        if files {
-            let shared: HashSet<rivet_core::FileId> =
-                data["shares"].as_array().into_iter().flatten().filter_map(|s| field(s, "file")).collect();
-            if let Some(rows) = data["files"].as_array_mut() {
-                let count = rows.len();
-                rows.retain(|row| field::<rivet_core::FileId>(row, "id").is_some_and(|id| shared.contains(&id)));
-                if rows.len() != count {
-                    data["next"] = Value::Null;
-                }
+    }
+
+    /// A file loses its metadata with its last visible share.
+    pub(super) fn shared_files(data: &mut Value) {
+        let shared: HashSet<rivet_core::FileId> =
+            data["shares"].as_array().into_iter().flatten().filter_map(|s| field(s, "file")).collect();
+        if let Some(rows) = data["files"].as_array_mut() {
+            let count = rows.len();
+            rows.retain(|row| field::<rivet_core::FileId>(row, "id").is_some_and(|id| shared.contains(&id)));
+            if rows.len() != count {
+                data["next"] = Value::Null;
             }
         }
-        Ok(data)
     }
 
     /// Arrays are lists of independent records. A nested object belongs to the surrounding record.
@@ -273,15 +300,22 @@ impl Book {
             Value::Object(obj) => {
                 // Only pass a server cursor through when its page has no excluded records.
                 let mut changed = false;
-                for item in obj.values_mut() {
+                for (key, item) in obj.iter_mut() {
                     let count = item.as_array().map(Vec::len);
                     if !self.retain(item) {
+                        if key == "next" {
+                            *item = Value::Null;
+                            continue;
+                        }
                         return false;
                     }
                     changed |= count != item.as_array().map(Vec::len);
                 }
-                if changed && obj.contains_key("next") {
-                    obj.insert("next".into(), Value::Null);
+                if changed {
+                    obj.remove("next_offset");
+                    if let Some(cursor) = obj.get_mut("next") {
+                        *cursor = Value::Null;
+                    }
                 }
                 true
             }
