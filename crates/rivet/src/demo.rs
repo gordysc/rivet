@@ -290,6 +290,7 @@ fn channel(n: u128, kind: ChannelKind, name: &str, about: (&str, &str), standing
             member_count: i64::try_from(PEOPLE.len()).unwrap_or_default(),
             dm_members: Vec::new(),
             last_seq,
+            retention: None,
         },
         membership: Membership {
             last_read,
@@ -750,7 +751,7 @@ pub fn empty_channel_scene(app: &mut App) {
 pub fn offline_scene(app: &mut App) {
     let now = app.now;
     let place = Place { channel: channel_id(LAUNCH), thread: None };
-    let post = |n, text: &str| Post {
+    let post = |n: u128, text: &str| Post {
         channel: place.channel,
         text: text.into(),
         thread: None,
@@ -764,6 +765,31 @@ pub fn offline_scene(app: &mut App) {
         home.store.post_started(&post(1, "Yes from me on the headline."), now);
         home.store.post_failed(id(4, 1), ApiError::new(ErrorCode::Unreachable, "The server can't be reached."));
         home.store.post_started(&post(2, "Tomás, please go ahead and lock the board."), now);
+    }
+    app.changed();
+}
+
+/// A saved copy opened offline with its calm timestamp notice, a message waiting to go out, and
+/// one refused by the server.
+pub fn offline_cached_scene(app: &mut App) {
+    let now = app.now;
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    let post = |n: u128, text: &str| Post {
+        channel: place.channel,
+        text: text.into(),
+        thread: None,
+        broadcast: false,
+        nonce: id(4, 10 + n),
+        files: Vec::new(),
+    };
+    if let Some(home) = &mut app.home {
+        home.connection = Connection::Offline;
+        home.showing_cached = true;
+        home.synced_at = Some(ago(27));
+        home.store.signal(Signal::Presence { member: member_id(TOMAS), presence: Presence::Away }, now);
+        home.store.post_started(&post(1, "I checked the hinge tolerance on the flight—looks good."), ago(4));
+        home.store.post_started(&post(2, "Let's freeze the silkscreen once I'm back on Wi-Fi."), ago(1));
+        home.store.post_failed(id(4, 11), ApiError::new(ErrorCode::Forbidden, "You can't post in an archived channel."));
     }
     app.changed();
 }
@@ -1585,7 +1611,6 @@ pub fn set_status_scene(app: &mut App) {
         text: TextEdit::new("In a meeting"),
         start_dt: rune_kit::DateTimeFieldState::new(crate::status::default_start_datetime(app.now, &zone)),
         clear_after: profile::ClearAfter::OneHour,
-        end_dt: rune_kit::DateTimeFieldState::new(crate::status::default_end_datetime(app.now, &zone)),
         ..profile::StatusDialog::default()
     });
 }
@@ -2331,6 +2356,7 @@ pub fn emoji_manager_add_scene(app: &mut App) {
     if let Some(home) = &mut app.home {
         home.emoji_manager.mode = ManagerMode::AddImage(Box::new(AddImageForm {
             form_id: 1,
+            inspect_id: 0,
             staged: Some(StagedEmojiImage {
                 file_name: "launch_badge.png".into(),
                 size: 14_280,

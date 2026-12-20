@@ -698,6 +698,54 @@ pub async fn on_message_deleted(change: &mut Change, deleted: &DeletedActivity) 
     Ok(())
 }
 
+/// Removes the activity of messages that a retention policy is about to purge, and returns
+/// everyone whose feed or unread count changes.
+///
+/// Call this before the messages are deleted or emptied, then pass the list to
+/// [`notify_members`] afterwards. A purged thread root can stay as an empty placeholder, so its
+/// activity doesn't disappear with a cascade and must be removed here.
+///
+/// People who already read an item are included, because their app may still show its excerpt.
+///
+/// # Errors
+///
+/// When the database fails.
+pub(crate) async fn take_purged(db: &mut PgConnection, channel: ChannelId, messages: &[MessageId]) -> Result<Vec<MemberId>> {
+    let mut affected: HashSet<MemberId> = sqlx::query_scalar("delete from activity_items where message_id = any($1) returning member_id")
+        .bind(messages)
+        .fetch_all(&mut *db)
+        .await?
+        .into_iter()
+        .collect();
+    // `@channel` messages have no rows in `activity_items`, so look for members who count them.
+    let broadcast: Vec<MemberId> = sqlx::query_scalar(
+        "select cm.member_id
+           from channel_members cm
+           join members m on m.id = cm.member_id
+          where cm.channel_id = $1
+            and not m.is_bot
+            and m.deactivated_at is null
+            and exists(
+                select from messages msg
+                 where msg.id = any($2)
+                   and msg.mentions_everyone
+                   and msg.deleted_at is null
+                   and msg.author_id <> cm.member_id
+                   and msg.seq > greatest(m.activity_last_read, cm.joined_seq)
+            )",
+    )
+    .bind(channel)
+    .bind(messages)
+    .fetch_all(&mut *db)
+    .await?;
+    affected.extend(broadcast);
+    sqlx::query("delete from activity_reads where message_id = any($1)").bind(messages).execute(&mut *db).await?;
+
+    let mut affected: Vec<MemberId> = affected.into_iter().collect();
+    affected.sort_unstable();
+    Ok(affected)
+}
+
 /// Collects every active human member who currently holds at least one unread activity item
 /// (personal or `@channel`/`@here`/`@everyone`) inside `channel`.
 ///

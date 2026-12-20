@@ -325,6 +325,9 @@ pub struct LaterState {
     pub show_completed_reminders: bool,
     /// Whether `reminders.list(include_completed: true)` has completed cleanly.
     pub completed_reminders_loaded: bool,
+    /// Monotonic generation for `reminders.list` requests so superseded or pre-reload answers
+    /// cannot overwrite newer (or completed-inclusive) reminder lists.
+    pub reminders_request_gen: u64,
     /// Exponential backoff for `reminders.list`.
     pub reminders_retry: Option<LaterRetry>,
     /// Exponential backoff for `scheduled.list`.
@@ -353,6 +356,9 @@ pub struct LaterState {
     pub remind: Option<RemindDialog>,
     /// Conversation whose "Schedule send" dropdown menu beside Send is currently open.
     pub schedule_menu: Option<Place>,
+    /// Places with an in-flight `scheduled.create` request, mapped to its request ID so competing
+    /// sends and schedules are blocked until it settles.
+    pub scheduling_places: HashMap<Place, u64>,
     /// Open "Schedule message" exact-time dialog, if any.
     pub schedule_dialog: Option<ScheduleDialog>,
     /// Open "Edit scheduled message" dialog, if any.
@@ -400,6 +406,26 @@ impl LaterState {
         self.schedule_menu.take().is_some()
     }
 
+    /// Reports whether `place` currently has a `scheduled.create` request in flight.
+    #[must_use]
+    pub fn is_scheduling(&self, place: Place) -> bool {
+        self.scheduling_places.contains_key(&place)
+    }
+
+    /// Resets store-derived loaded flags and list retries when the workspace
+    /// [`Store`](rivet_client::store::Store) is replaced (for example after a reload), while
+    /// preserving UI state such as whether Later is open, the active tab and filters, open
+    /// dialogs, in-flight schedule guards, and draft sync state.
+    pub fn reset_loaded_for_store_replace(&mut self) {
+        self.saved_states_loaded.clear();
+        self.saved_state_retry.clear();
+        self.completed_reminders_loaded = false;
+        self.reminders_request_gen = self.reminders_request_gen.wrapping_add(1);
+        self.reminders_retry = None;
+        self.scheduled_retry = None;
+        self.drafts_retry = None;
+    }
+
     /// Resets any waiting retry backoffs (keeping in-flight ones) after reconnecting.
     pub fn reset_waiting_retries(&mut self) {
         if self.reminders_retry.is_some_and(|r| !r.is_in_flight()) {
@@ -412,6 +438,7 @@ impl LaterState {
             self.drafts_retry = None;
         }
         self.saved_state_retry.retain(|_, r| r.is_in_flight());
+        self.draft_sync.reset_retries();
     }
 }
 

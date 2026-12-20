@@ -126,13 +126,14 @@ fn top_bar(app: &App, home: &Home, viewer: &FileViewer, item: &ViewerItem, k: &K
         );
     }
     if active_dl.is_none() {
+        let origin = item.origin;
         if can_open {
             let open_file = file.clone();
             actions = actions.child(
                 Button::new("Open")
                     .variant(ButtonVariant::Neutral)
                     .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut App| s.download_workspace_file(open_file.clone(), true))
+                    .on_press(move |s: &mut App| s.download_workspace_file_from(open_file.clone(), origin, true))
                     .build(k)
                     .key("viewer-open"),
             );
@@ -142,7 +143,7 @@ fn top_bar(app: &App, home: &Home, viewer: &FileViewer, item: &ViewerItem, k: &K
             Button::new("Download")
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Small)
-                .on_press(move |s: &mut App| s.download_workspace_file(dl_file.clone(), false))
+                .on_press(move |s: &mut App| s.download_workspace_file_from(dl_file.clone(), origin, false))
                 .build(k)
                 .key("viewer-download"),
         );
@@ -229,7 +230,8 @@ fn image_stage(app: &App, home: &Home, viewer: &FileViewer, item: &ViewerItem, u
         Some(FileImageState::Failed) => {
             let retry = widgets::secondary(k, "Try again", move |s: &mut App| s.retry_viewer_image(id)).key("viewer-retry-image");
             let dl_file = file.clone();
-            let dl = widgets::quiet(k, "Download", move |s: &mut App| s.download_workspace_file(dl_file.clone(), false))
+            let origin = item.origin;
+            let dl = widgets::quiet(k, "Download", move |s: &mut App| s.download_workspace_file_from(dl_file.clone(), origin, false))
                 .key("viewer-failed-download");
             col().w_full().h_full().center().child(
                 col()
@@ -437,15 +439,17 @@ fn media_or_file_stage(home: &Home, item: &ViewerItem, k: &Kit) -> El {
 
     let mut actions = row().gap(8.0).center_y();
     if active_dl.is_none() {
+        let origin = item.origin;
         if can_open {
             let open_file = file.clone();
             actions = actions.child(
-                widgets::primary(k, "Open", move |s: &mut App| s.download_workspace_file(open_file.clone(), true)).key("viewer-stage-open"),
+                widgets::primary(k, "Open", move |s: &mut App| s.download_workspace_file_from(open_file.clone(), origin, true))
+                    .key("viewer-stage-open"),
             );
         }
         let dl_file = file.clone();
         actions = actions.child(
-            widgets::secondary(k, "Download", move |s: &mut App| s.download_workspace_file(dl_file.clone(), false))
+            widgets::secondary(k, "Download", move |s: &mut App| s.download_workspace_file_from(dl_file.clone(), origin, false))
                 .key("viewer-stage-download"),
         );
     }

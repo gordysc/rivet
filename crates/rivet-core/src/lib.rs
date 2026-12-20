@@ -13,6 +13,7 @@ pub mod admin;
 pub mod apps;
 pub mod bookmarks;
 pub mod channel;
+pub mod compliance;
 pub mod drafts;
 pub mod emoji;
 pub mod error;
@@ -33,15 +34,18 @@ pub mod reminders;
 pub mod samples;
 pub mod saved;
 pub mod scheduled;
+pub mod scim;
 pub mod search;
 pub mod sections;
+pub mod sso;
 pub mod thread;
 pub mod workspace;
 
 pub use error::{ApiError, ErrorCode};
 pub use event::Event;
 pub use id::{
-    AccountId, AuditLogId, BookmarkId, BotAppId, BotTokenId, ChannelId, EmojiId, EventSeq, FileId, GroupId, InviteId, MemberId, MessageId,
-    OrgId, PreviewImageId, ReminderId, ScheduledMessageId, ScheduledStatusId, SectionId, SessionId, WebhookId, WorkspaceId,
+    AccountId, AuditLogId, BookmarkId, BotAppId, BotTokenId, ChannelId, EmojiId, EventSeq, FileId, GroupId, InviteId, LegalHoldId,
+    MemberId, MessageId, OrgId, PreservedFileId, PreservedMessageId, PreviewImageId, ReminderId, ScheduledMessageId, ScheduledStatusId,
+    ScimTokenId, SectionId, SessionId, SsoProviderId, WebhookId, WorkspaceId,
 };
 pub use method::{Empty, Method};

@@ -612,7 +612,7 @@ pub fn hover_card(app: &App, ui: &mut Ui<'_>) {
 
     let mut identity = col().grow(1.0).min_w(0.0).gap(2.0).child(name_line);
     if member.bot {
-        let desc = bot_description(home, member);
+        let desc = bot_description(member);
         if !desc.is_empty() {
             identity = identity.child(text(desc.to_owned()).font(k.ty.text_small).color(k.c.text_muted).wrap());
         }
@@ -749,7 +749,7 @@ pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
 
     let mut identity = col().grow(1.0).min_w(0.0).gap(if tight { 3.0 } else { 6.0 }).child(name_row);
     if member.bot {
-        let desc = bot_description(home, member);
+        let desc = bot_description(member);
         if !desc.is_empty() {
             identity = identity.child(text(desc.to_owned()).key("profile-bot-description").font(k.ty.body).color(k.c.text_base).wrap());
         }
@@ -1256,10 +1256,12 @@ fn edit_profile_dialog_view(app: &App, ui: &mut Ui<'_>) {
         .build(k, &mut ui.layer);
 }
 
-/// Returns the description to show for a bot member, preferring loaded app metadata over
-/// [`Member::title`].
-fn bot_description<'a>(home: &'a Home, member: &'a Member) -> &'a str {
-    home.apps.bot_description(member.id).unwrap_or(member.title.as_str())
+/// Returns the live description stored on a bot member for profiles and hover cards.
+///
+/// Reads [`Member::title`] directly instead of the apps dialog cache so updates and clears
+/// announced by [`Event::MemberUpdated`](rivet_core::Event::MemberUpdated) take effect at once.
+fn bot_description(member: &Member) -> &str {
+    member.title.as_str()
 }
 
 /// Combines a member's full name (when distinct from display name) and pronouns into one line.

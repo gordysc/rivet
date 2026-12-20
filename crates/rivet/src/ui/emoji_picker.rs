@@ -221,7 +221,15 @@ fn virtual_grid(app: &App, home: &Home, picker: &EmojiPicker, k: &Kit, tile_size
         )
         .virtual_rows_version(version);
 
-    let scroller = col().key(PICKER_SCROLL_KEY).w_full().h_full().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(list);
+    let header_h = k.text_size(HEADER_ROW_HEIGHT);
+    let scroller = col()
+        .key(PICKER_SCROLL_KEY)
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .on_scroll_offset_state(move |s: &mut App, pos, tx| s.emoji_picker_scrolled(pos, header_h, estimated_row, tx))
+        .child(list);
 
     ScrollBar::scroll_bar(scroller, k)
 }

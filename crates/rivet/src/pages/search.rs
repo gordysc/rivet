@@ -196,6 +196,11 @@ impl App {
                 app.search.messages.loading = false;
                 match answer {
                     Ok(page) => {
+                        if let Some(home) = &mut app.home {
+                            for hit in &page.hits {
+                                home.files.record_message_origins(&hit.message);
+                            }
+                        }
                         app.search.messages.hits = page.hits;
                         app.search.messages.next = page.next;
                         app.search.messages.error = None;
@@ -216,6 +221,19 @@ impl App {
             app.search.files.loading = false;
             match answer {
                 Ok(page) => {
+                    if let Some(home) = &mut app.home {
+                        for hit in &page.hits {
+                            home.files.record_origin(
+                                hit.file.id,
+                                crate::files::FileOrigin {
+                                    channel: hit.channel.id,
+                                    message: hit.message,
+                                    thread: hit.thread,
+                                    seq: hit.seq,
+                                },
+                            );
+                        }
+                    }
                     app.search.files.hits = page.hits;
                     app.search.files.next = page.next;
                     app.search.files.error = None;
@@ -280,6 +298,11 @@ impl App {
                     app.search.messages.loading_more = false;
                     match answer {
                         Ok(page) => {
+                            if let Some(home) = &mut app.home {
+                                for hit in &page.hits {
+                                    home.files.record_message_origins(&hit.message);
+                                }
+                            }
                             for hit in page.hits {
                                 if app.search.messages.hits.iter().all(|old| old.message.id != hit.message.id) {
                                     app.search.messages.hits.push(hit);
@@ -307,6 +330,19 @@ impl App {
                     app.search.files.loading_more = false;
                     match answer {
                         Ok(page) => {
+                            if let Some(home) = &mut app.home {
+                                for hit in &page.hits {
+                                    home.files.record_origin(
+                                        hit.file.id,
+                                        crate::files::FileOrigin {
+                                            channel: hit.channel.id,
+                                            message: hit.message,
+                                            thread: hit.thread,
+                                            seq: hit.seq,
+                                        },
+                                    );
+                                }
+                            }
                             for hit in page.hits {
                                 if app.search.files.hits.iter().all(|old| old.file.id != hit.file.id) {
                                     app.search.files.hits.push(hit);

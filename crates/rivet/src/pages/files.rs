@@ -215,6 +215,31 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
             .h_full()
             .min_h(0.0)
             .scroll(ScrollSpec { stick_bottom: false })
+            .on_scroll_offset_state(|s: &mut App, pos, tx| {
+                let count = s.file_browser.items.len();
+                if count == 0 || pos.drawn[1] <= 0.0 || pos.viewport[1] <= 0.0 {
+                    tx.live_only();
+                    return;
+                }
+                // Estimate the visible item slice from the scroll viewport and list height so
+                // thumbnails around scrolled rows load on demand.
+                let pad = 12.0;
+                let list_h = (pos.drawn[1] - pad * 2.0).max(1.0);
+                let top = (pos.offset[1] - pad).max(0.0);
+                let bottom = (pos.offset[1] + pos.viewport[1] - pad).max(top);
+                let start = ((top / list_h) * count as f32).floor().max(0.0) as usize;
+                let end = (((bottom / list_h) * count as f32).ceil().max(0.0) as usize).max(start.saturating_add(1));
+                let range = start.min(count)..end.min(count);
+                if !s.file_browser.set_visible_range(range) {
+                    tx.live_only();
+                    return;
+                }
+                let before = s.home.as_ref().map(|h| h.files.version());
+                s.request_file_previews();
+                if s.home.as_ref().map(|h| h.files.version()) == before {
+                    tx.live_only();
+                }
+            })
             .on_scroll_tail_gap_if(160.0, |s: &mut App, away| {
                 if !away {
                     s.load_more_file_browser();
@@ -466,13 +491,14 @@ fn browser_row(app: &App, home: &Home, item: &BrowserFile, index: usize, selecte
         );
     }
     if active_dl.is_none() {
+        let origin = item.origin;
         if can_open {
             let open_file = file.clone();
             actions = actions.child(
                 Button::new("Open")
                     .variant(ButtonVariant::Neutral)
                     .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut App| s.download_workspace_file(open_file.clone(), true))
+                    .on_press(move |s: &mut App| s.download_workspace_file_from(open_file.clone(), origin, true))
                     .build(k)
                     .key(format!("files-browser-open-{id}")),
             );
@@ -482,7 +508,7 @@ fn browser_row(app: &App, home: &Home, item: &BrowserFile, index: usize, selecte
             Button::new("Download")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press(move |s: &mut App| s.download_workspace_file(dl_file.clone(), false))
+                .on_press(move |s: &mut App| s.download_workspace_file_from(dl_file.clone(), origin, false))
                 .build(k)
                 .key(format!("files-browser-dl-{id}")),
         );

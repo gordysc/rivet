@@ -1872,7 +1872,10 @@ fn files_tab(app: &App, home: &Home, channel: &Channel, k: &Kit, compact: bool) 
                         Button::new("Download")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut App| s.download_workspace_file(dl_file.clone(), false))
+                            .on_press(move |s: &mut App| {
+                                let origin = s.home.as_ref().and_then(|h| h.files.origin_for(dl_file.id));
+                                s.download_workspace_file_from(dl_file.clone(), origin, false);
+                            })
                             .build(k)
                             .key(format!("details-file-dl-{}", file.id)),
                     ),

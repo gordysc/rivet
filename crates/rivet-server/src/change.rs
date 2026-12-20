@@ -14,7 +14,10 @@
 //! Use [`Change::db`] for every query in between, never `app.db`. Taking a second connection while
 //! holding one can leave every request waiting for a connection that only another could give back.
 
+use std::sync::Arc;
+
 use anyhow::Context as _;
+use jiff::Timestamp;
 use rivet_core::{ApiError, ChannelId, Event, EventSeq, MemberId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, Postgres, Transaction};
@@ -22,6 +25,7 @@ use uuid::Uuid;
 
 use crate::auth::Actor;
 use crate::bus::{Bus, Notice};
+use crate::metrics::Metrics;
 use crate::{App, Result};
 
 /// Who may know about an event.
@@ -74,10 +78,19 @@ pub struct Change {
     tx: Transaction<'static, Postgres>,
     /// Tells every server to look at the log, after the commit.
     bus: Bus,
+    /// Records durable events published when this change commits.
+    metrics: Arc<Metrics>,
     /// The workspace that changes.
     workspace: WorkspaceId,
+    /// Log position when this change began, used to count events published on commit.
+    initial_seq: EventSeq,
     /// The position of the last event in the log, counting those logged here.
     seq: EventSeq,
+    /// Timestamp from `app.now()` stamped on events logged by this change.
+    now: Timestamp,
+    /// Earlier workspaces flushed in strictly ascending ID order before [`Self::advance_workspace`],
+    /// paired with the number of events they logged. Empty for single-workspace changes.
+    completed: Vec<(WorkspaceId, u64)>,
 }
 
 impl Change {
@@ -89,7 +102,7 @@ impl Change {
     ///
     /// When the workspace doesn't exist, or when `actor` is no longer an active member of it.
     pub async fn begin(app: &App, actor: Actor) -> Result<(Self, Actor)> {
-        let mut change = Self::within(app, app.db.begin().await?, actor.workspace).await?;
+        let mut change = Self::within(app, app.begin_db().await?, actor.workspace).await?;
         let actor = actor.refresh(change.db(), app.now()).await?;
         Ok((change, actor))
     }
@@ -101,7 +114,7 @@ impl Change {
     ///
     /// When there's no such workspace.
     pub async fn begin_background(app: &App, workspace: WorkspaceId) -> Result<Self> {
-        Self::within(app, app.db.begin().await?, workspace).await
+        Self::within(app, app.begin_db().await?, workspace).await
     }
 
     /// Starts changing a workspace if no other change holds its lock right now.
@@ -113,12 +126,22 @@ impl Change {
     ///
     /// When the database does.
     pub async fn try_begin(app: &App, workspace: WorkspaceId) -> Result<Option<Self>> {
-        let mut tx = app.db.begin().await?;
+        let mut tx = app.begin_db().await?;
         let seq = sqlx::query_scalar("select event_seq from workspaces where id = $1 for no key update skip locked")
             .bind(workspace)
             .fetch_optional(&mut *tx)
             .await?;
-        Ok(seq.map(|seq| Self { tx, bus: app.bus.clone(), workspace, seq }))
+        let now = app.now();
+        Ok(seq.map(|seq| Self {
+            tx,
+            bus: app.bus.clone(),
+            metrics: Arc::clone(&app.metrics),
+            workspace,
+            initial_seq: seq,
+            seq,
+            completed: Vec::new(),
+            now,
+        }))
     }
 
     /// Goes on from a transaction that has done something else first, such as adding the workspace.
@@ -134,7 +157,47 @@ impl Change {
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| ApiError::not_found("That workspace doesn't exist."))?;
-        Ok(Self { tx, bus: app.bus.clone(), workspace, seq })
+        Ok(Self {
+            tx,
+            bus: app.bus.clone(),
+            metrics: Arc::clone(&app.metrics),
+            workspace,
+            initial_seq: seq,
+            seq,
+            completed: Vec::new(),
+            now: app.now(),
+        })
+    }
+
+    /// Flushes the current workspace's `event_seq` and locks `next_workspace` inside the same
+    /// transaction so multi-workspace writes (such as SCIM deactivation across an organisation)
+    /// stay atomic and strictly follow ascending [`WorkspaceId`] order (Tier 5 of the global lock
+    /// order documented on [`crate::sso::domain_lock_key`]).
+    ///
+    /// # Errors
+    ///
+    /// When `next_workspace` is not strictly greater than the current workspace ID, when
+    /// `next_workspace` does not exist, or when Postgres fails.
+    pub(crate) async fn advance_workspace(&mut self, next_workspace: WorkspaceId) -> Result<()> {
+        if next_workspace <= self.workspace {
+            return Err(anyhow::anyhow!("workspaces in one transaction must be locked in strictly ascending ID order").into());
+        }
+        sqlx::query("update workspaces set event_seq = $2 where id = $1")
+            .bind(self.workspace)
+            .bind(self.seq)
+            .execute(&mut *self.tx)
+            .await?;
+        let published = u64::try_from(self.seq.0.saturating_sub(self.initial_seq.0)).unwrap_or(0);
+        self.completed.push((self.workspace, published));
+        let seq = sqlx::query_scalar("select event_seq from workspaces where id = $1 for no key update")
+            .bind(next_workspace)
+            .fetch_optional(&mut *self.tx)
+            .await?
+            .ok_or_else(|| ApiError::not_found("That workspace doesn't exist."))?;
+        self.workspace = next_workspace;
+        self.initial_seq = seq;
+        self.seq = seq;
+        Ok(())
     }
 
     /// The transaction, to read and write rows with.
@@ -152,6 +215,12 @@ impl Change {
     #[must_use]
     pub fn position(&self) -> EventSeq {
         self.seq
+    }
+
+    /// The server clock timestamp captured when this change started.
+    #[must_use]
+    pub fn now(&self) -> Timestamp {
+        self.now
     }
 
     /// Takes the next position, for a row that must hold the position of its own event. Log that
@@ -179,14 +248,19 @@ impl Change {
     pub async fn log_at(&mut self, seq: EventSeq, audience: Audience, event: &Event) -> Result<()> {
         let payload = serde_json::to_string(event).context("couldn't write an event as JSON")?;
         let (kind, id) = audience.columns();
-        sqlx::query("insert into events (workspace_id, seq, audience, audience_id, payload) values ($1, $2, $3, $4, $5::json)")
-            .bind(self.workspace)
-            .bind(seq)
-            .bind(kind)
-            .bind(id)
-            .bind(payload)
-            .execute(&mut *self.tx)
-            .await?;
+        sqlx::query(
+            "insert into events (workspace_id, seq, audience, audience_id, payload, created_at, message_id)
+             values ($1, $2, $3, $4, $5::json, $6, $7)",
+        )
+        .bind(self.workspace)
+        .bind(seq)
+        .bind(kind)
+        .bind(id)
+        .bind(payload)
+        .bind(jiff_sqlx::Timestamp::from(self.now))
+        .bind(event.message_id())
+        .execute(&mut *self.tx)
+        .await?;
         Ok(())
     }
 
@@ -203,6 +277,8 @@ impl Change {
         let mut kinds = Vec::with_capacity(entries.len());
         let mut ids = Vec::with_capacity(entries.len());
         let mut payloads = Vec::with_capacity(entries.len());
+        // Retention finds and scrubs the events of an expired message by this ID.
+        let mut message_ids = Vec::with_capacity(entries.len());
         for (audience, event) in entries {
             let payload = serde_json::to_string(event).context("couldn't write an event as JSON")?;
             let (kind, id) = audience.columns();
@@ -210,18 +286,21 @@ impl Change {
             kinds.push(kind);
             ids.push(id);
             payloads.push(payload);
+            message_ids.push(event.message_id());
         }
         sqlx::query(
-            "insert into events (workspace_id, seq, audience, audience_id, payload)
-             select $1, t.seq, t.audience, t.audience_id, t.payload::json
-               from unnest($2::bigint[], $3::text[], $4::uuid[], $5::text[])
-                 as t(seq, audience, audience_id, payload)",
+            "insert into events (workspace_id, seq, audience, audience_id, payload, created_at, message_id)
+             select $1, t.seq, t.audience, t.audience_id, t.payload::json, $7, t.message_id
+               from unnest($2::bigint[], $3::text[], $4::uuid[], $5::text[], $6::uuid[])
+                 as t(seq, audience, audience_id, payload, message_id)",
         )
         .bind(self.workspace)
         .bind(&seqs)
         .bind(&kinds)
         .bind(&ids)
         .bind(&payloads)
+        .bind(&message_ids)
+        .bind(jiff_sqlx::Timestamp::from(self.now))
         .execute(&mut *self.tx)
         .await?;
         Ok(())
@@ -239,6 +318,13 @@ impl Change {
             .execute(&mut *self.tx)
             .await?;
         self.tx.commit().await?;
+        let current_published = u64::try_from(self.seq.0.saturating_sub(self.initial_seq.0)).unwrap_or(0);
+        let mut total_published = current_published;
+        for (workspace, published) in self.completed {
+            total_published = total_published.saturating_add(published);
+            self.bus.publish(Notice::Grew { workspace }).await;
+        }
+        self.metrics.record_events_published(total_published);
         self.bus.publish(Notice::Grew { workspace: self.workspace }).await;
         Ok(())
     }

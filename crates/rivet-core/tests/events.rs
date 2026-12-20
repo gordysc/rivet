@@ -5,6 +5,7 @@ use std::fs;
 
 use jiff::Timestamp;
 use rivet_core::Event;
+use rivet_core::compliance::RetentionPolicy;
 use rivet_core::notify::ChannelOverride;
 use serde_json::{Value, json};
 
@@ -69,6 +70,8 @@ stored_events!(
     EmojiUpdated,
     EmojiRemoved,
     ActivityUpdated,
+    MessagesPurged,
+    Redacted,
 );
 
 /// Each stored event still decodes and keeps every value the server wrote.
@@ -90,12 +93,20 @@ fn stored_events_survive_replay() {
         missing.remove(name);
 
         match &event {
-            Event::ChannelUpdated { channel } if stored["channel"].get("is_default").is_none() => {
-                assert!(!channel.is_default, "{file}: missing is_default must mean false");
+            Event::ChannelUpdated { channel } => {
+                if stored["channel"].get("is_default").is_none() {
+                    assert!(!channel.is_default, "{file}: missing is_default must mean false");
+                }
+                if stored["channel"].get("retention").is_none() {
+                    assert_eq!(channel.retention, None, "{file}: missing retention must mean None");
+                }
             }
             Event::ChannelJoined { entry } => {
                 if stored["entry"]["channel"].get("is_default").is_none() {
                     assert!(!entry.channel.is_default, "{file}: missing is_default must mean false");
+                }
+                if stored["entry"]["channel"].get("retention").is_none() {
+                    assert_eq!(entry.channel.retention, None, "{file}: missing retention must mean None");
                 }
                 if stored["entry"]["membership"].get("notifications").is_none() {
                     assert_eq!(
@@ -121,6 +132,13 @@ fn stored_events_survive_replay() {
                         workspace.settings.manage_apps,
                         rivet_core::workspace::WhoCan::Admins,
                         "{file}: missing manage_apps must default to admins"
+                    );
+                }
+                if settings.and_then(|s| s.get("message_retention")).is_none() {
+                    assert_eq!(
+                        workspace.settings.message_retention,
+                        RetentionPolicy::Forever,
+                        "{file}: missing message_retention must mean Forever"
                     );
                 }
             }

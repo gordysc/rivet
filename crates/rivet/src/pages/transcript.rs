@@ -1,5 +1,7 @@
 //! A conversation: a channel's messages or a thread's, day by day, newest at the bottom.
 
+use std::ops::Range;
+
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
@@ -12,7 +14,7 @@ use rune::{El, GrowthSpec, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, te
 use rune_kit::{Kit, ScrollBar};
 use uuid::Uuid;
 
-use crate::app::{App, Home, Place};
+use crate::app::{App, Connection, Home, Place};
 use crate::pages::forward;
 use crate::pages::message_actions::{self, ActionContext, MenuAnchor};
 use crate::pages::profile;
@@ -79,6 +81,8 @@ pub struct Transcript {
     highlight: Option<(MessageId, Timestamp)>,
     /// Message waiting to be scrolled into view on the next layout pass after its page loads.
     pending_scroll: Option<MessageId>,
+    /// Range of [`Self::rows`] indices currently visible in the scroll viewport, reported by Rune.
+    visible_rows: Option<Range<usize>>,
 }
 
 impl Transcript {
@@ -286,12 +290,51 @@ impl Transcript {
         self.load_version = self.load_version.wrapping_add(1);
     }
 
+    /// Clears a previous load failure so the transcript retries automatically when back online.
+    pub fn clear_failed(&mut self) {
+        if self.failed.take().is_some() {
+            self.load_version = self.load_version.wrapping_add(1);
+        }
+    }
+
     /// Returns the loaded [`Timeline`] for this transcript from `store`, if any.
     ///
     /// The lifetime `'a` ties the returned reference to `store` rather than `self`.
     pub(crate) fn timeline<'a>(&self, store: &'a Store) -> Option<&'a Timeline> {
         let place = self.place?;
         place.thread.map_or_else(|| store.timeline(place.channel), |thread| store.thread(thread))
+    }
+
+    /// Records the visible slice of display rows reported by the virtual list, returning `true`
+    /// when the range changed.
+    pub fn set_visible_rows(&mut self, range: Range<usize>) -> bool {
+        if self.visible_rows.as_ref() == Some(&range) {
+            return false;
+        }
+        self.visible_rows = Some(range);
+        true
+    }
+
+    /// Maps the currently visible display-row slice to the corresponding [`Timeline::items`]
+    /// index span, or `None` before the first layout pass or when no message rows are visible.
+    #[must_use]
+    pub fn visible_item_range(&self) -> Option<Range<usize>> {
+        let range = self.visible_rows.as_ref()?;
+        let len = self.rows.len();
+        let start = range.start.min(len);
+        let end = range.end.min(len);
+        if start >= end {
+            return None;
+        }
+        let mut first: Option<usize> = None;
+        let mut last: Option<usize> = None;
+        for row in &self.rows[start..end] {
+            if let Row::Item { index, .. } = *row {
+                first = Some(first.map_or(index, |cur| cur.min(index)));
+                last = Some(last.map_or(index, |cur| cur.max(index)));
+            }
+        }
+        first.zip(last).map(|(lo, hi)| lo..hi + 1)
     }
 
     /// Brings the rows up to date with the messages. Does nothing when no message has changed.
@@ -302,6 +345,9 @@ impl Transcript {
             return;
         }
         self.rows = rows(timeline.items(), self.unread_after, self.manual_unread, store.me().id, zone);
+        if self.rows.is_empty() {
+            self.visible_rows = None;
+        }
         self.version = Some(version);
     }
 }
@@ -444,7 +490,16 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
             theme::tokens(k).reduced_motion,
             k.dark,
             ui.prefs,
-        ));
+        ))
+        .on_visible_rows(move |s: &mut App, range| {
+            let changed = s.home.as_mut().and_then(|home| home.transcript_at(place)).is_some_and(|tr| tr.set_visible_rows(range));
+            if !changed {
+                return false;
+            }
+            let before = s.home.as_ref().map(|h| h.files.version());
+            s.request_file_previews();
+            s.home.as_ref().map(|h| h.files.version()) != before
+        });
     if let Some(active) = active_descendant {
         rows = rows.active_descendant(active);
     }
@@ -1299,6 +1354,9 @@ struct Pending<'a> {
 fn pending(app: &App, home: &Home, k: &Kit, place: Place, message: &Pending<'_>) -> El {
     let compact = app.preferences.density == Density::Compact;
     let pending_files = home.attach.pending_files(message.nonce);
+    let cached_file_count =
+        if pending_files.is_empty() { home.store.pending_send(message.nonce).map_or(0, |pending| pending.files.len()) } else { 0 };
+    let missing_files = home.store.pending_missing_files(message.nonce);
     let mut body = col().w_full().min_w(0.0).gap(if compact { 3.0 } else { 6.0 });
     let mut content = col().w_full().min_w(0.0).gap(if compact { 3.0 } else { 6.0 });
     if !message.text.is_empty() {
@@ -1306,21 +1364,31 @@ fn pending(app: &App, home: &Home, k: &Kit, place: Place, message: &Pending<'_>)
     }
     if !pending_files.is_empty() {
         content = content.child(attach::message_files(k, pending_files, compact));
+    } else if cached_file_count > 0 {
+        let label = if cached_file_count == 1 { "1 attached file".to_owned() } else { format!("{cached_file_count} attached files") };
+        content = content.child(text(label).font(k.ty.text_small).color(k.c.text_muted));
     }
     match message.failed {
-        None => body = body.child(content.opacity(0.6)),
+        None => {
+            body = body.child(content.opacity(0.6));
+            if home.connection != Connection::Online {
+                body = body.child(text("Waiting to send").font(k.ty.small).color(k.c.text_faint));
+            }
+        }
         Some(reason) => {
             let (nonce, again) = (message.nonce, message.text.to_owned());
-            body = body.child(content).child(
-                row()
-                    .gap(8.0)
-                    .flex_wrap()
-                    .center_y()
-                    .child(icon(&icons::ALERT, k.text_size(14.0)).color(k.c.danger.icon).a11y_hidden())
-                    .child(text(format!("Not sent. {reason}")).font(k.ty.text_small).color(k.c.danger.fg).wrap().shrink().min_w(0.0))
-                    .child(widgets::quiet(k, "Try again", move |s: &mut App| s.retry(place, nonce, again.clone())).focus_group_item(false))
-                    .child(widgets::quiet(k, "Discard", move |s: &mut App| s.discard(nonce)).focus_group_item(false)),
-            );
+            let mut status = row()
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(icon(&icons::ALERT, k.text_size(14.0)).color(k.c.danger.icon).a11y_hidden())
+                .child(text(format!("Not sent. {reason}")).font(k.ty.text_small).color(k.c.danger.fg).wrap().shrink().min_w(0.0));
+            if !missing_files {
+                status = status
+                    .child(widgets::quiet(k, "Try again", move |s: &mut App| s.retry(place, nonce, again.clone())).focus_group_item(false));
+            }
+            status = status.child(widgets::quiet(k, "Discard", move |s: &mut App| s.discard(nonce)).focus_group_item(false));
+            body = body.child(content).child(status);
         }
     }
     let row_id = message.nonce.to_string();

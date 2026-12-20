@@ -498,6 +498,8 @@ fn stale_answers_never_replace_newer_data_or_close_another_editor() {
     rt.update(|s, _| {
         s.profile.status_dialog.as_mut().unwrap().text = TextEdit::new("Local edit");
     });
+    // Draw the edit view first: the last frame still shows the first editor's disabled button.
+    settle(&mut rt);
     press(&mut rt, "status-save");
     let edit_s2 = rt.state.backend.take_call(EditScheduledStatus::NAME).expect("edit s2 call");
 
@@ -607,4 +609,236 @@ fn other_peoples_profiles_never_show_a_scheduled_status() {
     assert!(rt.find("profile-next-scheduled").is_none(), "other people's profiles must not show scheduled statuses");
     let leaked = rt.elements().into_iter().any(|el| el.label.as_deref().is_some_and(|l| l.contains("Private dentist")));
     assert!(!leaked, "owner's scheduled status text must never appear on another person's profile");
+}
+
+/// Editing only text, pause, or one time field preserves untouched original start/end timestamps,
+/// including sub-minute seconds and a second-occurrence fall-back offset (EST vs EDT).
+#[test]
+fn editing_text_or_pause_preserves_original_start_and_end_timestamps() {
+    // Day before fall-back in America/New_York (`2026-11-01` repeats 1:00..2:00 AM).
+    let pre_fall: Timestamp = "2026-10-31T16:00:00Z".parse().unwrap();
+    let ny = TimeZone::get("America/New_York").expect("New York zone");
+    let (mut rt, _, _) = window_with(pre_fall, ny.clone(), Some("America/New_York"), DEFAULT_SIZE);
+
+    // 2026-11-01T06:30:45Z is the SECOND 1:30 AM (EST, -05:00) with 45 seconds.
+    // 2026-11-01T07:45:30Z is 2:45:30 AM EST with 30 seconds.
+    let orig_start: Timestamp = "2026-11-01T06:30:45Z".parse().unwrap();
+    let orig_end: Timestamp = "2026-11-01T07:45:30Z".parse().unwrap();
+    let s1 = sample_scheduled(1, "zzz", "Overnight", orig_start, Some(orig_end), false);
+
+    rt.update(|s, _| {
+        s.home.as_mut().unwrap().store.set_scheduled_statuses(ScheduledStatusesOutput { statuses: vec![s1.clone()], seq: EventSeq(10) });
+        s.profile.scheduled.load = ScheduledLoadState::Loaded;
+    });
+    rt.update(|s, tx| s.open_scheduled_statuses_dialog(tx));
+    settle(&mut rt);
+
+    // 1. Edit only text and pause_notifications: neither start nor end moves.
+    press(&mut rt, &format!("status-scheduled-edit-{}", s1.id));
+    assert!(rt.find("status-start-tz-note").is_some(), "fall-back start shows repeated-hour note");
+    rt.update(|s, _| {
+        s.profile.status_dialog.as_mut().unwrap().text = TextEdit::new("Overnight maintenance");
+    });
+    press(&mut rt, "status-pause-switch");
+    press(&mut rt, "status-save");
+
+    let optimistic = &rt.state.scheduled_statuses_view()[0];
+    assert_eq!(optimistic.starts_at, orig_start, "untouched start preserves seconds and EST offset");
+    assert_eq!(optimistic.ends_at, Some(orig_end), "untouched end preserves seconds");
+
+    let call = rt.state.backend.take_call(EditScheduledStatus::NAME).expect("members.editScheduledStatus called");
+    assert_eq!(call.request["text"], "Overnight maintenance");
+    assert_eq!(call.request["pause_notifications"], true);
+    assert!(call.request["starts_at"].is_null(), "untouched starts_at must be omitted");
+    assert!(call.request.get("ends_at").is_none(), "untouched ends_at must be Update::Keep (omitted)");
+
+    let confirmed_1 = ScheduledStatus { text: "Overnight maintenance".into(), pause_notifications: true, ..s1.clone() };
+    rt.update(|s, _| call.deliver(s, Ok(confirmed_1.clone())));
+    settle(&mut rt);
+
+    // 2. Edit only start: end stays untouched (preserving its 30 seconds).
+    press(&mut rt, &format!("status-scheduled-edit-{}", s1.id));
+    rt.update(|s, _| {
+        s.profile.status_dialog.as_mut().unwrap().start_dt.set_value(Some(dt(2026, 11, 1, 0, 30)));
+    });
+    press(&mut rt, "status-save");
+    let call_2 = rt.state.backend.take_call(EditScheduledStatus::NAME).expect("second edit called");
+    let new_start: Timestamp = "2026-11-01T04:30:00Z".parse().unwrap();
+    assert_eq!(call_2.request["starts_at"].as_str(), Some("2026-11-01T04:30:00Z"));
+    assert!(call_2.request.get("ends_at").is_none(), "editing start alone keeps original end");
+    let confirmed_2 = ScheduledStatus { starts_at: new_start, ..confirmed_1 };
+    rt.update(|s, _| call_2.deliver(s, Ok(confirmed_2)));
+    settle(&mut rt);
+
+    // 3. Edit only end: start (re-seeded with EST + seconds) stays untouched.
+    let s2 = sample_scheduled(2, "zzz", "Second", orig_start, Some(orig_end), false);
+    rt.update(|s, _| {
+        s.apply(Update::Event { seq: EventSeq(15), event: Event::ScheduledStatusUpdated { status: s2.clone() } });
+    });
+    settle(&mut rt);
+    press(&mut rt, &format!("status-scheduled-edit-{}", s2.id));
+    rt.update(|s, _| {
+        s.profile.status_dialog.as_mut().unwrap().end_dt.set_value(Some(dt(2026, 11, 1, 3, 0)));
+    });
+    press(&mut rt, "status-save");
+    let call_3 = rt.state.backend.take_call(EditScheduledStatus::NAME).expect("third edit called");
+    assert!(call_3.request["starts_at"].is_null(), "editing end alone keeps original EST start with seconds");
+    assert_eq!(call_3.request["ends_at"].as_str(), Some("2026-11-01T08:00:00Z"));
+}
+
+/// Late create, edit, and cancel replies from before a workspace reload never write stale overlays
+/// over the fresh reloaded snapshot, while still settling the dialog and reporting errors.
+#[test]
+fn late_create_edit_and_cancel_replies_after_workspace_reload_do_not_hide_fresh_snapshot() {
+    let (mut rt, me_id, bob_id) = window_with(base_now(), TimeZone::UTC, Some("UTC"), DEFAULT_SIZE);
+    let s1 = sample_scheduled(1, "calendar", "Original", base_now().checked_add(SignedDuration::from_hours(2)).unwrap(), None, false);
+    let s2 = sample_scheduled(2, "coffee", "Keep me", base_now().checked_add(SignedDuration::from_hours(4)).unwrap(), None, false);
+    rt.update(|s, _| {
+        s.home
+            .as_mut()
+            .unwrap()
+            .store
+            .set_scheduled_statuses(ScheduledStatusesOutput { statuses: vec![s1.clone(), s2.clone()], seq: EventSeq(10) });
+        s.profile.scheduled.load = ScheduledLoadState::Loaded;
+    });
+
+    // Helper closure simulating a same-workspace `Update::Reload` + fresh list snapshot at `seq`.
+    let reload_with = |rt: &mut Runtime<RivetApp>, statuses: Vec<ScheduledStatus>, seq: EventSeq| {
+        let me = Member { time_zone: Some("UTC".into()), ..samples::member() };
+        let bob = Member { id: bob_id, display_name: "Bob".into(), full_name: "Bob Teammate".into(), ..samples::member() };
+        let boot = BootOutput { workspace: samples::workspace(), me: me_id, members: vec![me, bob], seq, ..samples::boot() };
+        rt.update(|s, _| s.show(Store::new(boot).expect("valid reload boot")));
+        let list_call = rt.state.backend.take_call(ListScheduledStatuses::NAME).expect("reload refetches scheduled list");
+        rt.update(|s, _| list_call.deliver(s, Ok(ScheduledStatusesOutput { statuses, seq })));
+        settle(rt);
+    };
+
+    // 1. Pre-reload Edit Ok: fresh reloaded data survives, and the dialog stops being busy.
+    rt.update(|s, tx| s.open_scheduled_statuses_dialog(tx));
+    settle(&mut rt);
+    press(&mut rt, &format!("status-scheduled-edit-{}", s1.id));
+    rt.update(|s, _| s.profile.status_dialog.as_mut().unwrap().text = TextEdit::new("Stale pre-reload edit"));
+    press(&mut rt, "status-save");
+    let pre_reload_edit = rt.state.backend.take_call(EditScheduledStatus::NAME).expect("pre-reload edit sent");
+    assert!(rt.state.profile.status_dialog.as_ref().unwrap().saving);
+
+    let fresh_s1 = ScheduledStatus { text: "Fresh after reload".into(), ..s1.clone() };
+    reload_with(&mut rt, vec![fresh_s1.clone(), s2.clone()], EventSeq(20));
+
+    let stale_edit_reply = ScheduledStatus { text: "Stale pre-reload edit".into(), ..s1.clone() };
+    rt.update(|s, _| pre_reload_edit.deliver(s, Ok(stale_edit_reply)));
+    settle(&mut rt);
+    let shown_s1 = rt.state.scheduled_statuses_view().into_iter().find(|item| item.id == s1.id).expect("s1 present");
+    assert_eq!(shown_s1.text, "Fresh after reload", "late pre-reload edit reply must not hide reloaded snapshot");
+    assert!(!rt.state.profile.status_dialog.as_ref().unwrap().saving, "dialog must not stay busy");
+    assert!(rt.state.profile.status_dialog.as_ref().unwrap().editing.is_none());
+
+    // 2. Pre-reload Edit Err: dialog clears busy state and shows the error message.
+    press(&mut rt, &format!("status-scheduled-edit-{}", s1.id));
+    rt.update(|s, _| s.profile.status_dialog.as_mut().unwrap().text = TextEdit::new("Will fail"));
+    press(&mut rt, "status-save");
+    let pre_reload_edit_err = rt.state.backend.take_call(EditScheduledStatus::NAME).expect("second edit sent");
+    reload_with(&mut rt, vec![fresh_s1.clone(), s2.clone()], EventSeq(25));
+    rt.update(|s, _| pre_reload_edit_err.deliver_err(s, ApiError::invalid("Status text must be one line.")));
+    settle(&mut rt);
+    let dialog = rt.state.profile.status_dialog.as_ref().expect("edit dialog still open");
+    assert!(!dialog.saving, "dialog must not stay busy after pre-reload error");
+    assert_eq!(dialog.text_error.as_deref(), Some("Status text must be one line."));
+
+    // 3. Pre-reload Create Ok: does not inject a stale upsert over the fresh snapshot and closes cleanly.
+    rt.update(|s, tx| s.open_schedule_status_compose(tx));
+    settle(&mut rt);
+    rt.update(|s, _| {
+        let d = s.profile.status_dialog.as_mut().unwrap();
+        d.text = TextEdit::new("Pre-reload created");
+        d.start_dt.set_value(Some(dt(2026, 6, 16, 10, 0)));
+    });
+    press(&mut rt, "status-save");
+    let pre_reload_create = rt.state.backend.take_call(ScheduleStatus::NAME).expect("pre-reload create sent");
+    reload_with(&mut rt, vec![fresh_s1.clone(), s2.clone()], EventSeq(30));
+
+    let created = sample_scheduled(9, "", "Pre-reload created", "2026-06-16T10:00:00Z".parse().unwrap(), None, false);
+    rt.update(|s, _| pre_reload_create.deliver(s, Ok(created.clone())));
+    settle(&mut rt);
+    assert!(
+        rt.state.scheduled_statuses_view().iter().all(|item| item.id != created.id),
+        "pre-reload create reply must not insert stale overlay over reloaded snapshot"
+    );
+    assert!(rt.state.profile.status_dialog.is_none(), "compose dialog closes instead of staying busy");
+
+    // 4. Pre-reload Cancel Ok and Err: Ok does not hide reloaded status; Err still reports a toast.
+    rt.update(|s, tx| s.open_scheduled_statuses_dialog(tx));
+    settle(&mut rt);
+    press(&mut rt, &format!("status-scheduled-cancel-{}", s2.id));
+    press(&mut rt, &format!("status-scheduled-cancel-confirm-{}", s2.id));
+    let pre_reload_cancel_ok = rt.state.backend.take_call(CancelScheduledStatus::NAME).expect("pre-reload cancel sent");
+    reload_with(&mut rt, vec![fresh_s1.clone(), s2.clone()], EventSeq(35));
+    rt.update(|s, _| pre_reload_cancel_ok.deliver(s, Ok(Empty {})));
+    settle(&mut rt);
+    assert!(
+        rt.state.scheduled_statuses_view().iter().any(|item| item.id == s2.id),
+        "pre-reload cancel Ok must not hide s2 from fresh reloaded snapshot"
+    );
+
+    press(&mut rt, &format!("status-scheduled-cancel-{}", s2.id));
+    press(&mut rt, &format!("status-scheduled-cancel-confirm-{}", s2.id));
+    let pre_reload_cancel_err = rt.state.backend.take_call(CancelScheduledStatus::NAME).expect("second cancel sent");
+    reload_with(&mut rt, vec![fresh_s1, s2], EventSeq(40));
+    rt.update(|s, _| {
+        pre_reload_cancel_err.deliver_err(s, ApiError::new(ErrorCode::Conflict, "That scheduled status has already started."))
+    });
+    let last_toast = rt.state.toasts.last().expect("cancel error toast preserved");
+    assert!(last_toast.error && last_toast.text.contains("already started"));
+}
+
+/// Choosing Clear after -> Custom after picking a future start defaults the end time to one hour
+/// after the chosen start rather than one hour after the dialog opened.
+#[test]
+fn custom_end_defaults_relative_to_chosen_future_start() {
+    let (mut rt, _, _) = window_with(base_now(), TimeZone::UTC, Some("UTC"), DEFAULT_SIZE);
+    rt.update(|s, _| s.profile.scheduled.load = ScheduledLoadState::Loaded);
+
+    // 1. From `open_status_dialog`: `end_dt` stays empty until Custom is chosen, then follows chosen start.
+    rt.update(|s, tx| s.open_status_dialog(tx));
+    settle(&mut rt);
+    assert!(rt.state.profile.status_dialog.as_ref().unwrap().end_dt.is_empty());
+
+    press(&mut rt, "status-start-later");
+    rt.update(|s, _| {
+        s.profile.status_dialog.as_mut().unwrap().start_dt.set_value(Some(dt(2026, 6, 20, 9, 0)));
+    });
+    settle(&mut rt);
+    press(&mut rt, "status-clear-custom");
+    assert_eq!(
+        rt.state.profile.status_dialog.as_ref().unwrap().end_dt.value(),
+        Some(dt(2026, 6, 20, 10, 0)),
+        "custom end should default to 1 hour after the chosen future start"
+    );
+
+    // 2. Switching from Now + unedited Custom to Later updates the default end to follow Later.
+    rt.update(|s, tx| s.open_status_dialog(tx));
+    settle(&mut rt);
+    press(&mut rt, "status-clear-custom");
+    assert_eq!(rt.state.profile.status_dialog.as_ref().unwrap().end_dt.value(), Some(dt(2026, 6, 15, 15, 0)));
+    press(&mut rt, "status-start-later");
+    assert_eq!(
+        rt.state.profile.status_dialog.as_ref().unwrap().end_dt.value(),
+        Some(dt(2026, 6, 15, 15, 30)),
+        "unedited custom end updates to 1 hour after the default Later start (14:30)"
+    );
+
+    // 3. From `open_schedule_status_compose` ("Schedule a status"): also defaults relative to chosen start.
+    rt.update(|s, tx| s.open_schedule_status_compose(tx));
+    settle(&mut rt);
+    assert!(rt.state.profile.status_dialog.as_ref().unwrap().end_dt.is_empty());
+    rt.update(|s, _| {
+        s.profile.status_dialog.as_mut().unwrap().start_dt.set_value(Some(dt(2026, 6, 25, 13, 30)));
+    });
+    settle(&mut rt);
+    press(&mut rt, "status-clear-custom");
+    assert_eq!(
+        rt.state.profile.status_dialog.as_ref().unwrap().end_dt.value(),
+        Some(dt(2026, 6, 25, 14, 30)),
+        "custom end from schedule-compose should follow the chosen start"
+    );
 }

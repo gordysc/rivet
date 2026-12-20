@@ -9,11 +9,26 @@ use rivet_core::saved::{SavedEntry, SavedState};
 use rivet_core::{ApiError, ChannelId, Empty, Event, EventSeq, MemberId, MessageId, ReminderId, WorkspaceId};
 use sqlx::{Postgres, QueryBuilder};
 use tokio::time::{self, MissedTickBehavior};
+use tracing::Instrument as _;
 
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
+use crate::metrics::Worker;
 use crate::rpc::Rpc;
 use crate::{App, Error, Result, members, messages, scheduled, scheduled_statuses};
+
+/// Converts an optional oldest due timestamp into a non-negative [`Duration`] relative to `now`.
+pub(crate) fn due_age(now: Timestamp, oldest: Option<jiff_sqlx::Timestamp>) -> Duration {
+    oldest.map_or(Duration::ZERO, |due| Duration::try_from(now.duration_since(due.to_jiff())).unwrap_or(Duration::ZERO))
+}
+
+/// Outcome of one batched due-work pass across workspaces.
+pub(crate) struct DuePassOutcome {
+    /// Whether more due rows likely remain to drain immediately.
+    pub(crate) more: bool,
+    /// Whether any workspace batch failed during this pass.
+    pub(crate) had_failure: bool,
+}
 
 /// How often the background worker checks for due reminders, saved items and scheduled messages.
 const DUE_INTERVAL: Duration = Duration::from_millis(200);
@@ -331,16 +346,24 @@ pub(crate) async fn on_channel_deleted(change: &mut Change, channel: ChannelId, 
 /// [`Change::try_begin`] (`for no key update skip locked`) and locks due rows with
 /// `for update skip locked`, updating rows and logging events in the same transaction.
 pub async fn run_due_work(app: App) {
+    let _worker_guard = app.drain.track_worker();
     let mut tick = time::interval(DUE_INTERVAL);
     // Avoid firing back-to-back ticks if draining a backlog took longer than one interval.
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut backoffs = DueBackoffs::default();
     loop {
-        tick.tick().await;
-        if app.db.is_closed() {
+        tokio::select! {
+            biased;
+            () = app.drain.wait_stopping() => return,
+            _ = tick.tick() => {}
+        }
+        if app.db.is_closed() || app.drain.is_stopping() {
             return;
         }
         loop {
+            if app.db.is_closed() || app.drain.is_stopping() {
+                return;
+            }
             match run_due_pass(&app, &mut backoffs).await {
                 Ok(true) => {}
                 Ok(false) => break,
@@ -360,11 +383,71 @@ pub async fn run_due_work(app: App) {
 /// Runs one batched pass across reminders, saved items, scheduled messages, and scheduled
 /// statuses, returning `true` when more backlog likely remains to drain immediately.
 async fn run_due_pass(app: &App, backoffs: &mut DueBackoffs) -> Result<bool> {
-    let more_reminders = fire_due_reminders_pass(app, &mut backoffs.reminders).await?;
-    let more_saved = fire_due_saved_pass(app, &mut backoffs.saved).await?;
-    let more_scheduled = scheduled::deliver_due_pass(app, &mut backoffs.scheduled).await?;
-    let more_statuses = scheduled_statuses::process_due_pass(app, &mut backoffs.scheduled_statuses).await?;
-    Ok(more_reminders || more_saved || more_scheduled || more_statuses)
+    let reminders_span = tracing::info_span!("worker.run", worker = Worker::RemindersDue.as_str());
+    let reminders = match fire_due_reminders_pass(app, &mut backoffs.reminders).instrument(reminders_span).await {
+        Ok(outcome) => {
+            app.metrics.record_worker_run(Worker::RemindersDue, !outcome.had_failure);
+            outcome.more
+        }
+        Err(error) => {
+            if !app.db.is_closed() {
+                app.metrics.record_worker_run(Worker::RemindersDue, false);
+            }
+            return Err(error);
+        }
+    };
+    if app.drain.is_stopping() {
+        return Ok(false);
+    }
+
+    let saved_span = tracing::info_span!("worker.run", worker = Worker::SavedDue.as_str());
+    let saved = match fire_due_saved_pass(app, &mut backoffs.saved).instrument(saved_span).await {
+        Ok(outcome) => {
+            app.metrics.record_worker_run(Worker::SavedDue, !outcome.had_failure);
+            outcome.more
+        }
+        Err(error) => {
+            if !app.db.is_closed() {
+                app.metrics.record_worker_run(Worker::SavedDue, false);
+            }
+            return Err(error);
+        }
+    };
+    if app.drain.is_stopping() {
+        return Ok(false);
+    }
+
+    let scheduled_span = tracing::info_span!("worker.run", worker = Worker::ScheduledMessages.as_str());
+    let scheduled = match scheduled::deliver_due_pass(app, &mut backoffs.scheduled).instrument(scheduled_span).await {
+        Ok(outcome) => {
+            app.metrics.record_worker_run(Worker::ScheduledMessages, !outcome.had_failure);
+            outcome.more
+        }
+        Err(error) => {
+            if !app.db.is_closed() {
+                app.metrics.record_worker_run(Worker::ScheduledMessages, false);
+            }
+            return Err(error);
+        }
+    };
+    if app.drain.is_stopping() {
+        return Ok(false);
+    }
+
+    let statuses_span = tracing::info_span!("worker.run", worker = Worker::ScheduledStatuses.as_str());
+    let statuses = match scheduled_statuses::process_due_pass(app, &mut backoffs.scheduled_statuses).instrument(statuses_span).await {
+        Ok(outcome) => {
+            app.metrics.record_worker_run(Worker::ScheduledStatuses, !outcome.had_failure);
+            outcome.more
+        }
+        Err(error) => {
+            if !app.db.is_closed() {
+                app.metrics.record_worker_run(Worker::ScheduledStatuses, false);
+            }
+            return Err(error);
+        }
+    };
+    Ok(reminders || saved || scheduled || statuses)
 }
 
 /// One due reminder row together with its owner and active status.
@@ -380,12 +463,12 @@ struct DueReminderRow {
 }
 
 /// Fires up to one batch of due personal reminders per workspace, isolating per-workspace errors.
-async fn fire_due_reminders_pass(app: &App, backoff: &mut WorkspaceBackoff) -> Result<bool> {
+async fn fire_due_reminders_pass(app: &App, backoff: &mut WorkspaceBackoff) -> Result<DuePassOutcome> {
     let now = pg_timestamp(app.now())?;
     let now_sql = jiff_sqlx::Timestamp::from(now);
     let skipped = backoff.skipped(now);
-    let workspaces: Vec<WorkspaceId> = sqlx::query_scalar(
-        "select workspace_id from reminders
+    let workspaces: Vec<(WorkspaceId, jiff_sqlx::Timestamp)> = sqlx::query_as(
+        "select workspace_id, min(due_at) from reminders
           where fired_at is null and completed_at is null and due_at <= $1
             and not (workspace_id = any($3))
           group by workspace_id order by min(due_at) limit $2",
@@ -395,13 +478,30 @@ async fn fire_due_reminders_pass(app: &App, backoff: &mut WorkspaceBackoff) -> R
     .bind(&skipped)
     .fetch_all(&app.db)
     .await?;
+    let oldest_timestamp = if skipped.is_empty() {
+        workspaces.first().map(|(_, due)| *due)
+    } else {
+        // Measure without the retry-backoff filter using `reminders_due` so stuck workspaces never
+        // hide overdue reminders behind a zero gauge.
+        sqlx::query_scalar(
+            "select min(due_at) from reminders
+              where fired_at is null and completed_at is null and due_at <= $1",
+        )
+        .bind(now_sql)
+        .fetch_one(&app.db)
+        .await?
+    };
+    app.metrics.set_worker_oldest_due_age(Worker::RemindersDue, due_age(now, oldest_timestamp));
     if workspaces.is_empty() {
-        return Ok(false);
+        return Ok(DuePassOutcome { more: false, had_failure: false });
     }
 
     let hit_ws_limit = workspaces.len() >= DUE_WORKSPACES as usize;
     let (mut processed, mut full_batch, mut backed_off) = (0usize, false, 0usize);
-    for workspace in workspaces {
+    for (workspace, _) in workspaces {
+        if app.drain.is_stopping() {
+            return Ok(DuePassOutcome { more: false, had_failure: backed_off > 0 });
+        }
         match fire_due_reminders_workspace(app, workspace, now, now_sql).await {
             Ok(WorkspaceOutcome::Busy) => {}
             Ok(WorkspaceOutcome::Empty) => backoff.record_success(workspace),
@@ -415,13 +515,16 @@ async fn fire_due_reminders_pass(app: &App, backoff: &mut WorkspaceBackoff) -> R
                     return Err(error);
                 }
                 // `%error` uses `Display` and never logs reminder text.
-                tracing::warn!(%workspace, %error, "couldn't fire due reminders for workspace");
+                tracing::warn!(%error, "couldn't fire due reminders for workspace");
                 backoff.record_failure(workspace, app.now());
                 backed_off += 1;
             }
         }
     }
-    Ok((processed > 0 && (full_batch || hit_ws_limit)) || (backed_off > 0 && hit_ws_limit))
+    Ok(DuePassOutcome {
+        more: (processed > 0 && (full_batch || hit_ws_limit)) || (backed_off > 0 && hit_ws_limit),
+        had_failure: backed_off > 0,
+    })
 }
 
 /// Runs one workspace's due-reminder batch in a transaction, rolling back cleanly on error.
@@ -518,12 +621,12 @@ struct DueSavedRow {
 
 /// Fires up to one batch of due saved-item notifications per workspace, isolating per-workspace
 /// errors.
-async fn fire_due_saved_pass(app: &App, backoff: &mut WorkspaceBackoff) -> Result<bool> {
+async fn fire_due_saved_pass(app: &App, backoff: &mut WorkspaceBackoff) -> Result<DuePassOutcome> {
     let now = pg_timestamp(app.now())?;
     let now_sql = jiff_sqlx::Timestamp::from(now);
     let skipped = backoff.skipped(now);
-    let workspaces: Vec<WorkspaceId> = sqlx::query_scalar(
-        "select workspace_id from saved_items
+    let workspaces: Vec<(WorkspaceId, jiff_sqlx::Timestamp)> = sqlx::query_as(
+        "select workspace_id, min(due_at) from saved_items
           where state = 'in_progress' and due_at is not null and due_fired_at is null and due_at <= $1
             and not (workspace_id = any($3))
           group by workspace_id order by min(due_at) limit $2",
@@ -533,13 +636,30 @@ async fn fire_due_saved_pass(app: &App, backoff: &mut WorkspaceBackoff) -> Resul
     .bind(&skipped)
     .fetch_all(&app.db)
     .await?;
+    let oldest_timestamp = if skipped.is_empty() {
+        workspaces.first().map(|(_, due)| *due)
+    } else {
+        // Measure without the retry-backoff filter using `saved_items_due_unfired` so stuck
+        // workspaces never hide overdue saved items.
+        sqlx::query_scalar(
+            "select min(due_at) from saved_items
+              where state = 'in_progress' and due_at is not null and due_fired_at is null and due_at <= $1",
+        )
+        .bind(now_sql)
+        .fetch_one(&app.db)
+        .await?
+    };
+    app.metrics.set_worker_oldest_due_age(Worker::SavedDue, due_age(now, oldest_timestamp));
     if workspaces.is_empty() {
-        return Ok(false);
+        return Ok(DuePassOutcome { more: false, had_failure: false });
     }
 
     let hit_ws_limit = workspaces.len() >= DUE_WORKSPACES as usize;
     let (mut processed, mut full_batch, mut backed_off) = (0usize, false, 0usize);
-    for workspace in workspaces {
+    for (workspace, _) in workspaces {
+        if app.drain.is_stopping() {
+            return Ok(DuePassOutcome { more: false, had_failure: backed_off > 0 });
+        }
         match fire_due_saved_workspace(app, workspace, now, now_sql).await {
             Ok(WorkspaceOutcome::Busy) => {}
             Ok(WorkspaceOutcome::Empty) => backoff.record_success(workspace),
@@ -553,13 +673,16 @@ async fn fire_due_saved_pass(app: &App, backoff: &mut WorkspaceBackoff) -> Resul
                     return Err(error);
                 }
                 // `%error` uses `Display` and never logs message text.
-                tracing::warn!(%workspace, %error, "couldn't fire due saved items for workspace");
+                tracing::warn!(%error, "couldn't fire due saved items for workspace");
                 backoff.record_failure(workspace, app.now());
                 backed_off += 1;
             }
         }
     }
-    Ok((processed > 0 && (full_batch || hit_ws_limit)) || (backed_off > 0 && hit_ws_limit))
+    Ok(DuePassOutcome {
+        more: (processed > 0 && (full_batch || hit_ws_limit)) || (backed_off > 0 && hit_ws_limit),
+        had_failure: backed_off > 0,
+    })
 }
 
 /// Runs one workspace's due saved-items batch in a transaction, rolling back cleanly on error.

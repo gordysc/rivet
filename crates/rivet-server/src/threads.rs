@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use jiff::Timestamp;
 use rivet_core::channel::{Channel, ChannelKind};
+use rivet_core::compliance::RetentionPolicy;
 use rivet_core::message::Message;
 use rivet_core::thread::{
     DEFAULT_PAGE, Follow, FollowedThread, Get, GetOutput, List, ListOutput, MAX_PAGE, MarkRead, PREVIEW_REPLIES, ThreadEntry, ThreadState,
@@ -54,6 +55,8 @@ struct ChannelRow {
     dm_members: Vec<MemberId>,
     /// Position of the latest top-level or broadcast text message.
     last_seq: EventSeq,
+    /// Per-channel retention override (`None` = inherit, `Some(0)` = forever, `Some(n)` = N days).
+    retention_days: Option<i32>,
 }
 
 impl From<ChannelRow> for Channel {
@@ -71,6 +74,7 @@ impl From<ChannelRow> for Channel {
             member_count: row.member_count,
             dm_members: row.dm_members,
             last_seq: row.last_seq,
+            retention: RetentionPolicy::from_channel_db(row.retention_days),
         }
     }
 }
@@ -845,7 +849,11 @@ async fn notify_mention_changed_followers(
 }
 
 /// Computes `member`'s thread state and workspace unread-threads count, then logs `ThreadUpdated`.
-async fn log_state_change(
+///
+/// # Errors
+///
+/// When Postgres fails.
+pub(crate) async fn log_state_change(
     change: &mut Change,
     workspace: WorkspaceId,
     channel: ChannelId,

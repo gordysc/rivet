@@ -4,7 +4,7 @@
 //! `activity.list` pages, and `activity.markRead` answers without letting stale responses undo
 //! newer events or revive items from channels the member can no longer read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rivet_core::activity::{ActivityItem, ActivityItemRef, ActivityKind, ListOutput, MAX_EXCERPT_CHARS, MAX_UNREAD_COUNT, MarkReadOutput};
 use rivet_core::channel::{Channel, ChannelEntry};
@@ -167,24 +167,31 @@ impl ActivityStore {
         (false, true)
     }
 
-    /// Updates or removes cached items when a message is edited or soft-deleted.
-    pub(crate) fn on_message_updated(&mut self, seq: EventSeq, message: &Message) -> bool {
-        let mut changed = false;
-        if message.deleted {
-            let before = self.items.len();
-            self.items.retain(|key, _| key.message != message.id);
-            self.read_items.retain(|key, _| key.message != message.id);
-            if self.items.len() != before {
-                changed = true;
-            }
-            if self.live_unread.remove(&message.id).is_some() && seq > self.unread_at {
+    /// Forgets messages that were deleted or that a retention policy purged, so that none of their
+    /// text stays in the feed. Returns `true` when something changed.
+    pub(crate) fn on_messages_removed(&mut self, seq: EventSeq, messages: &[MessageId]) -> bool {
+        let removed: HashSet<MessageId> = messages.iter().copied().collect();
+        let before = self.items.len();
+        self.items.retain(|key, _| !removed.contains(&key.message));
+        self.read_items.retain(|key, _| !removed.contains(&key.message));
+        let mut changed = self.items.len() != before;
+        for id in &removed {
+            if self.live_unread.remove(id).is_some() && seq > self.unread_at {
                 self.unread_activity = (self.unread_activity - 1).max(0);
                 self.last_unread_change = self.last_unread_change.max(seq);
                 changed = true;
             }
-            return changed;
+        }
+        changed
+    }
+
+    /// Updates or removes cached items when a message is edited or soft-deleted.
+    pub(crate) fn on_message_updated(&mut self, seq: EventSeq, message: &Message) -> bool {
+        if message.deleted {
+            return self.on_messages_removed(seq, &[message.id]);
         }
 
+        let mut changed = false;
         let excerpt = truncate_excerpt(&message.text, MAX_EXCERPT_CHARS);
         let file_count = u16::try_from(message.files.len()).unwrap_or(u16::MAX);
         for item in self.items.values_mut() {
@@ -454,6 +461,37 @@ mod tests {
         assert_eq!(store.unread_activity(), 0);
         assert_eq!(store.last_read(), EventSeq(14));
         assert!(store.items().iter().all(|item| !item.unread));
+    }
+
+    /// Verifies that purged messages leave the feed with their excerpts and their unread counts.
+    #[test]
+    fn purged_messages_leave_the_feed_and_the_unread_count() {
+        let me = MemberId::new();
+        let ch = samples::channel();
+        let joined = HashMap::from([(ch.id, samples::channel_entry(ch.clone()))]);
+        let mut store = ActivityStore::new(EventSeq(0), 0, EventSeq(10));
+
+        let mut live = samples::message("hey");
+        live.id = MessageId::new();
+        live.channel = ch.id;
+        live.author = MemberId::new();
+        live.seq = EventSeq(11);
+        let mentions = Mentions { members: vec![me], groups: Vec::new(), everyone: false };
+        store.on_message_posted(EventSeq(11), me, &live, &mentions, false);
+        let kept = MessageId::new();
+        let page = ListOutput {
+            items: vec![sample_item(ch.clone(), live.id, EventSeq(11), true), sample_item(ch, kept, EventSeq(7), false)],
+            next: None,
+            last_read: EventSeq(0),
+            unread_activity: 1,
+            seq: EventSeq(10),
+        };
+        store.add_page(false, &joined, &page, true);
+
+        assert!(store.on_messages_removed(EventSeq(12), &[live.id]));
+        assert_eq!(store.unread_activity(), 0);
+        assert_eq!(store.items().iter().map(|item| item.message).collect::<Vec<_>>(), [kept]);
+        assert!(!store.on_messages_removed(EventSeq(13), &[live.id]));
     }
 
     /// Verifies leaving a private channel drops its cached items and blocks stale pages from

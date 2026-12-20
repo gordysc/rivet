@@ -9,7 +9,7 @@ use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::channels::{Access, access, announce, check_purpose, fetch};
 use crate::error::is_duplicate;
-use crate::{App, Result, groups, members, messages, reminders, scheduled};
+use crate::{App, Result, compliance, groups, members, messages, reminders, scheduled};
 
 /// Trims and validates a channel topic against [`MAX_TOPIC`].
 fn check_topic(input: &str) -> Result<&str> {
@@ -242,6 +242,12 @@ pub(super) async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty>
     let activity_affected = crate::activity::affected_by_channel_delete(change.db(), actor.workspace, channel.id, now).await?;
     scheduled::on_channel_deleted(&mut change, channel.id, now).await?;
     reminders::on_channel_deleted(&mut change, channel.id, now).await?;
+
+    // Preserve any messages and files in this channel covered by an active legal hold, then scrub
+    // message-bearing events and sent scheduled messages before cascading the channel delete.
+    compliance::preserve_channel_on_delete(&mut change, channel.id, now).await?;
+    compliance::scrub_channel_events(change.db(), actor.workspace, channel.id).await?;
+    compliance::purge_sent_scheduled_for_channel(change.db(), actor.workspace, channel.id).await?;
 
     // Rows that hang off a channel go by cascade, so anything stored outside the database (such as
     // files) must be queued for deletion here before removing the row.
