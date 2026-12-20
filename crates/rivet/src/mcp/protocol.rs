@@ -28,6 +28,8 @@ const REQUEST_BYTES: usize = 64 * 1024;
 const RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// A blocked reader cannot hold a slot indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum time to finish accepted calls after the client closes its input half.
+pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// A first question can take 45 seconds before the 60-second action budget starts.
 const CALL_TIMEOUT: Duration = Duration::from_secs(105);
 /// Advice for a failed connect, a lost socket or a closed window.
@@ -451,11 +453,40 @@ impl Session {
     }
 }
 
+/// Output half that can report when the peer closes its reading end.
+///
+/// Half-closed streams drain accepted calls up to [`DRAIN_TIMEOUT`]. A dead peer resolves
+/// [`Self::peer_closed`] so in-flight work and approval questions cancel immediately.
+pub(super) trait PeerOutput: AsyncWrite + Unpin {
+    /// Resolves once the peer can no longer receive responses.
+    fn peer_closed(&self) -> impl Future<Output = ()> + Send + '_ {
+        std::future::pending()
+    }
+}
+
+impl PeerOutput for tokio::io::Stdout {}
+
+#[cfg(test)]
+impl PeerOutput for &mut Vec<u8> {}
+
 /// Serves one newline-delimited stream. Only the bridge has no window dispatcher.
 ///
 /// # Errors
 /// Returns an I/O error if the client stalls or breaks the stream.
-pub(super) async fn serve(read: impl AsyncRead + Unpin, mut write: impl AsyncWrite + Unpin, dispatch: Option<Dispatch>) -> io::Result<()> {
+pub(super) async fn serve(read: impl AsyncRead + Unpin, write: impl PeerOutput, dispatch: Option<Dispatch>) -> io::Result<()> {
+    serve_with_drain(read, write, dispatch, DRAIN_TIMEOUT).await
+}
+
+/// Serves one stream and drains accepted calls for at most `drain_timeout` after input EOF.
+///
+/// # Errors
+/// Returns an I/O error if the client stalls or breaks the stream.
+async fn serve_with_drain(
+    read: impl AsyncRead + Unpin,
+    mut write: impl PeerOutput,
+    dispatch: Option<Dispatch>,
+    drain_timeout: Duration,
+) -> io::Result<()> {
     let mut reader = BufReader::new(read);
     let mut line = Vec::new();
     let mut session = Session::default();
@@ -476,19 +507,33 @@ pub(super) async fn serve(read: impl AsyncRead + Unpin, mut write: impl AsyncWri
             }
             read = input => {
                 if read? == 0 {
-                    // A pipeline can close stdin after its last request and still read stdout.
-                    if dispatch.is_none() {
-                        session.streams.clear();
-                        session.calls.retain(|c|c.name!="news.wait" || c.resource.is_some());
-                        while !session.calls.is_empty() {
-                            let (finished, response) = session.completed().await;
-                            if let Some(notification) = finished {
-                                send(&mut write, notification, true).await?;
-                            }
-                            send(&mut write, response, true).await?;
-                        }
+                    // End streaming subscriptions and news waits at once; drain only accepted calls.
+                    session.streams.clear();
+                    session.calls.retain(|c| c.name != "news.wait" || c.resource.is_some());
+                    if session.calls.is_empty() {
+                        return Ok(());
                     }
-                    return Ok(());
+                    let stdio = dispatch.is_none();
+                    let drain = async {
+                        while !session.calls.is_empty() {
+                            // Prefer cancellation when the peer has already closed its read half.
+                            let (finished, response) = tokio::select! {
+                                biased;
+                                () = write.peer_closed() => return Ok(()),
+                                done = session.completed() => done,
+                            };
+                            if let Some(notification) = finished {
+                                send(&mut write, notification, stdio).await?;
+                            }
+                            send(&mut write, response, stdio).await?;
+                        }
+                        Ok(())
+                    };
+                    // One deadline bounds every remaining call and write after EOF.
+                    return match timeout(drain_timeout, drain).await {
+                        Ok(result) => result,
+                        Err(_) => Ok(()),
+                    };
                 }
                 if line.len() > REQUEST_BYTES {
                     let response = error(&Value::Null, -32600, "Request too large. Use a smaller request.");
@@ -642,5 +687,29 @@ mod tests {
         assert_eq!(output["isError"], false);
         assert!(!output.to_string().contains(&marker));
         assert!(output["structuredContent"]["notice"].as_str().unwrap().contains("Other people"));
+    }
+
+    /// One deadline bounds all calls left at EOF, and the bridge waits at least as long.
+    #[tokio::test]
+    async fn drain_shares_one_deadline() {
+        assert!(crate::mcp::BRIDGE_DRAIN_TIMEOUT >= DRAIN_TIMEOUT);
+        let (jobs, mut pending) = tokio::sync::mpsc::channel(4);
+        let stream = std::sync::Arc::new(crate::mcp::Wait { window: Default::default() });
+        let dispatch = Dispatch { jobs, window: Default::default(), program: "/opt/test".into(), stream };
+        let meta = json!({"io.modelcontextprotocol/protocolVersion":MODERN,"io.modelcontextprotocol/clientCapabilities":{}});
+        let first = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"preferences.get","_meta":meta}});
+        let second = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"preferences.get","_meta":meta}});
+        let input = format!("{first}\n{second}\n");
+        let mut output = Vec::new();
+        let started = Instant::now();
+        serve_with_drain(input.as_bytes(), &mut output, Some(dispatch), Duration::from_millis(80)).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(output.is_empty());
+        for _ in 0..2 {
+            let crate::mcp::Request::Call(job) = pending.try_recv().unwrap() else {
+                panic!("Expected a tool call.");
+            };
+            assert!(job.reply.is_closed());
+        }
     }
 }

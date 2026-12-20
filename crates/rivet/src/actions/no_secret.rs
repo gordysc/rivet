@@ -8,7 +8,9 @@
 
 use std::collections::BTreeMap;
 
+use super::agents::{Agent, Level as AgentLevel};
 use super::blocks::Dismiss;
+use super::news::SelectionPane;
 use jiff::Timestamp;
 use jiff::civil::Time;
 use rivet_core::activity::{
@@ -817,3 +819,8 @@ impl_no_secret!(ContinueImport { import });
 impl_no_secret!(UploadImport { path });
 impl_no_secret!(DownloadExport { export });
 impl_no_secret!(CancelTransfer {});
+
+// Non-secret desktop location and local agent settings types.
+check_enum!(SelectionPane { Main, Thread });
+impl_no_secret!(Agent { name, program });
+check_enum!(AgentLevel { Blocked, Read, Ask, Act });

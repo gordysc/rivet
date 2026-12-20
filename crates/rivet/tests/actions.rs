@@ -15,6 +15,7 @@ use jiff::SignedDuration;
 use jiff::civil::Time;
 use jiff::tz::TimeZone;
 use rivet::actions::activity::*;
+use rivet::actions::agents::{Agent, ClearDownloadFolder, Level as AgentLevel, SetChannelHidden, SetPermission, SetWorkspaceHidden};
 use rivet::actions::apps::*;
 use rivet::actions::channels::*;
 use rivet::actions::emoji::*;
@@ -270,6 +271,11 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("preferences.get", Effect::Read),
     ("preferences.set", Effect::Local),
     ("preferences.set_mcp", Effect::Local),
+    // Local agent permissions and exclusions
+    ("agents.set_permission", Effect::Local),
+    ("agents.clear_download_folder", Effect::Local),
+    ("agents.set_workspace_hidden", Effect::Local),
+    ("agents.set_channel_hidden", Effect::Local),
     // Workspace apps, bot tokens, and incoming webhooks
     ("apps.list", Effect::Read),
     ("apps.create", Effect::Access),
@@ -2123,4 +2129,43 @@ fn archive_transfer_actions_handle_failure_cancellation_and_role_changes() {
     );
     assert!(app.backend.take_archive().is_none());
     assert_eq!(take_result(&download).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Forbidden));
+}
+
+/// Local agent settings actions reject unknown targets and stay absent from download path inputs.
+#[test]
+fn agent_settings_actions_validate_targets() {
+    let mut app = demo::app(Backend::null());
+    let workspace = app.home.as_ref().expect("demo workspace").store.workspace().id;
+    let channel = app.home.as_ref().expect("demo workspace").channel().expect("open channel").id;
+
+    let unknown_agent = Agent { name: "Unknown".into(), program: "/usr/local/bin/unknown".into() };
+    assert_eq!(
+        take_result(&start(&mut app, SetPermission { agent: unknown_agent, level: AgentLevel::Ask })).unwrap_err().code,
+        ActionErrorCode::NotFound
+    );
+    assert!(find("agents.set_download_folder").is_none());
+    assert!(take_result(&start(&mut app, ClearDownloadFolder {})).is_ok());
+
+    let unknown_ws = WorkspaceId::new();
+    for hidden in [true, false] {
+        assert_eq!(
+            take_result(&start(&mut app, SetWorkspaceHidden { workspace: unknown_ws, hidden })).unwrap_err().code,
+            ActionErrorCode::NotFound
+        );
+    }
+    assert!(take_result(&start(&mut app, SetWorkspaceHidden { workspace, hidden: true })).is_ok());
+    assert!(take_result(&start(&mut app, SetWorkspaceHidden { workspace, hidden: false })).is_ok());
+
+    let unknown_ch = ChannelId::new();
+    for hidden in [true, false] {
+        assert_eq!(
+            take_result(&start(&mut app, SetChannelHidden { channel: unknown_ch, hidden })).unwrap_err().code,
+            ActionErrorCode::NotFound
+        );
+    }
+    assert!(take_result(&start(&mut app, SetChannelHidden { channel, hidden: true })).is_ok());
+    assert!(take_result(&start(&mut app, SetChannelHidden { channel, hidden: false })).is_ok());
+
+    app.leave_workspace();
+    assert_eq!(take_result(&start(&mut app, SetChannelHidden { channel, hidden: true })).unwrap_err().code, ActionErrorCode::NoWorkspace);
 }

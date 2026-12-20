@@ -164,6 +164,20 @@ impl Drop for Listener {
     }
 }
 
+impl super::protocol::PeerOutput for tokio::net::unix::WriteHalf<'_> {
+    async fn peer_closed(&self) {
+        loop {
+            match self.ready(tokio::io::Interest::WRITABLE).await {
+                // Ready::WRITE_CLOSED is set by EPOLLHUP (Linux) or EVFILT_WRITE EV_EOF (macOS)
+                // once the peer closes its reading side, not on a write-only half-close.
+                Ok(ready) if ready.is_write_closed() => return,
+                Err(_) => return,
+                Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+            }
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     //! Exercises the real endpoint in a directory unique to each test.
@@ -298,6 +312,134 @@ mod tests {
             for mut stream in [first, second] {
                 assert_eq!(stream.read_line(&mut String::new()).await.unwrap(), 0);
             }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Half-closing a piped socket drains accepted calls, while a dead peer cancels work and questions at once.
+    #[tokio::test]
+    async fn piped_half_close_drains_and_dead_peer_cancels() {
+        timeout(Duration::from_secs(15), async {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("rivet");
+            let listener = Listener::at(&dir).await.unwrap();
+            let path = address(&dir).unwrap();
+            let mut app = demo::app(Backend::null());
+            let (control, changes) = watch::channel(None);
+            app.mcp = Some(Service { control, jobs: None, pending: Vec::new(), rate: Default::default() });
+            actions::run(&mut app, actions::preferences::SetMcp { enabled: true }, |_| {});
+            let program = crate::mcp::peer::program(std::process::id()).unwrap();
+            let workspace = app.home.as_ref().unwrap().store.workspace().id;
+            app.agents
+                .book
+                .grants
+                .push((crate::mcp::Agent { name: "Unnamed agent".into(), program: program.clone() }, crate::mcp::Level::Read));
+            let dispatch = Dispatch {
+                jobs: changes.borrow().clone().unwrap(),
+                window: Default::default(),
+                program: program.clone(),
+                stream: std::sync::Arc::new(crate::mcp::Wait { window: Default::default() }),
+            };
+            let server = tokio::spawn(serve_agents(listener, dispatch));
+
+            // 1. Half-close drains accepted tool calls and drops subscriptions and news.wait at once.
+            let stream = UnixStream::connect(&path).await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}});
+            let frames = [
+                json!({
+                    "jsonrpc":"2.0","id":1,"method":"subscriptions/listen",
+                    "params":{"_meta":meta,"notifications":{"resourceSubscriptions":[format!("rivet://news/{workspace}/messages")]}}
+                }),
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"news.wait","arguments":{"seconds":30},"_meta":meta}}),
+                json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"preferences.get","_meta":meta}}),
+            ];
+            let batch = frames.into_iter().map(|frame| format!("{frame}\n")).collect::<String>();
+            write_half.write_all(batch.as_bytes()).await.unwrap();
+            write_half.shutdown().await.unwrap();
+
+            let replies = {
+                let read_all = async {
+                    let mut out = Vec::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap() == 0 {
+                            break out;
+                        }
+                        out.push(serde_json::from_str::<Value>(&line).expect("piped stream returns JSON frames"));
+                    }
+                };
+                tokio::pin!(read_all);
+                loop {
+                    tokio::select! {
+                        out = &mut read_all => break out,
+                        () = tokio::time::sleep(Duration::from_millis(5)) => {
+                            poll(&mut app, &mut rune::Tx::default());
+                        }
+                    }
+                }
+            };
+            assert!(
+                replies.iter().any(|frame| frame["id"] == 3 && frame["result"]["structuredContent"]["data"]["mcp"] == true),
+                "piped tool call must receive its answer before EOF"
+            );
+            assert!(replies.iter().all(|frame| frame["id"] != 1 && frame["id"] != 2));
+            poll(&mut app, &mut rune::Tx::default());
+            assert!(app.mcp.as_ref().unwrap().pending.is_empty());
+
+            // 2. Full disconnect closes an open approval question without waiting for the 5 s drain.
+            app.agents.book.grants.clear();
+            let mut unapproved = BufReader::new(UnixStream::connect(&path).await.unwrap());
+            request(&mut unapproved, 10, "tools/call", json!({"name":"preferences.get"})).await;
+            timeout(Duration::from_secs(2), async {
+                while app.agents.question.is_none() {
+                    poll(&mut app, &mut rune::Tx::default());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let dropped = std::time::Instant::now();
+            drop(unapproved);
+            timeout(Duration::from_secs(2), async {
+                while app.agents.question.is_some() {
+                    poll(&mut app, &mut rune::Tx::default());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(dropped.elapsed() < Duration::from_secs(2));
+            assert!(app.agents.book.grants.is_empty());
+
+            // 3. Full disconnect cancels an in-flight call without waiting for the 5 s drain.
+            app.agents.book.grants.push((crate::mcp::Agent { name: "Unnamed agent".into(), program }, crate::mcp::Level::Read));
+            let mut caller = BufReader::new(UnixStream::connect(&path).await.unwrap());
+            request(&mut caller, 11, "tools/call", json!({"name":"files.list"})).await;
+            timeout(Duration::from_secs(2), async {
+                while app.mcp.as_ref().unwrap().pending.is_empty() {
+                    poll(&mut app, &mut rune::Tx::default());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let dropped = std::time::Instant::now();
+            drop(caller);
+            timeout(Duration::from_secs(2), async {
+                while !app.mcp.as_ref().unwrap().pending.is_empty() {
+                    poll(&mut app, &mut rune::Tx::default());
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(dropped.elapsed() < Duration::from_secs(2));
+
+            actions::run(&mut app, actions::preferences::SetMcp { enabled: false }, |_| {});
+            server.await.unwrap().unwrap();
         })
         .await
         .unwrap();
