@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rivet_client::store::Item;
-use rivet_core::links::{Expand, RemovePreview, message_links};
+use rivet_core::links::{Expand, message_links};
 use rivet_core::message::{Message, MessageKind};
 use rivet_core::workspace::Role;
 use rivet_core::{ApiError, ChannelId, ErrorCode, MessageId};
@@ -378,23 +378,10 @@ impl App {
     /// Optimistically removes one preview (`url = Some(...)`) or every preview (`url = None`) on
     /// `message`, sending `links.remove` and rolling back with an error toast if the server refuses.
     pub fn remove_link_preview(&mut self, channel: ChannelId, message: MessageId, url: Option<String>) {
-        let Some(pending) = self.home.as_mut().and_then(|home| home.store.begin_remove_preview(channel, message, url.clone())) else {
+        if self.home.is_none() {
             return;
-        };
-        self.backend.call(RemovePreview { message, url }, move |app, answer| match answer {
-            Ok(_) => {
-                if let Some(home) = &mut app.home {
-                    home.store.finish_remove_preview(pending);
-                }
-            }
-            Err(error) => {
-                if let Some(home) = &mut app.home {
-                    home.store.fail_pending(pending);
-                }
-                app.toast_error(error.message);
-            }
-        });
-        self.changed();
+        }
+        crate::actions::messages::dispatch_remove_preview(self, Some(channel), message, url, |app, answer| app.report(answer));
     }
 
     /// Updates which preview or expansion card owns keyboard focus so its remove button stays shown.

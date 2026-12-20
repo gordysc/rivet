@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rivet_client::upload::{UploadProgress, UploadSource};
-use rivet_core::file::{File, FileKind, MAX_PER_MESSAGE, Rename, clean_name};
+use rivet_core::file::{File, FileKind, MAX_PER_MESSAGE, clean_name};
 use rivet_core::{ApiError, ChannelId, FileId};
 use rune::{ClipboardContent, ClipboardImage, FileDialogFilesResult, FileDialogOptions, ImageLimits, Pixels, TextEdit, Tx};
 use uuid::Uuid;
@@ -1001,7 +1001,9 @@ impl App {
         item.renaming = true;
         // The closure keeps its own copy to compare with the name on the tile when the answer comes.
         let sent = name.clone();
-        self.backend.call(Rename { file: file_id, name }, move |app, answer| app.on_rename_finished(place, id, &sent, answer));
+        crate::actions::files::dispatch_rename(self, file_id, name, move |app, answer| {
+            app.on_rename_finished(place, id, &sent, answer);
+        });
     }
 
     /// Handles the answer to a rename that asked for the name `sent`.

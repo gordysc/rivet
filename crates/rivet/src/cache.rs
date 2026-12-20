@@ -366,7 +366,7 @@ impl App {
             return false;
         };
         let seq = store.seq();
-        self.backend.set_workspace(Some(workspace));
+        self.set_workspace(Some(workspace));
         if let Some(account) = self.saved_account_mut() {
             account.last_workspace = Some(workspace);
         }
@@ -397,6 +397,11 @@ impl App {
         }
         if let Some(place) = home.transcript.place() {
             home.focus(place);
+        }
+        if self.home.as_ref().is_some_and(|old| old.store.workspace().id != workspace) {
+            for transfer_id in self.actions.fail_workspace_actions(crate::actions::ActionError::workspace_changed()) {
+                self.backend.cancel_download(transfer_id);
+            }
         }
         self.home = Some(home);
         // A clicked notice can open its conversation from the saved copy, before the server answers.
@@ -709,36 +714,10 @@ impl App {
         self.dispatch_post(next);
     }
 
-    /// Dispatches one `messages.post` call and advances the ordered outbox when it finishes.
+    /// Dispatches one `messages.post` call through the shared action helper and advances the
+    /// ordered outbox when it finishes.
     pub(crate) fn dispatch_post(&mut self, post: Post) {
-        let nonce = post.nonce;
-        self.backend.call(post, move |app, answer| {
-            let Some(home) = &mut app.home else { return };
-            if home.outbox_in_flight == Some(nonce) {
-                home.outbox_in_flight = None;
-            }
-            match answer {
-                Ok(message) => {
-                    home.attach.finish_pending(nonce);
-                    home.store.post_finished(nonce, message);
-                    app.cache_remove_pending(nonce);
-                    app.flush_outbox();
-                }
-                Err(error) => {
-                    // When a send hits a transport error while offline or reconnecting, keep it
-                    // waiting in the outbox so it goes out automatically once online again.
-                    if error.code == ErrorCode::Unreachable && home.connection != Connection::Online {
-                        return;
-                    }
-                    home.store.post_failed(nonce, error);
-                    app.cache_pending_send(nonce);
-                    // A server refusal on one message must not block later waiting messages.
-                    if app.home.as_ref().is_some_and(|home| home.connection == Connection::Online) {
-                        app.flush_outbox();
-                    }
-                }
-            }
-        });
+        crate::actions::messages::dispatch_post_outbox(self, post);
     }
 
     /// Handles removal from `workspace`: leaves it if open, clears saved workspace entries, and

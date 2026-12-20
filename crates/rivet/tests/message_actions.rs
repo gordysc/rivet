@@ -669,14 +669,11 @@ fn escape_closes_all_layers_in_single_topmost_order() {
     press(&mut runtime, "reply-fmt-link");
     runtime.update(|s, tx| {
         s.start_editing(place, &message);
-        s.open_reaction_picker(place, message.id, "message-react".to_owned(), tx);
         s.details.show_demo(place.channel, details::Tab::About);
         s.details.show_demo_edit(details::AboutField::Topic, "Updated");
         s.open_preferences(Section::Appearance);
         s.open_status_dialog(tx);
-        if let Some(dialog) = &mut s.profile.status_dialog {
-            dialog.emoji_picker = true;
-        }
+        s.open_status_emoji_picker(tx);
         s.profile.self_menu = true;
         s.ask_to_delete(message.id);
     });
@@ -685,11 +682,12 @@ fn escape_closes_all_layers_in_single_topmost_order() {
     // 1. Confirm dialog closes first.
     key(&mut runtime, Key::Escape);
     assert!(runtime.state.confirm.is_none());
-    assert!(runtime.state.profile.status_dialog.as_ref().is_some_and(|d| d.emoji_picker));
+    assert!(runtime.state.status_emoji_picker_open());
 
-    // 2. Status dialog's expanded emoji picker closes before the status dialog itself.
+    // 2. Status dialog's emoji picker closes before the status dialog itself.
     key(&mut runtime, Key::Escape);
-    assert!(runtime.state.profile.status_dialog.as_ref().is_some_and(|d| !d.emoji_picker));
+    assert!(!runtime.state.status_emoji_picker_open());
+    assert!(runtime.state.profile.status_dialog.is_some());
 
     // 3. Status dialog closes next.
     key(&mut runtime, Key::Escape);
@@ -710,6 +708,10 @@ fn escape_closes_all_layers_in_single_topmost_order() {
     key(&mut runtime, Key::Escape);
     assert!(!runtime.state.details.is_open());
     assert!(runtime.state.profile.self_menu);
+
+    // Only one emoji picker is open at a time, so the reaction picker joins the stack here.
+    runtime.update(|s, tx| s.open_reaction_picker(place, message.id, "message-react".to_owned(), tx));
+    settle(&mut runtime);
 
     // 7. Self menu closes next.
     key(&mut runtime, Key::Escape);

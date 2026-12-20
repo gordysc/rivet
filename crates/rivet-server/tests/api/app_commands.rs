@@ -1224,6 +1224,9 @@ async fn ephemeral_messages_stay_private_and_out_of_history_search_and_events(db
     .await;
     assert_eq!(got2.blocks.len(), 1);
 
+    // Nothing reached the event log. Check this before `assert_no_events`, which logs events of its own.
+    assert_eq!(owner.boot().await.seq, before_seq);
+
     // Bob's gateway received nothing!
     bob_gw.assert_no_events().await;
 
@@ -1235,7 +1238,6 @@ async fn ephemeral_messages_stay_private_and_out_of_history_search_and_events(db
         .await
         .unwrap();
     assert!(found.hits.is_empty());
-    assert_eq!(owner.boot().await.seq, before_seq);
 
     let leaked_events: i64 = sqlx::query_scalar("select count(*) from events where payload::text like $1 or payload::text like $2")
         .bind(format!("%{secret_phrase}%"))

@@ -1056,6 +1056,9 @@ pub struct FilesState {
     lost_channels: HashSet<ChannelId>,
     /// Files known to have been deleted in this workspace session so stale list answers skip them.
     deleted: HashSet<FileId>,
+    /// File metadata for background downloads. Renames and gateway updates refresh it.
+    /// Revoking access removes the entry.
+    known_files: HashMap<FileId, File>,
     /// Optional known media durations (in seconds) seeded by demos or future metadata.
     pub durations: HashMap<FileId, u32>,
     /// Open full-window file viewer overlay, if any.
@@ -1086,6 +1089,7 @@ impl FilesState {
             origins: HashMap::new(),
             lost_channels: HashSet::new(),
             deleted: HashSet::new(),
+            known_files: HashMap::new(),
             durations: HashMap::new(),
             viewer: None,
             next_download_id: 0,
@@ -1102,6 +1106,19 @@ impl FilesState {
     /// Advances [`Self::version`] so virtualized transcript rows redraw.
     pub fn bump(&mut self) {
         self.version = self.version.wrapping_add(1);
+    }
+
+    /// Keeps the latest metadata for downloads unless the workspace already reported the file as deleted.
+    pub fn record_file(&mut self, file: File) {
+        if !self.deleted.contains(&file.id) {
+            self.known_files.insert(file.id, file);
+        }
+    }
+
+    /// Returns previously recorded metadata for `file`, if still known and not deleted.
+    #[must_use]
+    pub fn known_file(&self, file: FileId) -> Option<&File> {
+        if self.deleted.contains(&file) { None } else { self.known_files.get(&file) }
     }
 
     /// Records that `file` was observed at `origin`, unless `file` was deleted or `origin.channel`
@@ -1206,6 +1223,7 @@ impl FilesState {
         changed |= self.texts.evict(file);
         changed |= self.expanded_snippets.remove(&file);
         self.origins.remove(&file);
+        self.known_files.remove(&file);
         let cancel_id = self.downloads.remove(&file).map(|dl| {
             changed = true;
             dl.id
@@ -1954,9 +1972,9 @@ impl App {
         self.start_text_fetch(file_id, file_size, limit);
     }
 
-    /// Records every known [`FileOrigin`] for `file_id` from loaded timelines, threads, pins,
-    /// Later saved and sent items, the viewer, the file browser, channel details, and search results.
-    fn sync_known_origins_for(&mut self, file_id: FileId) {
+    /// Records each [`FileOrigin`] for `file_id` from timelines, threads, pins, saved and sent messages,
+    /// the viewer, the file browser, channel details, and search results.
+    pub(crate) fn sync_known_origins_for(&mut self, file_id: FileId) {
         let mut found: Vec<FileOrigin> = Vec::new();
         for item in &self.file_browser.items {
             if item.file.id == file_id
@@ -2073,7 +2091,8 @@ impl App {
         };
 
         let dest_dir = if open_after { open_cache_dir() } else { downloads_dir() };
-        self.backend.download_file(
+        crate::actions::files::dispatch_download(
+            self,
             download_id,
             file_id,
             dest_dir,
@@ -2416,16 +2435,16 @@ impl App {
                         self.evict_lost_file(file_id, true);
                     }
                 }
-                if !message.deleted {
-                    if let Some(home) = &mut self.home {
-                        home.files.record_message_origins(message);
-                        for file in &message.files {
-                            if let Some(viewer) = &mut home.files.viewer {
-                                viewer.update_file(file);
-                            }
+                if !message.deleted
+                    && let Some(home) = &mut self.home
+                    && !home.files.is_channel_lost(message.channel)
+                {
+                    home.files.record_message_origins(message);
+                    for file in message.files.iter().chain(message.forwarded.iter().flat_map(|forward| &forward.files)) {
+                        home.files.record_file(file.clone());
+                        if let Some(viewer) = &mut home.files.viewer {
+                            viewer.update_file(file);
                         }
-                    }
-                    for file in &message.files {
                         self.file_browser.update_file(file);
                         for existing in &mut self.details.files.files {
                             if existing.id == file.id {
@@ -2461,11 +2480,19 @@ impl App {
     }
 
     /// Removes one deleted or unreadable `file_id` from the viewer, the file browser, details,
-    /// search results, and all caches, cancelling any running download.
+    /// search results, and all caches, cancelling any running UI or action download.
     pub(crate) fn evict_lost_file(&mut self, file_id: FileId, mark_deleted: bool) {
         let cancel_id = self.home.as_mut().and_then(|home| home.files.revoke_file(file_id, mark_deleted));
         if let Some(id) = cancel_id {
             self.backend.cancel_download(id);
+        }
+        let reason = if mark_deleted {
+            crate::actions::ActionError::not_found("That file isn't available any more.")
+        } else {
+            crate::actions::ActionError::from(ApiError::forbidden("You no longer have access to that file."))
+        };
+        for transfer_id in self.actions.fail_file_downloads(file_id, reason) {
+            self.backend.cancel_download(transfer_id);
         }
         self.file_browser.remove_file(file_id);
         self.details.files.files.retain(|f| f.id != file_id);
@@ -2506,6 +2533,7 @@ impl App {
                     }
                 }
             }
+            home.later.invalidate_sent_requests();
             home.later.sent_hits.retain(|hit| hit.channel.id != channel);
         }
         for item in &self.file_browser.items {
@@ -2772,60 +2800,63 @@ impl App {
             self.file_browser.more_error = None;
         }
 
-        self.backend.call(request, move |app, answer| {
-            if !app.file_browser.open || app.file_browser.request_gen != generation {
-                return;
-            }
-            if more {
-                app.file_browser.loading_more = false;
-            } else {
-                app.file_browser.loading = false;
-            }
-            match answer {
-                Ok(page) => {
-                    let share_map: HashMap<FileId, FileOrigin> = page.shares.iter().map(|s| (s.file, FileOrigin::from_share(s))).collect();
-                    let mut incoming = Vec::with_capacity(page.files.len());
-                    for file in page.files {
-                        if app.home.as_ref().is_some_and(|h| h.files.is_deleted(file.id)) {
-                            continue;
-                        }
-                        let origin =
-                            share_map.get(&file.id).copied().or_else(|| app.home.as_ref().and_then(|h| h.files.origin_for(file.id)));
-                        // Drop files whose share channel was already lost in this session.
-                        if let Some(orig) = origin
-                            && let Some(home) = &mut app.home
-                        {
-                            if home.files.is_channel_lost(orig.channel) {
+        crate::actions::files::dispatch_list(
+            self,
+            request,
+            move |app| app.file_browser.open && app.file_browser.request_gen == generation,
+            move |app, answer| {
+                if !app.file_browser.open || app.file_browser.request_gen != generation {
+                    return;
+                }
+                if more {
+                    app.file_browser.loading_more = false;
+                } else {
+                    app.file_browser.loading = false;
+                }
+                match answer {
+                    Ok(page) => {
+                        let share_map: HashMap<FileId, FileOrigin> =
+                            page.shares.iter().map(|s| (s.file, FileOrigin::from_share(s))).collect();
+                        let mut incoming = Vec::with_capacity(page.files.len());
+                        for file in page.files {
+                            if app.home.as_ref().is_some_and(|h| h.files.is_deleted(file.id)) {
                                 continue;
                             }
-                            home.files.record_origin(file.id, orig);
-                        }
-                        incoming.push(BrowserFile { file, origin });
-                    }
-                    if more {
-                        for item in incoming {
-                            if app.file_browser.items.iter().all(|old| old.file.id != item.file.id) {
-                                app.file_browser.items.push(item);
+                            let origin =
+                                share_map.get(&file.id).copied().or_else(|| app.home.as_ref().and_then(|h| h.files.origin_for(file.id)));
+                            // Drop files whose share channel was already lost in this session.
+                            if let Some(orig) = origin
+                                && app.home.as_ref().is_some_and(|h| h.files.is_channel_lost(orig.channel))
+                            {
+                                continue;
                             }
+                            incoming.push(BrowserFile { file, origin });
                         }
-                    } else {
-                        app.file_browser.items = incoming;
+                        if more {
+                            for item in incoming {
+                                if app.file_browser.items.iter().all(|old| old.file.id != item.file.id) {
+                                    app.file_browser.items.push(item);
+                                }
+                            }
+                        } else {
+                            app.file_browser.items = incoming;
+                        }
+                        app.file_browser.next = page.next;
+                        app.file_browser.error = None;
+                        app.file_browser.more_error = None;
                     }
-                    app.file_browser.next = page.next;
-                    app.file_browser.error = None;
-                    app.file_browser.more_error = None;
-                }
-                Err(error) => {
-                    if more {
-                        app.file_browser.more_error = Some(error.message);
-                    } else {
-                        app.file_browser.items.clear();
-                        app.file_browser.next = None;
-                        app.file_browser.error = Some(error.message);
+                    Err(error) => {
+                        if more {
+                            app.file_browser.more_error = Some(error.message);
+                        } else {
+                            app.file_browser.items.clear();
+                            app.file_browser.next = None;
+                            app.file_browser.error = Some(error.message);
+                        }
                     }
                 }
-            }
-        });
+            },
+        );
     }
 }
 
