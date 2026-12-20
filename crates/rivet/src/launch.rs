@@ -479,7 +479,7 @@ pub fn run() {
             let mut app = App::new(backend, SavedState::new(), now, TimeZone::system());
             app.preferences = preferences;
             if diagnostics.is_none() {
-                app.mcp = Some(crate::mcp::Service::start(mcp_runtime, mcp_window, preferences.mcp));
+                app.mcp = Some(crate::mcp::Service::start(mcp_runtime, mcp_window, app.preferences.mcp));
             }
             if let Some(port) = diagnostics {
                 app.sign_in.server = rune::TextEdit::new(format!("127.0.0.1:{port}"));
