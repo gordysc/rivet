@@ -21,6 +21,7 @@ use std::{env, fs, io};
 use anthropic::types::beta::messages::{
     BetaEffortLevel, BetaFallbacksParam, BetaMessageParam, BetaOutputConfig, BetaStopReason, MessageCreateParams,
 };
+use anthropic::types::models::{EffortCapability, ModelInfo, ModelListLifecycleItem, ModelListParams};
 use anthropic::{ApiErrorKind, CallError, Client};
 use rivet_core::account::Secret;
 use serde::{Deserialize, Serialize};
@@ -29,23 +30,30 @@ use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
+use crate::models::{self, Choice, Effort, Model};
 use crate::saved;
 
 /// How long a provider may take to refine a draft.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(90);
-/// How long a small question may take, such as whether someone is signed in.
+/// How long a small question may take, such as whether someone is signed in or which models there are.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 /// The most that is read from a tool, in bytes, so that a broken one can't fill the memory.
 const MAX_OUTPUT: u64 = 1024 * 1024;
-/// The Claude model that refines drafts.
+/// The most that is read from a list of models, in bytes. Codex prints each model's whole instructions
+/// too, which is almost a megabyte.
+const MAX_LIST: u64 = 16 * 1024 * 1024;
+/// The Claude model that refines drafts until the person chooses another.
 const CLAUDE_MODEL: &str = "claude-opus-5-5";
 /// The most tokens Claude may use for its thinking and its answer.
 const CLAUDE_MAX_TOKENS: i64 = 16_000;
-/// Lets another Claude model answer when the first one's safety check refuses by mistake.
+/// Lets another Claude model answer when the first one's safety check refuses by mistake. Only the
+/// models in [`CLAUDE_FALLBACKS`] have this.
 const CLAUDE_FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+/// How the IDs start of the Claude models that another model can answer for.
+const CLAUDE_FALLBACKS: [&str; 3] = ["claude-opus-5", "claude-fable-5", "claude-sonnet-5-5"];
 
 /// Who refines drafts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Provider {
     /// Anthropic's Claude, with the person's own API key.
@@ -80,13 +88,23 @@ impl Provider {
         }
     }
 
-    /// How Rivet reaches it, and who pays.
+    /// How Rivet reaches it, and whose account pays.
     #[must_use]
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Claude => "Uses your own Anthropic API key. Anthropic bills you for each use.",
-            Self::Codex => "Uses the Codex CLI on this computer, and the account you signed in to there.",
-            Self::Antigravity => "Uses the Antigravity CLI on this computer, and the account you signed in to there.",
+            Self::Claude => "Uses your API key. Anthropic bills you for each use.",
+            Self::Codex => "Uses the Codex CLI, and the account you signed in to there.",
+            Self::Antigravity => "Uses the Antigravity CLI, and the account you signed in to there.",
+        }
+    }
+
+    /// What to run in a terminal to sign in to the provider's tool. `None` for one without a tool.
+    #[must_use]
+    pub const fn sign_in_command(self) -> Option<&'static str> {
+        match self {
+            Self::Claude => None,
+            Self::Codex => Some("codex login"),
+            Self::Antigravity => Some("agy login"),
         }
     }
 
@@ -98,6 +116,24 @@ impl Provider {
             Self::Codex => "codex",
             Self::Antigravity => "antigravity",
         }
+    }
+
+    /// The model and effort to use until the person chooses.
+    ///
+    /// Claude has no default of its own, so Rivet names a model, and uses little effort because a
+    /// draft is short. The command-line tools each have a default, and Rivet leaves it to them.
+    #[must_use]
+    pub fn first_choice(self) -> Choice {
+        match self {
+            Self::Claude => Choice { model: Some(CLAUDE_MODEL.to_owned()), effort: Some(Effort::Low) },
+            Self::Codex | Self::Antigravity => Choice::default(),
+        }
+    }
+
+    /// Whether [`ask`] works without a model, so that Preferences can offer the provider's default.
+    #[must_use]
+    pub const fn has_own_default(self) -> bool {
+        !matches!(self, Self::Claude)
     }
 
     /// The page that helps with setup: where to make a key, or how to install the tool.
@@ -141,21 +177,21 @@ impl Readiness {
     }
 }
 
-/// Asks `provider` for an answer to `prompt`, and stops when `cancelled` gets a value or its sender
-/// is dropped.
+/// Asks `provider` for an answer to `prompt` with the model and effort in `choice`, and stops when
+/// `cancelled` gets a value or its sender is dropped.
 ///
 /// # Errors
 ///
 /// With a sentence for people, when the provider isn't set up, fails, or takes too long.
-pub async fn ask(provider: Provider, prompt: String, cancelled: oneshot::Receiver<()>) -> Result<String, String> {
+pub async fn ask(provider: Provider, choice: Choice, prompt: String, cancelled: oneshot::Receiver<()>) -> Result<String, String> {
     match provider {
-        Provider::Claude => until(ANSWER_TIMEOUT, cancelled, ask_claude(prompt)).await,
-        Provider::Codex => until(ANSWER_TIMEOUT, cancelled, ask_codex(prompt)).await,
+        Provider::Claude => until(ANSWER_TIMEOUT, cancelled, ask_claude(choice, prompt)).await,
+        Provider::Codex => until(ANSWER_TIMEOUT, cancelled, ask_codex(&choice, prompt)).await,
         // It handles `cancelled` itself, because it has something to clean up afterwards.
         Provider::Antigravity => {
             let tool =
                 Tool::find("agy").ok_or("Rivet can't find the Antigravity CLI. Install it, or choose another provider in Preferences.")?;
-            ask_antigravity(&tool, &Leftovers::here().ok_or(NOT_NOTED)?, &prompt, cancelled).await
+            ask_antigravity(&tool, &Leftovers::here().ok_or(NOT_NOTED)?, &choice, &prompt, cancelled).await
         }
     }
 }
@@ -179,6 +215,42 @@ pub async fn check(provider: Provider) -> Readiness {
     }
 }
 
+/// Asks `provider` which models the person may choose from. It sends no draft.
+///
+/// # Errors
+///
+/// With a sentence for people, when the provider isn't set up, fails, or takes too long.
+pub async fn models(provider: Provider) -> Result<Vec<Model>, String> {
+    let list = async {
+        match provider {
+            Provider::Claude => claude_models().await,
+            Provider::Codex => list_with("codex", &["debug", "models"])
+                .await
+                .and_then(|output| models::read_codex(&output))
+                .ok_or_else(|| "Rivet couldn't get the list of models from Codex. Update the Codex CLI, then check again.".to_owned()),
+            Provider::Antigravity => {
+                list_with("agy", &["models"]).await.and_then(|output| models::read_antigravity(&output)).ok_or_else(|| {
+                    "Rivet couldn't get the list of models from Antigravity. Check your connection, then check again.".to_owned()
+                })
+            }
+        }
+    };
+    // `timeout` gives an outer error when it runs out, and dropping `list` then stops the tool.
+    tokio::time::timeout(CHECK_TIMEOUT, list)
+        .await
+        .unwrap_or_else(|_| Err(format!("{} took too long to list its models. Check your connection, then check again.", provider.label())))
+}
+
+/// Runs the tool called `name` with `args`, and gives back what it prints. `None` when the tool isn't
+/// there or fails. The caller limits the time.
+async fn list_with(name: &str, args: &[&str]) -> Option<String> {
+    let tool = Tool::find(name)?;
+    let mut child = tool.command(&env::temp_dir()).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
+    let mut output = String::new();
+    child.stdout.take()?.take(MAX_LIST).read_to_string(&mut output).await.ok()?;
+    child.wait().await.ok()?.success().then_some(output)
+}
+
 /// Runs `work`, and gives up after `limit` or when `cancelled` resolves. Giving up drops `work`, and
 /// with it any program that it started.
 async fn until<T>(limit: Duration, cancelled: oneshot::Receiver<()>, work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
@@ -186,25 +258,71 @@ async fn until<T>(limit: Duration, cancelled: oneshot::Receiver<()>, work: impl 
     tokio::select! {
         done = work => done,
         _ = cancelled => Err("Refining was stopped.".to_owned()),
-        () = tokio::time::sleep(limit) => Err("The answer took too long, so your draft wasn't changed. Try again.".to_owned()),
+        () = tokio::time::sleep(limit) => Err("The answer took too long, so your draft wasn't changed. Try again, or choose less effort in Preferences.".to_owned()),
     }
 }
 
 // Claude
 
 /// Asks Claude with the saved API key.
-async fn ask_claude(prompt: String) -> Result<String, String> {
+async fn ask_claude(choice: Choice, prompt: String) -> Result<String, String> {
     let key = read_key().await?.ok_or("Add your Anthropic API key in Preferences first.")?;
-    let params = MessageCreateParams::new(CLAUDE_MODEL, [BetaMessageParam::user(prompt)], CLAUDE_MAX_TOKENS)
-        .output_config(BetaOutputConfig::new().effort(BetaEffortLevel::Low))
-        .add_beta(CLAUDE_FALLBACK_BETA)
-        .fallbacks(BetaFallbacksParam::Default);
-    let message = claude(&key)?.beta().messages().create(params).await.map_err(|error| claude_problem(&error))?;
+    let message = claude(&key)?.beta().messages().create(claude_request(choice, prompt)).await.map_err(|error| claude_problem(&error))?;
     match message.stop_reason {
         Some(BetaStopReason::Refusal) => Err("Claude declined to refine this draft.".to_owned()),
         Some(BetaStopReason::MaxTokens) => Err("The answer was cut off, so your draft wasn't changed. Try again.".to_owned()),
         _ => Ok(message.text()),
     }
+}
+
+/// The request for one answer from Claude. It leaves out what the chosen model doesn't accept.
+fn claude_request(choice: Choice, prompt: String) -> MessageCreateParams {
+    let model = choice.model.unwrap_or_else(|| CLAUDE_MODEL.to_owned());
+    let can_fall_back = CLAUDE_FALLBACKS.iter().any(|start| model.starts_with(start));
+    // Each setter takes the request and gives it back, so it's assigned again after each step.
+    let mut params = MessageCreateParams::new(model, [BetaMessageParam::user(prompt)], CLAUDE_MAX_TOKENS);
+    if let Some(effort) = choice.effort {
+        let effort = match effort {
+            Effort::Low => BetaEffortLevel::Low,
+            Effort::Medium => BetaEffortLevel::Medium,
+            Effort::High => BetaEffortLevel::High,
+            Effort::XHigh => BetaEffortLevel::XHigh,
+            Effort::Max => BetaEffortLevel::Max,
+        };
+        params = params.output_config(BetaOutputConfig::new().effort(effort));
+    }
+    if can_fall_back {
+        params = params.add_beta(CLAUDE_FALLBACK_BETA).fallbacks(BetaFallbacksParam::Default);
+    }
+    params
+}
+
+/// The models that the saved API key may use, newest first.
+async fn claude_models() -> Result<Vec<Model>, String> {
+    let key = read_key().await?.ok_or("Add your Anthropic API key in Preferences first.")?;
+    // One page is enough: Anthropic has far fewer than 100 active models.
+    let wanted = ModelListParams::new().add_lifecycle(ModelListLifecycleItem::Active).limit(100);
+    let page = claude(&key)?.models().list(wanted).await.map_err(|error| claude_problem(&error))?;
+    Ok(page.iter().map(claude_model).collect())
+}
+
+/// Reads one model from Anthropic's list. A model that doesn't say which efforts it has gets none.
+fn claude_model(info: &ModelInfo) -> Model {
+    let efforts = info.capabilities.as_ref().map(|all| claude_efforts(&all.effort));
+    Model { id: info.id.clone(), label: info.display_name.clone(), efforts: efforts.unwrap_or_default() }
+}
+
+/// The efforts that a Claude model says it accepts, lowest first.
+fn claude_efforts(levels: &EffortCapability) -> Vec<Effort> {
+    let accepts = |effort: &Effort| match effort {
+        Effort::Low => levels.low.supported,
+        Effort::Medium => levels.medium.supported,
+        Effort::High => levels.high.supported,
+        // Not every model says whether it has this one.
+        Effort::XHigh => levels.xhigh.as_ref().is_some_and(|level| level.supported),
+        Effort::Max => levels.max.supported,
+    };
+    Effort::ALL.into_iter().filter(accepts).collect()
 }
 
 /// Checks `key` with Anthropic, and keeps it in the system's keychain when it works.
@@ -216,8 +334,8 @@ pub async fn save_key(key: Secret) -> Result<(), String> {
     if saved::diagnostics_port().is_some() {
         return Err("This session cannot save keys. Open Rivet normally to save a key.".to_owned());
     }
-    // Reading about the model costs nothing, and proves both the key and that it may use the model.
-    claude(&key)?.models().retrieve(CLAUDE_MODEL).await.map_err(|error| claude_problem(&error))?;
+    // Listing models costs nothing and proves the key. The person chooses among them afterwards.
+    claude(&key)?.models().list(ModelListParams::new().limit(1)).await.map_err(|error| claude_problem(&error))?;
     blocking(move || saved::keep_anthropic_key(&key).map_err(|_| KEYCHAIN.to_owned())).await
 }
 
@@ -261,7 +379,7 @@ fn claude_problem(error: &CallError) -> String {
         CallError::Api(error) => match error.kind() {
             ApiErrorKind::Authentication => "Anthropic didn't accept the API key. Add a working key in Preferences.",
             ApiErrorKind::PermissionDenied | ApiErrorKind::NotFound => {
-                "This API key may not use Claude Opus 5.5. Check its permissions in the Claude Console."
+                "This API key may not use that model. Choose another in Preferences, or check the key in the Claude Console."
             }
             ApiErrorKind::RateLimit => "You reached a limit of your Anthropic account. Wait a little and try again.",
             ApiErrorKind::Overloaded | ApiErrorKind::InternalServerError | ApiErrorKind::ServiceUnavailable => {
@@ -371,7 +489,7 @@ async fn feed(child: &mut Child, input: &str) -> io::Result<()> {
 // Codex
 
 /// What to say when Codex doesn't give an answer.
-const CODEX_FAILED: &str = "Codex couldn't refine the draft. Run codex in a terminal to check your sign-in and your limits.";
+const CODEX_FAILED: &str = "Codex couldn't refine the draft. Choose another model in Preferences, or run codex in a terminal to check your sign-in and your limits.";
 
 /// The arguments for one answer from Codex: no tools, no settings or plugins, and nothing kept.
 const CODEX_ARGS: &[&str] = &[
@@ -392,16 +510,27 @@ const CODEX_ARGS: &[&str] = &[
     "apps",
     "--disable",
     "shell_tool",
-    // Reads the prompt from standard input.
-    "-",
 ];
 
+/// Every argument for one answer from Codex with `choice`.
+fn codex_args(choice: &Choice) -> Vec<String> {
+    let mut args: Vec<String> = CODEX_ARGS.iter().map(|&arg| arg.to_owned()).collect();
+    // With `=`, a name that starts with a dash can't be mistaken for another option.
+    args.extend(choice.model.iter().map(|model| format!("--model={model}")));
+    // Codex has no option of its own for the effort, so this sets the one setting.
+    args.extend(choice.effort.iter().map(|effort| format!("--config=model_reasoning_effort={}", effort.slug())));
+    // Reads the prompt from standard input.
+    args.push("-".to_owned());
+    args
+}
+
 /// Asks Codex through its documented non-interactive mode, which prints only the answer.
-async fn ask_codex(prompt: String) -> Result<String, String> {
+async fn ask_codex(choice: &Choice, prompt: String) -> Result<String, String> {
     let tool = Tool::find("codex").ok_or("Rivet can't find the Codex CLI. Install it, or choose another provider in Preferences.")?;
     let folder = empty_folder()?;
     let failed = |_| CODEX_FAILED.to_owned();
-    let mut child = tool.command(folder.path()).args(CODEX_ARGS).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(failed)?;
+    let mut child =
+        tool.command(folder.path()).args(codex_args(choice)).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(failed)?;
     let output = child.stdout.take().ok_or(CODEX_FAILED)?;
     let mut answer = String::new();
     // Writing and reading at once can't get stuck on a full pipe, as one after the other could.
@@ -425,11 +554,18 @@ async fn check_codex() -> Readiness {
 // Antigravity
 
 /// What to say when Antigravity doesn't give an answer.
-const ANTIGRAVITY_FAILED: &str = "Antigravity couldn't refine the draft. Run agy in a terminal to check your sign-in and your limits.";
+const ANTIGRAVITY_FAILED: &str = "Antigravity couldn't refine the draft. Choose another model in Preferences, or run agy in a terminal to check your sign-in and your limits.";
 
 /// The arguments for one answer from Antigravity. It reads the prompt as an event on standard input.
 const ANTIGRAVITY_ARGS: &[&str] =
     &["--input-format", "stream-json", "--output-format", "stream-json", "--sandbox", "--disable-slash-commands", "--print="];
+
+/// Every argument for one answer from Antigravity with `choice`.
+fn antigravity_args(choice: &Choice) -> Vec<String> {
+    // With `=`, a name that starts with a dash can't be mistaken for another option.
+    let model = choice.model.iter().map(|model| format!("--model={}", models::antigravity_id(model, choice.effort)));
+    ANTIGRAVITY_ARGS.iter().map(|&arg| arg.to_owned()).chain(model).collect()
+}
 
 /// One line that Antigravity writes. Fields that Rivet doesn't use are left out, and ignored.
 #[derive(Debug, Deserialize)]
@@ -551,11 +687,17 @@ async fn delete_conversation(tool: &Tool, leftovers: &Leftovers, conversation: U
 ///
 /// The conversation is deleted also after a failure, a timeout or `cancelled`. When Rivet quits first,
 /// [`clean_up`] deletes it at the next start.
-async fn ask_antigravity(tool: &Tool, leftovers: &Leftovers, prompt: &str, cancelled: oneshot::Receiver<()>) -> Result<String, String> {
+async fn ask_antigravity(
+    tool: &Tool,
+    leftovers: &Leftovers,
+    choice: &Choice,
+    prompt: &str,
+    cancelled: oneshot::Receiver<()>,
+) -> Result<String, String> {
     let folder = empty_folder()?;
     let mut child = tool
         .command(folder.path())
-        .args(ANTIGRAVITY_ARGS)
+        .args(antigravity_args(choice))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -695,7 +837,7 @@ mod tests {
         let (tool, leftovers) = fake_agy(dir.path());
         // `_cancel` lives until the end of the test. A plain `_` would drop it here, and stop the work.
         let (_cancel, cancelled) = oneshot::channel();
-        assert_eq!(ask_antigravity(&tool, &leftovers, "hello", cancelled).await.as_deref(), Ok("Better."));
+        assert_eq!(ask_antigravity(&tool, &leftovers, &Choice::default(), "hello", cancelled).await.as_deref(), Ok("Better."));
         assert!(leftovers.all().is_empty());
         let log = fs::read_to_string(dir.path().join("log")).unwrap();
         assert_eq!(log, format!("noted first\nconversations clean --yes {KNOWN}\n"));
@@ -713,9 +855,11 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
+        // A value made inside `select!` would be gone before the request ends.
+        let choice = Choice::default();
         // `select!` drops the request once the draft is on its way, as quitting does.
         tokio::select! {
-            answer = ask_antigravity(&tool, &leftovers, "hang", cancelled) => panic!("{answer:?} came too early"),
+            answer = ask_antigravity(&tool, &leftovers, &choice, "hang", cancelled) => panic!("{answer:?} came too early"),
             () = sent => {}
         }
         assert_eq!(leftovers.all().iter().map(|(id, _)| *id).collect::<Vec<_>>(), [KNOWN]);
@@ -741,6 +885,50 @@ mod tests {
         assert_eq!(leftovers.all().len(), 2);
         clean_up_after(&leftovers, Duration::ZERO, || Some(fake_agy(dir.path()).0)).await;
         assert_eq!(leftovers.all().iter().map(|(id, _)| *id).collect::<Vec<_>>(), [stuck]);
+    }
+
+    /// Checks that each tool gets the chosen model and effort, and neither when nothing is chosen.
+    #[test]
+    fn the_tools_get_the_chosen_model_and_effort() {
+        let chosen = Choice { model: Some("neon".into()), effort: Some(Effort::High) };
+        let codex = codex_args(&chosen);
+        assert_eq!(codex[codex.len() - 3..], ["--model=neon", "--config=model_reasoning_effort=high", "-"]);
+        assert_eq!(antigravity_args(&chosen).last().map(String::as_str), Some("--model=neon-high"));
+
+        let default = Choice::default();
+        assert_eq!(codex_args(&default).len(), CODEX_ARGS.len() + 1);
+        assert_eq!(antigravity_args(&default), ANTIGRAVITY_ARGS);
+    }
+
+    /// Checks that Claude gets the chosen model and effort, and only what that model accepts.
+    #[test]
+    fn claude_gets_only_what_the_model_accepts() {
+        let body = |choice| serde_json::to_value(claude_request(choice, "Hi".into())).unwrap();
+        let first = body(Provider::Claude.first_choice());
+        assert_eq!((&first["model"], &first["output_config"]["effort"]), (&CLAUDE_MODEL.into(), &"low".into()));
+        assert_eq!(first["fallbacks"], "default");
+
+        let small = body(Choice { model: Some("claude-haiku-4-5".into()), effort: None });
+        assert_eq!(small["model"], "claude-haiku-4-5");
+        assert!(small.get("output_config").is_none() && small.get("fallbacks").is_none(), "{small}");
+    }
+
+    /// Checks that the efforts of a Claude model come from what Anthropic says about it.
+    #[test]
+    fn claude_efforts_are_the_supported_ones() {
+        let info = |effort: serde_json::Value| -> ModelInfo {
+            serde_json::from_value(serde_json::json!({
+                "type": "model", "id": "claude-x", "display_name": "Claude X", "created_at": "2026-01-01T00:00:00Z",
+                "capabilities": { "effort": effort },
+            }))
+            .unwrap()
+        };
+        let (yes, no) = (serde_json::json!({ "supported": true }), serde_json::json!({ "supported": false }));
+        let some = info(serde_json::json!({ "supported": true, "low": yes, "medium": yes, "high": yes, "xhigh": null, "max": no }));
+        assert_eq!(claude_model(&some).efforts, [Effort::Low, Effort::Medium, Effort::High]);
+        assert_eq!(claude_model(&some).label, "Claude X");
+        let none = info(serde_json::json!({ "supported": false, "low": no, "medium": no, "high": no, "xhigh": no, "max": no }));
+        assert!(claude_model(&none).efforts.is_empty());
     }
 
     /// Checks that a dropped sender stops the work, which is how the app cancels.

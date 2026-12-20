@@ -43,6 +43,7 @@ use crate::emoji_picker::Category;
 use crate::find::{QuickItemId, SearchTab, SearchViewMode};
 use crate::later::{self, ForwardDialog, ForwardSource, ForwardTarget, LaterTab, RemindDialog, RemindMode, ScheduleDialog};
 use crate::link_previews::{DemoImage, demo_card_image};
+use crate::models::{Catalog, Effort, Model};
 use crate::pages::apps::{RevealedToken, RevealedWebhook};
 use crate::pages::message_actions::{JUMP_HIGHLIGHT_DURATION, MenuAnchor};
 use crate::pages::{details, profile};
@@ -1071,27 +1072,60 @@ pub fn preferences_shortcuts_scene(app: &mut App) {
     app.open_preferences(PrefSection::Shortcuts);
 }
 
-/// Opens Writing help with `provider` chosen and `readiness` found.
-fn writing_help(app: &mut App, provider: Provider, readiness: Readiness) {
+/// Opens Writing help with `provider` chosen. `readiness` is what was found about Claude, Codex and
+/// Antigravity, and those that are ready have invented models.
+fn writing_help(app: &mut App, provider: Provider, readiness: [Readiness; 3]) {
+    use Effort::{High, Low, Max, Medium, XHigh};
+
     app.preferences.refine_with = Some(provider);
     app.open_preferences(PrefSection::Writing);
-    // Opening starts a check, which never ends in the demo.
-    app.writing.readiness = readiness;
+    let model = |id: &str, label: &str, efforts: &[Effort]| Model { id: id.into(), label: label.into(), efforts: efforts.into() };
+    // Opening starts the checks, which never end in the demo.
+    for (provider, readiness) in Provider::ALL.into_iter().zip(readiness) {
+        let models = match provider {
+            Provider::Claude => vec![
+                model("claude-opus-5-5", "Claude Opus 5.5", &[Low, Medium, High, XHigh, Max]),
+                model("claude-sonnet-5-5", "Claude Sonnet 5.5", &[Low, Medium, High, XHigh, Max]),
+                model("claude-haiku-4-5", "Claude Haiku 4.5", &[]),
+            ],
+            Provider::Codex => vec![
+                model("gpt-6.3-astra", "GPT-6.3-Astra", &[Low, Medium, High, XHigh, Max]),
+                model("gpt-6-luna", "GPT-6-Luna", &[Low, Medium, High]),
+            ],
+            Provider::Antigravity => vec![
+                model("gemini-4-neon", "Gemini Neon", &[Low, Medium, High, XHigh]),
+                model("gemini-4-carbon", "Gemini Carbon", &[Low, Medium, High]),
+            ],
+        };
+        let setup = app.writing.of_mut(provider);
+        if !readiness.needs_setup() {
+            setup.catalog = Catalog::Ready(models);
+        }
+        setup.readiness = readiness;
+    }
 }
 
-/// Writing help with Claude chosen and a key still to paste.
+/// Writing help with Claude chosen and no provider set up.
 pub fn preferences_writing_scene(app: &mut App) {
-    writing_help(app, Provider::Claude, Readiness::NoKey);
+    writing_help(app, Provider::Claude, [Readiness::NoKey, Readiness::SignedOut, Readiness::NotInstalled]);
 }
 
-/// Writing help with Claude chosen and a key saved.
+/// Writing help with all three providers set up, and a model and an effort chosen for Codex.
 pub fn preferences_writing_key_scene(app: &mut App) {
-    writing_help(app, Provider::Claude, Readiness::Ready);
+    writing_help(app, Provider::Claude, [Readiness::Ready, Readiness::Ready, Readiness::Installed]);
+    app.choose_model(Provider::Codex, "gpt-6-luna");
+    app.choose_effort(Provider::Codex, Some(Effort::Medium));
+}
+
+/// The same with the menu of Claude's models open.
+pub fn preferences_writing_models_scene(app: &mut App) {
+    preferences_writing_key_scene(app);
+    app.writing.of_mut(Provider::Claude).model_menu.open();
 }
 
 /// Writing help with Codex installed and nobody signed in to it.
 pub fn preferences_writing_signed_out_scene(app: &mut App) {
-    writing_help(app, Provider::Codex, Readiness::SignedOut);
+    writing_help(app, Provider::Codex, [Readiness::Ready, Readiness::SignedOut, Readiness::Installed]);
 }
 
 /// A draft that a provider is refining.
