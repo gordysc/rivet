@@ -29,7 +29,7 @@ impl App {
         if p.section != super::Section::Audit || (!p.entries.is_empty() && p.next_audit.is_none()) {
             return;
         }
-        self.settings_call(ListAuditLog { after: p.next_audit, limit: None }, |app, out| {
+        self.data_call(ListAuditLog { after: p.next_audit, limit: None }, |app, out| {
             if let Some(page) = &mut app.workspace_settings {
                 page.entries.extend(out.entries);
                 page.next_audit = out.next;

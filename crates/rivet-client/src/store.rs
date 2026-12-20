@@ -2278,6 +2278,12 @@ impl Store {
         self.bookmarks.get(&channel).map(Vec::as_slice)
     }
 
+    /// Finds a loaded bookmark in any conversation.
+    #[must_use]
+    pub fn bookmark(&self, id: BookmarkId) -> Option<&Bookmark> {
+        self.bookmarks.values().flatten().find(|bookmark| bookmark.id == id)
+    }
+
     /// Copies the current list and its event position for the encrypted workspace cache.
     ///
     /// A list or move reply can already include events that the gateway has yet to deliver.

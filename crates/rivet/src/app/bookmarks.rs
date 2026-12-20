@@ -297,6 +297,15 @@ impl App {
         }
     }
 
+    /// Reads the list again after an action if the window shows a channel that the reader is not in.
+    /// Only members get bookmark events.
+    pub(crate) fn refresh_preview_bookmarks(&mut self) {
+        let Some(home) = self.home.as_mut().filter(|home| home.is_previewing()) else { return };
+        home.bookmarks.load = None;
+        home.bookmarks.refresh = true;
+        self.sync_bookmarks();
+    }
+
     /// Moves the link onto a neighbour's current position. Both drag and menu actions use this path.
     pub(crate) fn move_bookmark(&mut self, bookmark: BookmarkId, target: BookmarkId) {
         let Some(home) = self.home.as_mut().filter(|h| h.can_manage_bookmarks()) else { return };

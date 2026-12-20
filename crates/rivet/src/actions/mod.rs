@@ -10,9 +10,11 @@
 //! account signs out, or the window closes, so no caller waits forever.
 
 pub mod activity;
+pub mod admin;
 pub mod agents;
 pub mod apps;
 pub mod blocks;
+pub mod bookmarks;
 pub mod canvases;
 pub mod channels;
 pub mod commands;
@@ -532,6 +534,17 @@ pub const ACTIONS: &[ActionSpec] = &[
     spec::<workspaces::LeaveWorkspaceView>(),
     spec::<workspaces::ListMembers>(),
     spec::<workspaces::GetMember>(),
+    // Member access, invites, settings and the audit log
+    spec::<rivet_core::admin::SetRole>(),
+    spec::<rivet_core::admin::Deactivate>(),
+    spec::<rivet_core::admin::Reactivate>(),
+    spec::<rivet_core::admin::SetGuestAccess>(),
+    spec::<rivet_core::admin::TransferOwnership>(),
+    spec::<rivet_core::admin::ListInvites>(),
+    spec::<rivet_core::admin::SendInvite>(),
+    spec::<rivet_core::admin::RevokeInvite>(),
+    spec::<admin::UpdateSettings>(),
+    spec::<rivet_core::admin::ListAuditLog>(),
     // Workspace data
     spec::<rivet_core::imports::ListImports>(),
     spec::<rivet_core::imports::GetImport>(),
@@ -572,6 +585,12 @@ pub const ACTIONS: &[ActionSpec] = &[
     spec::<channels::RemoveChannelMember>(),
     spec::<channels::MarkChannelRead>(),
     spec::<channels::SetChannelPreferences>(),
+    // Bookmarks
+    spec::<rivet_core::bookmarks::List>(),
+    spec::<rivet_core::bookmarks::Add>(),
+    spec::<rivet_core::bookmarks::Update>(),
+    spec::<rivet_core::bookmarks::Move>(),
+    spec::<rivet_core::bookmarks::Remove>(),
     // Messages, pins, saved items, and link previews
     spec::<messages::GetMessageHistory>(),
     spec::<messages::SendMessage>(),

@@ -608,6 +608,82 @@ mod canvases {
 use super::window::WorkspacePage;
 check_enum!(WorkspacePage { ChannelBrowser, PeopleDirectory, FileBrowser, Lists, Search { query }, Activity, Threads, Later { tab } });
 
+/// Checks member access, invites, settings and the audit log.
+mod admin {
+    use super::{NoSecret, check};
+    use crate::actions::admin::UpdateSettings;
+    use rivet_core::AuditLogId;
+    use rivet_core::admin::{
+        AuditEntry, AuditLogPage, Deactivate, InviteInfo, InviteList, ListAuditLog, ListInvites, Reactivate, RevokeInvite, SendInvite,
+        SetGuestAccess, SetRole, TransferOwnership,
+    };
+    check_wrappers!(AuditLogId);
+    impl_no_secret!(SetRole { member, role, channels, guest_expires_at });
+    impl_no_secret!(Deactivate { member });
+    impl_no_secret!(Reactivate { member, guest_expires_at });
+    impl_no_secret!(SetGuestAccess { member, channels, expires_at });
+    impl_no_secret!(TransferOwnership { member });
+    impl_no_secret!(SendInvite { email, role, expires_in_days, channels, guest_expires_at });
+    impl_no_secret!(InviteInfo {
+        id,
+        created_by,
+        role,
+        email,
+        uses,
+        max_uses,
+        guest_channels,
+        guest_expires_at,
+        expires_at,
+        revoked_at,
+        created_at
+    });
+    impl_no_secret!(ListInvites { after, include_inactive });
+    impl_no_secret!(InviteList { invites, next });
+    impl_no_secret!(RevokeInvite { invite });
+    impl_no_secret!(UpdateSettings {
+        name,
+        icon_file,
+        create_channels,
+        invite_members,
+        mention_everyone,
+        manage_groups,
+        add_emoji,
+        manage_apps,
+        message_edit_window,
+        allowed_domains,
+        link_previews
+    });
+    impl_no_secret!(ListAuditLog { after, limit });
+    impl_no_secret!(AuditLogPage { entries, next });
+    impl NoSecret for AuditEntry {}
+    /// Checks every field except `details`. That is free JSON, which no type can check. The server
+    /// writes no token, password, invite secret or message text in it.
+    const _: fn(&AuditEntry) = |entry| {
+        let AuditEntry { id, actor, action, target_kind, target_id, details: _, created_at } = entry;
+        check(id);
+        check(actor);
+        check(action);
+        check(target_kind);
+        check(target_id);
+        check(created_at);
+    };
+}
+
+/// Checks bookmark requests and replies.
+mod bookmarks {
+    use super::{NoSecret, check};
+    use rivet_core::BookmarkId;
+    use rivet_core::bookmarks::{Add, Bookmark, List, ListOutput, Move, Remove, Update};
+    check_wrappers!(BookmarkId);
+    impl_no_secret!(Bookmark { id, channel, title, url, emoji, position, created_by, created_at, updated_at });
+    impl_no_secret!(List { channel });
+    impl_no_secret!(ListOutput { bookmarks, seq });
+    impl_no_secret!(Add { channel, title, url, emoji });
+    impl_no_secret!(Update { bookmark, title, url, emoji });
+    impl_no_secret!(Move { bookmark, position });
+    impl_no_secret!(Remove { bookmark });
+}
+
 /// Checks list requests, replies and all nested values, including nullable cell updates.
 mod lists {
     use super::{NoSecret, check};

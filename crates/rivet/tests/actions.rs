@@ -105,6 +105,16 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("members.list", Effect::Read),
     ("members.get", Effect::Read),
     // Workspace data
+    ("members.set_role", Effect::Access),
+    ("members.deactivate", Effect::Destroy),
+    ("members.reactivate", Effect::Access),
+    ("members.set_guest_access", Effect::Access),
+    ("members.transfer_ownership", Effect::Destroy),
+    ("invites.list", Effect::Read),
+    ("invites.send", Effect::Access),
+    ("invites.revoke", Effect::Destroy),
+    ("workspaces.update_settings", Effect::Access),
+    ("audit.list", Effect::Read),
     ("imports.list", Effect::Read),
     ("imports.get", Effect::Read),
     ("imports.check", Effect::Write),
@@ -145,6 +155,11 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("channels.mark_read", Effect::Write),
     ("channels.set_preferences", Effect::Write),
     // Messages, pins, saved items, and link previews
+    ("bookmarks.list", Effect::Read),
+    ("bookmarks.add", Effect::Write),
+    ("bookmarks.update", Effect::Write),
+    ("bookmarks.move", Effect::Write),
+    ("bookmarks.remove", Effect::Destroy),
     ("messages.history", Effect::Read),
     ("messages.send", Effect::Send),
     ("messages.edit", Effect::Send),
@@ -351,6 +366,19 @@ fn saved_action_list_and_unique_names() {
 
     let actual: Vec<(&str, Effect)> = ACTIONS.iter().map(|entry| (entry.name, entry.effect)).collect();
     assert_eq!(actual.as_slice(), EXPECTED_ACTIONS, "action list or effect classification changed");
+}
+
+/// The table in the docs is the list that people read, so it must match the registry.
+#[test]
+fn the_docs_list_every_action() {
+    let docs = include_str!("../../../docs/architecture/actions.md");
+    let rows: Vec<&str> = docs.lines().filter(|line| line.starts_with("| `") && line.matches('`').count() >= 4).collect();
+    let registry: Vec<String> =
+        ACTIONS.iter().map(|entry| format!("| `{}` | `{}` | {} |", entry.name, entry.effect.as_str(), entry.description)).collect();
+    for row in &registry {
+        assert!(rows.contains(&row.as_str()), "add this row to docs/architecture/actions.md: {row}");
+    }
+    assert_eq!(rows.len(), registry.len(), "docs/architecture/actions.md has rows for actions that no longer exist");
 }
 
 /// Verifies that no registered action's input or output type can carry a secret and that
@@ -1983,6 +2011,64 @@ fn data_actions_recheck_access_on_delivery() {
     let refused = start(&mut app, rivet_core::imports::ListImports::default());
     assert_eq!(take_result(&refused).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Forbidden));
     assert!(app.backend.take_call("imports.list").is_none());
+}
+
+/// Gives the signed-in person another role, as an event from the server does.
+fn become_role(app: &mut App, role: Role) {
+    let home = app.home.as_mut().expect("the sample app has a workspace open");
+    let mut member = home.store.me().clone();
+    member.role = role;
+    home.store.apply(EventSeq(home.store.seq().0 + 1), Event::MemberUpdated { member });
+}
+
+/// A former owner must learn that the transfer worked, although it lowers their own role.
+#[test]
+fn a_transfer_of_ownership_reports_its_result() {
+    use rivet_core::admin::{AuditLogPage, ListAuditLog, TransferOwnership};
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+    let member = samples::member();
+    let transfer = start(&mut app, TransferOwnership { member: member.id });
+    let log = start(&mut app, ListAuditLog::default());
+    let (moved, page) = (app.backend.take_call("members.transferOwnership").unwrap(), app.backend.take_call("audit.list").unwrap());
+    become_role(&mut app, Role::Admin);
+    moved.deliver(&mut app, Ok(member.clone()));
+    assert_eq!(take_result(&transfer).unwrap().id, member.id);
+
+    // The audit log belongs to owners only, also when the role changes while the request runs.
+    page.deliver(&mut app, Ok(AuditLogPage { entries: vec![], next: None }));
+    assert_eq!(take_result(&log).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Forbidden));
+    let again = start(&mut app, TransferOwnership { member: member.id });
+    assert_eq!(take_result(&again).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Forbidden));
+    assert!(app.backend.take_call("members.transferOwnership").is_none());
+}
+
+/// A settings change sends only its own fields, and it cannot change retention.
+#[test]
+fn settings_changes_leave_retention_alone() {
+    use rivet::actions::admin::UpdateSettings;
+    use rivet_core::workspace::WhoCan;
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+    let slot = start(&mut app, UpdateSettings { invite_members: Some(WhoCan::Admins), ..Default::default() });
+    let call = app.backend.take_call("workspaces.updateSettings").unwrap();
+    assert_eq!(call.request["invite_members"], "admins");
+    assert!(call.request["name"].is_null() && call.request["message_retention"].is_null());
+    let workspace = app.home.as_ref().unwrap().store.workspace().clone();
+    call.deliver(&mut app, Ok(workspace));
+    assert!(take_result(&slot).is_ok());
+
+    let slot: Slot<serde_json::Value> = Arc::new(Mutex::new(None));
+    let capture = Arc::clone(&slot);
+    run_json(&mut app, "workspaces.update_settings", serde_json::json!({"message_retention":{"kind":"days"}}), move |answer| {
+        *capture.lock().expect("slot lock") = Some(answer);
+    });
+    assert_eq!(take_result(&slot).unwrap_err().code, ActionErrorCode::InvalidInput);
+
+    become_role(&mut app, Role::Member);
+    let refused = start(&mut app, UpdateSettings::default());
+    assert_eq!(take_result(&refused).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Forbidden));
+    assert!(app.backend.take_call("workspaces.updateSettings").is_none());
 }
 
 /// Automation cannot supply a Slack credential or receive a signed URL.

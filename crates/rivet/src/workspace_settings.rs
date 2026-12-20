@@ -9,7 +9,7 @@ pub(crate) mod scenes;
 
 use jiff::Timestamp;
 use rivet_core::account::Secret;
-use rivet_core::admin::{self, AuditEntry, InviteInfo};
+use rivet_core::admin::{AuditEntry, InviteInfo};
 use rivet_core::compliance::{HoldItemsPage, LegalHold};
 use rivet_core::member::Update;
 use rivet_core::workspace::{Role, WhoCan, Workspace};
@@ -17,6 +17,8 @@ use rivet_core::{AuditLogId, Event, FileId, InviteId, Method, WorkspaceId};
 use rune::{TextEdit, Tx};
 use uuid::Uuid;
 
+use crate::actions::ReadTarget;
+use crate::actions::admin::{UpdateSettings, dispatch_update_settings};
 use crate::app::{App, Home};
 pub(crate) use data::{Data, policy_label, retention_label};
 pub(crate) use identity::Provider;
@@ -596,13 +598,21 @@ impl App {
         self.toast("Changes saved.");
     }
 
+    /// Saves the name, the icon and the rules through the same path as the action.
+    fn save_general(&mut self, request: UpdateSettings) {
+        let Some(id) = self.begin_settings() else { return };
+        dispatch_update_settings(self, request, ReadTarget::Window, move |app, answer| {
+            app.finish_data_call(id, answer, |app, _| app.settings_saved(None));
+        });
+    }
+
     /// Confirms a change to the workspace's identity or who can join.
     pub(crate) fn ask_general(&mut self) {
         let Some(page) = &mut self.workspace_settings else { return };
         let g = &page.general;
         let ws = &g.original;
         let domains = words(&g.domains);
-        let request = admin::UpdateWorkspaceSettings {
+        let request = UpdateSettings {
             name: (g.name.text != ws.name).then(|| g.name.text.trim().to_owned()),
             icon_file: g.icon.clone(),
             create_channels: (g.channels != ws.settings.create_channels).then_some(g.channels),
@@ -615,7 +625,7 @@ impl App {
             "People with a verified email at an allowed domain can join without an invite.",
             "Save changes",
             "settings-save",
-            move |app| app.save_settings(request),
+            move |app| app.save_general(request),
         );
     }
 }

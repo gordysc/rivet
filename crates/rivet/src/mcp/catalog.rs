@@ -23,14 +23,14 @@ const EXCEPTIONS: &[(&str, &str)] = &[
 /// Each group, what it is for, and the first part of the action names in it.
 const GROUPS: &[(&str, &[&str])] = &[
     ("messages", &["messages", "threads", "pins", "saved", "links", "drafts", "scheduled", "reminders"]),
-    ("channels", &["channels", "sections"]),
+    ("channels", &["channels", "bookmarks", "sections"]),
     ("people", &["members", "profile", "presence", "status", "dnd", "groups"]),
     ("search", &["search", "activity", "news"]),
     ("files", &["files"]),
     ("lists", &["lists"]),
     ("canvases", &["canvases"]),
     ("commands", &["commands", "interactions", "modals"]),
-    ("workspace", &["workspaces", "emoji", "apps", "imports", "exports", "holds"]),
+    ("workspace", &["workspaces", "invites", "audit", "emoji", "apps", "imports", "exports", "holds"]),
     ("app", &["window", "preferences", "notifications"]),
 ];
 
