@@ -2,14 +2,17 @@
 //! that can be typed or picked from a list.
 //!
 //! [`WhenState`] holds what the person has chosen so far, and [`WhenField`] draws it. The control
-//! knows nothing about time zones: it works in the wall-clock time that the person reads.
+//! works in the wall-clock time that the person reads. It needs their time zone only to leave out the
+//! times that a clock change skips.
 
 use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use rune::{El, HasPopup, Key, KeyEvent, Mods, Tx, col, icon, row, text};
 use rune_kit::{DatePicker, DatePickerState, DateTimeValue, DateValue, Kit, Placement, Popover, TimeField, TimeFieldState, TimeValue};
 
 use crate::app::App;
 use crate::icons;
+use crate::status::resolve_local_datetime;
 use crate::ui::widgets;
 
 /// Minutes between two times in the list.
@@ -93,8 +96,8 @@ impl WhenState {
 
     /// Opens the list of times. Returns the time to focus: the first one that isn't before the
     /// chosen time, or the last one. Opens nothing and returns `None` when no time is left that day.
-    pub fn open_times(&mut self, min: Option<DateTimeValue>) -> Option<TimeValue> {
-        let times = self.times(min);
+    pub fn open_times(&mut self, min: Option<DateTimeValue>, zone: &TimeZone) -> Option<TimeValue> {
+        let times = self.times(min, zone);
         let chosen = self.time.value();
         let focused = times.iter().copied().find(|&time| Some(time) >= chosen).or(times.last().copied())?;
         self.popup = Popup::Times;
@@ -113,13 +116,16 @@ impl WhenState {
         }
     }
 
-    /// The times to offer on the chosen day: every half hour, without those at or before `min`.
-    fn times(&self, min: Option<DateTimeValue>) -> Vec<TimeValue> {
+    /// The times to offer on the chosen day: every half hour, without those at or before `min`
+    /// and those that clocks skip in `zone` that day.
+    fn times(&self, min: Option<DateTimeValue>, zone: &TimeZone) -> Vec<TimeValue> {
         (0..24)
             .flat_map(|hour| (0..60).step_by(usize::from(LIST_STEP_MINUTES)).filter_map(move |minute| TimeValue::hm(hour, minute)))
-            .filter(|&time| match (self.date, min) {
-                (Some(date), Some(min)) => DateTimeValue::new(date, time) > min,
-                _ => true,
+            .filter(|&time| {
+                self.date.is_none_or(|date| {
+                    let at = DateTimeValue::new(date, time);
+                    min.is_none_or(|min| at > min) && resolve_local_datetime(at, zone).is_ok()
+                })
             })
             .collect()
     }
@@ -149,6 +155,8 @@ pub struct WhenField<'a> {
     /// The choice must be later than this. Earlier days and times aren't offered, but an earlier time
     /// can still be typed, so check it when the person saves.
     pub min: Option<DateTimeValue>,
+    /// The time zone that the date and time are in.
+    pub zone: &'a TimeZone,
     /// Whether to draw the borders in the colour of an error.
     pub invalid: bool,
     /// Finds the state to change.
@@ -250,7 +258,7 @@ impl WhenField<'_> {
     fn time_box(self, k: &Kit, layer: &mut Vec<El>) -> El {
         let Self { key, edit, changed, min, .. } = self;
         let open = matches!(self.state.popup, Popup::Times);
-        let times = self.state.times(min);
+        let times = self.state.times(min, self.zone);
         let field = TimeField::new(&self.state.time)
             .key(format!("{key}-time"))
             .label(format!("{} time", self.name))
@@ -276,6 +284,8 @@ impl WhenField<'_> {
             .child(field.grow(1.0));
         if !times.is_empty() {
             let side = k.text_size(24.0);
+            // The handler outlives this frame, so it needs its own copy of the zone.
+            let zone = self.zone.clone();
             box_el = box_el.child(
                 row()
                     .key(format!("{key}-times"))
@@ -289,7 +299,7 @@ impl WhenField<'_> {
                     .expanded(open)
                     .focusable(true)
                     .on_press(move |s: &mut App, tx: &mut Tx| {
-                        if let Some(time) = edit(s).open_times(min) {
+                        if let Some(time) = edit(s).open_times(min, &zone) {
                             tx.focus_when_shown(time_key(key, time), false);
                             // Focus alone doesn't scroll, and the chosen time is often far down.
                             tx.scroll_center_in_instant(format!("{key}-times-scroll"), time_key(key, time));
@@ -411,20 +421,29 @@ mod tests {
     fn list_offers_only_times_after_the_minimum() {
         let min = Some(at(2026, 12, 19, 18, 30));
         let mut state = WhenState::new(Some(at(2026, 12, 19, 19, 24)));
-        let today = state.times(min);
+        let today = state.times(min, &TimeZone::UTC);
         assert_eq!(today.first().copied(), TimeValue::hm(19, 0));
         assert_eq!(today.len(), 10);
-        assert_eq!(state.open_times(min), TimeValue::hm(19, 30), "focus starts at the next half hour");
+        assert_eq!(state.open_times(min, &TimeZone::UTC), TimeValue::hm(19, 30), "focus starts at the next half hour");
 
         state.set_value(Some(at(2026, 12, 20, 19, 24)));
-        assert_eq!(state.times(min).len(), 48);
+        assert_eq!(state.times(min, &TimeZone::UTC).len(), 48);
+    }
+
+    /// When clocks go forward, the list leaves out the hour that doesn't happen.
+    #[test]
+    fn list_leaves_out_times_that_clocks_skip() {
+        let zone = TimeZone::get("America/New_York").unwrap();
+        let times = WhenState::new(Some(at(2026, 3, 8, 9, 0))).times(None, &zone);
+        assert_eq!(times.len(), 46);
+        assert!(times.iter().all(|time| time.hour() != 2));
     }
 
     /// Late at night no half hour is left, so there is no list to open.
     #[test]
     fn list_stays_closed_when_the_day_has_no_time_left() {
         let mut state = WhenState::new(Some(at(2026, 12, 19, 23, 50)));
-        assert_eq!(state.open_times(Some(at(2026, 12, 19, 23, 40))), None);
+        assert_eq!(state.open_times(Some(at(2026, 12, 19, 23, 40)), &TimeZone::UTC), None);
         assert!(!state.is_open());
     }
 

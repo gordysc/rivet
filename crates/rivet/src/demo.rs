@@ -2786,8 +2786,9 @@ pub fn set_status_calendar_scene(app: &mut App) {
 /// "Set a status" dialog with the list of end times open.
 pub fn set_status_times_scene(app: &mut App) {
     set_status_schedule_scene(app);
+    let zone = app.status_zone();
     if let Some(dialog) = &mut app.profile.status_dialog {
-        dialog.end_dt.open_times(dialog.start_dt.value());
+        dialog.end_dt.open_times(dialog.start_dt.value(), &zone);
     }
 }
 

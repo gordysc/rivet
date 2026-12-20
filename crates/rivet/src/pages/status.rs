@@ -367,6 +367,7 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
             state: &dialog.start_dt,
             today,
             min: datetime_value_from_timestamp(app.now, zone),
+            zone,
             invalid: dialog.start_error.is_some(),
             edit: |s| s.profile.status_dialog.as_mut().map_or(&mut s.profile.stray_dt, |d| &mut d.start_dt),
             changed: |s| {
@@ -451,6 +452,7 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
             state: &dialog.end_dt,
             today,
             min: datetime_value_from_timestamp(base_time, zone),
+            zone,
             invalid: dialog.end_error.is_some(),
             edit: |s| s.profile.status_dialog.as_mut().map_or(&mut s.profile.stray_dt, |d| &mut d.end_dt),
             changed: |s| {

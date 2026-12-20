@@ -670,20 +670,23 @@ pub fn date_value_from_timestamp(ts: Timestamp, zone: &TimeZone) -> Option<DateV
 /// after `now`.
 #[must_use]
 pub fn default_start_datetime(now: Timestamp, zone: &TimeZone) -> Option<DateTimeValue> {
-    datetime_value_from_timestamp(next_half_hour(now.checked_add(SignedDuration::from_mins(15)).ok()?)?, zone)
+    datetime_value_from_timestamp(next_half_hour(now.checked_add(SignedDuration::from_mins(15)).ok()?, zone)?, zone)
 }
 
-/// Returns `at` when it falls on a half hour, or else the next half hour.
-fn next_half_hour(at: Timestamp) -> Option<Timestamp> {
-    let rounded = ((at.as_second() + 1_799) / 1_800) * 1_800;
-    Timestamp::from_second(rounded).ok()
+/// Returns `at` when it falls on a half hour of the clock in `zone`, or else the next half hour.
+///
+/// It reads the local clock because some zones are 45 minutes off UTC, such as `Asia/Kathmandu`.
+fn next_half_hour(at: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
+    let local = zone.to_datetime(at);
+    let past = i64::from(local.minute()) % 30 * 60 + i64::from(local.second());
+    if past == 0 { Some(at) } else { at.checked_add(SignedDuration::from_secs(30 * 60 - past)).ok() }
 }
 
 /// Picks a clean default end time in `zone`: the first half hour that is at least one hour after
 /// `base`.
 #[must_use]
 pub fn default_end_datetime(base: Timestamp, zone: &TimeZone) -> Option<DateTimeValue> {
-    datetime_value_from_timestamp(next_half_hour(base.checked_add(SignedDuration::from_hours(1)).ok()?)?, zone)
+    datetime_value_from_timestamp(next_half_hour(base.checked_add(SignedDuration::from_hours(1)).ok()?, zone)?, zone)
 }
 
 /// Returns a helpful note when `dt` (or an untouched preserved timestamp `kept`) falls on a
@@ -1436,6 +1439,11 @@ mod tests {
         let end = |now| default_end_datetime(ts(now), &TimeZone::UTC);
         assert_eq!(end("2026-12-19T18:24:30Z"), Some(dt(2026, 12, 19, 19, 30)));
         assert_eq!(end("2026-12-19T18:30:00Z"), Some(dt(2026, 12, 19, 19, 30)));
+
+        // 18:00 and 18:10 in Nepal, which is 5 hours 45 minutes ahead of UTC.
+        let nepal = TimeZone::get("Asia/Kathmandu").expect("Nepal zone");
+        assert_eq!(default_end_datetime(ts("2026-12-19T12:15:00Z"), &nepal), Some(dt(2026, 12, 19, 19, 0)));
+        assert_eq!(default_start_datetime(ts("2026-12-19T12:25:00Z"), &nepal), Some(dt(2026, 12, 19, 18, 30)));
     }
 
     /// Spring-forward gap times are refused with the zone's name; fall-back fold times resolve to
