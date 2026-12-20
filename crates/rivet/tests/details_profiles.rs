@@ -217,7 +217,7 @@ fn files_tab_loads_and_paginates_files() {
     let f2 = File { id: FileId::new(), name: "board-photo.png".into(), kind: FileKind::Image, ..f1.clone() };
 
     runtime.update(|s, _| {
-        page1.deliver(s, Ok(file::ListOutput { files: vec![f1.clone()], next: Some(f1.id) }));
+        page1.deliver(s, Ok(file::ListOutput { files: vec![f1.clone()], next: Some(f1.id), shares: Vec::new() }));
     });
     settle(&mut runtime);
     assert!(runtime.find(&format!("details-file-{}", f1.id)).is_some());
@@ -227,7 +227,7 @@ fn files_tab_loads_and_paginates_files() {
     let page2 = runtime.state.backend.take_call(file::List::NAME).expect("second files.list page");
     assert_eq!(page2.request["after"], f1.id.to_string());
     runtime.update(|s, _| {
-        page2.deliver(s, Ok(file::ListOutput { files: vec![f2.clone()], next: None }));
+        page2.deliver(s, Ok(file::ListOutput { files: vec![f2.clone()], next: None, shares: Vec::new() }));
     });
     settle(&mut runtime);
     assert!(runtime.find(&format!("details-file-{}", f2.id)).is_some());
@@ -818,6 +818,7 @@ fn dialogs_block_file_drops_and_pins_render_rich_messages() {
         author: peer,
         created_at: runtime.state.now,
         text: "Forwarded note".into(),
+        blocks: Vec::new(),
         files: vec![forwarded_file],
     }));
     pin_msg.created_at = runtime.state.now;

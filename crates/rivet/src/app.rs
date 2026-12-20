@@ -23,10 +23,11 @@ use rivet_core::saved as core_saved;
 use rivet_core::workspace::{Boot, CreateInvite, Role, WorkspaceEntry};
 use rivet_core::{ApiError, ChannelId, ErrorCode, EventSeq, MemberId, MessageId, WorkspaceId};
 use rune::{TextEdit, Tx};
-use rune_kit::SortableState;
 use rune_kit::shell::PaneState;
+use rune_kit::{ImageZoom, SortableState};
 use uuid::Uuid;
 
+use crate::activity::ActivityPageState;
 use crate::attach::{AttachState, UploadState};
 use crate::backend::Backend;
 use crate::cache::{self, CacheStore};
@@ -34,6 +35,7 @@ use crate::compose::{self, ComposerState, Editing};
 use crate::emoji_images::EmojiImages;
 use crate::emoji_manager::EmojiManager;
 use crate::emoji_picker::EmojiPicker;
+use crate::files::{FileBrowserState, FilesState, message_file_ids};
 use crate::find::{DirectoryState, QuickSwitcherState, SearchState, record_recent_search, remove_recent_search};
 use crate::later::{DueToastTarget, LaterState};
 use crate::link_previews::PreviewImageCache;
@@ -51,6 +53,7 @@ use crate::pages::writing_help::WritingHelp;
 use crate::preferences::{Appearance, Density, Preferences, Section, ThemeId};
 use crate::saved;
 use crate::sidebar::SidebarOrg;
+use crate::threads_page::ThreadsPageState;
 use crate::ui::dialogs::{Confirm, InviteCode, IssuedInvite};
 use crate::ui::emoji;
 use crate::ui::markup::{MarkupEmoji, Names};
@@ -181,6 +184,8 @@ pub struct Home {
     pub composers: HashMap<Place, ComposerState>,
     /// Staged composer file attachments, drop-hover state, and pending-send files.
     pub attach: AttachState,
+    /// Bounded workspace file preview caches, active downloads, origin index, and file viewer.
+    pub files: FilesState,
     /// Bounded cache of decoded link-preview images and preview-card focus state.
     pub link_previews: PreviewImageCache,
     /// Whether the composer formatting toolbar is shown.
@@ -234,6 +239,10 @@ pub struct Home {
     pub(crate) before_preview: Option<ChannelId>,
     /// Forwarding, reminders, scheduled messages, Later page, and cross-device draft sync state.
     pub later: LaterState,
+    /// Personal Activity feed page state.
+    pub activity: ActivityPageState,
+    /// Followed Threads page state.
+    pub threads_page: ThreadsPageState,
 }
 
 impl Home {
@@ -255,6 +264,7 @@ impl Home {
             drafts: HashMap::new(),
             composers: HashMap::new(),
             attach: AttachState::default(),
+            files: FilesState::new(),
             link_previews: PreviewImageCache::new(),
             toolbar_visible: true,
             drafts_dirty: false,
@@ -281,6 +291,8 @@ impl Home {
             previewing: None,
             before_preview: None,
             later: LaterState::default(),
+            activity: ActivityPageState::default(),
+            threads_page: ThreadsPageState::default(),
         }
     }
 
@@ -512,6 +524,8 @@ pub struct App {
     pub search: SearchState,
     /// People directory page (`Ctrl+Shift+E` / `Cmd+Shift+E`).
     pub directory: DirectoryState,
+    /// Workspace file browser page (`Ctrl+Shift+F` / `Cmd+Shift+F`).
+    pub file_browser: FileBrowserState,
     /// `true` when the open thread or profile pane was opened on top of an active utility page
     /// (such as opening a colleague's profile from the People directory), so it stays above the
     /// utility page in narrow windows and closes first on Escape.
@@ -544,6 +558,8 @@ pub struct App {
     pub(crate) stray: TextEdit,
     /// Fallback sortable state if a sidebar drag handler ever fires after a workspace closes.
     pub(crate) stray_sort: SortableState,
+    /// Fallback zoom state if a viewer pane callback ever fires right after the viewer closes.
+    pub(crate) stray_zoom: ImageZoom,
     /// Monotonic counter assigning a unique ID to each [`Toast`].
     next_id: u64,
     /// Monotonic counter identifying the newest in-flight workspace switch.
@@ -583,6 +599,7 @@ impl App {
             quick_switcher: QuickSwitcherState::default(),
             search: SearchState::default(),
             directory: DirectoryState::default(),
+            file_browser: FileBrowserState::default(),
             inspector_over_utility: false,
             sidebar: PaneState::new(304.0).range(240.0, 420.0),
             pane: PaneState::new(400.0).range(320.0, 640.0),
@@ -598,6 +615,7 @@ impl App {
             notifications: NotificationsState::default(),
             stray: TextEdit::default(),
             stray_sort: SortableState::default(),
+            stray_zoom: ImageZoom::new(),
             next_id: 0,
             switch_id: 0,
             switching: None,
@@ -654,10 +672,14 @@ impl App {
     }
 
     /// Whether the main panel is showing a full-page workspace view (search, channel browser,
-    /// people directory, or Later) instead of a conversation.
+    /// people directory, file browser, Activity, Threads, or Later) instead of a conversation.
     #[must_use]
     pub fn showing_utility_page(&self) -> bool {
-        self.search.is_page() || self.browser.is_page() || self.directory.open || self.home.as_ref().is_some_and(|home| home.later.open)
+        self.search.is_page()
+            || self.browser.is_page()
+            || self.directory.open
+            || self.file_browser.open
+            || self.home.as_ref().is_some_and(|home| home.later.open || home.activity.open || home.threads_page.open)
     }
 
     /// Whether the main conversation is currently visible on screen.
@@ -679,6 +701,7 @@ impl App {
             || self.home.as_ref().is_some_and(|home| {
                 home.sidebar.dialog.is_some()
                     || home.groups.manager.is_some()
+                    || home.files.viewer.is_some()
                     || home.apps.is_open()
                     || home.emoji_manager.is_open()
                     || home.later.has_blocking_dialog()
@@ -726,6 +749,8 @@ impl App {
         self.load_if_empty();
         self.mark_read();
         self.request_preview_images();
+        self.request_viewer_content();
+        self.request_file_previews();
         self.sync_open_emoji_picker();
         self.pump_emoji_images();
         self.sync_notifications_shell();
@@ -763,6 +788,7 @@ impl App {
             self.load_saved(None);
         }
         self.flush_due_find_debounces(now);
+        self.flush_due_file_browser_debounce(now);
         let reminders_due = self
             .home
             .as_ref()
@@ -927,7 +953,9 @@ impl App {
         let switching_workspace = old.is_none();
         let mut home = Home::new(store, last);
         home.synced_at = Some(self.now);
+        let mut cancelled_downloads: Vec<u64> = Vec::new();
         if let Some(old) = old {
+            cancelled_downloads.extend(old.files.downloads.values().map(|dl| dl.id));
             home.cache = old.cache;
             home.outbox_in_flight = old.outbox_in_flight;
             home.drafts = old.drafts;
@@ -954,11 +982,12 @@ impl App {
                 }
             }
         }
+        for id in cancelled_downloads {
+            self.backend.cancel_download(id);
+        }
         if switching_workspace {
             self.close_invite();
-            self.browser.close();
-            self.details.close();
-            self.profile.reset();
+            self.close_workspace_pages();
         }
         if let Some(place) = home.transcript.place() {
             home.focus(place);
@@ -967,6 +996,7 @@ impl App {
         self.home = Some(home);
         if !switching_workspace {
             self.on_workspace_reloaded_status();
+            self.on_workspace_reloaded_files();
         }
         if had_cache {
             // A fresh `workspaces.boot` may have jumped over missed events; clear stale cached
@@ -1004,6 +1034,9 @@ impl App {
                     thread.clear_failed();
                 }
                 home.store.set_active(active);
+                let stale_threads = home.store.stale_threads();
+                let activity_open = home.activity.open;
+                let threads_open = home.threads_page.open;
                 self.cache_boot(false);
                 self.load_if_empty();
                 self.on_gateway_online();
@@ -1012,6 +1045,15 @@ impl App {
                     self.refresh_account_silently();
                 }
                 self.flush_all_drafts();
+                for (ch, root) in stale_threads {
+                    self.reload_stale_thread(ch, root);
+                }
+                if activity_open {
+                    self.refresh_activity();
+                }
+                if threads_open {
+                    self.refresh_threads();
+                }
             }
             Update::Offline { .. } => home.connection = Connection::Offline,
             Update::Signal(signal) => home.store.signal(signal, now),
@@ -1043,6 +1085,12 @@ impl App {
                     }
                     _ => None,
                 };
+                let prev_message_files = match &event {
+                    rivet_core::Event::MessageUpdated { message } => {
+                        home.store.find_message(message.channel, message.thread, message.id).map(|prev| (prev.id, message_file_ids(prev)))
+                    }
+                    _ => None,
+                };
                 let notify_event = event.clone();
                 let apps_may_have_changed = match &event {
                     rivet_core::Event::WorkspaceUpdated { .. } => true,
@@ -1057,6 +1105,7 @@ impl App {
                     self.cache_event(seq, &event, &applied);
                 }
                 self.react_to(applied.clone());
+                self.on_files_gateway_event(&notify_event, prev_message_files);
                 if outbox_settled {
                     self.flush_outbox();
                 }
@@ -1094,6 +1143,15 @@ impl App {
         }
         if applied.drafts {
             self.reconcile_remote_drafts();
+        }
+        if let Some((channel, thread)) = applied.reload_thread {
+            self.reload_stale_thread(channel, thread);
+        }
+        if applied.threads {
+            self.on_threads_store_event();
+        }
+        if applied.activity || applied.reload_activity {
+            self.on_activity_store_event(applied.activity, applied.reload_activity);
         }
         let Some(home) = &mut self.home else { return };
         if applied.emoji {
@@ -1166,6 +1224,7 @@ impl App {
         self.quick_switcher.close();
         self.search.close();
         self.directory.close();
+        self.file_browser.reset();
         self.inspector_over_utility = false;
     }
 
@@ -1367,6 +1426,9 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        if self.file_browser.open {
+            self.file_browser.close();
+        }
         let leaving: Vec<Place> = self
             .home
             .as_ref()
@@ -1384,6 +1446,8 @@ impl App {
         let last_read = entry.membership.last_read;
         home.later.open = false;
         home.later.schedule_menu = None;
+        home.activity.close();
+        home.threads_page.close();
         home.editing = None;
         home.message_menu = None;
         home.emoji_picker = None;
@@ -1468,6 +1532,9 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        if self.file_browser.open {
+            self.file_browser.close();
+        }
         let Some(home) = &mut self.home else { return };
         if home.before_preview.is_none()
             && let Some(prev) = home.transcript.place().map(|p| p.channel).filter(|id| home.store.channel(*id).is_some())
@@ -1479,6 +1546,8 @@ impl App {
         home.emoji_picker = None;
         home.later.open = false;
         home.later.schedule_menu = None;
+        home.activity.close();
+        home.threads_page.close();
         home.thread = None;
         let id = channel.id;
         home.previewing = Some(channel);
@@ -1632,6 +1701,8 @@ impl App {
         if let Some(home) = &mut self.home {
             home.later.open = false;
             home.later.schedule_menu = None;
+            home.activity.close();
+            home.threads_page.close();
         }
         let over_utility = self.showing_utility_page();
         let Some(home) = &mut self.home else { return };
@@ -1735,7 +1806,16 @@ impl App {
             let now = app.now;
             let Some(home) = &mut app.home else { return };
             let stored = match answer {
-                Ok(output) => home.store.set_pins(channel, output),
+                Ok(output) => {
+                    let origins = crate::files::collect_pin_origins(&output.pins);
+                    let ok = home.store.set_pins(channel, output);
+                    if ok {
+                        for (file_id, origin) in origins {
+                            home.files.record_origin(file_id, origin);
+                        }
+                    }
+                    ok
+                }
                 Err(_) => false,
             };
             if stored || home.store.pins_loaded(channel) || home.store.channel(channel).is_none() {
@@ -1782,7 +1862,16 @@ impl App {
                 match answer {
                     Ok(output) => {
                         let next = output.next.clone();
-                        let stored = app.home.as_mut().is_some_and(|home| home.store.add_saved_page(output));
+                        let origins = crate::files::collect_saved_origins(&output.items);
+                        let stored = app.home.as_mut().is_some_and(|home| {
+                            let ok = home.store.add_saved_page(output);
+                            if ok {
+                                for (file_id, origin) in origins {
+                                    home.files.record_origin(file_id, origin);
+                                }
+                            }
+                            ok
+                        });
                         if !stored {
                             if let Some(home) = &mut app.home {
                                 home.saved_retry.get_or_insert_with(Retry::in_flight).failed(now);
@@ -1827,7 +1916,20 @@ impl App {
         let Some(home) = &mut self.home else { return };
         let failed = answer.as_ref().err().map(|error| error.message.clone());
         let had_error = failed.is_some();
-        let refused = answer.is_ok_and(|page| !home.store.add_page(request.clone(), page));
+        let refused = match answer {
+            Ok(page) => {
+                let origins = crate::files::collect_message_origins(&page.messages);
+                if home.store.add_page(request.clone(), page) {
+                    for (file_id, origin) in origins {
+                        home.files.record_origin(file_id, origin);
+                    }
+                    false
+                } else {
+                    true
+                }
+            }
+            Err(_) => false,
+        };
         if let Some(transcript) = home.transcript_at(place) {
             transcript.finish_loading(failed);
         }
@@ -1929,7 +2031,16 @@ impl App {
             home.manual_unread.remove(&place.channel);
         }
         let nonce = Uuid::new_v4();
-        let post = Post { channel: place.channel, text, thread: place.thread, broadcast, nonce, files: file_ids };
+        let post = Post {
+            channel: place.channel,
+            text,
+            thread: place.thread,
+            broadcast,
+            nonce,
+            files: file_ids,
+            kind: Default::default(),
+            blocks: Vec::new(),
+        };
         home.attach.record_pending(nonce, files);
         home.store.post_started(&post, now);
         if let Some(transcript) = home.transcript_at(place) {
@@ -1965,7 +2076,16 @@ impl App {
             home.store.post_retried(nonce);
             match pending {
                 Some(_) => None,
-                None => Some(Post { channel: place.channel, text, thread: place.thread, broadcast: false, nonce, files: attach_files }),
+                None => Some(Post {
+                    channel: place.channel,
+                    text,
+                    thread: place.thread,
+                    broadcast: false,
+                    nonce,
+                    files: attach_files,
+                    kind: Default::default(),
+                    blocks: Vec::new(),
+                }),
             }
         };
         self.cache_pending_send(nonce);
@@ -2088,7 +2208,7 @@ impl App {
         // Record the event sequence before sending so a stale edit reply cannot overwrite a newer
         // gateway update that arrives first.
         let since = home.store.seq();
-        self.backend.call(Edit { message, text }, move |app, answer| {
+        self.backend.call(Edit { message, text, blocks: None }, move |app, answer| {
             app.edit_finished(session, since, submitted_raw, submitted_trimmed, answer);
         });
     }
@@ -2444,46 +2564,55 @@ impl App {
 
     /// Closes the topmost open overlay in one consistent Escape order:
     /// 1. Confirmation dialog (`confirm`)
-    /// 2. Workspace invite dialog (`invite`)
-    /// 3. Status dialog inner layer (`profile` inner: date picker popover, emoji picker, cancel confirmation, or scheduled-status edit view)
-    /// 4. Status or edit-profile dialog (`profile` dialogs)
-    /// 5. Custom notification pause input inside Preferences (`notifications.custom_pause_open`)
-    /// 6. Preferences dialog (`preferences_open`)
-    /// 7. Quick switcher (`quick_switcher`)
-    /// 8. Create-channel, add-people, or direct-message dialog (`browser` dialogs)
-    /// 9. Channel details inner editor or add-people picker (`details` inner)
-    /// 10. Channel details dialog (`details`)
-    /// 11. User groups dialog, or a group card opened over it (`home.groups.manager`)
-    /// 12. Forward, Remind, Schedule, or Edit-scheduled dialog (`home.later` dialogs)
-    /// 13. Workspace apps dialog, stepping back one inner layer at a time (`home.apps.manager`)
-    /// 14. Custom emoji management dialog, or its inner form/rename (`home.emoji_manager`)
-    /// 15. Workspace menu (`workspace_menu`)
-    /// 16. Own-avatar account menu (`profile.self_menu`)
-    /// 17. Search filter or sort menu (`search.menu`)
-    /// 18. Schedule-send menu (`home.later.schedule_menu`)
-    /// 19. Unified emoji picker (`home.emoji_picker`)
-    /// 20. Message context menu (`home.message_menu`)
-    /// 21. Sidebar section dialog (`home.sidebar.dialog`)
-    /// 22. Sidebar context menu (`home.sidebar.menu`)
-    /// 23. File-drop highlight (`home.attach.drop_hover`)
-    /// 24. Member hover card (`profile` hover card)
-    /// 25. Standalone user group card (`home.groups.card`)
-    /// 26. Composer suggestions or link form
-    /// 27. Inline attachment rename (`home.attach.renaming`)
-    /// 28. Waiting-to-send attachment bar (`cancel_active_waiting_send`)
-    /// 29. Inline message edit (`home.editing`)
-    /// 30. Thread pane (`home.thread`)
-    /// 31. Profile pane (`profile.open`)
-    /// 32. Full search page (`search.is_page()`)
-    /// 33. Channel browser page (`browser.is_page()`)
-    /// 34. People directory page (`directory.open`)
-    /// 35. Later page (`home.later.open`)
-    /// 36. Read-only channel preview (`home.is_previewing()`)
-    /// 37. Docked search results pane (`search.is_docked()`)
+    /// 2. Full-window file viewer (`home.files.viewer`)
+    /// 3. Workspace invite dialog (`invite`)
+    /// 4. Status dialog inner layer (`profile` inner: date picker popover, emoji picker, cancel confirmation, or scheduled-status edit view)
+    /// 5. Status or edit-profile dialog (`profile` dialogs)
+    /// 6. Custom notification pause input inside Preferences (`notifications.custom_pause_open`)
+    /// 7. Preferences dialog (`preferences_open`)
+    /// 8. Quick switcher (`quick_switcher`)
+    /// 9. Create-channel, add-people, or direct-message dialog (`browser` dialogs)
+    /// 10. Channel details inner editor or add-people picker (`details` inner)
+    /// 11. Channel details dialog (`details`)
+    /// 12. User groups dialog, or a group card opened over it (`home.groups.manager`)
+    /// 13. Forward, Remind, Schedule, or Edit-scheduled dialog (`home.later` dialogs)
+    /// 14. Workspace apps dialog, stepping back one inner layer at a time (`home.apps.manager`)
+    /// 15. Custom emoji management dialog, or its inner form/rename (`home.emoji_manager`)
+    /// 16. Workspace menu (`workspace_menu`)
+    /// 17. Own-avatar account menu (`profile.self_menu`)
+    /// 18. Search filter or sort menu (`search.menu`)
+    /// 19. File browser filter menu (`file_browser.menu`)
+    /// 20. Schedule-send menu (`home.later.schedule_menu`)
+    /// 21. Unified emoji picker (`home.emoji_picker`)
+    /// 22. Message context menu (`home.message_menu`)
+    /// 23. Sidebar section dialog (`home.sidebar.dialog`)
+    /// 24. Sidebar context menu (`home.sidebar.menu`)
+    /// 25. File-drop highlight (`home.attach.drop_hover`)
+    /// 26. Member hover card (`profile` hover card)
+    /// 27. Standalone user group card (`home.groups.card`)
+    /// 28. Composer suggestions or link form
+    /// 29. Inline attachment rename (`home.attach.renaming`)
+    /// 30. Waiting-to-send attachment bar (`cancel_active_waiting_send`)
+    /// 31. Inline message edit (`home.editing`)
+    /// 32. Thread pane (`home.thread`)
+    /// 33. Profile pane (`profile.open`)
+    /// 34. Full search page (`search.is_page()`)
+    /// 35. Channel browser page (`browser.is_page()`)
+    /// 36. People directory page (`directory.open`)
+    /// 37. File browser page (`file_browser.open`)
+    /// 38. Activity page (`home.activity.open`)
+    /// 39. Threads page (`home.threads_page.open`)
+    /// 40. Later page (`home.later.open`)
+    /// 41. Read-only channel preview (`home.is_previewing()`)
+    /// 42. Docked search results pane (`search.is_docked()`)
     ///
     /// Restores keyboard focus cleanly on close. Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
         if self.confirm.take().is_some() {
+            return true;
+        }
+        if self.home.as_ref().is_some_and(|home| home.files.viewer.is_some()) {
+            self.close_file_viewer(tx);
             return true;
         }
         if self.invite.is_some() {
@@ -2551,6 +2680,9 @@ impl App {
         if self.search.menu.take().is_some() {
             return true;
         }
+        if self.file_browser.menu.take().is_some() {
+            return true;
+        }
         if self.home.as_mut().is_some_and(|home| home.later.close_schedule_menu()) {
             return true;
         }
@@ -2610,6 +2742,18 @@ impl App {
                 self.close_directory(tx);
                 return true;
             }
+            if self.file_browser.open {
+                self.close_file_browser(tx);
+                return true;
+            }
+            if self.home.as_ref().is_some_and(|home| home.activity.open) {
+                self.close_activity(tx);
+                return true;
+            }
+            if self.home.as_ref().is_some_and(|home| home.threads_page.open) {
+                self.close_threads(tx);
+                return true;
+            }
             if self.home.as_ref().is_some_and(|home| home.later.open) {
                 self.close_later(tx);
                 return true;
@@ -2637,6 +2781,18 @@ impl App {
         }
         if self.directory.open {
             self.close_directory(tx);
+            return true;
+        }
+        if self.file_browser.open {
+            self.close_file_browser(tx);
+            return true;
+        }
+        if self.home.as_ref().is_some_and(|home| home.activity.open) {
+            self.close_activity(tx);
+            return true;
+        }
+        if self.home.as_ref().is_some_and(|home| home.threads_page.open) {
+            self.close_threads(tx);
             return true;
         }
         if self.home.as_ref().is_some_and(|home| home.later.open) {

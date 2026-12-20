@@ -284,6 +284,8 @@ async fn mark_unread_moves_read_position_before_message_on_all_devices(db: PgPoo
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: Vec::new(),
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -295,6 +297,8 @@ async fn mark_unread_moves_read_position_before_message_on_all_devices(db: PgPoo
             broadcast: true,
             nonce: Uuid::new_v4(),
             files: Vec::new(),
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();

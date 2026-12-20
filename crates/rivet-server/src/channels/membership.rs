@@ -97,8 +97,8 @@ pub(super) async fn invite(app: App, actor: Actor, req: Invite) -> Result<Empty>
     }
 
     sqlx::query(
-        "insert into channel_members (channel_id, member_id, last_read)
-         select c.id, m, c.last_seq from channels c, unnest($2::uuid[]) as m where c.id = $1",
+        "insert into channel_members (channel_id, member_id, last_read, joined_seq)
+         select c.id, m, c.last_seq, c.last_seq from channels c, unnest($2::uuid[]) as m where c.id = $1",
     )
     .bind(channel.id)
     .bind(&to_add)
@@ -121,10 +121,12 @@ pub(super) async fn invite(app: App, actor: Actor, req: Invite) -> Result<Empty>
         let entry = ChannelEntry { channel: updated.clone(), membership: membership.clone() };
         change.log(Audience::Member(member), &Event::ChannelJoined { entry }).await?;
     }
+    let now = app.now();
     groups::refresh_for_guests(&mut change, channel.id, &to_add).await?;
-    threads::on_channel_access_restored(&mut change, actor.workspace, channel.id, updated.kind, &to_add, app.now()).await?;
+    threads::on_channel_access_restored(&mut change, actor.workspace, channel.id, updated.kind, &to_add, now).await?;
     announce(&mut change, updated).await?;
-    messages::record(&mut change, &actor, channel.id, MessageKind::Notice, &invite_notice(&to_add)).await?;
+    let notice = messages::record(&mut change, &actor, channel.id, MessageKind::Notice, &invite_notice(&to_add)).await?;
+    crate::activity::on_channel_invite(&mut change, actor.workspace, channel.id, actor.member, notice.id, notice.seq, &to_add, now).await?;
     change.commit().await?;
     Ok(Empty {})
 }
@@ -269,7 +271,7 @@ pub(super) async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<M
 pub(super) async fn mark_unread(app: App, actor: Actor, req: MarkUnread) -> Result<Membership> {
     let (mut change, actor) = Change::begin(&app, actor).await?;
     let message = messages::find(change.db(), &actor, req.message).await?;
-    if message.kind != MessageKind::Text {
+    if !message.kind.is_user() {
         return Err(ApiError::invalid("Only regular messages can be marked unread.").into());
     }
     if message.thread.is_some() && !message.broadcast {

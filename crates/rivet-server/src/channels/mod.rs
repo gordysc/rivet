@@ -249,11 +249,14 @@ async fn add_tagged(
     now: Timestamp,
     app_event_kind: Option<&str>,
 ) -> Result<ChannelEntry> {
-    sqlx::query("insert into channel_members (channel_id, member_id, last_read) select id, $2, last_seq from channels where id = $1")
-        .bind(channel)
-        .bind(member)
-        .execute(change.db())
-        .await?;
+    sqlx::query(
+        "insert into channel_members (channel_id, member_id, last_read, joined_seq)
+         select id, $2, last_seq, last_seq from channels where id = $1",
+    )
+    .bind(channel)
+    .bind(member)
+    .execute(change.db())
+    .await?;
     sqlx::query("update channels set member_count = member_count + 1 where id = $1").bind(channel).execute(change.db()).await?;
     // Introduce any unseen channel peers to guests before `ChannelJoined` arrives on the gateway.
     members::introduce_on_join(change, channel, &[member]).await?;
@@ -277,8 +280,8 @@ pub(crate) async fn add_many(change: &mut Change, channel: ChannelId, candidates
         return Ok(Vec::new());
     }
     let added: Vec<MemberId> = sqlx::query_scalar(
-        "insert into channel_members (channel_id, member_id, last_read)
-         select c.id, m, c.last_seq from channels c, unnest($2::uuid[]) as m where c.id = $1
+        "insert into channel_members (channel_id, member_id, last_read, joined_seq)
+         select c.id, m, c.last_seq, c.last_seq from channels c, unnest($2::uuid[]) as m where c.id = $1
          on conflict (channel_id, member_id) do nothing
          returning member_id",
     )
@@ -325,6 +328,7 @@ pub async fn remove(change: &mut Change, channel: ChannelId, member: MemberId) -
     }
     sqlx::query("update channels set member_count = member_count - 1 where id = $1").bind(channel).execute(change.db()).await?;
     change.log(Audience::Member(member), &Event::ChannelLeft { channel }).await?;
+    crate::activity::on_access_changed(change, change.workspace(), member, Timestamp::now()).await?;
     groups::refresh_for_guests(change, channel, &[member]).await?;
     let updated = fetch(change.db(), channel).await?;
     announce(change, updated).await?;

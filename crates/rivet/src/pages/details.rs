@@ -748,7 +748,7 @@ impl App {
         }
         let asked = self.details.files.asked;
         let after = if append { self.details.files.next } else { None };
-        let request = file::List { channel: Some(channel), from: None, kind: None, after };
+        let request = file::List { channel: Some(channel), from: None, kind: None, query: None, after };
         self.backend.call(request, move |app, answer| {
             if app.details.channel != Some(channel) || app.details.files.asked != asked {
                 return;
@@ -761,14 +761,24 @@ impl App {
             match answer {
                 Ok(page) => {
                     app.details.files.loaded = true;
+                    if let Some(home) = &mut app.home {
+                        for share in &page.shares {
+                            home.files.record_origin(share.file, crate::files::FileOrigin::from_share(share));
+                        }
+                    }
+                    let visible: Vec<File> = page
+                        .files
+                        .into_iter()
+                        .filter(|item| app.home.as_ref().is_none_or(|home| !home.files.is_deleted(item.id)))
+                        .collect();
                     if append {
-                        for item in page.files {
+                        for item in visible {
                             if app.details.files.files.iter().all(|known| known.id != item.id) {
                                 app.details.files.files.push(item);
                             }
                         }
                     } else {
-                        app.details.files.files = page.files;
+                        app.details.files.files = visible;
                     }
                     app.details.files.next = page.next;
                     app.details.files.error = None;
@@ -1779,16 +1789,36 @@ fn files_tab(app: &App, home: &Home, channel: &Channel, k: &Kit, compact: bool) 
     let pad = if compact { 14.0 } else { 20.0 };
     let badge_side = k.text_size(if compact { 28.0 } else { 34.0 }).min(44.0);
     let icon_side = k.text_size(if compact { 15.0 } else { 17.0 }).min(22.0);
-    let mut rows = list.files.iter().fold(
+    let mut rows = list.files.iter().enumerate().fold(
         col().role("list").label("Shared files").w_full().px(pad).pb(pad).gap(if compact { 6.0 } else { 8.0 }),
-        |col_el, file| {
+        |col_el, (index, file)| {
             let who = home.member_name(file.uploaded_by);
             let when = time::ago(file.created_at, app.now, &app.zone);
             let size = format_bytes(u64::try_from(file.size).unwrap_or(0));
             let meta = format!("{size} · Shared by {who} {when}");
+            let row_key = format!("details-file-{}", file.id);
+            let return_key = row_key.clone();
+            let thumb = if file.kind == file::FileKind::Image
+                && let Some(crate::files::FileImageState::Ready(pixels)) = home.files.thumbs.state(file.id)
+            {
+                el().size(badge_side, badge_side)
+                    .radius(k.radius.sm)
+                    .pixels_fit(pixels, rune::SurfaceFit::Fill)
+                    .border(1.0, k.c.border_weak)
+                    .a11y_hidden()
+            } else {
+                row()
+                    .size(badge_side, badge_side)
+                    .center()
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02)
+                    .a11y_hidden()
+                    .child(icon(crate::ui::files::icon_for_file(file), icon_side).color(k.c.icon_muted))
+            };
+            let dl_file = file.clone();
             col_el.child(
                 row()
-                    .key(format!("details-file-{}", file.id))
+                    .key(row_key)
                     .role("listitem")
                     .label(format!("{}, {meta}", file.name))
                     .w_full()
@@ -1802,20 +1832,52 @@ fn files_tab(app: &App, home: &Home, channel: &Channel, k: &Kit, compact: bool) 
                     .border(1.0, k.c.border_weak)
                     .child(
                         row()
-                            .size(badge_side, badge_side)
-                            .center()
-                            .radius(k.radius.sm)
-                            .fill(k.c.layer_02)
-                            .a11y_hidden()
-                            .child(icon(attach::file_icon(file.kind), icon_side).color(k.c.icon_muted)),
-                    )
-                    .child(
-                        col()
                             .grow(1.0)
                             .min_w(0.0)
-                            .gap(2.0)
-                            .child(text(file.name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
-                            .child(text(meta).font(k.ty.text_small).color(k.c.text_muted).truncate()),
+                            .gap(10.0)
+                            .center_y()
+                            .radius(k.radius.sm)
+                            .hover_fill(k.c.hover)
+                            .px(2.0)
+                            .py(2.0)
+                            .role("button")
+                            .label(format!("Open {}, {meta}", file.name))
+                            .focusable(true)
+                            .press_on_return()
+                            .on_press(move |s: &mut App, tx: &mut Tx| {
+                                let items: Vec<crate::files::ViewerItem> = s
+                                    .details
+                                    .files
+                                    .files
+                                    .iter()
+                                    .map(|f| crate::files::ViewerItem {
+                                        file: f.clone(),
+                                        origin: s.home.as_ref().and_then(|h| h.files.origin_for(f.id)),
+                                        duration_secs: s.home.as_ref().and_then(|h| h.files.durations.get(&f.id).copied()),
+                                    })
+                                    .collect();
+                                s.open_file_viewer_items(items, index, Some(return_key.clone()), tx);
+                            })
+                            .child(thumb)
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(2.0)
+                                    .child(text(file.name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+                                    .child(text(meta).font(k.ty.text_small).color(k.c.text_muted).truncate()),
+                            ),
+                    )
+                    .child(
+                        Button::new("Download")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut App| {
+                                let origin = s.home.as_ref().and_then(|h| h.files.origin_for(dl_file.id));
+                                s.download_workspace_file_from(dl_file.clone(), origin, false);
+                            })
+                            .build(k)
+                            .key(format!("details-file-dl-{}", file.id)),
                     ),
             )
         },

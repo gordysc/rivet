@@ -1800,7 +1800,7 @@ async fn run_messages_phase(
                     );
                 }
                 // Never drop an empty message silently: record why it was skipped in the report.
-                if kind == MessageKind::Text && text.trim().is_empty() && deleted_at.is_none() && prepared_files.is_empty() {
+                if kind.is_user() && text.trim().is_empty() && deleted_at.is_none() && prepared_files.is_empty() {
                     state.report.messages_skipped += 1;
                     state.progress.messages_skipped += 1;
                     push_issue(
@@ -1854,12 +1854,9 @@ async fn run_messages_phase(
 
                 let seq = allocate_unique_import_seq(change.db(), channel_id, ts_secs, ts_usec).await?;
                 let msg_id = MessageId(timestamped_uuid_v7(created_at));
-                let mentions = if kind == MessageKind::Text && deleted_at.is_none() {
-                    markup::mentions(&text)
-                } else {
-                    rivet_core::event::Mentions::default()
-                };
-                let has_link = kind == MessageKind::Text && deleted_at.is_none() && markup::has_link(&text);
+                let mentions =
+                    if kind.is_user() && deleted_at.is_none() { markup::mentions(&text) } else { rivet_core::event::Mentions::default() };
+                let has_link = kind.is_user() && deleted_at.is_none() && markup::has_link(&text);
 
                 sqlx::query(
                     "insert into messages (
@@ -2018,7 +2015,7 @@ async fn run_messages_phase(
                 }
 
                 // Inline message pins (`pinned_to` / `pinned_info`).
-                if kind == MessageKind::Text && deleted_at.is_none() && msg.pinned_to.iter().any(|ch| ch == &target.slack_channel_id) {
+                if kind.is_user() && deleted_at.is_none() && msg.pinned_to.iter().any(|ch| ch == &target.slack_channel_id) {
                     let info = msg.pinned_info.get(&target.slack_channel_id);
                     let pinned_by = info.and_then(|i| maps.users.get(&i.pinned_by).copied()).unwrap_or(author_id);
                     let pinned_at = info.filter(|i| i.pinned_ts > 0).map_or(created_at, |i| unix_or_now(i.pinned_ts, created_at));
@@ -2168,7 +2165,7 @@ async fn run_pins_phase(
                 state.report.pins_skipped += 1;
                 continue;
             };
-            if deleted || msg_kind != MessageKind::Text {
+            if deleted || !msg_kind.is_user() {
                 state.report.pins_skipped += 1;
                 continue;
             }
@@ -2363,7 +2360,7 @@ async fn insert_mapping_if_absent(
 }
 
 /// Adds only `(slack_channel_id, slack_user_id)` pairs that have never been imported before into
-/// `channel_id` with `last_read = greatest(c.last_seq, 0)` and records each pair in
+/// `channel_id` with `last_read` and `joined_seq` at `greatest(c.last_seq, 0)` and records each pair in
 /// `import_mappings('channel_member', ...)` so people who later leave or are removed in Rivet are
 /// never added back on a repeat or newer import.
 async fn sync_imported_channel_members(
@@ -2422,8 +2419,8 @@ async fn sync_imported_channel_members(
     fresh_members.sort_unstable();
     fresh_members.dedup();
     let added = sqlx::query(
-        "insert into channel_members (channel_id, member_id, last_read)
-         select c.id, m, greatest(c.last_seq, 0)
+        "insert into channel_members (channel_id, member_id, last_read, joined_seq)
+         select c.id, m, greatest(c.last_seq, 0), greatest(c.last_seq, 0)
            from channels c, unnest($2::uuid[]) as m
           where c.id = $1
          on conflict (channel_id, member_id) do nothing",
@@ -3141,11 +3138,7 @@ fn convert_message_body(msg: &SlackMessage, maps: &WorkspaceMaps) -> (MessageKin
             (MessageKind::Text, String::new(), Some(del), false)
         }
         Some("thread_broadcast") => (MessageKind::Text, converted, None, true),
-        Some("me_message") => {
-            let trimmed = converted.trim();
-            let italic = if trimmed.is_empty() { String::new() } else { format!("_{trimmed}_") };
-            (MessageKind::Text, italic, None, false)
-        }
+        Some("me_message") => (MessageKind::Action, converted.trim().to_owned(), None, false),
         Some("channel_notice" | "group_notice") => (MessageKind::Notice, strip_leading_author_mention(&converted), None, false),
         Some("bot_message" | "file_share" | "slackbot_response") | None => (MessageKind::Text, converted, None, false),
         Some(_) => {

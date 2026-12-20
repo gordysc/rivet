@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use jiff::SignedDuration;
+use rivet_core::activity::List as ListActivity;
 use rivet_core::admin::{ListAuditLog, UpdateWorkspaceSettings};
 use rivet_core::apps::{BotScope, Create as CreateApp, CreateToken, CreateWebhook};
 use rivet_core::channel::{
@@ -16,7 +17,7 @@ use rivet_core::compliance::{
 };
 use rivet_core::event::ServerFrame;
 use rivet_core::file::Delete as DeleteFile;
-use rivet_core::message::{Anchor, Delete as DeleteMessage, Edit as EditMessage, Forward, History, Post, React};
+use rivet_core::message::{Anchor, Delete as DeleteMessage, Edit as EditMessage, Forward, History, Post, PostKind, React};
 use rivet_core::method::WORKSPACE_HEADER;
 use rivet_core::pins::{Add as AddPin, List as ListPins};
 use rivet_core::saved::{List as ListSaved, Save as SaveMessage, SavedState};
@@ -182,6 +183,52 @@ async fn channel_retention_overrides_workspace_default_and_audits(db: PgPool) {
     assert_eq!(text_count(archive).await, 0);
 }
 
+/// Expired messages leave the activity feed, also when a thread root stays as an empty placeholder.
+#[sqlx::test]
+async fn expired_messages_leave_activity_and_its_unread_count(db: PgPool) {
+    let clock = Clock::default();
+    let (address, app, _dir, _storage) = serve_compliance(db, clock.clone(), ComplianceOptions::default()).await;
+    let owner = Person::founder(&address, "Ada").await;
+    let bob = owner.invite("Bob", Role::Member).await;
+    let general = owner.channel("general").await;
+    owner.call(SetChannelRetention { channel: general, retention: Some(RetentionPolicy::Days(2)) }).await.unwrap();
+
+    owner.post(general, "<!channel> old announcement").await;
+    let root = owner.post(general, &format!("old question <@{}>", bob.member())).await;
+    assert_eq!(bob.boot().await.unread_activity, 2);
+
+    // A newer reply keeps the root as an empty placeholder after its text expires.
+    clock.advance(Duration::from_secs(DAY_SECS + DAY_SECS / 2));
+    owner
+        .call(Post {
+            channel: general,
+            text: "new reply".into(),
+            thread: Some(root.id),
+            broadcast: false,
+            nonce: Uuid::new_v4(),
+            files: vec![],
+            kind: PostKind::Text,
+            blocks: vec![],
+        })
+        .await
+        .unwrap();
+    let unread_before = bob.boot().await.unread_activity;
+    let mut gateway = bob.listen().await;
+    clock.advance(Duration::from_secs(DAY_SECS));
+    let report = enforce_retention_once(&app).await.unwrap();
+    assert_eq!(report.tombstoned_roots, 1);
+
+    let unread = loop {
+        if let (_, Event::ActivityUpdated { unread_activity, .. }) = gateway.event().await {
+            break unread_activity;
+        }
+    };
+    assert_eq!(unread, unread_before - 2);
+    assert_eq!(bob.boot().await.unread_activity, unread);
+    let feed = bob.call(ListActivity::default()).await.unwrap();
+    assert!(feed.items.iter().all(|item| item.message != root.id && !item.excerpt.contains("old")));
+}
+
 /// Files shared in two places (original + forward) survive when the first message expires, and
 /// their stored bytes are removed once the second message also expires.
 #[sqlx::test]
@@ -207,6 +254,8 @@ async fn files_shared_twice_stay_until_last_reference_expires(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![uploaded.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -264,6 +313,8 @@ async fn thread_with_old_root_and_new_replies_tombstones_then_purges(db: PgPool)
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![attached.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -281,6 +332,8 @@ async fn thread_with_old_root_and_new_replies_tombstones_then_purges(db: PgPool)
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -410,10 +463,12 @@ async fn legal_hold_beats_retention_edits_and_deletes_then_cleans_up_on_release(
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![file.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
-    bob.call(EditMessage { message: edited_then_deleted.id, text: "version-two-secret".into() }).await.unwrap();
+    bob.call(EditMessage { message: edited_then_deleted.id, text: "version-two-secret".into(), blocks: None }).await.unwrap();
     bob.call(DeleteMessage { message: edited_then_deleted.id }).await.unwrap();
 
     // Normal endpoints hide the deleted message and file from everyone (even the owner).
@@ -535,6 +590,8 @@ async fn guest_member_and_admin_refused_appropriately(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![uploaded.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -592,7 +649,7 @@ async fn no_text_survives_in_any_table_including_events_after_removal(db: PgPool
     let canary_sched = "CANARY_SCHEDULED_PHRASE_24680";
 
     let msg = owner.post(general, canary_v1).await;
-    owner.call(EditMessage { message: msg.id, text: canary_v2.into() }).await.unwrap();
+    owner.call(EditMessage { message: msg.id, text: canary_v2.into(), blocks: None }).await.unwrap();
     owner.call(AddPin { message: msg.id }).await.unwrap();
     owner.call(SaveMessage { message: msg.id, due_at: None }).await.unwrap();
     owner.call(React { message: msg.id, emoji: "fire".into(), on: true }).await.unwrap();
@@ -773,6 +830,8 @@ async fn bots_and_webhooks_follow_retention_holds_and_scoped_purged_events(db: P
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![bot_file.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -800,7 +859,7 @@ async fn bots_and_webhooks_follow_retention_holds_and_scoped_purged_events(db: P
     assert_eq!(get_hold_file(&full_bot, bot_hold.id, bot_file.id).await.status(), reqwest::StatusCode::FORBIDDEN);
 
     // Bot edits and deletes its message while under hold: both versions and the file are preserved.
-    full_bot.call(EditMessage { message: bot_msg.id, text: "bot-v2-canary".into() }).await.unwrap();
+    full_bot.call(EditMessage { message: bot_msg.id, text: "bot-v2-canary".into(), blocks: None }).await.unwrap();
     full_bot.call(DeleteMessage { message: bot_msg.id }).await.unwrap();
 
     // Create an incoming webhook for `full_app` and post a message through it.
@@ -970,6 +1029,8 @@ async fn unjoined_public_thread_follower_notified_on_tombstone_and_read_reply_pu
             broadcast: false,
             files: Vec::new(),
             nonce: Uuid::now_v7(),
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1017,6 +1078,8 @@ async fn unjoined_public_thread_follower_notified_on_tombstone_and_read_reply_pu
             broadcast: false,
             files: Vec::new(),
             nonce: Uuid::now_v7(),
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1080,6 +1143,8 @@ async fn reconnect_from_before_tombstoned_root_replays_empty_tombstone(db: PgPoo
             broadcast: false,
             files: Vec::new(),
             nonce: Uuid::now_v7(),
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1098,6 +1163,8 @@ async fn reconnect_from_before_tombstoned_root_replays_empty_tombstone(db: PgPoo
             broadcast: false,
             files: Vec::new(),
             nonce: Uuid::now_v7(),
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();

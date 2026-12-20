@@ -304,6 +304,18 @@ impl Actor {
         }
     }
 
+    /// Builds a human [`Actor`] handle from an already-verified workspace member row, used when a
+    /// delayed response URL re-checks whether the invoking member can still write to a channel.
+    #[must_use]
+    pub(crate) fn for_member_check(workspace: WorkspaceId, member: MemberId, role: Role) -> Self {
+        Self {
+            workspace,
+            member,
+            role,
+            auth: ActorAuth::Session(SignedIn { session: SessionId(uuid::Uuid::nil()), account: AccountId(uuid::Uuid::nil()) }),
+        }
+    }
+
     /// Re-reads the caller's live role, scopes, and active status inside an open transaction or
     /// snapshot.
     ///

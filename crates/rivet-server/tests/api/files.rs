@@ -22,7 +22,16 @@ use crate::harness::{Person, serve_temp, server_pool};
 
 /// Builds a [`Post`] carrying `files` with a fresh random nonce.
 fn post_with_files(channel: ChannelId, text: &str, files: Vec<FileId>) -> Post {
-    Post { channel, text: text.into(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files }
+    Post {
+        channel,
+        text: text.into(),
+        thread: None,
+        broadcast: false,
+        nonce: Uuid::new_v4(),
+        files,
+        kind: Default::default(),
+        blocks: Vec::new(),
+    }
 }
 
 /// Counts regular files left anywhere under `root`.
@@ -337,8 +346,16 @@ async fn attachment_rules_and_nonce_retries(db: PgPool) {
     assert_eq!(ada.refused(post_with_files(general, "", too_many)).await, ErrorCode::Invalid);
 
     // Retrying the same nonce with the same file succeeds idempotently without attaching twice.
-    let retryable =
-        Post { channel: general, text: String::new(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: vec![adas_file.id] };
+    let retryable = Post {
+        channel: general,
+        text: String::new(),
+        thread: None,
+        broadcast: false,
+        nonce: Uuid::new_v4(),
+        files: vec![adas_file.id],
+        kind: Default::default(),
+        blocks: Vec::new(),
+    };
     let sends = (0..4).map(|_| ada.call(retryable.clone()));
     let results = futures_util::future::join_all(sends).await;
     let first = results[0].as_ref().unwrap();
@@ -353,9 +370,9 @@ async fn attachment_rules_and_nonce_retries(db: PgPool) {
     assert_eq!(ada.refused(post_with_files(general, "again", vec![adas_file.id])).await, ErrorCode::Conflict);
 
     // Editing a message with files to empty text is allowed.
-    let edited = ada.call(EditMessage { message: first.id, text: "caption".into() }).await.unwrap();
+    let edited = ada.call(EditMessage { message: first.id, text: "caption".into(), blocks: None }).await.unwrap();
     assert_eq!(edited.text, "caption");
-    let cleared = ada.call(EditMessage { message: first.id, text: String::new() }).await.unwrap();
+    let cleared = ada.call(EditMessage { message: first.id, text: String::new(), blocks: None }).await.unwrap();
     assert!(cleared.text.is_empty());
     assert_eq!(cleared.files.len(), 1);
 }
@@ -696,4 +713,67 @@ async fn database_error_during_channel_access_is_not_masked_as_not_found(db: PgP
     assert_eq!(response.status(), 500);
     let err: ApiError = response.json().await.unwrap();
     assert_eq!(err.code, ErrorCode::Internal);
+}
+
+/// Verifies `files.list` query filtering (case-insensitive, SQL wildcards escaped), combined
+/// filters, `shares` metadata, and strict channel/guest access isolation.
+#[sqlx::test]
+async fn list_query_and_shares_respect_channel_access_and_escape_wildcards(db: PgPool) {
+    let (address, _dir, _storage) = serve_temp(db, 10 * 1024 * 1024).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let guest = ada.invite("Gus", Role::Guest).await;
+    let general = ada.channel("general").await;
+    let secret = ada.call(CreateChannel { name: "secret".into(), purpose: String::new(), private: true }).await.unwrap().channel.id;
+
+    let report = ada.upload("Q1_100%_report.pdf", b"%PDF-1.7\n%%EOF\n".to_vec()).await;
+    let notes = bob.upload("Q1-notes.txt", b"launch notes".to_vec()).await;
+    let secret_report = ada.upload("Q1_100%_secret.pdf", b"%PDF-1.7\n%%EOF\n".to_vec()).await;
+
+    let msg_report = ada.call(post_with_files(general, "report", vec![report.id])).await.unwrap();
+    let msg_notes = bob.call(post_with_files(general, "notes", vec![notes.id])).await.unwrap();
+    ada.call(post_with_files(secret, "secret", vec![secret_report.id])).await.unwrap();
+
+    // Case-insensitive match finds both general files for Bob, never the private channel's file.
+    let q1 = bob.call(ListFiles { query: Some("q1".into()), ..Default::default() }).await.unwrap();
+    assert_eq!(q1.files.iter().map(|f| f.id).collect::<Vec<_>>(), [notes.id, report.id]);
+    assert_eq!(q1.shares.len(), 2);
+    assert!(
+        q1.shares
+            .iter()
+            .any(|s| s.file == report.id && s.channel == general && s.message == msg_report.id && s.seq == Some(msg_report.seq))
+    );
+    assert!(
+        q1.shares.iter().any(|s| s.file == notes.id && s.channel == general && s.message == msg_notes.id && s.seq == Some(msg_notes.seq))
+    );
+
+    // `%` and `_` are matched literally, not as SQL wildcards.
+    let pct = bob.call(ListFiles { query: Some("100%".into()), ..Default::default() }).await.unwrap();
+    assert_eq!(pct.files.iter().map(|f| f.id).collect::<Vec<_>>(), [report.id]);
+    let underscore = bob.call(ListFiles { query: Some("q1_".into()), ..Default::default() }).await.unwrap();
+    assert_eq!(underscore.files.iter().map(|f| f.id).collect::<Vec<_>>(), [report.id]);
+
+    // Combines query with kind, from, and channel.
+    let combined = bob
+        .call(ListFiles {
+            channel: Some(general),
+            from: Some(ada.member()),
+            kind: Some(FileKind::Pdf),
+            query: Some("report".into()),
+            after: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(combined.files.iter().map(|f| f.id).collect::<Vec<_>>(), [report.id]);
+
+    // Guests cannot see public channels they aren't in; private channel filter is refused as NotFound.
+    assert!(guest.call(ListFiles { query: Some("q1".into()), ..Default::default() }).await.unwrap().files.is_empty());
+    assert_eq!(
+        bob.refused(ListFiles { channel: Some(secret), query: Some("secret".into()), ..Default::default() }).await,
+        ErrorCode::NotFound
+    );
+
+    // Null bytes and overly long queries are rejected.
+    assert_eq!(ada.refused(ListFiles { query: Some("bad\0name".into()), ..Default::default() }).await, ErrorCode::Invalid);
+    assert_eq!(ada.refused(ListFiles { query: Some("a".repeat(300)), ..Default::default() }).await, ErrorCode::Invalid);
 }

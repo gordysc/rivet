@@ -50,9 +50,14 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        if self.file_browser.open {
+            self.file_browser.close();
+        }
         if let Some(home) = &mut self.home {
             home.later.open = false;
             home.later.schedule_menu = None;
+            home.activity.close();
+            home.threads_page.close();
         }
         if self.search.return_focus.is_none() {
             self.search.return_focus = self.default_return_focus();
@@ -80,9 +85,14 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        if self.file_browser.open {
+            self.file_browser.close();
+        }
         if let Some(home) = &mut self.home {
             home.later.open = false;
             home.later.schedule_menu = None;
+            home.activity.close();
+            home.threads_page.close();
         }
         if self.search.return_focus.is_none() {
             self.search.return_focus = self.default_return_focus();
@@ -99,9 +109,14 @@ impl App {
     pub fn expand_search_page(&mut self, tx: &mut Tx) {
         if self.search.is_open() {
             self.inspector_over_utility = false;
+            if self.file_browser.open {
+                self.file_browser.close();
+            }
             if let Some(home) = &mut self.home {
                 home.later.open = false;
                 home.later.schedule_menu = None;
+                home.activity.close();
+                home.threads_page.close();
             }
             self.search.mode = Some(SearchViewMode::Page);
             self.search.menu = None;
@@ -181,6 +196,11 @@ impl App {
                 app.search.messages.loading = false;
                 match answer {
                     Ok(page) => {
+                        if let Some(home) = &mut app.home {
+                            for hit in &page.hits {
+                                home.files.record_message_origins(&hit.message);
+                            }
+                        }
                         app.search.messages.hits = page.hits;
                         app.search.messages.next = page.next;
                         app.search.messages.error = None;
@@ -201,6 +221,19 @@ impl App {
             app.search.files.loading = false;
             match answer {
                 Ok(page) => {
+                    if let Some(home) = &mut app.home {
+                        for hit in &page.hits {
+                            home.files.record_origin(
+                                hit.file.id,
+                                crate::files::FileOrigin {
+                                    channel: hit.channel.id,
+                                    message: hit.message,
+                                    thread: hit.thread,
+                                    seq: hit.seq,
+                                },
+                            );
+                        }
+                    }
                     app.search.files.hits = page.hits;
                     app.search.files.next = page.next;
                     app.search.files.error = None;
@@ -265,6 +298,11 @@ impl App {
                     app.search.messages.loading_more = false;
                     match answer {
                         Ok(page) => {
+                            if let Some(home) = &mut app.home {
+                                for hit in &page.hits {
+                                    home.files.record_message_origins(&hit.message);
+                                }
+                            }
                             for hit in page.hits {
                                 if app.search.messages.hits.iter().all(|old| old.message.id != hit.message.id) {
                                     app.search.messages.hits.push(hit);
@@ -292,6 +330,19 @@ impl App {
                     app.search.files.loading_more = false;
                     match answer {
                         Ok(page) => {
+                            if let Some(home) = &mut app.home {
+                                for hit in &page.hits {
+                                    home.files.record_origin(
+                                        hit.file.id,
+                                        crate::files::FileOrigin {
+                                            channel: hit.channel.id,
+                                            message: hit.message,
+                                            thread: hit.thread,
+                                            seq: hit.seq,
+                                        },
+                                    );
+                                }
+                            }
                             for hit in page.hits {
                                 if app.search.files.hits.iter().all(|old| old.file.id != hit.file.id) {
                                     app.search.files.hits.push(hit);
@@ -1662,7 +1713,7 @@ fn file_hit_card(app: &App, home: &Home, hit: &FileHit, style: HitCardStyle, ui:
                 .radius(k.radius.md)
                 .fill(k.c.layer_02)
                 .center()
-                .child(icon(&icons::FILE, k.text_size(17.0).min(24.0)).color(k.c.icon_muted))
+                .child(icon(crate::ui::files::icon_for_file(&hit.file), k.text_size(17.0).min(24.0)).color(k.c.icon_muted))
                 .a11y_hidden(),
         )
         .child(col().grow(1.0).min_w(0.0).gap(2.0).child(name_el).child(text(meta).font(k.ty.text_small).color(k.c.text_muted).truncate()));

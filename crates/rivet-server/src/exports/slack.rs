@@ -987,10 +987,12 @@ struct LiveMessageRow {
     seq: EventSeq,
     /// Author member ID.
     author_id: MemberId,
-    /// Message kind (`text`, `joined`, `left`, `notice`).
+    /// Message kind (`text`, `action`, `joined`, `left`, `notice`).
     kind: MessageKind,
     /// Message text body.
     text: String,
+    /// Interactive blocks as stored JSON, or an empty array.
+    blocks: Value,
     /// Thread root ID when this is a reply.
     thread_id: Option<MessageId>,
     /// Whether a thread reply was also broadcast to the channel.
@@ -1030,6 +1032,8 @@ struct PreservedExportRow {
     kind: MessageKind,
     /// Preserved text body.
     text: String,
+    /// Preserved interactive blocks as stored JSON, or an empty array.
+    blocks: Value,
     /// Thread root ID when this was a reply.
     thread_id: Option<MessageId>,
     /// Whether a reply was broadcast.
@@ -1373,7 +1377,7 @@ async fn refill_live_page(
 ) -> Result<(), ExportStop> {
     let snapshot_sql = jiff_sqlx::Timestamp::from(job.snapshot_at);
     let rows: Vec<LiveMessageRow> = sqlx::query_as(
-        "select m.id, m.seq, m.author_id, m.kind, m.text, m.thread_id, m.broadcast,
+        "select m.id, m.seq, m.author_id, m.kind, m.text, m.blocks, m.thread_id, m.broadcast,
                 m.reply_count, m.created_at, m.edited_at, m.deleted_at is not null as deleted,
                 m.forwarded_message_id, m.forwarded_channel_id, m.forwarded_author_id,
                 m.forwarded_created_at, m.forwarded_text
@@ -1616,7 +1620,7 @@ async fn refill_held_page(
     cursor: &mut HeldCursor,
 ) -> Result<(), ExportStop> {
     let rows: Vec<PreservedExportRow> = sqlx::query_as(
-        "select pm.id, pm.message_id, pm.author_id, pm.seq, pm.kind, pm.text, pm.thread_id, pm.broadcast,
+        "select pm.id, pm.message_id, pm.author_id, pm.seq, pm.kind, pm.text, pm.blocks, pm.thread_id, pm.broadcast,
                 pm.forwarded_message_id, pm.forwarded_channel_id, pm.forwarded_author_id,
                 pm.forwarded_created_at, pm.forwarded_text,
                 pm.message_created_at, pm.message_edited_at, pm.reason, pm.captured_at
@@ -1774,9 +1778,10 @@ fn format_live_message(
         obj.insert("hidden".into(), json!(true));
     } else {
         apply_body_and_subtype(&mut obj, row.kind, row.author_id, &row.text, is_private, row.broadcast, fmt_ctx);
+        insert_blocks(&mut obj, &row.blocks);
     }
 
-    if !row.deleted && fmt_ctx.bot_members.contains(&row.author_id) && row.kind == MessageKind::Text {
+    if !row.deleted && fmt_ctx.bot_members.contains(&row.author_id) && row.kind.is_user() {
         obj.insert("bot_id".into(), json!(row.author_id.to_string()));
     }
 
@@ -1885,6 +1890,7 @@ fn format_held_message(
 
     let is_private = conv.kind == ChannelKind::Private;
     apply_body_and_subtype(&mut obj, row.kind, row.author_id, &row.text, is_private, row.broadcast, fmt_ctx);
+    insert_blocks(&mut obj, &row.blocks);
 
     if let Some((parent_author, parent_ts)) = parent {
         obj.insert("thread_ts".into(), json!(parent_ts));
@@ -1937,6 +1943,13 @@ fn format_held_message(
     Value::Object(obj)
 }
 
+/// Writes a message's interactive blocks into `obj`, leaving the field out when there are none.
+fn insert_blocks(obj: &mut Map<String, Value>, blocks: &Value) {
+    if blocks.as_array().is_some_and(|list| !list.is_empty()) {
+        obj.insert("blocks".into(), blocks.clone());
+    }
+}
+
 /// Writes `text`, optional `subtype`, and notice-specific Slack fields into `obj`.
 fn apply_body_and_subtype(
     obj: &mut Map<String, Value>,
@@ -1954,6 +1967,10 @@ fn apply_body_and_subtype(
             if broadcast {
                 obj.insert("subtype".into(), json!("thread_broadcast"));
             }
+        }
+        MessageKind::Action => {
+            obj.insert("subtype".into(), json!("me_message"));
+            obj.insert("text".into(), json!(format_slack_mrkdwn(raw_text, fmt_ctx.visible_channel_names, fmt_ctx.group_handles)));
         }
         MessageKind::Joined => {
             obj.insert("subtype".into(), json!(format!("{prefix}_join")));

@@ -4,6 +4,8 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::blocks::Block;
+use crate::commands::EphemeralMessage;
 use crate::file::File;
 use crate::links::{LinkPreview, MessageExpansion};
 use crate::{ChannelId, Empty, EventSeq, FileId, MemberId, MessageId, method};
@@ -24,6 +26,9 @@ pub struct Message {
     pub author: MemberId,
     /// What it says, in the form [`markup`](crate::markup) reads. Empty once deleted.
     pub text: String,
+    /// Interactive blocks attached by an app, in display order. Empty once deleted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<Block>,
     /// Whether it was written or records something that happened.
     pub kind: MessageKind,
     /// The message that began the thread this is a reply in.
@@ -59,12 +64,43 @@ pub enum MessageKind {
     /// Someone wrote it.
     #[default]
     Text,
+    /// Someone sent an action message using `/me`.
+    Action,
     /// The author joined the channel.
     Joined,
     /// The author left the channel.
     Left,
     /// The author did something to the channel, which the text describes.
     Notice,
+}
+
+impl MessageKind {
+    /// Reports whether this kind is a user- or bot-authored message ([`Self::Text`] or
+    /// [`Self::Action`]) rather than a system channel notice.
+    #[must_use]
+    pub const fn is_user(self) -> bool {
+        matches!(self, Self::Text | Self::Action)
+    }
+}
+
+/// Which message kind a caller may post with [`Post`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostKind {
+    /// A standard chat message.
+    #[default]
+    Text,
+    /// An action message created by `/me`.
+    Action,
+}
+
+impl From<PostKind> for MessageKind {
+    fn from(kind: PostKind) -> Self {
+        match kind {
+            PostKind::Text => Self::Text,
+            PostKind::Action => Self::Action,
+        }
+    }
 }
 
 /// What a thread's first message shows about its replies.
@@ -108,6 +144,9 @@ pub struct Forwarded {
     pub created_at: Timestamp,
     /// The original message's text at the moment it was forwarded.
     pub text: String,
+    /// The original message's interactive blocks at the moment it was forwarded, if any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<Block>,
     /// Files from the original message that are still present, in their original order.
     #[serde(default)]
     pub files: Vec<File>,
@@ -130,8 +169,33 @@ pub struct Post {
     /// Uploaded files to share with this message, at most [`MAX_PER_MESSAGE`](crate::file::MAX_PER_MESSAGE).
     #[serde(default)]
     pub files: Vec<FileId>,
+    /// Whether this is a regular message or a `/me` action message.
+    #[serde(default)]
+    pub kind: PostKind,
+    /// Interactive blocks attached to this message. Allowed for workspace apps only.
+    #[serde(default)]
+    pub blocks: Vec<Block>,
 }
 method!(Post, "messages.post", bot: MessagesWrite => Message);
+
+/// Posts an ephemeral message visible only to one member. Apps with `messages:write` only.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PostEphemeral {
+    /// Channel where the ephemeral message appears. The bot must be able to write in it.
+    pub channel: ChannelId,
+    /// The single member who will see the ephemeral message (must be able to read `channel`).
+    pub recipient: MemberId,
+    /// Optional thread root in `channel`.
+    #[serde(default)]
+    pub thread: Option<MessageId>,
+    /// Message text in Rivet `mrkdwn` (optional when `blocks` is non-empty).
+    #[serde(default)]
+    pub text: String,
+    /// Optional interactive blocks accompanying `text`.
+    #[serde(default)]
+    pub blocks: Vec<Block>,
+}
+method!(PostEphemeral, "messages.postEphemeral", bot: MessagesWrite => EphemeralMessage);
 
 /// Forwards a message the caller may read into another channel, direct message or thread, with
 /// optional text from the caller.
@@ -167,6 +231,10 @@ pub struct Edit {
     pub message: MessageId,
     /// What it should say instead.
     pub text: String,
+    /// Replacement blocks for app messages. Omit (`None`) to keep existing blocks unchanged, or
+    /// pass an empty list to remove blocks.
+    #[serde(default)]
+    pub blocks: Option<Vec<Block>>,
 }
 method!(Edit, "messages.edit", bot: MessagesWrite => Message);
 

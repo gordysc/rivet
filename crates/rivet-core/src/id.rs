@@ -86,6 +86,16 @@ ids! {
     WebhookId,
     /// One outgoing app event delivery, stable across retries so receivers can drop repeats.
     AppEventId,
+    /// One slash command registered by a workspace app.
+    AppCommandId,
+    /// One short-lived response URL token issued for a slash command or interaction.
+    AppResponseTokenId,
+    /// One safely fetched external image stored for an app message or modal block.
+    AppBlockImageId,
+    /// One interactive modal view opened by an app for a single member.
+    ModalId,
+    /// One ephemeral message delivered only to a single member.
+    EphemeralMessageId,
     /// A member status scheduled to start later.
     ScheduledStatusId,
     /// An organisation's OpenID Connect identity provider.

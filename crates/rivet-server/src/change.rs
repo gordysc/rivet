@@ -285,6 +285,48 @@ impl Change {
         Ok(())
     }
 
+    /// Logs several events in order in a single `INSERT` statement, reserving consecutive positions.
+    ///
+    /// # Errors
+    ///
+    /// When event serialization or the database fails.
+    pub async fn log_many(&mut self, entries: &[(Audience, Event)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut seqs = Vec::with_capacity(entries.len());
+        let mut kinds = Vec::with_capacity(entries.len());
+        let mut ids = Vec::with_capacity(entries.len());
+        let mut payloads = Vec::with_capacity(entries.len());
+        // Retention finds and scrubs the events of an expired message by this ID.
+        let mut message_ids = Vec::with_capacity(entries.len());
+        for (audience, event) in entries {
+            let payload = serde_json::to_string(event).context("couldn't write an event as JSON")?;
+            let (kind, id) = audience.columns();
+            seqs.push(self.reserve());
+            kinds.push(kind);
+            ids.push(id);
+            payloads.push(payload);
+            message_ids.push(event.message_id());
+        }
+        sqlx::query(
+            "insert into events (workspace_id, seq, audience, audience_id, payload, created_at, message_id)
+             select $1, t.seq, t.audience, t.audience_id, t.payload::json, $7, t.message_id
+               from unnest($2::bigint[], $3::text[], $4::uuid[], $5::text[], $6::uuid[])
+                 as t(seq, audience, audience_id, payload, message_id)",
+        )
+        .bind(self.workspace)
+        .bind(&seqs)
+        .bind(&kinds)
+        .bind(&ids)
+        .bind(&payloads)
+        .bind(&message_ids)
+        .bind(jiff_sqlx::Timestamp::from(self.now))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
     /// Makes the changes real, and has every server send the new events.
     ///
     /// # Errors

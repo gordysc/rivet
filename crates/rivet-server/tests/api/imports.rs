@@ -31,7 +31,7 @@ use rivet_core::imports::{
     StopImport, WorkspaceImport,
 };
 use rivet_core::member::{List as ListMembers, Member, Update};
-use rivet_core::message::{Anchor, Edit as EditMessage, History, MessageKind, Post, React};
+use rivet_core::message::{Anchor, Edit as EditMessage, History, MessageKind, Post, PostKind, React};
 use rivet_core::method::WORKSPACE_HEADER;
 use rivet_core::pins::{Add as AddPin, List as ListPins, Remove as RemovePin};
 use rivet_core::scim::CreateToken as CreateScimToken;
@@ -402,6 +402,13 @@ async fn imports_users_channels_messages_threads_edits_reactions_pins_markup_fil
             "user": "U_ADA",
             "ts": "1704067240.000500",
             "topic": "Q1 launch"
+        },
+        {
+            "type": "message",
+            "subtype": "me_message",
+            "user": "U_CAROL",
+            "ts": "1704067250.000600",
+            "text": "waves at the team"
         }
     ]))
     .unwrap();
@@ -477,7 +484,7 @@ async fn imports_users_channels_messages_threads_edits_reactions_pins_markup_fil
     assert_eq!(chk.counts.private_channels, 2);
     assert_eq!(chk.counts.dms, 1);
     assert_eq!(chk.counts.mpims, 1);
-    assert_eq!(chk.counts.messages, 10);
+    assert_eq!(chk.counts.messages, 11);
     assert_eq!(chk.counts.files_in_archive, 1);
     assert_eq!(chk.matched_users_total, 1);
     assert_eq!(chk.matched_users[0].member_id, owner.member());
@@ -508,7 +515,7 @@ async fn imports_users_channels_messages_threads_edits_reactions_pins_markup_fil
     assert_eq!(report.bots_created, 2); // U_BOT + Release Notifier webhook bot
     assert_eq!(report.channels_merged, 1); // #general
     assert_eq!(report.channels_renamed, 1); // secret-clash -> secret-clash-imported
-    assert_eq!(report.messages_imported, 10);
+    assert_eq!(report.messages_imported, 11);
     assert_eq!(report.reactions_imported, 3);
     assert_eq!(report.pins_imported, 1);
     assert_eq!(report.files_imported, 1);
@@ -608,6 +615,7 @@ async fn imports_users_channels_messages_threads_edits_reactions_pins_markup_fil
     assert_eq!(bot_msg.author, release_bot.id);
     assert!(gen_hist.iter().any(|m| m.kind == MessageKind::Joined && m.author == carol.id));
     assert!(gen_hist.iter().any(|m| m.kind == MessageKind::Notice && m.text.contains("Q1 launch")));
+    assert!(gen_hist.iter().any(|m| m.kind == MessageKind::Action && m.text == "waves at the team" && m.author == carol.id));
 
     let pins = owner.call(ListPins { channel: general }).await.unwrap().pins;
     assert_eq!(pins.len(), 1);
@@ -689,7 +697,7 @@ async fn repeat_run_and_newer_archive_deduplicate_without_overwriting_edits(db: 
     let hist1 = owner.call(History { channel: general, thread: None, from: Anchor::Latest, limit: 50 }).await.unwrap().messages;
     assert_eq!(hist1.len(), 2);
     // Edit message 1 and unpin it in Rivet after run #1.
-    owner.call(EditMessage { message: hist1[0].id, text: "Edited in Rivet after import".into() }).await.unwrap();
+    owner.call(EditMessage { message: hist1[0].id, text: "Edited in Rivet after import".into(), blocks: None }).await.unwrap();
     owner.call(RemovePin { message: hist1[0].id }).await.unwrap();
 
     // Delete archive #1 before running #2; mappings must remain intact.
@@ -1251,10 +1259,15 @@ async fn round_trip_rivet_export_into_another_workspace(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![file_a.id],
+            kind: PostKind::Text,
+            blocks: vec![],
         })
         .await
         .unwrap();
-    ada_a.call(EditMessage { message: root_a.id, text: format!("Updated hello <@{}> in <#{}>!", bob_a.member(), eng_a) }).await.unwrap();
+    ada_a
+        .call(EditMessage { message: root_a.id, text: format!("Updated hello <@{}> in <#{}>!", bob_a.member(), eng_a), blocks: None })
+        .await
+        .unwrap();
     bob_a.call(React { message: root_a.id, emoji: "thumbs_up::skin-tone-4".into(), on: true }).await.unwrap();
     ada_a.call(AddPin { message: root_a.id }).await.unwrap();
     let _reply_a = bob_a
@@ -1265,6 +1278,8 @@ async fn round_trip_rivet_export_into_another_workspace(db: PgPool) {
             broadcast: true,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: PostKind::Text,
+            blocks: vec![],
         })
         .await
         .unwrap();
@@ -2075,6 +2090,8 @@ async fn negative_seq_mark_unread_mark_read_paging_search_and_threads(db: PgPool
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: PostKind::Text,
+            blocks: vec![],
         })
         .await
         .unwrap();

@@ -33,8 +33,8 @@ use crate::sso::{SsoOptions, SsoRuntime};
 use crate::storage::Storage;
 use crate::totp::SecretKey;
 use crate::{
-    accounts, admin, apps, bookmarks, channels, compliance, drafts, emoji, exports, files, groups, imports, invites, links, members,
-    messages, metrics, notify, ops, pins, presence, reminders, saved, scheduled, scim, search, sections, sso, threads, workspaces,
+    accounts, activity, admin, apps, bookmarks, channels, compliance, drafts, emoji, exports, files, groups, imports, invites, links,
+    members, messages, metrics, notify, ops, pins, presence, reminders, saved, scheduled, scim, search, sections, sso, threads, workspaces,
 };
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
@@ -291,6 +291,7 @@ impl App {
             Some(url) => Bus::redis(url.expose()).await.context("couldn't connect to Redis")?,
             None => Bus::local(),
         };
+        let public_url = sso.public_url.clone();
         let options = AppOptions {
             limits: LimitRules::from_config(config),
             mailer,
@@ -304,6 +305,7 @@ impl App {
                 event_log_ttl: Duration::from_secs(u64::from(config.event_log_days).saturating_mul(24 * 60 * 60)),
                 ..ComplianceOptions::default()
             },
+            app_events: AppEventsOptions { public_url, ..AppEventsOptions::default() },
             exports: ExportOptions::from_config(config),
             imports: ImportOptions::from_config(config),
             ..AppOptions::default()
@@ -435,6 +437,7 @@ impl App {
         let rpc = sso::routes(rpc);
         let rpc = scim::routes(rpc);
         let rpc = threads::routes(rpc);
+        let rpc = activity::routes(rpc);
         let rpc = search::routes(rpc);
         let rpc = compliance::routes(rpc);
         let rpc = exports::routes(rpc);

@@ -21,9 +21,9 @@ use image::codecs::jpeg::JpegEncoder;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader, Limits};
 use rivet_core::apps::BotScope;
-use rivet_core::file::{Delete, File, FileKind, List, ListOutput, Rename, clean_name};
+use rivet_core::file::{Delete, File, FileKind, FileShare, List, ListOutput, MAX_NAME, Rename, clean_name};
 use rivet_core::workspace::Role;
-use rivet_core::{ApiError, ChannelId, Empty, ErrorCode, Event, FileId, MemberId, MessageId, WorkspaceId};
+use rivet_core::{ApiError, ChannelId, Empty, ErrorCode, Event, EventSeq, FileId, MemberId, MessageId, WorkspaceId};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgConnection, PgPool};
@@ -567,6 +567,13 @@ async fn load_readable_in(db: &mut PgConnection, actor: &Actor, id: FileId) -> R
                     and ff.workspace_id = $2
                     and (exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $3)
                          or (c.kind = 'public' and $4))
+             ) or exists(
+                 select from message_block_files mbf
+                   join channels c on c.id = mbf.channel_id and c.workspace_id = mbf.workspace_id
+                  where mbf.file_id = $1
+                    and mbf.workspace_id = $2
+                    and (exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $3)
+                         or (c.kind = 'public' and $4))
              )",
         )
         .bind(file.id)
@@ -660,22 +667,68 @@ pub(crate) async fn serve_object(
     }
 }
 
+/// Escapes PostgreSQL `ILIKE` wildcard characters (`\`, `%`, `_`) and wraps `input` in `%…%`
+/// for a case-insensitive substring match.
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('%');
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
 /// Lists shared files in channels the caller may read, filtered and paged newest first.
 async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
+    /// File row paired with the readable channel and message where it was shared.
+    #[derive(Debug, sqlx::FromRow)]
+    struct ListedFileRow {
+        /// Public fields of the file.
+        #[sqlx(flatten)]
+        file: FileRow,
+        /// Channel where the file is readable.
+        channel_id: Option<ChannelId>,
+        /// Message carrying or forwarding the file.
+        message_id: Option<MessageId>,
+        /// Thread root when shared in a thread reply.
+        thread_id: Option<MessageId>,
+        /// Workspace sequence number of `message_id`.
+        seq: Option<EventSeq>,
+    }
+
+    let pattern = match req.query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+        Some(raw) => {
+            if raw.contains('\0') {
+                return Err(ApiError::invalid("Search text can't contain null bytes.").into());
+            }
+            if raw.chars().count() > MAX_NAME {
+                return Err(ApiError::invalid(format!("Search text can be up to {MAX_NAME} characters.")).into());
+            }
+            Some(escape_like(raw))
+        }
+        None => None,
+    };
+
     let mut tx = app.snapshot().await?;
     let actor = actor.refresh(&mut tx, app.now()).await?;
     if let Some(channel) = req.channel {
         access(&mut tx, &actor, channel).await?;
     }
     let sees_public = actor.can_read_public_channels();
-    let mut rows: Vec<FileRow> = sqlx::query_as(
+    let mut rows: Vec<ListedFileRow> = sqlx::query_as(
         "with candidates as (
              (
                  select f.id, f.name, f.size, f.media_type, f.kind, f.width, f.height,
                         f.thumbnail_key is not null as has_thumbnail, f.uploaded_by, f.created_at,
+                        f.channel_id, f.message_id, m.thread_id, m.seq,
                         0::smallint as source_rank, f.message_id as source_msg
                    from files f
                    join channels c on c.id = f.channel_id
+                   left join messages m on m.id = f.message_id
                   where f.workspace_id = $1
                     and f.channel_id is not null
                     and (
@@ -685,19 +738,22 @@ async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
                     and ($4::uuid is null or f.channel_id = $4)
                     and ($5::uuid is null or f.uploaded_by = $5)
                     and ($6::text is null or f.kind = $6)
-                    and ($7::uuid is null or f.id < $7)
+                    and ($7::text is null or f.name ilike $7 escape '\\')
+                    and ($8::uuid is null or f.id < $8)
                   order by f.id desc
-                  limit $8
+                  limit $9
              )
              union all
              (
                  select distinct on (ff.file_id)
                         f.id, ff.name, f.size, f.media_type, f.kind, f.width, f.height,
                         f.thumbnail_key is not null as has_thumbnail, f.uploaded_by, f.created_at,
+                        ff.channel_id, ff.message_id, m.thread_id, m.seq,
                         1::smallint as source_rank, ff.message_id as source_msg
                    from forwarded_files ff
                    join files f on f.id = ff.file_id
                    join channels c on c.id = ff.channel_id
+                   left join messages m on m.id = ff.message_id
                   where ff.workspace_id = $1
                     and (
                         exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $2)
@@ -706,16 +762,18 @@ async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
                     and ($4::uuid is null or ff.channel_id = $4)
                     and ($5::uuid is null or f.uploaded_by = $5)
                     and ($6::text is null or f.kind = $6)
-                    and ($7::uuid is null or ff.file_id < $7)
+                    and ($7::text is null or ff.name ilike $7 escape '\\')
+                    and ($8::uuid is null or ff.file_id < $8)
                   order by ff.file_id desc, ff.message_id desc
-                  limit $8
+                  limit $9
              )
          )
          select distinct on (id)
-                id, name, size, media_type, kind, width, height, has_thumbnail, uploaded_by, created_at
+                id, name, size, media_type, kind, width, height, has_thumbnail, uploaded_by, created_at,
+                channel_id, message_id, thread_id, seq
            from candidates
           order by id desc, source_rank asc, source_msg desc
-          limit $8",
+          limit $9",
     )
     .bind(actor.workspace)
     .bind(actor.member)
@@ -723,6 +781,7 @@ async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
     .bind(req.channel)
     .bind(req.from)
     .bind(req.kind)
+    .bind(pattern)
     .bind(req.after)
     .bind(PAGE as i64 + 1)
     .fetch_all(&mut *tx)
@@ -731,8 +790,17 @@ async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
 
     let more = rows.len() > PAGE;
     rows.truncate(PAGE);
-    let next = rows.last().filter(|_| more).map(|r| r.id);
-    Ok(ListOutput { files: rows.into_iter().map(Into::into).collect(), next })
+    let next = rows.last().filter(|_| more).map(|r| r.file.id);
+    let mut files = Vec::with_capacity(rows.len());
+    let mut shares = Vec::with_capacity(rows.len());
+    for row in rows {
+        let file: File = row.file.into();
+        if let (Some(channel), Some(message)) = (row.channel_id, row.message_id) {
+            shares.push(FileShare { file: file.id, channel, message, thread: row.thread_id, seq: row.seq });
+        }
+        files.push(file);
+    }
+    Ok(ListOutput { files, next, shares })
 }
 
 /// Deletes a file (its uploader's own, or anyone's for an admin) and removes its bytes after commit.
@@ -886,6 +954,7 @@ async fn sweep_once_inner(
               where message_id is null
                 and not exists (select from scheduled_message_files smf where smf.file_id = files.id)
                 and not exists (select from forwarded_files ff where ff.file_id = files.id)
+                and not exists (select from message_block_files mbf where mbf.file_id = files.id)
                 and created_at <= now() - make_interval(secs => $1)
                 and not exists (select from workspaces w where w.icon_file_id = files.id)
               order by created_at

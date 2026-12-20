@@ -435,7 +435,12 @@ async fn listen_weak(bus: Bus, hub: Weak<Hub>) {
                 if let Some(feed) = hub.existing(workspace) {
                     let presence = match &signal {
                         Signal::Presence { member, presence } => Some((*member, *presence)),
-                        Signal::Typing { .. } | Signal::Unknown => None,
+                        Signal::Typing { .. }
+                        | Signal::EphemeralMessage { .. }
+                        | Signal::ModalOpened { .. }
+                        | Signal::ModalUpdated { .. }
+                        | Signal::ModalClosed { .. }
+                        | Signal::Unknown => None,
                     };
                     if let (Some(version), Some((member, _))) = (version, presence)
                         && !feed.accept_presence(member, version)
@@ -445,7 +450,11 @@ async fn listen_weak(bus: Bus, hub: Weak<Hub>) {
                     let bot_scope = match &signal {
                         Signal::Typing { .. } => Some(BotScope::MessagesRead),
                         Signal::Presence { .. } => Some(BotScope::PeopleRead),
-                        Signal::Unknown => None,
+                        Signal::EphemeralMessage { .. }
+                        | Signal::ModalOpened { .. }
+                        | Signal::ModalUpdated { .. }
+                        | Signal::ModalClosed { .. }
+                        | Signal::Unknown => None,
                     };
                     match to_frame(&ServerFrame::Signal { signal }) {
                         Ok(frame) => drop(feed.items.send(Item {
@@ -1130,7 +1139,7 @@ impl Connection {
             Target::Event(Audience::Regulars) => self.actor.role > Role::Guest,
             Target::Event(Audience::Channel(id)) | Target::Signal(SignalAudience::Channel { channel: id }) => self.channels.contains(id),
             Target::Event(Audience::Outsiders(id)) => self.actor.role > Role::Guest && !self.channels.contains(id),
-            Target::Event(Audience::Member(id)) => *id == self.actor.member,
+            Target::Event(Audience::Member(id)) | Target::Signal(SignalAudience::Member { member: id }) => *id == self.actor.member,
             Target::Signal(SignalAudience::Peers { member, channels }) => {
                 self.actor.role > Role::Guest || *member == self.actor.member || channels.iter().any(|id| self.channels.contains(id))
             }

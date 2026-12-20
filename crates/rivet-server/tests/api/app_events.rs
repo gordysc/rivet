@@ -539,7 +539,7 @@ async fn all_workspace_event_types_deliver_signed_public_payloads(db: PgPool) {
     // 1. Message posted mentioning the bot -> both `message.posted` and `app.mention`.
     let posted = owner.post(general, &format!("Hey <@{}> ship it", app.bot_member)).await;
     // 2. Edit the message -> `message.edited`.
-    owner.call(EditMessage { message: posted.id, text: format!("Hey <@{}> shipped!", app.bot_member) }).await.unwrap();
+    owner.call(EditMessage { message: posted.id, text: format!("Hey <@{}> shipped!", app.bot_member), blocks: None }).await.unwrap();
     // 3. Thread reply updates the root's reply count, which must NOT trigger a fake `message.edited`.
     let reply = owner
         .call(PostMessage {
@@ -549,6 +549,8 @@ async fn all_workspace_event_types_deliver_signed_public_payloads(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -981,7 +983,7 @@ async fn bot_never_receives_its_own_messages_or_webhook_posts(db: PgPool) {
     let created_token = owner.call(CreateToken { app: app.id, name: "Bot".into() }).await.unwrap();
     let bot = bot_client(&owner, created_token.token);
     let bot_msg = bot.post(general, &format!("Self ping <@{}>", app.bot_member)).await;
-    bot.call(EditMessage { message: bot_msg.id, text: "Self edited".into() }).await.unwrap();
+    bot.call(EditMessage { message: bot_msg.id, text: "Self edited".into(), blocks: None }).await.unwrap();
     bot.call(React { message: bot_msg.id, emoji: "wave".into(), on: true }).await.unwrap();
     bot.call(React { message: bot_msg.id, emoji: "wave".into(), on: false }).await.unwrap();
     bot.call(DeleteMessage { message: bot_msg.id }).await.unwrap();
@@ -1108,9 +1110,9 @@ async fn per_channel_order_two_servers_and_crash_takeover(db: PgPool) {
 /// Verifies SSRF protections (HTTPS-only, private/metadata/unlisted loopback addresses, cross-host
 /// and 302 redirects), event log trimming protection for active subscriptions, and worker metrics.
 #[sqlx::test]
-async fn refused_addresses_redirects_trim_protection_and_metrics(db: PgPool) {
-    // 1. Production-mode server (empty loopback allowlist) refuses plain HTTP and private/metadata IPs.
-    let prod_addr = serve(db.clone(), Bus::local()).await;
+async fn production_refuses_plain_http_and_private_addresses(db: PgPool) {
+    // A production-mode server (empty loopback allowlist) refuses plain HTTP and private/metadata IPs.
+    let prod_addr = serve(db, Bus::local()).await;
     let prod_owner = Person::founder(&prod_addr, "Prod").await;
     let prod_app = prod_owner
         .call(CreateApp { name: "Prod Bot".into(), description: String::new(), scopes: vec![BotScope::MessagesRead] })
@@ -1131,8 +1133,16 @@ async fn refused_addresses_redirects_trim_protection_and_metrics(db: PgPool) {
             "{bad_url} must be refused"
         );
     }
+}
 
-    // 2. Redirect safety: unlisted loopback target must receive 0 hits; cross-host, private, and 302
+/// Verifies that redirects never reach an unlisted address, that trimming keeps the events an active
+/// subscription still needs but not those of a paused one, and that metrics report the worker.
+///
+/// Only one server may run on this database. A second one with an empty loopback allowlist could
+/// claim the delivery, fail it and record the history row this test waits for.
+#[sqlx::test]
+async fn redirects_trim_protection_and_metrics(db: PgPool) {
+    // 1. Redirect safety: unlisted loopback target must receive 0 hits; cross-host, private, and 302
     //    redirects fail; same-host 307 redirect succeeds.
     let secret_hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&secret_hits);
@@ -1190,7 +1200,7 @@ async fn refused_addresses_redirects_trim_protection_and_metrics(db: PgPool) {
     // Same-host 307 redirect succeeds cleanly.
     owner.call(SetEvents { app: app.id, url: receiver.url("/redir-same-host"), events: vec![AppEventType::MessagePosted] }).await.unwrap();
 
-    // 3. Event log trimming keeps events an active subscription still needs within `max_delivery_age`,
+    // 2. Event log trimming keeps events an active subscription still needs within `max_delivery_age`,
     //    and a paused subscription never blocks trimming.
     receiver.push_response(ScriptedResponse::Status(StatusCode::INTERNAL_SERVER_ERROR));
     let pending_msg = owner.post(general, "keep me until delivered").await;
@@ -1220,7 +1230,7 @@ async fn refused_addresses_redirects_trim_protection_and_metrics(db: PgPool) {
         .unwrap();
     assert!(!still_there, "paused subscription must never block event trimming");
 
-    // 4. Metrics report the `app_events` worker.
+    // 3. Metrics report the `app_events` worker.
     let rendered = app_handle.metrics.render(&db);
     assert!(rendered.contains(r#"rivet_worker_runs_total{worker="app_events"} "#), "{rendered}");
     assert!(rendered.contains(r#"rivet_worker_oldest_due_age_seconds{worker="app_events"} "#), "{rendered}");
