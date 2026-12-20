@@ -13,6 +13,7 @@ pub mod activity;
 pub mod apps;
 pub mod blocks;
 pub mod channels;
+pub mod commands;
 pub mod emoji;
 pub mod files;
 pub mod groups;
@@ -611,6 +612,15 @@ pub const ACTIONS: &[ActionSpec] = &[
     spec::<blocks::CloseModal>(),
     spec::<blocks::GetModal>(),
     spec::<blocks::Dismiss>(),
+    spec::<commands::List>(),
+    spec::<commands::Run>(),
+    spec::<commands::OpenAppCommands>(),
+    spec::<commands::ListAppCommands>(),
+    spec::<commands::CreateCommand>(),
+    spec::<commands::UpdateCommand>(),
+    spec::<commands::DeleteCommand>(),
+    spec::<commands::GetInteractions>(),
+    spec::<commands::SetInteractions>(),
     // Window navigation
     spec::<window::OpenChannel>(),
     spec::<window::OpenThread>(),

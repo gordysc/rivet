@@ -11,7 +11,7 @@ use crate::ui::blocks::{self, Control, Owner};
 pub use rivet_core::commands::{Act, ActModal, CloseModal, GetModal, SubmitModal};
 
 /// Hides one answer in this session, including a duplicate still in transit.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Dismiss {
     /// The ID supplied by the app gateway.
     pub message: EphemeralMessageId,

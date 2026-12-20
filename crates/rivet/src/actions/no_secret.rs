@@ -180,6 +180,7 @@ check_wrappers!(
     ScheduledMessageId,
     ScheduledStatusId,
     PreviewImageId,
+    AppCommandId,
     BotAppId,
     BotTokenId,
     WebhookId,
@@ -266,6 +267,8 @@ check_enum!(InputElement { PlainTextInput(value), StaticSelect(value), MemberSel
 check_enum!(Block { Section { block_id, text, fields, accessory }, Header { block_id, text }, Divider { block_id }, Context { block_id, elements }, Image { block_id, image, title }, Actions { block_id, elements }, Input { block_id, label, element, hint, optional, dispatch_action }, Unknown });
 
 check_enum!(Anchor { Latest, Before(value), After(value), Around(value) });
+use rivet_core::message::PostKind;
+check_enum!(PostKind { Text, Action });
 check_enum!(MessageKind { Text, Action, Joined, Left, Notice });
 impl_no_secret!(Reaction { emoji, members });
 impl_no_secret!(ThreadSummary { count, last_seq, last_at, members });
@@ -433,6 +436,29 @@ impl_no_secret!(BotTokenInfo { id, app, name, created_by, created_at, last_used_
 impl_no_secret!(TokenList { tokens });
 impl_no_secret!(WebhookInfo { id, app, channel, name, created_by, created_at, rotated_at, last_used_at, revoked_at });
 impl_no_secret!(WebhookList { webhooks });
+
+// Callback replies with signing secrets never implement NoSecret.
+use rivet_core::AppCommandId;
+use rivet_core::commands::{
+    AppCommand, AppCommandList, AvailableCommand, CommandSource, CreateCommand, DeleteCommand, GetInteractions, GetInteractionsOutput,
+    List as CommandList, ListAppCommands, ListOutput as AvailableCommands, Run, SetInteractions, UpdateCommand,
+};
+check_enum!(CommandSource { BuiltIn, App {app_id,app_name} });
+impl_no_secret!(AppCommand { id, app, name, description, usage_hint, url, created_by, created_at, updated_at });
+impl_no_secret!(AvailableCommand { name, description, usage_hint, source });
+impl_no_secret!(AvailableCommands { commands });
+impl_no_secret!(AppCommandList { commands });
+use super::commands::OpenAppCommands;
+impl_no_secret!(OpenAppCommands { app });
+impl_no_secret!(CommandList {});
+impl_no_secret!(Run { channel, thread, command, text });
+impl_no_secret!(ListAppCommands { app });
+impl_no_secret!(CreateCommand { app, name, description, usage_hint, url });
+impl_no_secret!(UpdateCommand { command, name, description, usage_hint, url });
+impl_no_secret!(DeleteCommand { command });
+impl_no_secret!(GetInteractions { app });
+impl_no_secret!(GetInteractionsOutput { app, url });
+impl_no_secret!(SetInteractions { app, url });
 
 // Non-secret desktop preference types.
 impl NoSecret for Appearance {}

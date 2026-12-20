@@ -956,6 +956,8 @@ fn note(app: &App, home: &Home, k: &Kit, message: &Message) -> El {
 ///
 /// Borrows `row_id` for lifetime `'a` so callers can key author triggers without allocating twice.
 struct MessageFrame<'a> {
+    /// The body already includes the author on an action line.
+    action: bool,
     /// Stable row identifier used to key the author avatar and name triggers.
     row_id: &'a str,
     /// Author of the message.
@@ -976,7 +978,7 @@ fn frame(app: &App, home: &Home, k: &Kit, meta: MessageFrame<'_>, body: El) -> E
         let gutter = k.text_size(COMPACT_GUTTER);
         let side = row().w(gutter).pt(k.text_size(3.0)).child(text(clock).font(k.ty.small).color(k.c.text_faint).truncate());
         let mut content = col().grow(1.0).min_w(0.0).gap(1.0);
-        if meta.lead {
+        if meta.lead && !meta.action {
             content = content.child(profile::author_name(home, k, meta.author, true, format!("msg-author-{}", meta.row_id)));
         }
         let top_pad = if meta.has_marks {
@@ -995,6 +997,15 @@ fn frame(app: &App, home: &Home, k: &Kit, meta: MessageFrame<'_>, body: El) -> E
         el().w(GUTTER)
     };
     let mut content = col().grow(1.0).min_w(0.0).gap(2.0);
+    if meta.action {
+        let line = row()
+            .w_full()
+            .gap(8.0)
+            .items_start()
+            .child(el().grow(1.0).min_w(0.0).child(body))
+            .child(text(clock).font(k.ty.small).color(k.c.text_faint));
+        return row().w_full().px(20.0).py(6.0).gap(12.0).center_y().child(side).child(line.grow(1.0).min_w(0.0));
+    }
     if meta.lead {
         let author_status = home.store.member(meta.author).and_then(|member| member.active_status(app.now));
         let mut header = row().gap(8.0).flex_wrap().center_y().min_w(0.0).child(profile::author_name(
@@ -1185,7 +1196,7 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row_da
         if !message.blocks.is_empty() {
             body = body.child(crate::ui::blocks::message(app, home, k, message));
         } else if !message.text.is_empty() {
-            body = body.child(markup::view(k, home, &message.text));
+            body = body.child(markup::message(k, home, message));
         }
         if let Some(forwarded) = &message.forwarded {
             body = body.child(forward::card(app, home, k, forwarded, compact));
@@ -1239,7 +1250,14 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row_da
         app,
         home,
         k,
-        MessageFrame { row_id: &row_id, author: message.author, at: message.created_at, lead, has_marks },
+        MessageFrame {
+            action: message.kind == MessageKind::Action && !message.deleted && !is_editing,
+            row_id: &row_id,
+            author: message.author,
+            at: message.created_at,
+            lead,
+            has_marks,
+        },
         body,
     ));
 
@@ -1399,13 +1417,18 @@ struct Pending<'a> {
 fn pending(app: &App, home: &Home, k: &Kit, place: Place, message: &Pending<'_>) -> El {
     let compact = app.preferences.density == Density::Compact;
     let pending_files = home.attach.pending_files(message.nonce);
-    let cached_file_count =
-        if pending_files.is_empty() { home.store.pending_send(message.nonce).map_or(0, |pending| pending.files.len()) } else { 0 };
+    let pending = home.store.pending_send(message.nonce);
+    let action = pending.as_ref().is_some_and(|p| p.kind == rivet_core::message::PostKind::Action);
+    let cached_file_count = if pending_files.is_empty() { pending.map_or(0, |pending| pending.files.len()) } else { 0 };
     let missing_files = home.store.pending_missing_files(message.nonce);
     let mut body = col().w_full().min_w(0.0).gap(if compact { 3.0 } else { 6.0 });
     let mut content = col().w_full().min_w(0.0).gap(if compact { 3.0 } else { 6.0 });
     if !message.text.is_empty() {
-        content = content.child(markup::view(k, home, message.text));
+        content = content.child(if action {
+            markup::action(k, home, home.member_name(home.store.me().id), message.text)
+        } else {
+            markup::view(k, home, message.text)
+        });
     }
     if !pending_files.is_empty() {
         content = content.child(attach::message_files(k, pending_files, compact));
@@ -1441,7 +1464,7 @@ fn pending(app: &App, home: &Home, k: &Kit, place: Place, message: &Pending<'_>)
         app,
         home,
         k,
-        MessageFrame { row_id: &row_id, author: home.store.me().id, at: message.at, lead: message.lead, has_marks: false },
+        MessageFrame { action, row_id: &row_id, author: home.store.me().id, at: message.at, lead: message.lead, has_marks: false },
         body,
     )
 }

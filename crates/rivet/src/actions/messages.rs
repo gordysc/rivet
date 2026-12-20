@@ -66,6 +66,9 @@ impl Action for GetMessageHistory {
 /// Posts a new message or thread reply via `messages.post`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SendMessage {
+    /// An ordinary message by default, or an action line for /me.
+    #[serde(default)]
+    pub kind: PostKind,
     /// Channel to post into.
     pub channel: ChannelId,
     /// Message body in Slack `mrkdwn` format. May be empty when `files` is non-empty.
@@ -84,7 +87,7 @@ pub struct SendMessage {
     #[serde(default)]
     pub nonce: Option<Uuid>,
 }
-impl_no_secret!(SendMessage { channel, text, thread, broadcast, files, nonce });
+impl_no_secret!(SendMessage { kind, channel, text, thread, broadcast, files, nonce });
 
 impl Action for SendMessage {
     const NAME: &'static str = "messages.send";
@@ -114,7 +117,7 @@ impl Action for SendMessage {
         let post = Post {
             channel: self.channel,
             text,
-            kind: PostKind::Text,
+            kind: self.kind,
             thread: self.thread,
             broadcast,
             nonce,
