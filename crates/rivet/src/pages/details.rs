@@ -31,6 +31,8 @@ use crate::ui::{Ui, attach, avatar, emoji, link_preview, markup, people, time, w
 const INLINE_EDIT_FIELD: &str = "details-inline-input";
 /// Element key focused when searching channel members.
 const MEMBERS_SEARCH_FIELD: &str = "details-members-search";
+/// Element key of the "Add people" button at the start of a channel's conversation.
+pub(crate) const START_ADD_PEOPLE: &str = "start-add-people";
 /// Element key focused when searching workspace members to add to a channel.
 const ADD_PEOPLE_SEARCH_FIELD: &str = "details-add-people-search";
 /// Maximum workspace members shown at once in the "Add people" picker before typing filters further.
@@ -608,10 +610,30 @@ impl App {
         tx.focus_when_shown(ADD_PEOPLE_SEARCH_FIELD, false);
     }
 
+    /// Opens the "Add people" picker for the open channel, from the button at the start of its
+    /// conversation. The focus goes back to that button when the dialog closes.
+    pub fn add_people_to_open_channel(&mut self, tx: &mut Tx) {
+        self.open_channel_details_from(Tab::Members, START_ADD_PEOPLE);
+        self.open_add_channel_members(tx);
+    }
+
+    /// Opens the open channel's description for editing.
+    ///
+    /// The focus goes back to the channel's name when the dialog closes, because the button that led
+    /// here is gone once there is a description.
+    pub fn describe_open_channel(&mut self, tx: &mut Tx) {
+        self.open_channel_details(Tab::About);
+        self.start_about_edit(AboutField::Purpose, tx);
+    }
+
     /// Answers Return in the "Add people" search: chooses the first match, or invites the chosen
     /// people when nothing is typed.
     fn submit_members_to_add(&mut self) {
         let Some(adding) = &self.details.adding_members else { return };
+        // Nobody is listed until the channel's members are known, so there is no first match.
+        if !self.details.members.loaded {
+            return;
+        }
         if adding.query.text.trim().is_empty() {
             self.invite_selected_members();
             return;
@@ -1518,7 +1540,22 @@ fn add_members_view(app: &App, home: &Home, channel: &Channel, adding: &AddPeopl
         .build(k)
         .key(ADD_PEOPLE_SEARCH_FIELD);
 
-    let list = if candidates.is_empty() {
+    let members = &app.details.members;
+    let list = if !members.loaded {
+        // Until then, nobody knows who is already in the channel, and the list would offer them too.
+        if let Some(error) = &members.error {
+            let channel_id = channel.id;
+            let retry = widgets::secondary(k, "Try again", move |s: &mut App, tx: &mut Tx| {
+                s.load_channel_members(channel_id);
+                // This button goes away while the members load, so the focus needs a new place.
+                tx.focus(ADD_PEOPLE_SEARCH_FIELD, false);
+            })
+            .key("details-add-retry");
+            widgets::empty(k, &icons::UNPLUG, "Couldn't load people", error, Some(retry))
+        } else {
+            col().key("details-add-loading").w_full().h_full().center().child(widgets::busy(k, "Loading people…"))
+        }
+    } else if candidates.is_empty() {
         widgets::empty(k, &icons::USERS, "Nobody left to add", "Everyone matching your search is already in this channel.", None)
     } else {
         let mark_size = k.text_size(16.0).min(22.0);

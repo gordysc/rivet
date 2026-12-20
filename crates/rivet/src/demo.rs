@@ -46,6 +46,7 @@ use crate::link_previews::{DemoImage, demo_card_image};
 use crate::models::{Catalog, Effort, Model};
 use crate::pages::apps::{RevealedToken, RevealedWebhook};
 use crate::pages::message_actions::{JUMP_HIGHLIGHT_DURATION, MenuAnchor};
+use crate::pages::transcript::Transcript;
 use crate::pages::{details, profile};
 use crate::preferences::{Density, Section as PrefSection, ThemeId};
 use crate::providers::{self, Provider, Readiness};
@@ -744,6 +745,29 @@ pub fn empty_channel_scene(app: &mut App) {
         );
     }
     app.open_channel(channel_id(5));
+}
+
+/// A channel just made: no messages and no description yet.
+pub fn new_channel_scene(app: &mut App) {
+    empty_channel_scene(app);
+    let Some(home) = &mut app.home else { return };
+    let Some(mut channel) = home.store.channel(channel_id(5)).map(|entry| entry.channel.clone()) else { return };
+    channel.purpose.clear();
+    let next_seq = EventSeq(home.store.seq().0 + 1);
+    home.store.apply(next_seq, Event::ChannelUpdated { channel });
+}
+
+/// Someone who is in no channel and has no direct messages.
+pub fn no_channels_scene(app: &mut App) {
+    let Some(home) = &mut app.home else { return };
+    // The IDs are collected first, because the loop changes the store that `channels` borrows.
+    let channels: Vec<ChannelId> = home.store.channels().map(|entry| entry.channel.id).collect();
+    for channel in channels {
+        let next_seq = EventSeq(home.store.seq().0 + 1);
+        home.store.apply(next_seq, Event::ChannelDeleted { channel });
+    }
+    home.thread = None;
+    home.transcript = Transcript::nowhere();
 }
 
 /// A message being sent, one that failed, and no connection.
@@ -1617,6 +1641,13 @@ pub fn details_add_members_scene(app: &mut App) {
     app.details.show_demo(channel_id(LAUNCH), details::Tab::Members);
     app.details.set_demo_members([MAYA, TOMAS, INGRID].map(member_id).to_vec());
     app.details.show_demo_add_members(vec![member_id(DEV), member_id(YUKI)]);
+}
+
+/// The "Add people" picker when the channel's members can't be loaded.
+pub fn details_add_members_failed_scene(app: &mut App) {
+    app.details.show_demo(channel_id(LAUNCH), details::Tab::Members);
+    app.details.members.error = Some("Can't reach the server. Check your connection.".into());
+    app.details.show_demo_add_members(Vec::new());
 }
 
 /// Channel details dialog on the Pins tab.
