@@ -2968,7 +2968,7 @@ impl Store {
                 self.reconcile_emoji();
                 applied.emoji = true;
             }
-            Event::CanvasUpdated { .. } | Event::CanvasDeleted { .. } => {
+            Event::CanvasAccessChanged { .. } | Event::CanvasUpdated { .. } | Event::CanvasDeleted { .. } => {
                 applied.canvases = true;
             }
             Event::Unknown => {

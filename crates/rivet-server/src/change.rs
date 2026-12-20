@@ -24,10 +24,10 @@
 //! - **Link preview worker** (`links/`): manages its private fetch queue, cache, and images with
 //!   row leases; attaching a finished preview to a message still uses [`Change`].
 //! - **Live canvas edits** (`canvases/`): high-frequency CRDT keystrokes, history checkpoints,
-//!   version restores, and block comments lock only that canvas's own row (`select ... from
+//!   and block comments lock only that canvas's own row (`select ... from
 //!   canvases where id = $1 for no key update`) and append to the per-canvas `canvas_ops` log so
 //!   collaborative typing never stalls the workspace lock or floods the workspace `events` log.
-//!   Canvas metadata changes (create, rename, duplicate, share, delete) still use [`Change`].
+//!   Canvas metadata changes (create, rename, duplicate, share, restore, delete) still use [`Change`].
 
 use std::sync::Arc;
 

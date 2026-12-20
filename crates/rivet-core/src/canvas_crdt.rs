@@ -37,6 +37,12 @@ const TIE_BREAKER_LEN: usize = 6;
 pub const MAX_DEAD_CHARS: usize = 100_000;
 /// Maximum deleted block tombstones retained in one canvas before compaction prunes them.
 pub const MAX_DEAD_BLOCKS: usize = 500;
+/// One batch can erase one full block, including repeated or overlapping ranges.
+pub const MAX_DELETE_CHARS: usize = MAX_BLOCK_TEXT;
+/// One million ticks allow five full canvases of offline typing between synchronizations.
+pub const MAX_CLOCK_LEAD: u64 = 1_000_000;
+/// Reserve the upper half of the clock space for local work and generated restores.
+const MAX_SERVER_CLOCK: u64 = u64::MAX / 2;
 
 /// Lamport timestamp paired with a replica UUID, giving a strict total order over operations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -117,6 +123,13 @@ impl CharRange {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct PositionKey(String);
+
+impl Default for PositionKey {
+    /// Places a block in the middle of an empty document.
+    fn default() -> Self {
+        Self("V".to_owned())
+    }
+}
 
 impl PositionKey {
     /// Validates and wraps a raw string as a [`PositionKey`].
@@ -317,6 +330,8 @@ impl RgaText {
     pub fn to_snapshot(&self) -> RgaSnapshot {
         let order = self.linearize_all();
         let mut runs: Vec<RgaRun> = Vec::new();
+        // Track the run length so long inserts need only one pass.
+        let mut last_len = 0u64;
 
         for id in order {
             let Some(&node) = self.nodes.get(&id) else { continue };
@@ -325,11 +340,11 @@ impl RgaText {
             // Extend the current run when `id` continues the same replica, clock+1, parent chain,
             // and deleted status.
             if let Some(last) = runs.last_mut() {
-                let last_len = if last.deleted_len > 0 { u64::from(last.deleted_len) } else { last.text.chars().count() as u64 };
                 let expected_prev = last.start.advance(last_len.saturating_sub(1));
                 let expected_next = last.start.advance(last_len);
                 let same_kind = (last.deleted_len > 0) == is_deleted;
                 if same_kind && expected_next == Some(id) && node.origin == expected_prev {
+                    last_len += 1;
                     if is_deleted {
                         if let Some(next_del) = last.deleted_len.checked_add(1) {
                             last.deleted_len = next_del;
@@ -342,6 +357,7 @@ impl RgaText {
                 }
             }
 
+            last_len = 1;
             if is_deleted {
                 runs.push(RgaRun { start: id, origin: node.origin, text: String::new(), deleted_len: 1 });
             } else {
@@ -442,19 +458,32 @@ impl RgaText {
         node_max.max(del_max)
     }
 
-    /// Rebuilds this block's tree from its current visible text with fresh [`CharId`]s, dropping
-    /// all tombstones. Advances `next_clock` by the number of visible characters.
-    pub fn rebuild_without_tombstones(&mut self, replica: Uuid, next_clock: &mut u64) {
-        let text = self.visible_text();
-        let len = text.chars().count() as u64;
-        self.nodes.clear();
-        self.children.clear();
-        self.deleted.clear();
-        if len > 0 {
-            let start = CharId::new(*next_clock, replica);
-            *next_clock = next_clock.saturating_add(len);
-            self.insert_run(start, None, &text);
+    /// Tests whether an insert reached this replica, including a since-deleted character.
+    #[must_use]
+    pub fn contains(&self, id: CharId) -> bool {
+        self.nodes.contains_key(&id)
+    }
+
+    /// Finds the closest earlier anchor that survived a reload and predates the pending insert.
+    ///
+    /// Walk the old order including tombstones. Local deletes can hide the original anchor.
+    #[must_use]
+    pub fn surviving_predecessor(&self, anchor: CharId, restored: &Self, start: CharId) -> Option<CharId> {
+        let order = self.linearize_reachable();
+        let index = order.iter().position(|id| *id == anchor)?;
+        order[..index].iter().rev().copied().find(|id| id.clock < start.clock && restored.contains(*id))
+    }
+
+    /// Threads the visible characters into a single chain in their current display order.
+    fn prune(&mut self) {
+        let mut clean = Self::default();
+        let mut origin = None;
+        for (id, ch) in self.visible_chars() {
+            clean.nodes.insert(id, RgaNode { origin, ch });
+            clean.children.entry(origin).or_default().insert(Reverse(id));
+            origin = Some(id);
         }
+        *self = clean;
     }
 
     /// Iterative pre-order DFS of every node reachable from the root (`origin == None`).
@@ -576,7 +605,7 @@ impl BlockState {
             alive: false,
             alive_stamp: Stamp::ZERO,
             // Deterministic fallback key replaced as soon as `CreateBlock` or `MoveBlock` arrives.
-            position: PositionKey("V".to_owned()),
+            position: PositionKey::default(),
             position_stamp: Stamp::ZERO,
             kind: BlockKind::Paragraph,
             kind_stamp: Stamp::ZERO,
@@ -652,6 +681,9 @@ pub struct CanvasSnapshot {
     /// Snapshot schema version (currently `1`).
     #[serde(default = "default_snapshot_version")]
     pub version: u32,
+    /// Highest observed clock, even when cleanup removed the edit that set it.
+    #[serde(default)]
+    pub max_clock: u64,
     /// Every block (live and deleted tombstones), sorted by block ID for deterministic output.
     #[serde(default)]
     pub blocks: Vec<BlockSnapshot>,
@@ -794,6 +826,7 @@ impl CanvasState {
     #[must_use]
     pub fn from_snapshot(snapshot: &CanvasSnapshot) -> Self {
         let mut state = Self::new();
+        state.max_clock = snapshot.max_clock;
         for snap in &snapshot.blocks {
             let block = BlockState::from_snapshot(snap);
             state.max_clock = state.max_clock.max(block.max_clock());
@@ -807,7 +840,7 @@ impl CanvasState {
     pub fn to_snapshot(&self) -> CanvasSnapshot {
         let mut blocks: Vec<BlockSnapshot> = self.blocks.values().map(BlockState::to_snapshot).collect();
         blocks.sort_by_key(|b| b.id);
-        CanvasSnapshot { version: default_snapshot_version(), blocks }
+        CanvasSnapshot { version: default_snapshot_version(), max_clock: self.max_clock, blocks }
     }
 
     /// Highest Lamport clock observed so far.
@@ -849,13 +882,61 @@ impl CanvasState {
         if ops.len() > MAX_OPS_PER_BATCH {
             return Err(ApiError::invalid(format!("One edit batch can hold up to {MAX_OPS_PER_BATCH} operations.")));
         }
+        let mut remaining = MAX_DELETE_CHARS;
         for op in ops {
             validate_op(op)?;
+            if let CanvasOp::DeleteText { targets, .. } = op {
+                for range in targets {
+                    remaining = remaining
+                        .checked_sub(range.len as usize)
+                        .ok_or_else(|| ApiError::invalid(format!("Delete at most {MAX_DELETE_CHARS} characters in one batch.")))?;
+                }
+            }
         }
         Ok(())
     }
 
-    /// Validates post-apply size bounds (`MAX_BLOCKS`, `MAX_BLOCK_TEXT`, `MAX_CANVAS_CHARS`).
+    /// Validates and applies one batch in causal order to a private working copy.
+    ///
+    /// The server discards this copy on error. Other replicas can still merge log entries in any order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conflict for missing dependencies. Rejects malformed batches and excessive clocks.
+    pub fn apply_validated_batch(&mut self, ops: &[CanvasOp]) -> Result<bool, ApiError> {
+        Self::validate_batch(ops)?;
+        let ceiling = self.max_clock.saturating_add(MAX_CLOCK_LEAD).min(MAX_SERVER_CLOCK);
+        let mut changed = false;
+        for op in ops {
+            // Never expand ranges before validate_batch checks their combined size.
+            let known = match op {
+                CanvasOp::InsertText { block, origin, .. } => {
+                    self.block(*block).is_some_and(|b| b.alive && origin.is_none_or(|id| b.text.contains(id)))
+                }
+                CanvasOp::DeleteText { block, targets } => self.block(*block).is_some_and(|b| {
+                    b.alive
+                        && targets.iter().all(|r| (0..r.len).all(|i| r.start.advance(u64::from(i)).is_some_and(|id| b.text.contains(id))))
+                }),
+                CanvasOp::CreateBlock { .. } => true,
+                CanvasOp::DeleteBlock { block, .. }
+                | CanvasOp::MoveBlock { block, .. }
+                | CanvasOp::SetBlockChecked { block, .. }
+                | CanvasOp::SetBlockKind { block, .. }
+                | CanvasOp::SetBlockLanguage { block, .. }
+                | CanvasOp::SetBlockEmbed { block, .. } => self.block(*block).is_some_and(|b| b.alive),
+            };
+            if !known {
+                return Err(ApiError::conflict("This edit refers to missing content. Reload the canvas and retry."));
+            }
+            changed |= self.apply_op(op);
+            if self.max_clock > ceiling {
+                return Err(ApiError::invalid("The edit clock is too far ahead. Reload the canvas and retry."));
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Checks every stored block and character, including unreachable nodes and pending deletes.
     ///
     /// # Errors
     ///
@@ -863,14 +944,28 @@ impl CanvasState {
     pub fn check_bounds(&self) -> Result<(), ApiError> {
         let mut live_blocks = 0usize;
         let mut total_chars = 0usize;
-        for block in self.blocks.values().filter(|b| b.alive) {
+        if self.blocks.len() > MAX_BLOCKS + MAX_DEAD_BLOCKS {
+            return Err(ApiError::invalid("This canvas has too many stored blocks. Remove unused blocks and retry."));
+        }
+        let mut stored = 0;
+        for block in self.blocks.values() {
+            let text = &block.text;
+            let orphans = text.deleted.iter().filter(|id| !text.nodes.contains_key(id)).count();
+            stored += text.nodes.len() + orphans;
+            if stored > MAX_CANVAS_CHARS + MAX_DEAD_CHARS {
+                return Err(ApiError::invalid("This canvas has too many stored characters. Shorten the text and retry."));
+            }
+            // Include unreachable inserts in the block limit even when the block is deleted.
+            let len = text.nodes.len() + orphans - text.deleted.len();
+            if len > MAX_BLOCK_TEXT {
+                return Err(ApiError::invalid(format!("A block can hold up to {MAX_BLOCK_TEXT} characters.")));
+            }
+            if !block.alive {
+                continue;
+            }
             live_blocks += 1;
             if live_blocks > MAX_BLOCKS {
                 return Err(ApiError::invalid(format!("A canvas can hold up to {MAX_BLOCKS} blocks.")));
-            }
-            let len = block.text.visible_len();
-            if len > MAX_BLOCK_TEXT {
-                return Err(ApiError::invalid(format!("A block can hold up to {MAX_BLOCK_TEXT} characters.")));
             }
             total_chars = total_chars.saturating_add(len);
             if total_chars > MAX_CANVAS_CHARS {
@@ -1017,29 +1112,19 @@ impl CanvasState {
         changed
     }
 
-    /// Prunes excess deleted blocks or tombstoned characters when tombstone counts exceed
-    /// [`MAX_DEAD_BLOCKS`] or [`MAX_DEAD_CHARS`].
+    /// Drops deleted blocks and characters once either storage budget runs out.
     ///
-    /// Returns `true` if tombstones were pruned (callers must advance `min_replay_seq` so clients
-    /// older than this compaction reload the fresh snapshot).
-    pub fn compact_tombstones_if_needed(&mut self, replica: Uuid) -> bool {
-        let dead_blocks = self.blocks.values().filter(|b| !b.alive).count();
-        let dead_chars: usize = self.blocks.values().map(|b| b.text.dead_len()).sum();
-        if dead_blocks <= MAX_DEAD_BLOCKS && dead_chars <= MAX_DEAD_CHARS {
+    /// A true result starts a new replay window. Every older replica must load this snapshot.
+    pub fn compact_tombstones_if_needed(&mut self, max_dead_chars: usize, max_dead_blocks: usize) -> bool {
+        let dead_blocks = self.blocks.len() - self.live_block_count();
+        let dead_chars: usize = self.blocks.values().map(|b| if b.alive { b.text.dead_len() } else { b.text.nodes.len() }).sum();
+        if dead_blocks <= max_dead_blocks.min(MAX_DEAD_BLOCKS) && dead_chars <= max_dead_chars.min(MAX_DEAD_CHARS) {
             return false;
         }
         self.blocks.retain(|_, b| b.alive);
-        let mut next_clock = self.max_clock.saturating_add(1);
-        let mut ids: Vec<CanvasBlockId> = self.blocks.keys().copied().collect();
-        ids.sort_unstable();
-        for id in ids {
-            if let Some(block) = self.blocks.get_mut(&id)
-                && block.text.dead_len() > 0
-            {
-                block.text.rebuild_without_tombstones(replica, &mut next_clock);
-            }
+        for block in self.blocks.values_mut().filter(|b| b.text.dead_len() > 0) {
+            block.text.prune();
         }
-        self.max_clock = self.max_clock.max(next_clock.saturating_sub(1));
         true
     }
 
@@ -1084,7 +1169,7 @@ impl CanvasState {
         for tb in target {
             let stamp = Stamp::new(clock, replica);
             clock = clock.saturating_add(1);
-            let pos = PositionKey::between(prev_pos.as_ref(), None, stamp).unwrap_or_else(|| PositionKey("V".to_owned()));
+            let pos = PositionKey::between(prev_pos.as_ref(), None, stamp).unwrap_or_default();
 
             match self.blocks.get(&tb.id) {
                 None => {
@@ -1332,8 +1417,8 @@ mod tests {
 
         let t1 = s1.block(block).unwrap().text.visible_text();
         let t2 = s2.block(block).unwrap().text.visible_text();
-        assert_eq!(t1, t2);
-        assert!(t1 == "Hello BobAlice!" || t1 == "Hello AliceBob!", "unexpected merge: {t1}");
+        assert!(t1 == t2);
+        assert!(t1 == "Hello BobAlice!" || t1 == "Hello AliceBob!", "Unexpected merge.");
     }
 
     /// Confirms snapshot round-trip preserves exact live text while dropping deleted characters.
@@ -1361,5 +1446,88 @@ mod tests {
         assert!(!json.contains("secret"), "deleted text must not appear in snapshots");
         let restored = CanvasState::from_snapshot(&serde_json::from_str(&json).unwrap());
         assert_eq!(restored.block(block).unwrap().text.visible_text(), "keep");
+    }
+
+    /// A batch shares one budget even when several operations target the same range.
+    #[test]
+    fn bounded_deletes_and_hidden_state() {
+        let block = CanvasBlockId::new();
+        let start = CharId::new(1, Uuid::nil());
+        let delete = |len| CanvasOp::DeleteText { block, targets: vec![CharRange { start, len }] };
+        assert!(CanvasState::validate_batch(&[delete(u32::MAX)]).is_err());
+        assert!(CanvasState::validate_batch(&[delete(MAX_DELETE_CHARS as u32), delete(1)]).is_err());
+        let mut state = CanvasState::new();
+        for i in 0..=MAX_BLOCKS + MAX_DEAD_BLOCKS {
+            state.apply_op(&CanvasOp::DeleteBlock { block: CanvasBlockId(Uuid::from_u128(i as u128)), stamp: Stamp::new(1, Uuid::nil()) });
+        }
+        assert!(state.check_bounds().is_err());
+        let mut state = CanvasState::new();
+        state.apply_op(&CanvasOp::InsertText {
+            block,
+            start,
+            origin: Some(CharId::new(3, Uuid::max())),
+            text: "x".repeat(MAX_BLOCK_TEXT + 1),
+        });
+        assert!(state.check_bounds().is_err());
+    }
+
+    /// The whole batch shares the starting clock ceiling. The end of a run must fit.
+    #[test]
+    fn clock_budget_does_not_move_during_a_batch() {
+        let replica = Uuid::nil();
+        let block = CanvasBlockId::new();
+        let mut state = CanvasState::new();
+        let create = CanvasOp::CreateBlock {
+            block,
+            stamp: Stamp::new(MAX_CLOCK_LEAD, replica),
+            position: PositionKey::default(),
+            kind: BlockKind::Paragraph,
+            checked: false,
+            language: None,
+            embed: None,
+        };
+        let insert = CanvasOp::InsertText { block, start: CharId::new(MAX_CLOCK_LEAD, replica), origin: None, text: "xy".into() };
+        assert!(state.clone().apply_validated_batch(&[create.clone(), insert]).is_err());
+        assert!(state.apply_validated_batch(&[create]).unwrap());
+        let far = CanvasOp::DeleteBlock { block, stamp: Stamp::new(2 * MAX_CLOCK_LEAD + 1, replica) };
+        assert!(state.apply_validated_batch(&[far]).is_err());
+    }
+
+    /// Removing random interior nodes preserves the order and identity of every survivor.
+    #[test]
+    fn cleanup_keeps_ids_and_clock() {
+        let block = CanvasBlockId::new();
+        let replica = Uuid::from_u128(123);
+        let stamp = Stamp::new(1, replica);
+        let mut state = CanvasState::new();
+        state.apply_op(&CanvasOp::CreateBlock {
+            block,
+            stamp,
+            position: PositionKey::between(None, None, stamp).unwrap(),
+            kind: BlockKind::Paragraph,
+            checked: false,
+            language: None,
+            embed: None,
+        });
+        for seed in 1..40 {
+            let start = CharId::new(state.max_clock() + 1, replica);
+            state.apply_op(&CanvasOp::InsertText { block, start, origin: None, text: "x".repeat(12) });
+            let ids: Vec<_> = state
+                .block(block)
+                .unwrap()
+                .text
+                .visible_chars()
+                .into_iter()
+                .map(|(id, _)| id)
+                .filter(|id| splitmix64(seed ^ id.clock).is_multiple_of(3) || id.clock == state.max_clock())
+                .collect();
+            state.apply_op(&CanvasOp::DeleteText { block, targets: CharRange::compact(&ids) });
+            let before = state.block(block).unwrap().text.visible_chars();
+            let clock = state.max_clock();
+            assert!(state.compact_tombstones_if_needed(0, 0));
+            state = CanvasState::from_snapshot(&state.to_snapshot());
+            assert_eq!(clock, state.max_clock());
+            assert!(before == state.block(block).unwrap().text.visible_chars());
+        }
     }
 }

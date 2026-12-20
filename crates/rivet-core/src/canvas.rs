@@ -464,7 +464,7 @@ pub enum CanvasServerFrame {
         /// Assigned canvas sequence.
         seq: CanvasSeq,
     },
-    /// Client fell behind the compacted operation log and must replace its state with `snapshot`.
+    /// Replace the local base and rebase pending edits after cleanup, a missing dependency or a retry.
     Reload {
         /// Canvas sequence represented by `snapshot`.
         seq: CanvasSeq,
@@ -533,7 +533,7 @@ pub fn check_title(input: &str) -> Result<&str, ApiError> {
 /// disallowed characters.
 pub fn check_language(input: &str) -> Result<&str, ApiError> {
     let lang = input.trim();
-    if lang.chars().count() > MAX_LANGUAGE {
+    if input.chars().count() > MAX_LANGUAGE {
         return Err(ApiError::invalid(format!("Code language names can be up to {MAX_LANGUAGE} characters.")));
     }
     if !lang.chars().all(|c| c.is_alphanumeric() || "+-#._/ ".contains(c)) {
@@ -549,6 +549,9 @@ pub fn check_language(input: &str) -> Result<&str, ApiError> {
 /// Returns [`ApiError`] if a link embed has an invalid URL or overlong title.
 pub fn check_embed_target(target: &EmbedTarget) -> Result<(), ApiError> {
     if let EmbedTarget::Link { url, title } = target {
+        if url.chars().count() > MAX_URL {
+            return Err(ApiError::invalid(format!("Use a link with at most {MAX_URL} characters.")));
+        }
         bookmarks::check_url(url)?;
         if let Some(title) = title {
             if title.chars().count() > MAX_EMBED_TITLE {
@@ -705,6 +708,8 @@ pub struct Delete {
 method!(Delete, "canvases.delete" => Empty);
 
 /// Applies one idempotent batch of CRDT edit operations to a canvas over HTTP.
+///
+/// On a conflict, fetch the current snapshot and rebase the pending queue before retrying.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Apply {
     /// Target canvas.
@@ -723,6 +728,8 @@ pub struct ApplyOutput {
     pub seq: CanvasSeq,
     /// `true` if the server compacted old entries from the operation log during this write.
     pub compacted: bool,
+    /// A previous request committed this ID. Drop the pending batch and fetch a fresh snapshot.
+    pub replayed: bool,
 }
 
 /// Catches up a canvas client from `since`, returning missed ops or a full reload snapshot.

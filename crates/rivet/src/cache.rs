@@ -587,7 +587,7 @@ impl App {
                 });
                 self.cache_boot(false);
             }
-            Event::CanvasUpdated { .. } | Event::CanvasDeleted { .. } => {
+            Event::CanvasAccessChanged { .. } | Event::CanvasUpdated { .. } | Event::CanvasDeleted { .. } => {
                 // Only advance the saved sequence; canvas content lives on the server.
                 self.cache_boot(false);
             }

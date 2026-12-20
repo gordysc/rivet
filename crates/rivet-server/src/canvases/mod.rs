@@ -1,15 +1,15 @@
 //! Collaborative canvases: lifecycle, sharing, per-canvas CRDT log, history, comments, and live sync.
 //!
-//! Canvas metadata changes (create, rename, duplicate, share, delete) run through [`Change`] so
+//! Canvas metadata changes (create, rename, duplicate, share, restore, delete) run through [`Change`] so
 //! workspace lists stay consistent in the workspace event log. High-frequency document edits,
-//! history snapshots, restores, and block comments lock only their own row in `canvases`
+//! history snapshots and block comments lock only their own row in `canvases`
 //! (`for no key update`) and append to the per-canvas `canvas_ops` table, avoiding workspace lock
 //! contention and event-log flooding.
 
 /// Live WebSocket hub for real-time canvas ops, ephemeral cursors, viewer presence, and revocation.
 pub mod live;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::Router;
 use axum::routing::get;
@@ -351,24 +351,30 @@ pub(crate) async fn load_access(
     };
     let row: Option<CanvasRow> = sqlx::query_as(sql).bind(canvas_id).bind(actor.workspace).fetch_optional(&mut *db).await?;
     let row = row.ok_or_else(not_found)?;
-    let access = resolve_access_for_row(db, actor, &row).await?;
+    let access = resolve_access(db, actor, row.id, row.owner_id, row.channel_id).await?;
     Ok((row, access))
 }
 
-/// Computes `actor`'s effective [`CanvasAccess`] for an already-loaded `row`.
+/// Computes `actor`'s effective [`CanvasAccess`] from the canvas identity, owner and channel.
 ///
 /// # Errors
 ///
 /// Returns `NotFound` if `actor` may not view this canvas.
-pub(crate) async fn resolve_access_for_row(db: &mut PgConnection, actor: &Actor, row: &CanvasRow) -> Result<CanvasAccess> {
-    if let Some(channel_id) = row.channel_id {
+async fn resolve_access(
+    db: &mut PgConnection,
+    actor: &Actor,
+    canvas: CanvasId,
+    owner: MemberId,
+    channel_id: Option<ChannelId>,
+) -> Result<CanvasAccess> {
+    if let Some(channel_id) = channel_id {
         let Access { channel, joined } = match access(db, actor, channel_id).await {
             Ok(acc) => acc,
             Err(Error::Api(api)) if api.code == ErrorCode::NotFound => return Err(not_found().into()),
             Err(other) => return Err(other),
         };
         if joined && !channel.archived {
-            if row.owner_id == actor.member || actor.role >= Role::Admin {
+            if owner == actor.member || actor.role >= Role::Admin {
                 return Ok(CanvasAccess::Manage);
             }
             return Ok(CanvasAccess::Edit);
@@ -376,7 +382,7 @@ pub(crate) async fn resolve_access_for_row(db: &mut PgConnection, actor: &Actor,
         return Ok(CanvasAccess::View);
     }
 
-    if row.owner_id == actor.member {
+    if owner == actor.member {
         return Ok(CanvasAccess::Manage);
     }
 
@@ -401,7 +407,7 @@ pub(crate) async fn resolve_access_for_row(db: &mut PgConnection, actor: &Actor,
                      or (c.kind = 'public' and $4)
                  ))",
     )
-    .bind(row.id)
+    .bind(canvas)
     .bind(actor.member)
     .bind(actor.workspace)
     .bind(sees_public)
@@ -422,7 +428,11 @@ pub(crate) async fn resolve_access_for_row(db: &mut PgConnection, actor: &Actor,
 }
 
 /// Checks only whether `actor` currently holds [`CanvasAccess`] on `canvas_id` without decoding
-/// the CRDT snapshot. Used by live WebSocket connections on open and access re-checks.
+/// the CRDT snapshot. Live sockets use this check on open and when permissions change.
+///
+/// # Errors
+///
+/// Returns a database error or `NotFound` if the canvas is absent or inaccessible.
 pub(crate) async fn check_live_access(db: &mut PgConnection, actor: &Actor, canvas_id: CanvasId) -> Result<CanvasAccess> {
     /// Minimal metadata row needed to compute access.
     #[derive(sqlx::FromRow)]
@@ -439,57 +449,7 @@ pub(crate) async fn check_live_access(db: &mut PgConnection, actor: &Actor, canv
             .fetch_optional(&mut *db)
             .await?;
     let row = row.ok_or_else(not_found)?;
-    if let Some(channel_id) = row.channel_id {
-        let Access { channel, joined } = match access(db, actor, channel_id).await {
-            Ok(acc) => acc,
-            Err(Error::Api(api)) if api.code == ErrorCode::NotFound => return Err(not_found().into()),
-            Err(other) => return Err(other),
-        };
-        if joined && !channel.archived {
-            return Ok(if row.owner_id == actor.member || actor.role >= Role::Admin { CanvasAccess::Manage } else { CanvasAccess::Edit });
-        }
-        return Ok(CanvasAccess::View);
-    }
-    if row.owner_id == actor.member {
-        return Ok(CanvasAccess::Manage);
-    }
-    let sees_public = actor.can_read_public_channels();
-    let (direct, channel_level): (Option<ShareAccess>, Option<i32>) = sqlx::query_as(
-        "select
-             (select access from canvas_member_shares where canvas_id = $1 and member_id = $2),
-             (select max(
-                  case
-                      when ccs.access = 'edit'
-                       and exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $2)
-                       and c.archived_at is null
-                      then 2
-                      else 1
-                  end
-              )
-                from canvas_channel_shares ccs
-                join channels c on c.id = ccs.channel_id and c.workspace_id = $3
-               where ccs.canvas_id = $1
-                 and (
-                     exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $2)
-                     or (c.kind = 'public' and $4)
-                 ))",
-    )
-    .bind(canvas_id)
-    .bind(actor.member)
-    .bind(actor.workspace)
-    .bind(sees_public)
-    .fetch_one(db)
-    .await?;
-    let direct_level = match direct {
-        Some(ShareAccess::Edit) => 2,
-        Some(ShareAccess::View) => 1,
-        None => 0,
-    };
-    match direct_level.max(channel_level.unwrap_or(0)) {
-        2 => Ok(CanvasAccess::Edit),
-        1 => Ok(CanvasAccess::View),
-        _ => Err(not_found().into()),
-    }
+    resolve_access(db, actor, canvas_id, row.owner_id, row.channel_id).await
 }
 
 /// Ensures `access` grants edit permission, returning a clear `Forbidden` error otherwise.
@@ -570,6 +530,75 @@ async fn load_shares(db: &mut PgConnection, canvas_id: CanvasId) -> Result<Vec<C
         });
     }
     Ok(shares)
+}
+
+/// Synchronizes grants for live file embeds in the same transaction as the document.
+async fn update_files(
+    db: &mut PgConnection,
+    actor: &Actor,
+    canvas: CanvasId,
+    previous: Option<&CanvasSnapshot>,
+    state: &CanvasState,
+) -> Result<()> {
+    // An unrelated edit by the uploader must never authorize a guessed ID from another editor.
+    let mut old = HashMap::new();
+    if let Some(snapshot) = previous {
+        for block in &snapshot.blocks {
+            if block.alive
+                && block.kind == BlockKind::Embed
+                && let Some(EmbedTarget::File { file }) = block.embed
+            {
+                old.insert(block.id, (file, block.embed_stamp));
+            }
+        }
+    }
+    let mut additions = Vec::new();
+    for block in state.ordered_blocks() {
+        if block.kind == BlockKind::Embed
+            && let Some(EmbedTarget::File { file }) = block.embed
+        {
+            if old.get(&block.id) == Some(&(file, block.embed_stamp)) {
+                old.remove(&block.id);
+            } else {
+                additions.push((file, block.id));
+            }
+        }
+    }
+    // Check all new targets before retiring old grants. Moving a file can rely on its current grant.
+    let mut blocks = Vec::new();
+    let mut files = Vec::new();
+    if !additions.is_empty() {
+        let ids: Vec<_> = additions.iter().map(|(file, _)| *file).collect();
+        let readable: HashSet<_> = files::readable_files(db, actor, &ids, true).await?.into_iter().map(|f| f.id).collect();
+        for (file, block) in additions {
+            if readable.contains(&file) {
+                blocks.push(block);
+                files.push(file);
+            }
+        }
+    }
+    if previous.is_none() || !old.is_empty() {
+        let blocks: Vec<_> = old.keys().map(|b| b.0).collect();
+        sqlx::query("delete from canvas_files where canvas_id=$1 and ($2 or block_id=any($3))")
+            .bind(canvas)
+            .bind(previous.is_none())
+            .bind(blocks)
+            .execute(&mut *db)
+            .await?;
+    }
+    if !files.is_empty() {
+        // Parallel arrays keep all grants in one statement, even for a large restore.
+        sqlx::query(
+            "insert into canvas_files (canvas_id,block_id,file_id)
+                     select $1,block_id,file_id from unnest($2::uuid[],$3::uuid[]) as grants(block_id,file_id)",
+        )
+        .bind(canvas)
+        .bind(blocks)
+        .bind(files)
+        .execute(db)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Resolves one [`EmbedTarget`] against `actor`'s permissions on `db`.
@@ -702,6 +731,28 @@ fn build_initial_state(blocks: &[NewBlock], replica: Uuid) -> Result<CanvasState
     Ok(state)
 }
 
+/// Public channels also grant access to regular members who have not joined.
+async fn log_channel(change: &mut Change, ch: ChannelId, event: &Event) -> Result<()> {
+    let kind: Option<ChannelKind> =
+        sqlx::query_scalar("select kind from channels where id = $1").bind(ch).fetch_optional(change.db()).await?;
+    if kind == Some(ChannelKind::Public) {
+        change.log(Audience::Regulars, event).await?;
+        let has_guests: bool = sqlx::query_scalar(
+            "select exists(select from channel_members cm join members m on m.id = cm.member_id
+                  where cm.channel_id = $1 and m.role = 'guest')",
+        )
+        .bind(ch)
+        .fetch_one(change.db())
+        .await?;
+        if has_guests {
+            change.log(Audience::Channel(ch), event).await?;
+        }
+    } else {
+        change.log(Audience::Channel(ch), event).await?;
+    }
+    Ok(())
+}
+
 /// Logs `event` to every audience that currently has visibility of `canvas`.
 async fn log_canvas_event(
     change: &mut Change,
@@ -711,24 +762,7 @@ async fn log_canvas_event(
     event: &Event,
 ) -> Result<()> {
     if let Some(ch) = channel_id {
-        let kind: Option<ChannelKind> =
-            sqlx::query_scalar("select kind from channels where id = $1").bind(ch).fetch_optional(change.db()).await?;
-        if kind == Some(ChannelKind::Public) {
-            change.log(Audience::Regulars, event).await?;
-            let has_guests: bool = sqlx::query_scalar(
-                "select exists(select from channel_members cm join members m on m.id = cm.member_id
-                  where cm.channel_id = $1 and m.role = 'guest')",
-            )
-            .bind(ch)
-            .fetch_one(change.db())
-            .await?;
-            if has_guests {
-                change.log(Audience::Channel(ch), event).await?;
-            }
-        } else {
-            change.log(Audience::Channel(ch), event).await?;
-        }
-        return Ok(());
+        return log_channel(change, ch, event).await;
     }
 
     change.log(Audience::Member(owner_id), event).await?;
@@ -747,7 +781,7 @@ async fn log_canvas_event(
             .fetch_all(change.db())
             .await?;
     for ch in channels {
-        change.log(Audience::Channel(ch), event).await?;
+        log_channel(change, ch, event).await?;
     }
     Ok(())
 }
@@ -851,6 +885,7 @@ async fn create(app: App, actor: Actor, req: Create) -> Result<CanvasView> {
         Err(error) => return Err(error.into()),
     };
 
+    update_files(change.db(), &actor, id, None, &state).await?;
     insert_version(
         change.db(),
         NewVersion { canvas_id: id, seq: CanvasSeq::ZERO, title, blocks: &initial_blocks, author: actor.member, label: "", now },
@@ -1069,6 +1104,7 @@ async fn duplicate(app: App, actor: Actor, req: Duplicate) -> Result<CanvasView>
     .fetch_one(change.db())
     .await?;
 
+    update_files(change.db(), &actor, id, None, &copy_state).await?;
     insert_version(
         change.db(),
         NewVersion { canvas_id: id, seq: CanvasSeq::ZERO, title: &title, blocks: &version_blocks, author: actor.member, label: "", now },
@@ -1137,7 +1173,7 @@ async fn share(app: App, actor: Actor, req: Share) -> Result<ShareOutput> {
                 .execute(change.db())
                 .await?;
             if deleted.rows_affected() > 0 {
-                change.log(Audience::Member(member), &Event::CanvasDeleted { canvas: row.id }).await?;
+                change.log(Audience::Member(member), &Event::CanvasAccessChanged { canvas: row.id }).await?;
             }
         }
         (ShareTarget::Channel { channel }, Some(level)) => {
@@ -1164,7 +1200,7 @@ async fn share(app: App, actor: Actor, req: Share) -> Result<ShareOutput> {
             .bind(now_sql)
             .execute(change.db())
             .await?;
-            change.log(Audience::Channel(channel), &Event::CanvasUpdated { canvas: summary }).await?;
+            log_channel(&mut change, channel, &Event::CanvasUpdated { canvas: summary }).await?;
         }
         (ShareTarget::Channel { channel }, None) => {
             let deleted = sqlx::query("delete from canvas_channel_shares where canvas_id = $1 and channel_id = $2")
@@ -1173,7 +1209,7 @@ async fn share(app: App, actor: Actor, req: Share) -> Result<ShareOutput> {
                 .execute(change.db())
                 .await?;
             if deleted.rows_affected() > 0 {
-                change.log(Audience::Channel(channel), &Event::CanvasDeleted { canvas: row.id }).await?;
+                log_channel(&mut change, channel, &Event::CanvasAccessChanged { canvas: row.id }).await?;
             }
         }
     }
@@ -1213,10 +1249,39 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
         .execute(change.db())
         .await?;
 
+    sqlx::query("delete from canvas_files where canvas_id=$1").bind(row.id).execute(change.db()).await?;
     log_canvas_event(&mut change, row.id, row.channel_id, row.owner_id, &Event::CanvasDeleted { canvas: row.id }).await?;
     change.commit().await?;
     app.bus.publish(Notice::CanvasAccessChanged { workspace: actor.workspace, canvas: row.id }).await;
     Ok(Empty {})
+}
+
+/// Folds the log for edits and restores. Returns the last fold and the oldest replayable sequence.
+async fn fold_log(
+    db: &mut PgConnection,
+    row: &CanvasRow,
+    seq: CanvasSeq,
+    state: &mut CanvasState,
+    limits: (usize, usize),
+) -> Result<(CanvasSeq, CanvasSeq)> {
+    let cleaned = state.compact_tombstones_if_needed(limits.0, limits.1);
+    state.check_bounds()?;
+    if cleaned {
+        // Keep a marker even when no newer edit follows. An empty batch cannot come from a client.
+        sqlx::query("update canvas_ops set ops_json = '[]'::jsonb where canvas_id=$1 and seq=$2")
+            .bind(row.id)
+            .bind(seq)
+            .execute(&mut *db)
+            .await?;
+        sqlx::query("delete from canvas_ops where canvas_id=$1 and seq<$2").bind(row.id).bind(seq).execute(db).await?;
+        return Ok((seq, seq));
+    }
+    if seq.0 - row.compacted_seq.0 >= COMPACT_AFTER_OPS {
+        let cutoff = CanvasSeq(seq.0 - KEEP_TAIL_OPS);
+        sqlx::query("delete from canvas_ops where canvas_id=$1 and seq<=$2").bind(row.id).bind(cutoff).execute(db).await?;
+        return Ok((seq, cutoff.max(row.min_replay_seq)));
+    }
+    Ok((row.compacted_seq, row.min_replay_seq))
 }
 
 /// Applies an idempotent batch of CRDT operations under a per-canvas row lock (no workspace lock,
@@ -1224,10 +1289,9 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
 ///
 /// # Errors
 ///
-/// Returns `NotFound` if unreadable, `Forbidden` if view-only, or `Invalid` if limits are exceeded.
+/// Returns `NotFound` for missing access, `Forbidden` for viewers and `Invalid` for excessive edits.
+/// A missing dependency returns `Conflict` so the client can reload.
 pub(crate) async fn apply_batch(app: &App, actor: Actor, canvas_id: CanvasId, op_id: Uuid, ops: Vec<CanvasOp>) -> Result<ApplyOutput> {
-    CanvasState::validate_batch(&ops)?;
-
     let mut tx = app.begin_db().await?;
     let now = pg_timestamp(app.now())?;
     let now_sql = jiff_sqlx::Timestamp::from(now);
@@ -1236,27 +1300,31 @@ pub(crate) async fn apply_batch(app: &App, actor: Actor, canvas_id: CanvasId, op
     require_edit(access_level, row.channel_id)?;
 
     // Idempotent retry check: if `op_id` already committed, return its assigned sequence at once.
-    let already: Option<CanvasSeq> = sqlx::query_scalar("select seq from canvas_ops where canvas_id = $1 and op_id = $2")
+    let already: Option<CanvasSeq> = sqlx::query_scalar("select seq from canvas_receipts where canvas_id = $1 and op_id = $2")
         .bind(canvas_id)
         .bind(op_id)
         .fetch_optional(&mut *tx)
         .await?;
     if let Some(seq) = already {
         tx.commit().await?;
-        return Ok(ApplyOutput { seq, compacted: false });
+        return Ok(ApplyOutput { seq, compacted: false, replayed: true });
     }
 
     let mut state = CanvasState::from_snapshot(&row.state_json.0);
-    let changed = state.apply_ops(&ops);
+    let changed = state.apply_validated_batch(&ops)?;
+    let next_seq = CanvasSeq(row.seq.0 + i64::from(changed));
+    // Even an edit that lost a register comparison must stay a no-op on a later retry.
+    sqlx::query("insert into canvas_receipts (canvas_id,op_id,seq) values ($1,$2,$3)")
+        .bind(canvas_id)
+        .bind(op_id)
+        .bind(next_seq)
+        .execute(&mut *tx)
+        .await?;
     if !changed {
-        // Every CRDT operation was already present (for example a retry of an op that was later
-        // compacted away): do nothing twice and return the current sequence.
         tx.commit().await?;
-        return Ok(ApplyOutput { seq: row.seq, compacted: false });
+        return Ok(ApplyOutput { seq: row.seq, compacted: false, replayed: false });
     }
-    state.check_bounds()?;
 
-    let next_seq = CanvasSeq(row.seq.0 + 1);
     sqlx::query(
         "insert into canvas_ops (canvas_id, seq, op_id, author_id, ops_json, created_at)
          values ($1, $2, $3, $4, $5, $6)",
@@ -1270,25 +1338,9 @@ pub(crate) async fn apply_batch(app: &App, actor: Actor, canvas_id: CanvasId, op
     .execute(&mut *tx)
     .await?;
 
-    let mut compacted = false;
-    let mut compacted_seq = row.compacted_seq;
-    let mut min_replay_seq = row.min_replay_seq;
-
-    if next_seq.0 - row.compacted_seq.0 >= COMPACT_AFTER_OPS {
-        let cutoff = (next_seq.0 - KEEP_TAIL_OPS).max(0);
-        if cutoff > 0 {
-            sqlx::query("delete from canvas_ops where canvas_id = $1 and seq <= $2").bind(canvas_id).bind(cutoff).execute(&mut *tx).await?;
-            min_replay_seq = CanvasSeq(min_replay_seq.0.max(cutoff));
-        }
-        compacted_seq = next_seq;
-        compacted = true;
-    }
-
-    if state.compact_tombstones_if_needed(actor.member.0) {
-        min_replay_seq = next_seq;
-        compacted_seq = next_seq;
-        compacted = true;
-    }
+    let (compacted_seq, min_replay_seq) = fold_log(&mut tx, &row, next_seq, &mut state, app.canvas_cleanup).await?;
+    let compacted = compacted_seq != row.compacted_seq;
+    update_files(&mut tx, &actor, canvas_id, Some(&row.state_json.0), &state).await?;
 
     let mut last_version_seq = row.last_version_seq;
     let mut last_version_at = row.last_version_at;
@@ -1342,7 +1394,7 @@ pub(crate) async fn apply_batch(app: &App, actor: Actor, canvas_id: CanvasId, op
 
     tx.commit().await?;
     app.bus.publish(Notice::CanvasGrew { workspace: actor.workspace, canvas: canvas_id }).await;
-    Ok(ApplyOutput { seq: next_seq, compacted })
+    Ok(ApplyOutput { seq: next_seq, compacted, replayed: false })
 }
 
 /// Handles `canvases.apply`.
@@ -1494,11 +1546,10 @@ async fn save_version(app: App, actor: Actor, req: SaveVersion) -> Result<Canvas
 /// Handles `canvases.restoreVersion`, applying CRDT ops to restore an earlier version as a new
 /// version so nothing before or after the restore is ever lost.
 async fn restore_version(app: App, actor: Actor, req: RestoreVersion) -> Result<RestoreVersionOutput> {
-    let mut tx = app.begin_db().await?;
+    let (mut change, actor) = Change::begin(&app, actor).await?;
     let now = pg_timestamp(app.now())?;
     let now_sql = jiff_sqlx::Timestamp::from(now);
-    let actor = actor.refresh(&mut tx, now).await?;
-    let (row, access_level) = load_access(&mut tx, &actor, req.canvas, true).await?;
+    let (row, access_level) = load_access(change.db(), &actor, req.canvas, true).await?;
     require_edit(access_level, row.channel_id)?;
 
     let target: Option<VersionFullRow> = sqlx::query_as(
@@ -1508,7 +1559,7 @@ async fn restore_version(app: App, actor: Actor, req: RestoreVersion) -> Result<
     )
     .bind(req.version)
     .bind(row.id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(change.db())
     .await?;
     let target = target.ok_or_else(|| ApiError::not_found("That canvas version doesn't exist."))?;
 
@@ -1519,7 +1570,7 @@ async fn restore_version(app: App, actor: Actor, req: RestoreVersion) -> Result<
     if row.seq > row.last_version_seq {
         let before_blocks = state.to_version_blocks();
         insert_version(
-            &mut tx,
+            change.db(),
             NewVersion {
                 canvas_id: row.id,
                 seq: row.seq,
@@ -1549,16 +1600,17 @@ async fn restore_version(app: App, actor: Actor, req: RestoreVersion) -> Result<
             .bind(actor.member)
             .bind(Json(chunk))
             .bind(now_sql)
-            .execute(&mut *tx)
+            .execute(change.db())
             .await?;
         }
     }
-    state.check_bounds()?;
+    let (compacted_seq, min_replay_seq) = fold_log(change.db(), &row, next_seq, &mut state, app.canvas_cleanup).await?;
+    update_files(change.db(), &actor, row.id, None, &state).await?;
 
     let restored_blocks = state.to_version_blocks();
     let new_title = target.summary.title.clone();
     let version = insert_version(
-        &mut tx,
+        change.db(),
         NewVersion {
             canvas_id: row.id,
             seq: next_seq,
@@ -1582,7 +1634,7 @@ async fn restore_version(app: App, actor: Actor, req: RestoreVersion) -> Result<
                 last_version_seq = $3,
                 last_version_at = $6,
                 updated_at = $6,
-                updated_by = $7
+                updated_by = $7, compacted_seq=$8, min_replay_seq=$9
           where id = $1
          returning id, channel_id, owner_id, title, seq, compacted_seq, min_replay_seq,
                    state_json, last_version_seq, last_version_at, created_at, updated_at, updated_by",
@@ -1594,11 +1646,14 @@ async fn restore_version(app: App, actor: Actor, req: RestoreVersion) -> Result<
     .bind(&plain_text)
     .bind(now_sql)
     .bind(actor.member)
-    .fetch_one(&mut *tx)
+    .bind(compacted_seq)
+    .bind(min_replay_seq)
+    .fetch_one(change.db())
     .await?;
 
-    let view = build_view(&mut tx, &actor, &updated, access_level).await?;
-    tx.commit().await?;
+    let view = build_view(change.db(), &actor, &updated, access_level).await?;
+    log_canvas_event(&mut change, row.id, row.channel_id, row.owner_id, &Event::CanvasUpdated { canvas: view.canvas.clone() }).await?;
+    change.commit().await?;
     app.bus.publish(Notice::CanvasGrew { workspace: actor.workspace, canvas: row.id }).await;
     Ok(RestoreVersionOutput { version, view })
 }

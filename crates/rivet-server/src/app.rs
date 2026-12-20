@@ -138,6 +138,10 @@ impl Default for AuthTiming {
 /// Optional settings for [`App::with_options`].
 #[derive(Clone, Debug)]
 pub struct AppOptions {
+    /// Deleted characters to keep before rebuilding the canvas snapshot.
+    pub canvas_max_dead_chars: usize,
+    /// Deleted blocks to keep before rebuilding the canvas snapshot.
+    pub canvas_max_dead_blocks: usize,
     /// Rate-limit windows and caps.
     pub limits: LimitRules,
     /// Prefix for Redis rate-limit keys.
@@ -171,6 +175,8 @@ pub struct AppOptions {
 impl Default for AppOptions {
     fn default() -> Self {
         Self {
+            canvas_max_dead_chars: rivet_core::canvas_crdt::MAX_DEAD_CHARS,
+            canvas_max_dead_blocks: rivet_core::canvas_crdt::MAX_DEAD_BLOCKS,
             limits: LimitRules::default(),
             limit_prefix: "rivet:limit".into(),
             mailer: Mailer::discard(),
@@ -200,6 +206,8 @@ pub struct App {
     pub hub: Arc<Hub>,
     /// Live collaborative canvas feeds and ephemeral viewer presence on this server.
     pub canvases: Arc<CanvasHub>,
+    /// Cleanup thresholds for deleted characters and blocks, respectively.
+    pub(crate) canvas_cleanup: (usize, usize),
     /// Tracks who is here and announces presence changes.
     pub presence: Arc<Presence>,
     /// Rate limits, shared through Redis when configured.
@@ -296,6 +304,7 @@ impl App {
             bus,
             hub,
             canvases,
+            canvas_cleanup: (options.canvas_max_dead_chars, options.canvas_max_dead_blocks),
             presence,
             limits,
             mailer: options.mailer,

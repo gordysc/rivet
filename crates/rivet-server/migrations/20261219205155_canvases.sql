@@ -119,3 +119,48 @@ create index canvas_comments_canvas
 create index canvas_comments_parent
     on canvas_comments (parent_id, created_at, id)
     where parent_id is not null and deleted_at is null;
+
+-- Keep the first acknowledgement even after folding away the heavier operation payload.
+create table canvas_receipts (
+    canvas_id uuid not null references canvases on delete cascade,
+    op_id uuid not null,
+    seq bigint not null,
+    primary key (canvas_id, op_id)
+);
+
+-- Only readable file targets become grants. A block can show at most one file.
+create table canvas_files (
+    canvas_id uuid not null references canvases on delete cascade,
+    block_id uuid not null,
+    file_id uuid not null references files on delete cascade,
+    primary key (canvas_id, block_id)
+);
+create index canvas_files_file on canvas_files (file_id, canvas_id);
+
+-- Channel removal detaches files that a canvas still uses, just as it does for forwards.
+create or replace function preserve_forwarded_files_on_channel_delete() returns trigger language plpgsql as $$
+begin
+    -- Wait for concurrent canvas edits before checking which files still have readers.
+    perform id from files
+     where channel_id = old.id or id in (select file_id from forwarded_files where channel_id = old.id)
+     order by id for update;
+    delete from files f
+     where f.channel_id = old.id
+       and not exists (select from canvas_files cf where cf.file_id = f.id)
+       and not exists (
+           select 1 from forwarded_files ff
+            where ff.file_id = f.id and ff.channel_id <> old.id
+       );
+    update files
+       set message_id = null, channel_id = null, position = null
+     where channel_id = old.id;
+    delete from files f
+     where f.message_id is null
+       and not exists (select from canvas_files cf where cf.file_id = f.id)
+       and exists (select 1 from forwarded_files ff where ff.file_id = f.id and ff.channel_id = old.id)
+       and not exists (select 1 from forwarded_files ff where ff.file_id = f.id and ff.channel_id <> old.id)
+       and not exists (select 1 from scheduled_message_files smf where smf.file_id = f.id)
+       and not exists (select 1 from workspaces w where w.id = f.workspace_id and w.icon_file_id = f.id);
+    return old;
+end;
+$$;

@@ -69,6 +69,7 @@ stored_events!(
     EmojiUpdated,
     EmojiRemoved,
     CanvasUpdated,
+    CanvasAccessChanged,
     CanvasDeleted,
 );
 

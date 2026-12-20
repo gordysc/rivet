@@ -5,7 +5,9 @@
 //! `/canvases/{id}/live`), feed remote ops or reload snapshots as they arrive, and read
 //! [`RenderedBlock`] views with styled [`TextRange`] spans that any editor can draw directly.
 
-use rivet_core::canvas::{BlockKind, CanvasCursor, EmbedTarget};
+use std::collections::HashMap;
+
+use rivet_core::canvas::{BlockKind, CanvasCursor, EmbedTarget, MAX_DELETE_RANGES};
 use rivet_core::canvas_crdt::{CanvasLogEntry, CanvasOp, CanvasSnapshot, CanvasState, CharId, CharRange, PositionKey, Stamp};
 use rivet_core::markup::{self, Inline, Reach, Style};
 use rivet_core::{CanvasBlockId, CanvasSeq, ChannelId, GroupId, MemberId};
@@ -85,9 +87,9 @@ pub struct CanvasDocument {
     replica: Uuid,
     /// Current CRDT state (confirmed server state plus any unconfirmed local pending batches).
     state: CanvasState,
-    /// Highest per-canvas server sequence confirmed so far.
+    /// Last server sequence delivered through a snapshot or the log.
     seq: CanvasSeq,
-    /// Local Lamport clock counter; always kept strictly above `state.max_clock()`.
+    /// Last allocated clock, at least as high as the maximum in the document.
     clock: u64,
     /// Unconfirmed local batches waiting for server acknowledgement (replayed on snapshot reload).
     pending: Vec<CanvasBatch>,
@@ -312,7 +314,8 @@ impl CanvasDocument {
             return None;
         }
         let targets = CharRange::compact(&ids);
-        Some(self.record_local(vec![CanvasOp::DeleteText { block, targets }]))
+        let ops = targets.chunks(MAX_DELETE_RANGES).map(|chunk| CanvasOp::DeleteText { block, targets: chunk.to_vec() }).collect();
+        Some(self.record_local(ops))
     }
 
     /// Applies a remote batch committed at `seq` and removes `op_id` from the pending queue if it
@@ -329,26 +332,102 @@ impl CanvasDocument {
 
     /// Applies a [`CanvasLogEntry`] received from `canvases.sync` or `/canvases/{id}/live`.
     pub fn apply_log_entry(&mut self, entry: &CanvasLogEntry) -> bool {
+        // Overlapping HTTP and live catch-up must never reapply an entry folded into a snapshot.
+        if entry.seq <= self.seq {
+            return false;
+        }
         self.apply_remote(entry.seq, entry.op_id, &entry.ops)
     }
 
-    /// Marks local batch `op_id` acknowledged at `seq`.
-    pub fn ack_local(&mut self, op_id: Uuid, seq: CanvasSeq) {
-        if seq > self.seq {
-            self.seq = seq;
-        }
+    /// Confirms a send without skipping unseen log entries, including a possible reload.
+    ///
+    /// Only a log entry or snapshot advances the replay cursor. An acknowledgement can arrive first.
+    pub fn ack_local(&mut self, op_id: Uuid, _seq: CanvasSeq) {
         self.pending.retain(|b| b.op_id != op_id);
     }
 
-    /// Replaces the confirmed base with `snapshot` at `seq` and replays every unconfirmed local
-    /// batch on top so offline edits survive a server compaction reload.
+    /// Replays local edits on the new base, repairing missing anchors in their old display order.
+    ///
+    /// Send the updated queue in order. Keep each batch ID in case its acknowledgement was lost.
     pub fn replace_snapshot(&mut self, snapshot: &CanvasSnapshot, seq: CanvasSeq) {
-        let mut next_state = CanvasState::from_snapshot(snapshot);
-        for batch in &self.pending {
-            next_state.apply_ops(&batch.ops);
+        let mut next = CanvasState::from_snapshot(snapshot);
+        let mut recovered = HashMap::new();
+        self.clock = self.clock.max(next.max_clock());
+        for batch in &mut self.pending {
+            let mut rebased = Vec::new();
+            for mut op in std::mem::take(&mut batch.ops) {
+                let block = match &mut op {
+                    CanvasOp::CreateBlock { block, .. }
+                    | CanvasOp::InsertText { block, .. }
+                    | CanvasOp::DeleteText { block, .. }
+                    | CanvasOp::DeleteBlock { block, .. }
+                    | CanvasOp::MoveBlock { block, .. }
+                    | CanvasOp::SetBlockChecked { block, .. }
+                    | CanvasOp::SetBlockKind { block, .. }
+                    | CanvasOp::SetBlockLanguage { block, .. }
+                    | CanvasOp::SetBlockEmbed { block, .. } => block,
+                };
+                let old = *block;
+                *block = recovered.get(&old).copied().unwrap_or(old);
+                let live = next.block(*block).filter(|b| b.alive);
+                match &mut op {
+                    CanvasOp::InsertText { block, origin, start, .. } => {
+                        if let Some(current) = live {
+                            if let Some(anchor) = *origin
+                                && !current.text.contains(anchor)
+                            {
+                                *origin = self.state.block(old).and_then(|b| b.text.surviving_predecessor(anchor, &current.text, *start));
+                            }
+                        } else {
+                            // Preserve offline typing without reviving a deleted block or its old contents.
+                            let id = CanvasBlockId::new();
+                            recovered.insert(old, id);
+                            self.clock += 1;
+                            let stamp = Stamp::new(self.clock, self.replica);
+                            let position = self.state.block(old).map(|b| b.position.clone()).unwrap_or_default();
+                            let create = CanvasOp::CreateBlock {
+                                block: id,
+                                kind: BlockKind::Paragraph,
+                                position,
+                                stamp,
+                                checked: false,
+                                language: None,
+                                embed: None,
+                            };
+                            next.apply_op(&create);
+                            rebased.push(create);
+                            *block = id;
+                            *origin = None;
+                        }
+                    }
+                    CanvasOp::CreateBlock { .. } => {}
+                    CanvasOp::DeleteText { block, targets } => {
+                        let Some(current) = live else { continue };
+                        // Deletes target only original IDs. Replacement text at the same offset must survive.
+                        let ids: Vec<_> = targets
+                            .iter()
+                            .flat_map(|range| (0..range.len).filter_map(|i| range.start.advance(u64::from(i))))
+                            .filter(|id| current.text.contains(*id))
+                            .collect();
+                        // Cleanup can split one contiguous range into many smaller ranges.
+                        for chunk in CharRange::compact(&ids).chunks(MAX_DELETE_RANGES) {
+                            let delete = CanvasOp::DeleteText { block: *block, targets: chunk.to_vec() };
+                            next.apply_op(&delete);
+                            rebased.push(delete);
+                        }
+                        continue;
+                    }
+                    _ if live.is_none() => continue,
+                    _ => {}
+                }
+                next.apply_op(&op);
+                rebased.push(op);
+            }
+            batch.ops = rebased;
         }
-        self.clock = self.clock.max(next_state.max_clock());
-        self.state = next_state;
+        self.pending.retain(|batch| !batch.ops.is_empty());
+        self.clock = self.clock.max(next.max_clock());
+        self.state = next;
         self.seq = seq;
     }
 
@@ -579,10 +658,10 @@ mod tests {
 
         // Confirm both concurrent typers' words survived in `b2`.
         let b2_rendered = expected_blocks.iter().find(|b| b.id == b2).unwrap();
-        assert!(b2_rendered.raw_text.contains("*bold*"), "A's text must survive: {}", b2_rendered.raw_text);
-        assert!(b2_rendered.raw_text.contains("Rivet"), "B's text must survive: {}", b2_rendered.raw_text);
-        assert!(b2_rendered.raw_text.contains("Hi: "), "C's prefix must survive: {}", b2_rendered.raw_text);
-        assert!(b2_rendered.raw_text.contains("🚀"), "C's emoji must survive: {}", b2_rendered.raw_text);
+        assert!(b2_rendered.raw_text.contains("*bold*"), "A's text must survive.");
+        assert!(b2_rendered.raw_text.contains("Rivet"), "B's text must survive.");
+        assert!(b2_rendered.raw_text.contains("Hi: "), "C's prefix must survive.");
+        assert!(b2_rendered.raw_text.contains("🚀"), "C's emoji must survive.");
         // Deleted block `b_temp` must not appear.
         assert!(!expected_blocks.iter().any(|b| b.id == b_temp));
         // Every live block must appear exactly once (no duplicate blocks from concurrent moves).
@@ -678,5 +757,57 @@ mod tests {
         client.ack_local(offline.op_id, CanvasSeq(101));
         assert!(client.pending_batches().is_empty());
         assert_eq!(server.render_block(b).unwrap().raw_text, "Server Base local");
+    }
+
+    /// A deleted block cannot swallow new text or turn an old delete into a positional one.
+    #[test]
+    fn lost_block_recovers_only_pending_typing() {
+        let mut server = CanvasDocument::new(Uuid::from_u128(1));
+        let (block, _) = server.insert_block(0, BlockKind::Paragraph);
+        server.insert_text(block, 0, "xy").unwrap();
+        let mut client = CanvasDocument::from_snapshot(Uuid::from_u128(2), &server.to_snapshot(), CanvasSeq(2));
+        client.delete_text(block, 0, 1).unwrap();
+        let pending = client.insert_text(block, 1, "α").unwrap();
+        client.insert_text(block, 2, "β").unwrap();
+        server.delete_block(block).unwrap();
+        assert!(server.state.compact_tombstones_if_needed(0, 0));
+        client.replace_snapshot(&server.to_snapshot(), CanvasSeq(3));
+        assert_eq!(client.pending_batches()[0].op_id, pending.op_id);
+        for batch in client.pending_batches() {
+            server.state.apply_validated_batch(&batch.ops).unwrap();
+        }
+        assert!(server.to_snapshot() == client.to_snapshot());
+        assert!(server.blocks()[0].raw_text == "αβ");
+        client.ack_local(pending.op_id, CanvasSeq(5));
+        assert_eq!(client.seq(), CanvasSeq(3));
+    }
+
+    /// Offline typing keeps its place when cleanup removes its left neighbor.
+    #[test]
+    fn random_offline_edits_rebase_after_cleanup() {
+        let mut rng = Rng::seeded(0xCAFE_0030);
+        for trial in 1..40 {
+            let mut server = CanvasDocument::new(Uuid::from_u128(1));
+            let (block, _) = server.insert_block(0, BlockKind::Paragraph);
+            server.insert_text(block, 0, &"x".repeat(10)).unwrap();
+            let mut client = CanvasDocument::from_snapshot(Uuid::from_u128(2), &server.to_snapshot(), CanvasSeq(2));
+            let offset = (rng.next_u64() % 10) as usize;
+            client.insert_text(block, offset + 1, "α").unwrap();
+            client.insert_text(block, offset + 2, "β").unwrap();
+            server.delete_text(block, offset, 1).unwrap();
+            assert!(server.state.compact_tombstones_if_needed(0, 0));
+            let snapshot = server.to_snapshot();
+            client.replace_snapshot(&snapshot, CanvasSeq(3));
+            let mut peer = CanvasDocument::from_snapshot(Uuid::nil(), &snapshot, CanvasSeq(3));
+            let mut ops = Vec::new();
+            for batch in client.pending_batches() {
+                server.state.apply_validated_batch(&batch.ops).unwrap();
+                ops.extend(batch.ops.clone());
+            }
+            rng.shuffle(&mut ops);
+            peer.apply_remote(CanvasSeq(5), Uuid::nil(), &ops);
+            assert!(peer.to_snapshot() == server.to_snapshot() && server.to_snapshot() == client.to_snapshot(), "Trial {trial} diverged.");
+            assert!(client.render_block(block).unwrap().raw_text.chars().skip(offset).take(2).eq("αβ".chars()));
+        }
     }
 }

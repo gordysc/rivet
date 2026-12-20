@@ -3,7 +3,6 @@
 //! hidden embeds, comments, search, limits, and multi-server sync.
 
 use std::env;
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -15,25 +14,24 @@ use rivet_core::canvas::{
     MAX_OPS_PER_BATCH, MAX_TITLE, NewBlock, Rename, ResolveEmbeds, ResolvedEmbed, RestoreVersion, SaveVersion, Share, ShareAccess,
     ShareTarget, Sync as CanvasSync, SyncOutput, Versions,
 };
-use rivet_core::canvas_crdt::{CanvasOp, CanvasState, CharId, PositionKey, Stamp};
+use rivet_core::canvas_crdt::{CanvasOp, CanvasState, CharId, CharRange, PositionKey, Stamp};
 use rivet_core::channel::{Archive, Create as CreateChannel, Invite as InviteChannel, Join, OpenDirect, Remove as RemoveMember};
 use rivet_core::message::Post;
 use rivet_core::method::WORKSPACE_HEADER;
 use rivet_core::search::{Canvases as SearchCanvases, Sort};
 use rivet_core::workspace::Role;
-use rivet_core::{CanvasBlockId, CanvasId, CanvasSeq, ErrorCode, MemberId};
-use rivet_server::App;
+use rivet_core::{CanvasBlockId, CanvasId, CanvasSeq, ErrorCode, Event, MemberId};
 use rivet_server::app::{AppOptions, Clock};
 use rivet_server::bus::Bus;
 use sqlx::PgPool;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message as Frame;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 
-use crate::harness::{PATIENCE, Person, serve, serve_with, server_pool};
+use crate::harness::{PATIENCE, Person, serve, serve_temp, serve_with};
 
 /// Open WebSocket handle to `/canvases/{id}/live` for one test user.
 #[derive(Debug)]
@@ -52,7 +50,7 @@ impl LiveCanvas {
         match tokio_tungstenite::connect_async(req).await {
             Ok((socket, _)) => Ok(Self { socket }),
             Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => Err(resp.status().as_u16()),
-            Err(other) => panic!("unexpected live canvas connect error: {other}"),
+            Err(_) => panic!("Unexpected live canvas connection error."),
         }
     }
 
@@ -64,7 +62,7 @@ impl LiveCanvas {
             match live.next().await {
                 CanvasServerFrame::Ready { seq, access, viewers } => return (live, seq, access, viewers),
                 CanvasServerFrame::Ops { .. } | CanvasServerFrame::Reload { .. } => {}
-                other => panic!("expected Ready while connecting, got {other:?}"),
+                _ => panic!("Expected Ready while connecting."),
             }
         }
     }
@@ -81,7 +79,7 @@ impl LiveCanvas {
             match item.expect("canvas socket closed unexpectedly").unwrap() {
                 Frame::Text(text) => return serde_json::from_str(&text).unwrap(),
                 Frame::Ping(_) | Frame::Pong(_) => {}
-                other => panic!("unexpected WebSocket frame: {other:?}"),
+                _ => panic!("Unexpected WebSocket frame."),
             }
         }
     }
@@ -103,27 +101,6 @@ fn create_para_op(block: CanvasBlockId, pos: PositionKey, clock: u64, replica: U
         language: None,
         embed: None,
     }
-}
-
-/// Starts a custom server using [`server_pool`] so test pools always release cleanly on teardown.
-async fn serve_custom(db: PgPool, bus: Bus, options: AppOptions) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap().to_string();
-    let pool = server_pool(&db);
-    let shutdown_pool = pool.clone();
-    let app = App::with_options(pool, bus, options);
-    let drain = std::sync::Arc::clone(&app.drain);
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app.router().into_make_service_with_connect_info::<SocketAddr>())
-            .with_graceful_shutdown(async move {
-                while !shutdown_pool.is_closed() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                drain.begin_stop();
-            })
-            .await;
-    });
-    address
 }
 
 /// Verifies channel canvases (public, private, DM), standalone sharing, guests, another workspace,
@@ -232,6 +209,22 @@ async fn access_control_guests_workspaces_lifecycle_and_search(db: PgPool) {
         .await
         .unwrap();
     assert_eq!(carol.call(Get { canvas: solo.canvas.id }).await.unwrap().access, CanvasAccess::Edit);
+
+    let mut gateway = bob.listen().await;
+    ada.call(Share { canvas: solo.canvas.id, target: ShareTarget::Member { member: bob.member() }, access: None }).await.unwrap();
+    assert!(matches!(gateway.event().await.1, Event::CanvasAccessChanged {canvas} if canvas == solo.canvas.id));
+    assert_eq!(bob.call(Get { canvas: solo.canvas.id }).await.unwrap().access, CanvasAccess::Edit);
+    gateway.close().await;
+    let mut owner_gateway = ada.listen().await;
+    ada.call(Share { canvas: solo.canvas.id, target: ShareTarget::Channel { channel: general }, access: None }).await.unwrap();
+    assert!(matches!(owner_gateway.event().await.1, Event::CanvasAccessChanged { canvas } if canvas == solo.canvas.id));
+    assert_eq!(ada.call(Get { canvas: solo.canvas.id }).await.unwrap().access, CanvasAccess::Manage);
+    assert_eq!(guest.call(Get { canvas: solo.canvas.id }).await.unwrap().access, CanvasAccess::Edit);
+    assert_eq!(bob.refused(Get { canvas: solo.canvas.id }).await, ErrorCode::NotFound);
+    owner_gateway.close().await;
+    ada.call(Share { canvas: solo.canvas.id, target: ShareTarget::Channel { channel: general }, access: Some(ShareAccess::Edit) })
+        .await
+        .unwrap();
 
     // Standalone shared only with an unjoined public channel stays invisible to guests.
     let pub_shared = ada.call(Create { channel: None, title: "Public Shared".into(), blocks: vec![] }).await.unwrap();
@@ -387,7 +380,7 @@ async fn live_editing_convergence_offline_retries_cursors_and_compaction(db: PgP
     let order: Vec<CanvasBlockId> = merged.blocks.iter().map(|b| b.id).collect();
     assert_eq!(order, vec![b2, b1, b0]);
     let b0_text = &merged.blocks.iter().find(|b| b.id == b0).unwrap().text;
-    assert!(b0_text.contains("Ada") && b0_text.contains("Bob"), "both concurrent edits must survive: {b0_text}");
+    assert!(b0_text.contains("Ada") && b0_text.contains("Bob"), "Both concurrent edits must survive.");
 
     // Late offline edit based on the earlier `space_id` still merges cleanly.
     let late_clock = base_clock + 30;
@@ -409,7 +402,7 @@ async fn live_editing_convergence_offline_retries_cursors_and_compaction(db: PgP
             assert_eq!(seq, after_late.canvas.seq);
             assert_eq!(ops.len(), 3);
         }
-        SyncOutput::Reload { .. } => panic!("expected incremental ops before compaction"),
+        SyncOutput::Reload { .. } => panic!("Expected incremental ops before compaction"),
     }
 
     // Drive > 105 edits so compaction trims `canvas_ops`; a stale client at seq 0 must receive Reload.
@@ -468,7 +461,7 @@ async fn access_lost_while_canvas_is_open(db: PgPool) {
             assert_eq!(got, Some(op_id));
             assert_eq!(error.code, ErrorCode::Forbidden);
         }
-        other => panic!("expected Forbidden error on view-only apply, got {other:?}"),
+        _ => panic!("Expected Forbidden error on view-only apply."),
     }
 
     // Revoke share completely: Bob receives `Closing` at once.
@@ -504,7 +497,7 @@ async fn access_lost_while_canvas_is_open(db: PgPool) {
 #[sqlx::test]
 async fn history_versions_and_restore(db: PgPool) {
     let clock = Clock::default();
-    let options = AppOptions { clock: clock.clone(), ..AppOptions::default() };
+    let options = AppOptions { canvas_max_dead_chars: 0, clock: clock.clone(), ..AppOptions::default() };
     let address = serve_with(db, Bus::local(), options).await;
 
     let ada = Person::founder(&address, "Ada").await;
@@ -567,7 +560,11 @@ async fn history_versions_and_restore(db: PgPool) {
     .await
     .unwrap();
 
+    ada.call(Rename { canvas: canvas_id, title: "Draft".into() }).await.unwrap();
+    let mut gateway = bob.listen().await;
     let restored = ada.call(RestoreVersion { canvas: canvas_id, version: v1_id }).await.unwrap();
+    assert!(matches!(gateway.event().await.1, Event::CanvasUpdated {canvas} if canvas == restored.view.canvas));
+    assert!(matches!(bob.call(CanvasSync { canvas: canvas_id, since: latest.canvas.seq }).await.unwrap(), SyncOutput::Reload { .. }));
     assert_eq!(restored.view.canvas.title, "V1 Title");
     assert_eq!(restored.view.blocks.len(), 1);
     assert_eq!(restored.view.blocks[0].text, "Original text");
@@ -583,9 +580,7 @@ async fn history_versions_and_restore(db: PgPool) {
     assert!(read_pre.blocks[0].text.starts_with("Unsaved "));
 }
 
-/// Verifies per-reader embed resolution: private messages, private channels, and private files
-/// render as `ResolvedEmbed::Hidden` placeholders with zero leaked text on get, versions,
-/// resolveEmbeds, and duplicate.
+/// An authorized file embed grants access. Private messages and channels stay hidden.
 #[sqlx::test]
 async fn hidden_embeds_never_leak_to_unauthorized_readers(db: PgPool) {
     let address = serve(db, Bus::local()).await;
@@ -598,16 +593,17 @@ async fn hidden_embeds_never_leak_to_unauthorized_readers(db: PgPool) {
     let pub_msg = ada.post(general, "Public hello").await;
     let sec_msg = ada.post(secret, "Classified launch code 9999").await;
     let sec_file = ada.upload("secret-budget.txt", b"confidential".to_vec()).await;
-    ada.call(Post {
-        channel: secret,
-        text: "see file".into(),
-        thread: None,
-        broadcast: false,
-        nonce: Uuid::new_v4(),
-        files: vec![sec_file.id],
-    })
-    .await
-    .unwrap();
+    let source = ada
+        .call(Post {
+            channel: secret,
+            text: "see file".into(),
+            thread: None,
+            broadcast: false,
+            nonce: Uuid::new_v4(),
+            files: vec![sec_file.id],
+        })
+        .await
+        .unwrap();
 
     let created = ada
         .call(Create {
@@ -634,16 +630,15 @@ async fn hidden_embeds_never_leak_to_unauthorized_readers(db: PgPool) {
     assert!(matches!(&created.blocks[1].embed, Some(ResolvedEmbed::Channel { channel }) if channel.name == "top-secret-ops"));
     assert!(matches!(&created.blocks[2].embed, Some(ResolvedEmbed::File { file }) if file.name == "secret-budget.txt"));
 
-    // Bob (not in `#top-secret-ops`) gets Hidden placeholders for all three private embeds,
-    // and full resolution for the public message and external link.
+    // Only the file can travel outside the private channel.
     let bob_view = bob.call(Get { canvas: canvas_id }).await.unwrap();
     let serialized = serde_json::to_string(&bob_view).unwrap();
-    assert!(!serialized.contains("9999"), "secret message text leaked");
+    assert!(!serialized.contains(&sec_msg.text), "secret message text leaked");
     assert!(!serialized.contains("top-secret-ops"), "secret channel name leaked");
-    assert!(!serialized.contains("secret-budget.txt"), "secret file name leaked");
+
     assert_eq!(bob_view.blocks[0].embed, Some(ResolvedEmbed::Hidden { kind: HiddenEmbedKind::Message }));
     assert_eq!(bob_view.blocks[1].embed, Some(ResolvedEmbed::Hidden { kind: HiddenEmbedKind::Channel }));
-    assert_eq!(bob_view.blocks[2].embed, Some(ResolvedEmbed::Hidden { kind: HiddenEmbedKind::File }));
+    assert!(matches!(&bob_view.blocks[2].embed, Some(ResolvedEmbed::File {file}) if file.id == sec_file.id));
     assert!(matches!(&bob_view.blocks[3].embed, Some(ResolvedEmbed::Message { message, .. }) if message.text == "Public hello"));
     assert!(matches!(&bob_view.blocks[4].embed, Some(ResolvedEmbed::Link { url, .. }) if url == "https://example.com/guide"));
 
@@ -662,9 +657,25 @@ async fn hidden_embeds_never_leak_to_unauthorized_readers(db: PgPool) {
     assert_eq!(resolved.embeds[0], ResolvedEmbed::Hidden { kind: HiddenEmbedKind::Message });
     assert!(matches!(&resolved.embeds[1], ResolvedEmbed::Channel { channel } if channel.id == general));
 
+    ada.call(rivet_core::message::Delete { message: source.id }).await.unwrap();
+    assert_eq!(bob.get_file(sec_file.id, false, &[]).await.status(), 200);
+    // Reattach the upload. Removing its original channel must also preserve the canvas grant.
+    ada.call(Post {
+        channel: secret,
+        text: String::new(),
+        thread: None,
+        broadcast: false,
+        nonce: Uuid::new_v4(),
+        files: vec![sec_file.id],
+    })
+    .await
+    .unwrap();
+    ada.call(rivet_core::channel::Delete { channel: secret }).await.unwrap();
+    assert_eq!(bob.get_file(sec_file.id, false, &[]).await.status(), 200);
+
     // Duplicating by Bob strips unreadable embeds so private target IDs do not copy over.
     let bob_copy = bob.call(Duplicate { canvas: canvas_id, title: None }).await.unwrap();
-    assert_eq!(bob_copy.blocks.len(), 2, "only the 2 readable embeds should be copied");
+    assert_eq!(bob_copy.blocks.len(), 3, "only readable embeds should be copied");
 }
 
 /// Verifies block comments, single-level replies, resolve/reopen, filtering, and access control.
@@ -776,6 +787,26 @@ async fn limits_are_enforced(db: PgPool) {
     let canvas_id = created.canvas.id;
     let block_id = created.blocks[0].id;
 
+    let replica = Uuid::new_v4();
+    let start = CharId::new(1, replica);
+    let range = CanvasOp::DeleteText { block: block_id, targets: vec![CharRange { start, len: MAX_BLOCK_TEXT as u32 }] };
+    assert_eq!(ada.refused(Apply { canvas: canvas_id, op_id: Uuid::now_v7(), ops: vec![range.clone(), range] }).await, ErrorCode::Invalid);
+    for op in [
+        CanvasOp::DeleteText { block: block_id, targets: vec![CharRange { start, len: u32::MAX }] },
+        CanvasOp::DeleteBlock { block: block_id, stamp: Stamp::new(u64::MAX, replica) },
+        CanvasOp::InsertText { block: block_id, start: CharId::new(u64::MAX - 2, replica), origin: None, text: "x".into() },
+    ] {
+        assert_eq!(ada.refused(Apply { canvas: canvas_id, op_id: Uuid::now_v7(), ops: vec![op] }).await, ErrorCode::Invalid);
+    }
+    for op in [
+        CanvasOp::DeleteText { block: block_id, targets: vec![CharRange { start, len: 1 }] },
+        CanvasOp::InsertText { block: block_id, start: CharId::new(3, replica), origin: Some(start), text: "x".into() },
+        CanvasOp::InsertText { block: CanvasBlockId::new(), start, origin: None, text: "x".into() },
+    ] {
+        assert_eq!(ada.refused(Apply { canvas: canvas_id, op_id: Uuid::now_v7(), ops: vec![op] }).await, ErrorCode::Conflict);
+    }
+    assert_eq!(ada.call(Get { canvas: canvas_id }).await.unwrap().canvas.seq, CanvasSeq::ZERO);
+
     // Too many ops in one batch.
     let pos = PositionKey::between(None, None, Stamp::new(10, Uuid::from_u128(1))).unwrap();
     let too_many: Vec<CanvasOp> = (0..=MAX_OPS_PER_BATCH)
@@ -821,8 +852,8 @@ async fn two_servers_sync_ops_viewers_cursors_and_revocation(db: PgPool) {
         Ok(url) => Bus::redis(&url).await.unwrap(),
         Err(_) => Bus::local(),
     };
-    let server1 = serve_custom(db.clone(), shared_bus.clone(), AppOptions::default()).await;
-    let server2 = serve_custom(db, shared_bus, AppOptions::default()).await;
+    let server1 = serve_with(db.clone(), shared_bus.clone(), AppOptions { canvas_max_dead_chars: 0, ..AppOptions::default() }).await;
+    let server2 = serve_with(db, shared_bus, AppOptions::default()).await;
 
     let ada = Person::founder(&server1, "Ada").await;
     let bob = ada.invite("Bob", Role::Member).await.at(&server2);
@@ -873,11 +904,53 @@ async fn two_servers_sync_ops_viewers_cursors_and_revocation(db: PgPool) {
         match bob_ws.next().await {
             CanvasServerFrame::Ops { entry } => break entry,
             CanvasServerFrame::Viewer { .. } => {}
-            other => panic!("expected Ops on Server 2, got {other:?}"),
+            _ => panic!("Expected Ops on Server 2."),
         }
     };
     assert_eq!(received_ops.op_id, op_id);
     assert_eq!(bob.call(Get { canvas: canvas_id }).await.unwrap().blocks[0].text, "Live Start");
+
+    let start = CharId::new(state.max_clock() + 1, Uuid::from_u128(1));
+    let delete = CanvasOp::DeleteText { block: block_id, targets: vec![CharRange { start, len: 5 }] };
+    let out = ada.call(Apply { canvas: canvas_id, op_id: Uuid::now_v7(), ops: vec![delete] }).await.unwrap();
+    assert!(out.compacted);
+    let cleaned = bob.call(Get { canvas: canvas_id }).await.unwrap();
+    for socket in [&mut ada_ws, &mut bob_ws] {
+        loop {
+            match socket.next().await {
+                CanvasServerFrame::Reload { seq, snapshot } => {
+                    assert_eq!(seq, out.seq);
+                    assert!(snapshot == cleaned.snapshot);
+                    break;
+                }
+                CanvasServerFrame::Ack { .. } | CanvasServerFrame::Viewer { .. } | CanvasServerFrame::Ops { .. } => {}
+                _ => panic!("Expected a cleanup snapshot."),
+            }
+        }
+    }
+    ada_ws.send(&CanvasClientFrame::Apply { op_id, ops: received_ops.ops.clone() }).await;
+    assert!(matches!(ada_ws.next().await, CanvasServerFrame::Ack { op_id: id, seq } if id == op_id && seq == received_ops.seq));
+    assert!(matches!(ada_ws.next().await, CanvasServerFrame::Reload { snapshot, .. } if snapshot == cleaned.snapshot));
+    let retry = ada.call(Apply { canvas: canvas_id, op_id, ops: received_ops.ops }).await.unwrap();
+    assert!(retry.replayed);
+    assert_eq!(retry.seq, received_ops.seq);
+    assert!(ada.call(Get { canvas: canvas_id }).await.unwrap().snapshot == cleaned.snapshot);
+    let insert = |origin| CanvasOp::InsertText {
+        block: block_id,
+        start: CharId::new(state.max_clock() + 10, Uuid::from_u128(2)),
+        origin: Some(origin),
+        text: "x".into(),
+    };
+    bob_ws.send(&CanvasClientFrame::Apply { op_id: Uuid::now_v7(), ops: vec![insert(start)] }).await;
+    assert!(matches!(bob_ws.next().await, CanvasServerFrame::Reload { seq, .. } if seq == out.seq));
+    let anchor = state.block(block_id).unwrap().text.visible_chars()[0].0;
+    bob.call(Apply { canvas: canvas_id, op_id: Uuid::now_v7(), ops: vec![insert(anchor)] }).await.unwrap();
+    for socket in [&mut ada_ws, &mut bob_ws] {
+        let CanvasServerFrame::Ops { entry } = socket.next().await else { panic!("Expected a live edit.") };
+        let mut replica = CanvasState::from_snapshot(&cleaned.snapshot);
+        replica.apply_ops(&entry.ops);
+        assert!(replica.to_snapshot() == ada.call(Get { canvas: canvas_id }).await.unwrap().snapshot);
+    }
 
     // Revoking Bob's share on Server 1 closes Bob's live socket on Server 2 immediately.
     ada.call(Share { canvas: canvas_id, target: ShareTarget::Member { member: bob.member() }, access: None }).await.unwrap();
@@ -885,8 +958,97 @@ async fn two_servers_sync_ops_viewers_cursors_and_revocation(db: PgPool) {
         match bob_ws.next().await {
             CanvasServerFrame::Closing { .. } => break,
             CanvasServerFrame::Viewer { .. } => {}
-            other => panic!("expected Closing on Server 2 after revocation, got {other:?}"),
+            _ => panic!("Expected Closing on Server 2 after revocation."),
         }
     }
     ada_ws.close().await;
+}
+
+/// A live file embed protects an upload. A guessed file ID never grants access.
+#[sqlx::test]
+async fn canvas_uploads_follow_embeds_and_reader_access(db: PgPool) {
+    let (address, _dir, storage) = serve_temp(db.clone(), 1_000_000).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let carol = ada.invite("Carol", Role::Member).await;
+    let mut image = std::io::Cursor::new(Vec::new());
+    image::RgbImage::new(16, 16).write_to(&mut image, image::ImageFormat::Png).unwrap();
+    let file = ada.upload("photo.png", image.into_inner()).await;
+    let target = EmbedTarget::File { file: file.id };
+    let create = Create {
+        channel: None,
+        title: String::new(),
+        blocks: vec![NewBlock { kind: BlockKind::Embed, embed: Some(target.clone()), ..NewBlock::default() }],
+    };
+    let forged = bob.call(create.clone()).await.unwrap();
+    let readers = ShareTarget::Channel { channel: ada.channel("general").await };
+    bob.call(Share { canvas: forged.canvas.id, target: readers, access: Some(ShareAccess::Edit) }).await.unwrap();
+    // The uploader edits the same block without choosing the file.
+    ada.call(Apply {
+        canvas: forged.canvas.id,
+        op_id: Uuid::now_v7(),
+        ops: vec![CanvasOp::SetBlockChecked { block: forged.blocks[0].id, checked: true, stamp: Stamp::new(5, Uuid::new_v4()) }],
+    })
+    .await
+    .unwrap();
+    for person in [&bob, &carol] {
+        assert_eq!(person.get_file(file.id, false, &[]).await.status(), 404);
+        assert_eq!(person.get_file(file.id, true, &[]).await.status(), 404);
+    }
+    assert!(bob.call(Duplicate { canvas: forged.canvas.id, title: None }).await.unwrap().blocks.is_empty());
+    let view = ada.call(create).await.unwrap();
+    let canvas = view.canvas.id;
+    let share = ShareTarget::Member { member: bob.member() };
+    ada.call(Share { canvas, target: share, access: Some(ShareAccess::Edit) }).await.unwrap();
+    let version = ada.call(SaveVersion { canvas, label: "Save".into() }).await.unwrap().id;
+    let sweep = || rivet_server::files::sweep_once(&db, &storage, Duration::ZERO);
+    assert_eq!(sweep().await.unwrap().expired_files, 0);
+    assert!(matches!(&bob.call(Get { canvas }).await.unwrap().blocks[0].embed, Some(ResolvedEmbed::File { file: f }) if f.id == file.id));
+    for thumb in [false, true] {
+        assert_eq!(bob.get_file(file.id, thumb, &[]).await.status(), 200);
+        assert_eq!(carol.get_file(file.id, thumb, &[]).await.status(), 404);
+    }
+    let set = |embed, clock| Apply {
+        canvas,
+        op_id: Uuid::now_v7(),
+        ops: vec![CanvasOp::SetBlockEmbed { block: view.blocks[0].id, embed, stamp: Stamp::new(clock, Uuid::new_v4()) }],
+    };
+    bob.call(set(None, 10)).await.unwrap();
+    assert_eq!(bob.get_file(file.id, false, &[]).await.status(), 404);
+    bob.call(RestoreVersion { canvas, version }).await.unwrap();
+    assert_eq!(bob.get_file(file.id, false, &[]).await.status(), 404);
+    ada.call(set(None, 20)).await.unwrap();
+    ada.call(RestoreVersion { canvas, version }).await.unwrap();
+    assert_eq!(bob.get_file(file.id, false, &[]).await.status(), 200);
+    ada.call(Share { canvas, target: share, access: None }).await.unwrap();
+    assert_eq!(bob.get_file(file.id, false, &[]).await.status(), 404);
+    ada.call(Share { canvas, target: share, access: Some(ShareAccess::View) }).await.unwrap();
+    ada.call(set(None, 30)).await.unwrap();
+    ada.call(set(Some(target), 31)).await.unwrap();
+    let copy = bob.call(Duplicate { canvas, title: None }).await.unwrap();
+    ada.call(Delete { canvas }).await.unwrap();
+    assert_eq!(sweep().await.unwrap().expired_files, 0);
+    assert_eq!(bob.get_file(file.id, false, &[]).await.status(), 200);
+    bob.call(Delete { canvas: copy.canvas.id }).await.unwrap();
+    assert_eq!(bob.get_file(file.id, false, &[]).await.status(), 404);
+    assert_eq!(sweep().await.unwrap().expired_files, 1);
+}
+
+/// A receipt still covers a block after cleanup discards its tombstone and log entry.
+#[sqlx::test]
+async fn retired_block_cannot_return_on_retry(db: PgPool) {
+    let address = serve_with(db, Bus::local(), AppOptions { canvas_max_dead_blocks: 0, ..AppOptions::default() }).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let canvas = ada.call(Create { channel: None, title: String::new(), blocks: vec![] }).await.unwrap().canvas.id;
+    let replica = Uuid::new_v4();
+    let block = CanvasBlockId::new();
+    let pos = PositionKey::between(None, None, Stamp::new(1, replica)).unwrap();
+    let create = Apply { canvas, op_id: Uuid::now_v7(), ops: vec![create_para_op(block, pos, 1, replica)] };
+    let first = ada.call(create.clone()).await.unwrap();
+    let delete = CanvasOp::DeleteBlock { block, stamp: Stamp::new(2, replica) };
+    let insert = CanvasOp::InsertText { block, start: CharId::new(3, replica), origin: None, text: "x".into() };
+    assert_eq!(ada.refused(Apply { canvas, op_id: Uuid::now_v7(), ops: vec![delete.clone(), insert] }).await, ErrorCode::Conflict);
+    assert!(ada.call(Apply { canvas, op_id: Uuid::now_v7(), ops: vec![delete] }).await.unwrap().compacted);
+    assert_eq!(ada.call(create).await.unwrap().seq, first.seq);
+    assert!(ada.call(Get { canvas }).await.unwrap().snapshot.blocks.is_empty());
 }

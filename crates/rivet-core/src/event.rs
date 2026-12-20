@@ -301,6 +301,11 @@ pub enum Event {
         /// Canvas metadata as it is now.
         canvas: CanvasSummary,
     },
+    /// A share ended. Refresh the list because other shares can still grant access.
+    CanvasAccessChanged {
+        /// The canvas whose permissions need another check.
+        canvas: CanvasId,
+    },
     /// A canvas was deleted or the receiver lost access to it.
     CanvasDeleted {
         /// The canvas to remove from local lists.

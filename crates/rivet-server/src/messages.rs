@@ -921,12 +921,21 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     let old_mentions: Vec<MemberId> =
         sqlx::query_scalar("select member_id from mentions where message_id = $1").bind(before.id).fetch_all(change.db()).await?;
 
-    // Delete files attached only to this message; detach files still shown by forwarded messages so
-    // readers of those forwards keep access and the sweep never removes them.
+    // Live edits can grant file access outside the workspace lock. Lock the files first,
+    // then check grants with a fresh statement snapshot before removing any bytes.
+    sqlx::query(
+        "select id from files where message_id=$1 or id in
+        (select file_id from forwarded_files where message_id=$1) order by id for update",
+    )
+    .bind(before.id)
+    .execute(change.db())
+    .await?;
+    // Detach files that still appear in a forward or a canvas.
     let mut removed_files: Vec<(String, Option<String>)> = sqlx::query_as(
         "delete from files f
           where f.message_id = $1
             and not exists (select from forwarded_files ff where ff.file_id = f.id)
+            and not exists (select from canvas_files cf where cf.file_id=f.id)
          returning storage_key, thumbnail_key",
     )
     .bind(before.id)
@@ -946,6 +955,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
               where f.id = any($1)
                 and f.message_id is null
                 and not exists (select from forwarded_files ff where ff.file_id = f.id)
+                and not exists (select from canvas_files cf where cf.file_id=f.id)
                 and not exists (select from scheduled_message_files smf where smf.file_id = f.id)
                 and not exists (select from workspaces w where w.icon_file_id = f.id)
              returning storage_key, thumbnail_key",

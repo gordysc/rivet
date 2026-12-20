@@ -110,8 +110,8 @@ struct LiveItem {
     seq: Option<CanvasSeq>,
     /// Connection UUID to skip (so a sender does not receive its own cursor or presence echo).
     skip_connection: Option<Uuid>,
-    /// Pre-serialized [`CanvasServerFrame`] JSON text.
-    frame: Utf8Bytes,
+    /// Serialized frame, or a request to catch up across a gap or cleanup.
+    frame: Option<Utf8Bytes>,
 }
 
 /// Watches workspace-level access changes (channel or member role changes) and cleans up on drop.
@@ -280,7 +280,7 @@ impl CanvasFeed {
     fn broadcast(&self, frame: &CanvasServerFrame, seq: Option<CanvasSeq>, skip_connection: Option<Uuid>) {
         match to_frame(frame) {
             Ok(text) => {
-                let _ = self.items.send(LiveItem { seq, skip_connection, frame: text });
+                let _ = self.items.send(LiveItem { seq, skip_connection, frame: Some(text) });
             }
             Err(error) => tracing::error!(%error, "couldn't serialize a canvas frame"),
         }
@@ -383,7 +383,13 @@ async fn follow(db: PgPool, canvas: CanvasId, mut seq: CanvasSeq, feed: Weak<Can
             };
             let done = rows.len() < OP_BATCH as usize;
             for row in rows {
+                let reload = row.seq.0 != seq.0 + 1 || row.ops_json.0.is_empty();
                 seq = row.seq;
+                if reload {
+                    // Each socket checks its own permissions and replay position in a fresh snapshot.
+                    let _ = feed.items.send(LiveItem { seq: Some(seq), skip_connection: None, frame: None });
+                    continue;
+                }
                 let entry: CanvasLogEntry = row.into();
                 feed.broadcast(&CanvasServerFrame::Ops { entry }, Some(seq), None);
             }
@@ -535,7 +541,7 @@ impl LiveConnection {
         let mut canvas_access_rx = feed.watch_access();
         let mut workspace_access_rx = app.canvases.watch_workspace(self.actor.workspace);
 
-        self.catch_up(app).await?;
+        self.catch_up(app, false).await?;
 
         // Announce ephemeral viewer presence locally and across servers.
         let became_present = feed.record_viewer(self.id, self.actor.member, true);
@@ -626,15 +632,21 @@ impl LiveConnection {
                             if seq <= self.seq {
                                 continue;
                             }
+                            if item.frame.is_none() || seq.0 != self.seq.0 + 1 {
+                                self.catch_up(app, false).await?;
+                                continue;
+                            }
                             self.seq = seq;
                         }
                         if item.skip_connection == Some(self.id) {
                             continue;
                         }
-                        self.send_text(item.frame).await?;
+                        if let Some(frame) = item.frame {
+                            self.send_text(frame).await?;
+                        }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        self.catch_up(app).await?;
+                        self.catch_up(app, false).await?;
                     }
                     Err(broadcast::error::RecvError::Closed) => return Err(LiveEnded::Gone),
                 },
@@ -664,7 +676,7 @@ impl LiveConnection {
 
     /// Catches this socket up from `self.seq` to the current Postgres state, sending either missed
     /// `Ops` frames or a full `Reload` snapshot.
-    async fn catch_up(&mut self, app: &App) -> Result<(), LiveEnded> {
+    async fn catch_up(&mut self, app: &App, force_reload: bool) -> Result<(), LiveEnded> {
         let mut tx = app.snapshot().await?;
         let now = app.now();
         self.actor = self.actor.refresh(&mut tx, now).await?;
@@ -676,7 +688,7 @@ impl LiveConnection {
         let ahead = self.seq > row.seq;
         let too_many = row.seq.0.saturating_sub(self.seq.0) > MAX_OP_REPLAY;
 
-        if behind || ahead || too_many {
+        if force_reload || behind || ahead || too_many {
             tx.commit().await?;
             self.send(&CanvasServerFrame::Reload { seq: row.seq, snapshot: row.state_json.0 }).await?;
             self.seq = row.seq;
@@ -772,7 +784,12 @@ impl LiveConnection {
                 match apply_batch(app, self.actor, self.canvas, op_id, ops).await {
                     Ok(out) => {
                         self.send(&CanvasServerFrame::Ack { op_id, seq: out.seq }).await?;
+                        if out.replayed {
+                            // A lost acknowledgement can leave a now-deleted insert in the optimistic view.
+                            self.catch_up(app, true).await?;
+                        }
                     }
+                    Err(Error::Api(api)) if api.code == ErrorCode::Conflict => self.catch_up(app, true).await?,
                     Err(Error::Api(api)) if api.code == ErrorCode::NotFound => {
                         return Err(LiveEnded::Failed(api.into()));
                     }
