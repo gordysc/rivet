@@ -599,10 +599,11 @@ pub(super) fn missing() -> ActionError {
 ///
 /// The server sends the setting, and the app follows it. A changed client can ignore it.
 pub(crate) fn closed(app: &App, workspace: WorkspaceId) -> bool {
-    let open = app.home.as_ref().map(|home| home.store.workspace()).filter(|open| open.id == workspace);
-    // The open workspace follows each change at once. The list of the others can be older.
-    open.or_else(|| app.workspaces.iter().map(|entry| &entry.workspace).find(|known| known.id == workspace))
-        .is_some_and(|known| !known.settings.local_agents)
+    // A workspace from the disk cache can be older than the list, so either one is enough to close it.
+    let open = app.home.as_ref().map(|home| home.store.workspace());
+    open.into_iter()
+        .chain(app.workspaces.iter().map(|entry| &entry.workspace))
+        .any(|known| known.id == workspace && !known.settings.local_agents)
 }
 
 /// Copies the choices of all owners into the book, so that it can check an answer without the app.

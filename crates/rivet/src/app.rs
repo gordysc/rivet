@@ -1042,6 +1042,17 @@ impl App {
         });
     }
 
+    /// Copies the open workspace into the list of workspaces.
+    ///
+    /// Only the open one gets events. Without this, the list still has the old name and settings after
+    /// the person leaves.
+    fn update_workspace_entry(&mut self) {
+        let Some(open) = self.home.as_ref().map(|home| home.store.workspace()) else { return };
+        if let Some(entry) = self.workspaces.iter_mut().find(|entry| entry.workspace.id == open.id) {
+            entry.workspace.clone_from(open);
+        }
+    }
+
     /// Shows a workspace that's been loaded. Drafts, edits, pending sends, and the open channel
     /// stay when it's the same workspace.
     pub fn show(&mut self, mut store: Store) {
@@ -1109,6 +1120,7 @@ impl App {
         }
         let had_cache = home.cache.is_some();
         self.home = Some(home);
+        self.update_workspace_entry();
         if !switching_workspace {
             self.on_workspace_reloaded_status();
             self.on_workspace_reloaded_files();
@@ -1268,6 +1280,9 @@ impl App {
                     {
                         home.store.sync_sent_hits(previous, &mut home.later.sent_hits);
                     }
+                }
+                if applied.workspace {
+                    self.update_workspace_entry();
                 }
                 if let Some(event) = cache_copy {
                     self.cache_event(seq, &event, &applied);
