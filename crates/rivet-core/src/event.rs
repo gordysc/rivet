@@ -16,7 +16,7 @@ use crate::drafts::Draft;
 use crate::emoji::CustomEmoji;
 use crate::group::Group;
 use crate::links::LinkPreview;
-use crate::lists::{Field, ListComment, ListItem, ListView, WorkList};
+use crate::lists::{Field, ListAccess, ListComment, ListItem, ListView, WorkList};
 use crate::member::ScheduledStatus;
 use crate::message::Message;
 use crate::notify;
@@ -302,6 +302,9 @@ pub enum Event {
     ListUpdated {
         /// The list metadata as it is now.
         list: WorkList,
+        /// Effective access for a personal share update. Other updates leave it unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access: Option<ListAccess>,
     },
     /// A work-tracking list was deleted or the receiver lost access to it.
     ListRemoved {
@@ -328,6 +331,13 @@ pub enum Event {
     ListItemUpdated {
         /// The item as it is now.
         item: ListItem,
+    },
+    /// The server reassigned ranks to make room between neighboring items.
+    ListPositionsUpdated {
+        /// The list whose items moved.
+        list: ListId,
+        /// Changed item IDs and their replacement ranks, in batches of at most 100.
+        positions: Vec<(ListItemId, String)>,
     },
     /// An item or subitem on a list was deleted.
     ListItemDeleted {

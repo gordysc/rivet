@@ -599,6 +599,7 @@ impl App {
             | Event::ListFieldsUpdated { .. }
             | Event::ListViewsUpdated { .. }
             | Event::ListItemUpdated { .. }
+            | Event::ListPositionsUpdated { .. }
             | Event::ListItemDeleted { .. }
             | Event::ListCommentAdded { .. }
             | Event::ListCommentUpdated { .. }

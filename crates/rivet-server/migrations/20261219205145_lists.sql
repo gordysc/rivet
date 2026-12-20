@@ -217,3 +217,28 @@ create table list_item_comments (
 );
 create index list_item_comments_item on list_item_comments (workspace_id, list_id, item_id, seq asc, id asc);
 create index list_item_comments_author on list_item_comments (workspace_id, author_id);
+
+-- Detach files still used by list cells before the channel deletion cascades.
+-- A list can also keep a file whose last forwarded message disappears here.
+create or replace function preserve_forwarded_files_on_channel_delete() returns trigger language plpgsql as $$
+begin
+    delete from files f
+     where f.channel_id = old.id
+       and not exists (select 1 from list_item_values v where v.file_id = f.id)
+       and not exists (
+           select 1 from forwarded_files ff
+            where ff.file_id = f.id and ff.channel_id <> old.id
+       );
+    update files
+       set message_id = null, channel_id = null, position = null
+     where channel_id = old.id;
+    delete from files f
+     where f.message_id is null
+       and not exists (select 1 from list_item_values v where v.file_id = f.id)
+       and exists (select 1 from forwarded_files ff where ff.file_id = f.id and ff.channel_id = old.id)
+       and not exists (select 1 from forwarded_files ff where ff.file_id = f.id and ff.channel_id <> old.id)
+       and not exists (select 1 from scheduled_message_files smf where smf.file_id = f.id)
+       and not exists (select 1 from workspaces w where w.id = f.workspace_id and w.icon_file_id = f.id);
+    return old;
+end;
+$$;

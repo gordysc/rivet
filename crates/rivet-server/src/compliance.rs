@@ -2188,6 +2188,7 @@ async fn enforce_retention_in_change(
           where f.message_id = any($1)
             and (
                 exists (select 1 from forwarded_files ff where ff.file_id = f.id)
+                or exists (select 1 from list_item_values v where v.file_id = f.id)
                 or exists (select 1 from message_block_files mbf where mbf.file_id = f.id)
                 or exists (select 1 from scheduled_message_files smf where smf.file_id = f.id)
                 or exists (select 1 from workspaces w where w.icon_file_id = f.id)
@@ -2209,6 +2210,7 @@ async fn enforce_retention_in_change(
               where f.id = any($1)
                 and f.message_id is null
                 and not exists (select 1 from forwarded_files ff where ff.file_id = f.id)
+                and not exists (select 1 from list_item_values v where v.file_id = f.id)
                 and not exists (select 1 from message_block_files mbf where mbf.file_id = f.id)
                 and not exists (select 1 from scheduled_message_files smf where smf.file_id = f.id)
                 and not exists (select 1 from workspaces w where w.icon_file_id = f.id)

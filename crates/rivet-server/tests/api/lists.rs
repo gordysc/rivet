@@ -1315,7 +1315,7 @@ async fn events_reach_only_right_people_and_handle_lost_channels(db: PgPool) {
         .await
         .unwrap()
         .list;
-    assert_eq!(ada_ws.event().await.1, Event::ListUpdated { list: solo.clone() });
+    assert_eq!(ada_ws.event().await.1, Event::ListUpdated { list: solo.clone(), access: None });
     let i1 = ada
         .call(CreateItem { list: solo.id, parent: None, title: "Hidden".into(), values: BTreeMap::new(), after: None, before: None })
         .await
@@ -1327,11 +1327,11 @@ async fn events_reach_only_right_people_and_handle_lost_channels(db: PgPool) {
 
     // 2. Direct share starts Bob's access; unshare ends it.
     ada.call(Share { list: solo.id, target: ShareTarget::Member(bob.member()), access: ShareAccess::View }).await.unwrap();
-    assert_eq!(bob_ws.event().await.1, Event::ListUpdated { list: solo.clone() });
+    assert_eq!(bob_ws.event().await.1, Event::ListUpdated { list: solo.clone(), access: Some(ListAccess::View) });
 
     let renamed = ada.call(Update { list: solo.id, name: Some("Shared".into()), emoji: None, description: None }).await.unwrap();
-    assert_eq!(ada_ws.event().await.1, Event::ListUpdated { list: renamed.clone() });
-    assert_eq!(bob_ws.event().await.1, Event::ListUpdated { list: renamed.clone() });
+    assert_eq!(ada_ws.event().await.1, Event::ListUpdated { list: renamed.clone(), access: None });
+    assert_eq!(bob_ws.event().await.1, Event::ListUpdated { list: renamed.clone(), access: None });
     cleo_ws.assert_no_events().await;
     guest_ws.assert_no_events().await;
 
@@ -1349,7 +1349,7 @@ async fn events_reach_only_right_people_and_handle_lost_channels(db: PgPool) {
     // 3. Share standalone list with private channel `#secret`: Guest (in `#secret`) gets access,
     //    then loses access when removed from `#secret` (lost channel!).
     ada.call(Share { list: solo.id, target: ShareTarget::Channel(secret), access: ShareAccess::View }).await.unwrap();
-    assert_eq!(guest_ws.event().await.1, Event::ListUpdated { list: renamed.clone() });
+    assert_eq!(guest_ws.event().await.1, Event::ListUpdated { list: renamed.clone(), access: Some(ListAccess::View) });
     let _ = ada_ws.event().await; // Ada is also in `#secret`
     bob_ws.assert_no_events().await;
 
@@ -1390,7 +1390,7 @@ async fn events_reach_only_right_people_and_handle_lost_channels(db: PgPool) {
     let mut cleo_saw_list = false;
     for _ in 0..5 {
         let (_, ev) = cleo_ws.event().await;
-        if matches!(ev, Event::ListUpdated { ref list } if list.id == solo.id) {
+        if matches!(ev, Event::ListUpdated { ref list, .. } if list.id == solo.id) {
             cleo_saw_list = true;
             break;
         }
@@ -1416,8 +1416,8 @@ async fn events_reach_only_right_people_and_handle_lost_channels(db: PgPool) {
         .await
         .unwrap()
         .list;
-    assert_eq!(bob_ws.event().await.1, Event::ListUpdated { list: pub_list.clone() });
-    assert_eq!(cleo_ws.event().await.1, Event::ListUpdated { list: pub_list.clone() });
+    assert_eq!(bob_ws.event().await.1, Event::ListUpdated { list: pub_list.clone(), access: None });
+    assert_eq!(cleo_ws.event().await.1, Event::ListUpdated { list: pub_list.clone(), access: None });
     guest_ws.assert_no_events().await;
 
     ada.call(MakePrivate { channel: pub_ch }).await.unwrap();
@@ -1450,4 +1450,256 @@ async fn events_reach_only_right_people_and_handle_lost_channels(db: PgPool) {
     assert_eq!(bob.refused(Get { list: solo.id }).await, ErrorCode::NotFound);
     // Ada is the owner of `solo`, so she retains access after `del_ch` is deleted.
     assert!(ada.call(Get { list: solo.id }).await.is_ok());
+}
+
+/// Makes a private list for tests that start with no shares or schema.
+async fn empty_list(owner: &Person) -> rivet_core::ListId {
+    owner
+        .call(Create { name: "Tasks".into(), emoji: None, description: String::new(), channel: None, template: None })
+        .await
+        .unwrap()
+        .list
+        .id
+}
+
+/// Both layers of cursor encoding must fit the longest UTF-8 sort key.
+#[sqlx::test]
+async fn maximum_text_sort_keys_round_trip(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let list = empty_list(&ada).await;
+    let field = ada
+        .call(AddField { list, name: "Notes".into(), kind: FieldKind::LongText, allow_multiple: false, options: vec![] })
+        .await
+        .unwrap()
+        .id;
+    for _ in 0..2 {
+        let title = "🦀".repeat(rivet_core::lists::MAX_ITEM_TITLE);
+        let notes = "🦀".repeat(rivet_core::lists::MAX_LONG_TEXT_VALUE);
+        ada.call(CreateItem {
+            list,
+            parent: None,
+            title,
+            values: BTreeMap::from([(field, FieldValue::LongText(notes))]),
+            after: None,
+            before: None,
+        })
+        .await
+        .unwrap();
+    }
+    for target in [SortTarget::Title, SortTarget::Field { field }] {
+        let sort = Some(ItemSort { target, direction: SortDirection::Asc });
+        let items =
+            collect_all_items(&ada, ListItems { list, parent: None, view: None, filters: None, sort, group: None, after: None, limit: 1 })
+                .await;
+        assert_eq!(items.len(), 2);
+    }
+}
+
+/// A reconnect after revocation can receive the removal but no earlier list data.
+#[sqlx::test]
+async fn replay_hides_revoked_grants_and_content(db: PgPool) {
+    use rivet_core::event::ServerFrame;
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let list = empty_list(&ada).await;
+    let target = ShareTarget::Member(bob.member());
+    let start = bob.boot().await.seq;
+    ada.call(Share { list, target, access: ShareAccess::View }).await.unwrap();
+    ada.call(AddField { list, name: "Notes".into(), kind: FieldKind::Text, allow_multiple: false, options: vec![] }).await.unwrap();
+    let item = ada
+        .call(CreateItem { list, parent: None, title: "Task".into(), values: BTreeMap::new(), after: None, before: None })
+        .await
+        .unwrap();
+    ada.call(AddComment { list, item: item.id, text: uuid::Uuid::new_v4().to_string() }).await.unwrap();
+    ada.call(Unshare { list, target }).await.unwrap();
+    let mut replay = bob.connect(start).await;
+    assert!(matches!(replay.next().await, ServerFrame::Event { event: Event::ListRemoved { list: id }, .. } if id == list));
+    assert!(matches!(replay.next().await, ServerFrame::Ready { .. }));
+}
+
+/// A share reports effective access, including stronger grants and fallback paths.
+#[sqlx::test]
+async fn share_changes_refresh_access_live_and_on_replay(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let channel = ada.call(CreateChannel { name: "team".into(), purpose: String::new(), private: true }).await.unwrap().channel.id;
+    ada.call(Invite { channel, members: vec![bob.member()] }).await.unwrap();
+    let list = empty_list(&ada).await;
+    let member = ShareTarget::Member(bob.member());
+    let group = ShareTarget::Channel(channel);
+    let mut live = bob.listen().await;
+    let start = bob.boot().await.seq;
+    let mut expected = Vec::new();
+    for (target, grant, expected_access) in [
+        (member, Some(ShareAccess::View), ListAccess::View),
+        (member, Some(ShareAccess::Edit), ListAccess::Edit),
+        (group, Some(ShareAccess::View), ListAccess::Edit),
+        (member, None, ListAccess::View),
+        (group, Some(ShareAccess::Edit), ListAccess::Edit),
+        (member, Some(ShareAccess::View), ListAccess::Edit),
+        (group, None, ListAccess::View),
+    ] {
+        if let Some(access) = grant {
+            ada.call(Share { list, target, access }).await.unwrap();
+        } else {
+            ada.call(Unshare { list, target }).await.unwrap();
+        }
+        let detail = bob.call(Get { list }).await.unwrap();
+        assert_eq!(detail.access, expected_access);
+        let event = Event::ListUpdated { list: detail.list, access: Some(expected_access) };
+        assert_eq!(live.event().await.1, event);
+        expected.push(event);
+    }
+    let mut replay = bob.connect(start).await;
+    for event in expected {
+        assert_eq!(replay.event().await.1, event);
+    }
+}
+
+/// The direct view grant survives each loss of channel edit access.
+#[sqlx::test]
+async fn channel_changes_refresh_retained_list_access(db: PgPool) {
+    use rivet_core::channel::Unarchive as UnarchiveChannel;
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let channel = ada.call(CreateChannel { name: "editors".into(), purpose: String::new(), private: false }).await.unwrap().channel.id;
+    let list = empty_list(&ada).await;
+    ada.call(Share { list, target: ShareTarget::Member(bob.member()), access: ShareAccess::View }).await.unwrap();
+    ada.call(Share { list, target: ShareTarget::Channel(channel), access: ShareAccess::Edit }).await.unwrap();
+    let mut live = bob.listen().await;
+    bob.call(Join { channel }).await.unwrap();
+    ada.call(ArchiveChannel { channel }).await.unwrap();
+    ada.call(UnarchiveChannel { channel }).await.unwrap();
+    bob.call(Leave { channel }).await.unwrap();
+    bob.call(Join { channel }).await.unwrap();
+    ada.call(DeleteChannel { channel }).await.unwrap();
+    for expected in [ListAccess::Edit, ListAccess::View].repeat(3) {
+        loop {
+            match live.event().await.1 {
+                Event::ListUpdated { list: updated, access } if updated.id == list => {
+                    assert_eq!(access, Some(expected));
+                    break;
+                }
+                Event::ListRemoved { list: lost } if lost == list => panic!("The direct share still grants access."),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// An append that exhausts a key publishes the replacement rank before the new row.
+#[sqlx::test]
+async fn rebalance_publishes_changed_siblings(db: PgPool) {
+    let address = serve(db.clone(), Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let list = empty_list(&ada).await;
+    let create = CreateItem { list, parent: None, title: "Task".into(), values: BTreeMap::new(), after: None, before: None };
+    let first = ada.call(create.clone()).await.unwrap();
+    // Seed the last valid key to avoid thousands of moves through the API.
+    sqlx::query("update list_items set position = $2 where id = $1")
+        .bind(first.id)
+        .bind("z".repeat(rivet_core::lists::MAX_RANK_LEN))
+        .execute(&db)
+        .await
+        .unwrap();
+    let mut live = ada.listen().await;
+    let second = ada.call(create).await.unwrap();
+    let current = ada.call(GetItem { list, item: first.id }).await.unwrap();
+    assert!(current.position < second.position);
+    assert_eq!(live.event().await.1, Event::ListPositionsUpdated { list, positions: vec![(first.id, current.position)] });
+    assert_eq!(live.event().await.1, Event::ListItemUpdated { item: second });
+}
+
+/// A file can fill several cells. Each affected item gets one complete replacement.
+#[sqlx::test]
+async fn deleting_a_file_refreshes_each_affected_item_once(db: PgPool) {
+    let address = serve(db, Bus::local()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let list = empty_list(&ada).await;
+    ada.call(Share { list, target: ShareTarget::Member(bob.member()), access: ShareAccess::View }).await.unwrap();
+    let file = ada.upload("note.txt", vec![42]).await.id;
+    let mut values = BTreeMap::new();
+    for name in ["Draft", "Final"] {
+        let field =
+            ada.call(AddField { list, name: name.into(), kind: FieldKind::File, allow_multiple: false, options: vec![] }).await.unwrap();
+        values.insert(field.id, FieldValue::File(file));
+    }
+    let create = CreateItem { list, parent: None, title: "Task".into(), values, after: None, before: None };
+    let mut ids = HashSet::from([ada.call(create.clone()).await.unwrap().id, ada.call(create).await.unwrap().id]);
+    let mut live = bob.listen().await;
+    ada.call(rivet_core::file::Delete { file }).await.unwrap();
+    for _ in 0..2 {
+        let Event::ListItemUpdated { item } = live.event().await.1 else { panic!("Expected an item update.") };
+        assert!(ids.remove(&item.id));
+        assert!(item.values.is_empty());
+        assert_eq!(item, bob.call(GetItem { list, item: item.id }).await.unwrap());
+    }
+    live.assert_no_events().await;
+}
+
+/// A list keeps its attachment when the original message disappears.
+#[sqlx::test]
+async fn list_attachments_survive_message_channel_and_retention_cleanup(db: PgPool) {
+    use rivet_core::compliance::{RetentionPolicy, SetChannelRetention};
+    use rivet_core::message::{Delete as DeleteMessage, Post};
+    use rivet_server::app::Clock;
+    use rivet_server::compliance::enforce_retention_once;
+    let clock = Clock::default();
+    let (address, app, _dir, _) = crate::compliance::serve_compliance(db, clock.clone(), Default::default()).await;
+    let ada = Person::founder(&address, "Ada").await;
+    let bob = ada.invite("Bob", Role::Member).await;
+    let list = empty_list(&ada).await;
+    ada.call(Share { list, target: ShareTarget::Member(bob.member()), access: ShareAccess::View }).await.unwrap();
+    let field =
+        ada.call(AddField { list, name: "File".into(), kind: FieldKind::File, allow_multiple: false, options: vec![] }).await.unwrap().id;
+
+    for action in ["message", "channel", "retention"] {
+        let channel = ada.call(CreateChannel { name: action.into(), purpose: String::new(), private: true }).await.unwrap().channel.id;
+        let file = ada.upload("note.txt", vec![42]).await.id;
+        let message = ada
+            .call(Post {
+                channel,
+                text: String::new(),
+                files: vec![file],
+                nonce: uuid::Uuid::new_v4(),
+                thread: None,
+                broadcast: false,
+                kind: Default::default(),
+                blocks: Vec::new(),
+            })
+            .await
+            .unwrap()
+            .id;
+        let item = ada
+            .call(CreateItem {
+                list,
+                parent: None,
+                title: "Task".into(),
+                values: BTreeMap::from([(field, FieldValue::File(file))]),
+                after: None,
+                before: None,
+            })
+            .await
+            .unwrap();
+        match action {
+            "message" => {
+                ada.call(DeleteMessage { message }).await.unwrap();
+            }
+            "channel" => {
+                ada.call(DeleteChannel { channel }).await.unwrap();
+            }
+            _ => {
+                ada.call(SetChannelRetention { channel, retention: Some(RetentionPolicy::Days(1)) }).await.unwrap();
+                clock.advance(std::time::Duration::from_secs(2 * 86400));
+                assert_eq!(enforce_retention_once(&app).await.unwrap().purged_messages, 1);
+            }
+        }
+        assert_eq!(bob.call(GetItem { list, item: item.id }).await.unwrap().values, item.values);
+        assert_eq!(bob.get_file(file, false, &[]).await.status(), 200);
+    }
 }

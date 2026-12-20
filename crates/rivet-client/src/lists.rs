@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rivet_core::lists::{Field, FieldValue, ListAccess, ListComment, ListDetail, ListItem, ListSummary, ListView, WorkList};
-use rivet_core::{ChannelId, EventSeq, FieldId, ListCommentId, ListId, ListItemId, OptionId};
+use rivet_core::{ChannelId, EventSeq, ListCommentId, ListId, ListItemId, OptionId};
 
 /// Maximum list metadata records retained in memory; older untouched entries are evicted LRU.
 pub const MAX_CACHED_LISTS: usize = 200;
@@ -27,8 +27,10 @@ pub const MAX_REMOVED_LIST_TOMBSTONES: usize = 256;
 struct CachedList {
     /// Latest known list metadata.
     list: WorkList,
-    /// Caller's effective access level when learned from `lists.list` or `lists.get`.
+    /// Effective access from the latest personal grant or HTTP snapshot.
     access: Option<ListAccess>,
+    /// Metadata updates can arrive without access, so permissions have their own sequence.
+    access_seq: EventSeq,
     /// Highest event sequence reflected by `list`.
     seq: EventSeq,
     /// Monotonic touch counter for LRU eviction.
@@ -51,6 +53,8 @@ struct CachedItem {
 struct CachedComments {
     /// Comments ordered by `(seq, id)` ascending.
     comments: Vec<ListComment>,
+    /// Sequence for each retained comment. Its own `seq` records creation, even after an edit.
+    versions: HashMap<ListCommentId, EventSeq>,
     /// Deleted comment tombstones keyed by ID so older pages cannot revive deleted comments.
     removed_at: HashMap<ListCommentId, EventSeq>,
     /// Monotonic touch counter for LRU eviction across item threads in one list.
@@ -68,6 +72,8 @@ struct ListBody {
     fields_seq: EventSeq,
     /// Highest sequence reflected by `views`.
     views_seq: EventSeq,
+    /// Pages older than the latest rank batch may order even uncached rows incorrectly.
+    positions_seq: EventSeq,
     /// Cached items keyed by ID, bounded by [`MAX_CACHED_ITEMS_PER_LIST`].
     items: HashMap<ListItemId, CachedItem>,
     /// Deleted item tombstones keyed by ID, bounded by [`MAX_CACHED_ITEMS_PER_LIST`].
@@ -130,26 +136,18 @@ impl ListStore {
         }
     }
 
-    /// Evicts least-recently-touched open list bodies while over [`MAX_OPEN_LIST_BODIES`].
-    fn enforce_body_cap(&mut self) {
-        while self.bodies.len() > MAX_OPEN_LIST_BODIES {
-            let oldest = self.bodies.iter().min_by_key(|(_, body)| body.touched).map(|(&id, _)| id);
-            if let Some(evict) = oldest {
-                self.bodies.remove(&evict);
-            } else {
-                break;
-            }
-        }
-    }
-
     /// Applies [`Event::ListUpdated`](rivet_core::Event::ListUpdated) at `seq`.
-    pub(crate) fn on_list_updated(&mut self, seq: EventSeq, list: WorkList) {
-        if self.removed_at.get(&list.id).is_some_and(|&(at, _)| at > seq) {
+    pub(crate) fn on_list_updated(&mut self, seq: EventSeq, list: WorkList, access: Option<ListAccess>) {
+        if self.is_removed_since(list.id, seq) {
             return;
         }
         self.removed_at.remove(&list.id);
         let touched = self.next_tick();
         if let Some(existing) = self.lists.get_mut(&list.id) {
+            if access.is_some() && seq >= existing.access_seq {
+                existing.access = access;
+                existing.access_seq = seq;
+            }
             if seq >= existing.seq {
                 existing.list = list;
                 existing.seq = seq;
@@ -157,7 +155,8 @@ impl ListStore {
             }
             return;
         }
-        self.lists.insert(list.id, CachedList { list, access: None, seq, touched });
+        self.lists
+            .insert(list.id, CachedList { list, access, access_seq: if access.is_some() { seq } else { EventSeq::ZERO }, seq, touched });
         self.enforce_list_cap();
     }
 
@@ -176,34 +175,12 @@ impl ListStore {
             return;
         }
         let touched = self.next_tick();
-        let Some(body) = self.bodies.get_mut(&list) else {
-            return;
-        };
+        let body = self.open_body(list, touched);
         if seq < body.fields_seq {
             return;
         }
-        // Build valid field and option lookup sets to reconcile cached item values cleanly.
-        let valid_fields: HashSet<FieldId> = fields.iter().map(|f| f.id).collect();
-        let valid_options: HashMap<FieldId, HashSet<OptionId>> =
-            fields.iter().map(|f| (f.id, f.options.iter().map(|o| o.id).collect())).collect();
-        for cached in body.items.values_mut() {
-            cached.item.values.retain(|field_id, value| {
-                if !valid_fields.contains(field_id) {
-                    return false;
-                }
-                match value {
-                    FieldValue::SingleChoice(opt) => valid_options.get(field_id).is_some_and(|set| set.contains(opt)),
-                    FieldValue::MultiChoice(opts) => {
-                        if let Some(set) = valid_options.get(field_id) {
-                            opts.retain(|opt| set.contains(opt));
-                            !opts.is_empty()
-                        } else {
-                            false
-                        }
-                    }
-                    _ => true,
-                }
-            });
+        for cached in body.items.values_mut().filter(|entry| entry.seq <= seq) {
+            reconcile_values(&mut cached.item, &fields);
         }
         body.fields = fields;
         body.fields_seq = seq;
@@ -247,13 +224,33 @@ impl ListStore {
         enforce_item_cap(body);
     }
 
+    /// Applies one batch of new ranks without loading or evicting unrelated items.
+    pub(crate) fn on_positions_updated(&mut self, seq: EventSeq, list: ListId, positions: Vec<(ListItemId, String)>) {
+        if self.is_removed_since(list, seq) {
+            return;
+        }
+        let touched = self.next_tick();
+        let body = self.open_body(list, touched);
+        body.touched = touched;
+        body.positions_seq = body.positions_seq.max(seq);
+        for (id, position) in positions {
+            if let Some(cached) = body.items.get_mut(&id)
+                && cached.seq <= seq
+            {
+                cached.item.position = position;
+                cached.seq = seq;
+            }
+        }
+    }
+
     /// Applies [`Event::ListItemDeleted`](rivet_core::Event::ListItemDeleted) at `seq`, dropping
     /// the item, its cached subitems and its cached comments.
     pub(crate) fn on_item_deleted(&mut self, seq: EventSeq, list: ListId, item: ListItemId) {
-        let touched = self.next_tick();
-        let Some(body) = self.bodies.get_mut(&list) else {
+        if self.is_removed_since(list, seq) {
             return;
-        };
+        }
+        let touched = self.next_tick();
+        let body = self.open_body(list, touched);
         body.touched = touched;
         body.items.remove(&item);
         body.comments.remove(&item);
@@ -287,23 +284,13 @@ impl ListStore {
             return;
         }
         body.touched = touched;
-        let mut inserted_new = true;
-        if let Some(thread) = body.comments.get_mut(&comment.item) {
-            if thread.removed_at.get(&comment.id).is_some_and(|&at| at >= seq) {
-                return;
-            }
+        let item = comment.item;
+        let inserted_new = body.comments.get_mut(&item).is_none_or(|thread| {
             thread.touched = touched;
-            if let Some(existing) = thread.comments.iter_mut().find(|c| c.id == comment.id) {
-                *existing = comment.clone();
-                inserted_new = false;
-            } else {
-                thread.comments.push(comment.clone());
-                thread.comments.sort_by_key(|c| (c.seq, c.id));
-                trim_comments(&mut thread.comments);
-            }
-        }
+            thread.merge(comment, seq)
+        });
         if inserted_new
-            && let Some(cached) = body.items.get_mut(&comment.item)
+            && let Some(cached) = body.items.get_mut(&item)
             && seq > cached.seq
         {
             cached.item.comment_count = cached.item.comment_count.saturating_add(1);
@@ -314,40 +301,25 @@ impl ListStore {
 
     /// Applies [`Event::ListCommentUpdated`](rivet_core::Event::ListCommentUpdated) at `seq`.
     pub(crate) fn on_comment_updated(&mut self, seq: EventSeq, comment: ListComment) {
-        if self.is_removed_since(comment.list, seq) {
-            return;
-        }
-        let touched = self.next_tick();
-        let Some(body) = self.bodies.get_mut(&comment.list) else {
-            return;
-        };
-        if let Some(thread) = body.comments.get_mut(&comment.item)
-            && let Some(existing) = thread.comments.iter_mut().find(|c| c.id == comment.id)
-        {
-            *existing = comment;
-            thread.touched = touched;
-            body.touched = touched;
-        }
+        // The event contains the full comment. Merge it even if the first page is in flight.
+        self.apply_list_comments_page(comment.list, comment.item, vec![comment], seq);
     }
 
     /// Applies [`Event::ListCommentDeleted`](rivet_core::Event::ListCommentDeleted) at `seq`.
     pub(crate) fn on_comment_deleted(&mut self, seq: EventSeq, list: ListId, item: ListItemId, comment: ListCommentId) {
-        let touched = self.next_tick();
-        let Some(body) = self.bodies.get_mut(&list) else {
+        if self.is_removed_since(list, seq) {
             return;
-        };
-        body.touched = touched;
-        if let Some(thread) = body.comments.get_mut(&item) {
-            thread.comments.retain(|c| c.id != comment);
-            thread.removed_at.insert(comment, seq);
-            while thread.removed_at.len() > MAX_CACHED_COMMENTS_PER_ITEM {
-                if let Some(&oldest_id) = thread.removed_at.iter().min_by_key(|(_, s)| *s).map(|(id, _)| id) {
-                    thread.removed_at.remove(&oldest_id);
-                } else {
-                    break;
-                }
-            }
-            thread.touched = touched;
+        }
+        let touched = self.next_tick();
+        let body = self.open_body(list, touched);
+        let Some(thread) = body.open_thread(item, seq, touched) else { return };
+        thread.comments.retain(|c| c.id != comment);
+        thread.versions.remove(&comment);
+        thread.removed_at.insert(comment, seq);
+        if thread.removed_at.len() > MAX_CACHED_COMMENTS_PER_ITEM
+            && let Some((&oldest, _)) = thread.removed_at.iter().min_by_key(|(_, at)| *at)
+        {
+            thread.removed_at.remove(&oldest);
         }
         if let Some(cached) = body.items.get_mut(&item)
             && seq > cached.seq
@@ -386,28 +358,8 @@ impl ListStore {
     /// removal tombstones.
     pub(crate) fn apply_lists_snapshot(&mut self, summaries: Vec<ListSummary>, seq: EventSeq) {
         for summary in summaries {
-            let id = summary.list.id;
-            if self.is_removed_since(id, seq) {
-                continue;
-            }
-            let touched = self.next_tick();
-            match self.lists.get_mut(&id) {
-                Some(existing) if existing.seq > seq => {
-                    existing.access = Some(summary.access);
-                    existing.touched = touched;
-                }
-                Some(existing) => {
-                    existing.list = summary.list;
-                    existing.access = Some(summary.access);
-                    existing.seq = seq;
-                    existing.touched = touched;
-                }
-                None => {
-                    self.lists.insert(id, CachedList { list: summary.list, access: Some(summary.access), seq, touched });
-                }
-            }
+            self.on_list_updated(seq, summary.list, Some(summary.access));
         }
-        self.enforce_list_cap();
     }
 
     /// Loads or refreshes one list's metadata, fields and saved views from `lists.get`,
@@ -418,53 +370,30 @@ impl ListStore {
         if self.is_removed_since(id, seq) {
             return;
         }
-        let touched = self.next_tick();
-        match self.lists.get_mut(&id) {
-            Some(existing) if existing.seq > seq => {
-                existing.access = Some(detail.access);
-                existing.touched = touched;
-            }
-            Some(existing) => {
-                existing.list = detail.list;
-                existing.access = Some(detail.access);
-                existing.seq = seq;
-                existing.touched = touched;
-            }
-            None => {
-                self.lists.insert(id, CachedList { list: detail.list, access: Some(detail.access), seq, touched });
-            }
-        }
-        self.enforce_list_cap();
+        self.on_list_updated(seq, detail.list, Some(detail.access));
+        self.on_fields_updated(seq, id, detail.fields);
+        self.on_views_updated(seq, id, detail.views);
+    }
 
-        match self.bodies.get_mut(&id) {
-            Some(body) => {
-                if seq >= body.fields_seq {
-                    body.fields = detail.fields;
-                    body.fields_seq = seq;
-                }
-                if seq >= body.views_seq {
-                    body.views = detail.views;
-                    body.views_seq = seq;
-                }
-                body.touched = touched;
-            }
-            None => {
-                self.bodies.insert(
-                    id,
-                    ListBody {
-                        fields: detail.fields,
-                        views: detail.views,
-                        fields_seq: seq,
-                        views_seq: seq,
-                        items: HashMap::new(),
-                        item_removed_at: HashMap::new(),
-                        comments: HashMap::new(),
-                        touched,
-                    },
-                );
-                self.enforce_body_cap();
-            }
+    /// Opens a bounded body when an event arrives before the first page.
+    fn open_body(&mut self, list: ListId, touched: u64) -> &mut ListBody {
+        if self.bodies.len() >= MAX_OPEN_LIST_BODIES
+            && !self.bodies.contains_key(&list)
+            && let Some((&oldest, _)) = self.bodies.iter().min_by_key(|(_, body)| body.touched)
+        {
+            self.bodies.remove(&oldest);
         }
+        self.bodies.entry(list).or_insert_with(|| ListBody {
+            fields: Vec::new(),
+            views: Vec::new(),
+            fields_seq: EventSeq::ZERO,
+            views_seq: EventSeq::ZERO,
+            positions_seq: EventSeq::ZERO,
+            items: HashMap::new(),
+            item_removed_at: HashMap::new(),
+            comments: HashMap::new(),
+            touched,
+        })
     }
 
     /// Merges one page of items from `lists.listItems` taken at `seq` into `list`'s bounded body.
@@ -473,28 +402,25 @@ impl ListStore {
             return;
         }
         let touched = self.next_tick();
-        let body = self.bodies.entry(list).or_insert_with(|| ListBody {
-            fields: Vec::new(),
-            views: Vec::new(),
-            fields_seq: EventSeq::ZERO,
-            views_seq: EventSeq::ZERO,
-            items: HashMap::new(),
-            item_removed_at: HashMap::new(),
-            comments: HashMap::new(),
-            touched,
-        });
+        let body = self.open_body(list, touched);
         body.touched = touched;
-        for item in items {
-            if body.item_removed_at.get(&item.id).is_some_and(|&(at, _)| at >= seq) {
+        if seq < body.positions_seq {
+            return;
+        }
+        for mut item in items {
+            if [Some(item.id), item.parent].into_iter().flatten().any(|id| body.item_removed_at.get(&id).is_some_and(|&(at, _)| at >= seq))
+            {
                 continue;
             }
             if body.items.get(&item.id).is_some_and(|existing| existing.seq > seq) {
                 continue;
             }
+            if seq < body.fields_seq {
+                reconcile_values(&mut item, &body.fields);
+            }
             body.items.insert(item.id, CachedItem { item, seq, touched });
         }
         enforce_item_cap(body);
-        self.enforce_body_cap();
     }
 
     /// Merges one page of comments from `lists.listComments` taken at `seq` into `(list, item)`'s
@@ -504,47 +430,11 @@ impl ListStore {
             return;
         }
         let touched = self.next_tick();
-        let body = self.bodies.entry(list).or_insert_with(|| ListBody {
-            fields: Vec::new(),
-            views: Vec::new(),
-            fields_seq: EventSeq::ZERO,
-            views_seq: EventSeq::ZERO,
-            items: HashMap::new(),
-            item_removed_at: HashMap::new(),
-            comments: HashMap::new(),
-            touched,
-        });
-        if body.item_removed_at.get(&item).is_some_and(|&(at, _)| at >= seq) {
-            return;
-        }
-        body.touched = touched;
-        let thread =
-            body.comments.entry(item).or_insert_with(|| CachedComments { comments: Vec::new(), removed_at: HashMap::new(), touched });
-        thread.touched = touched;
+        let body = self.open_body(list, touched);
+        let Some(thread) = body.open_thread(item, seq, touched) else { return };
         for comment in comments {
-            if thread.removed_at.get(&comment.id).is_some_and(|&at| at >= seq) {
-                continue;
-            }
-            if let Some(existing) = thread.comments.iter_mut().find(|c| c.id == comment.id) {
-                if comment.edited_at >= existing.edited_at {
-                    *existing = comment;
-                }
-            } else {
-                thread.comments.push(comment);
-            }
+            thread.merge(comment, seq);
         }
-        thread.comments.sort_by_key(|c| (c.seq, c.id));
-        trim_comments(&mut thread.comments);
-
-        while body.comments.len() > MAX_COMMENT_THREADS_PER_LIST {
-            let oldest = body.comments.iter().min_by_key(|(_, c)| c.touched).map(|(&id, _)| id);
-            if let Some(evict) = oldest {
-                body.comments.remove(&evict);
-            } else {
-                break;
-            }
-        }
-        self.enforce_body_cap();
     }
 
     /// Returns every cached [`WorkList`] sorted newest first (`created_at desc, id desc`).
@@ -605,6 +495,22 @@ impl ListStore {
     }
 }
 
+/// Removes fields and choice options absent from the newer schema.
+fn reconcile_values(item: &mut ListItem, fields: &[Field]) {
+    item.values.retain(|id, value| {
+        let Some(field) = fields.iter().find(|field| field.id == *id) else { return false };
+        let valid = |id: &OptionId| field.options.iter().any(|option| option.id == *id);
+        match value {
+            FieldValue::SingleChoice(id) => valid(id),
+            FieldValue::MultiChoice(ids) => {
+                ids.retain(valid);
+                !ids.is_empty()
+            }
+            _ => true,
+        }
+    });
+}
+
 /// Evicts least-recently-touched items inside `body` while over [`MAX_CACHED_ITEMS_PER_LIST`].
 fn enforce_item_cap(body: &mut ListBody) {
     while body.items.len() > MAX_CACHED_ITEMS_PER_LIST {
@@ -618,11 +524,53 @@ fn enforce_item_cap(body: &mut ListBody) {
     }
 }
 
-/// Trims `comments` from the front when it exceeds [`MAX_CACHED_COMMENTS_PER_ITEM`], keeping the newest tail.
-fn trim_comments(comments: &mut Vec<ListComment>) {
-    if comments.len() > MAX_CACHED_COMMENTS_PER_ITEM {
-        let excess = comments.len() - MAX_CACHED_COMMENTS_PER_ITEM;
-        comments.drain(..excess);
+impl ListBody {
+    /// Opens the thread before an edit or deletion so late pages see its sequence.
+    fn open_thread(&mut self, item: ListItemId, seq: EventSeq, touched: u64) -> Option<&mut CachedComments> {
+        if self.item_removed_at.get(&item).is_some_and(|&(at, _)| at >= seq) {
+            return None;
+        }
+        self.touched = touched;
+        if self.comments.len() >= MAX_COMMENT_THREADS_PER_LIST
+            && !self.comments.contains_key(&item)
+            && let Some((&oldest, _)) = self.comments.iter().min_by_key(|(_, thread)| thread.touched)
+        {
+            self.comments.remove(&oldest);
+        }
+        let thread = self.comments.entry(item).or_insert_with(|| CachedComments {
+            comments: Vec::new(),
+            versions: HashMap::new(),
+            removed_at: HashMap::new(),
+            touched,
+        });
+        thread.touched = touched;
+        Some(thread)
+    }
+}
+
+impl CachedComments {
+    /// Merges one event or page entry and reports whether the comment was new.
+    fn merge(&mut self, comment: ListComment, seq: EventSeq) -> bool {
+        let id = comment.id;
+        if self.removed_at.get(&id).is_some_and(|&at| at >= seq) || self.versions.get(&id).is_some_and(|&at| at > seq) {
+            return false;
+        }
+        self.versions.insert(id, seq);
+        // An edit preserves the creation sequence, so its position in the thread stays fixed.
+        match self.comments.binary_search_by_key(&(comment.seq, id), |c| (c.seq, c.id)) {
+            Ok(index) => {
+                self.comments[index] = comment;
+                false
+            }
+            Err(index) => {
+                self.comments.insert(index, comment);
+                if self.comments.len() > MAX_CACHED_COMMENTS_PER_ITEM {
+                    let oldest = self.comments.remove(0);
+                    self.versions.remove(&oldest.id);
+                }
+                true
+            }
+        }
     }
 }
 
@@ -687,7 +635,7 @@ mod tests {
 
         let list_id = ListId::new();
         let list = sample_list(list_id, me, Some(general), 100);
-        let applied = store.apply(EventSeq(2), Event::ListUpdated { list: list.clone() });
+        let applied = store.apply(EventSeq(2), Event::ListUpdated { list: list.clone(), access: None });
         assert!(applied.applied);
         assert_eq!(applied.list, Some(list_id));
         assert_eq!(store.list(list_id), Some(&list));
@@ -741,6 +689,7 @@ mod tests {
         let mut item = sample_item(list_id, item_id, None, me, "V");
         item.values.insert(field_status.id, FieldValue::SingleChoice(opt_a));
         item.values.insert(field_notes.id, FieldValue::Text("hello".into()));
+        let stale = item.clone();
         assert_eq!(store.apply(EventSeq(3), Event::ListItemUpdated { item }).list, Some(list_id));
         assert_eq!(store.list_items(list_id).len(), 1);
 
@@ -750,6 +699,13 @@ mod tests {
         store.apply(EventSeq(4), Event::ListFieldsUpdated { list: list_id, fields: vec![status_without_a] });
         let cached = store.list_item(list_id, item_id).unwrap();
         assert!(cached.values.is_empty());
+
+        let mut unseen = stale.clone();
+        unseen.id = ListItemId::new();
+        let unseen_id = unseen.id;
+        store.apply_list_items_page(list_id, vec![stale, unseen], EventSeq(3));
+        assert!(store.list_item(list_id, item_id).unwrap().values.is_empty());
+        assert!(store.list_item(list_id, unseen_id).unwrap().values.is_empty());
 
         // Comment events update cached comments and item comment count.
         let comment = ListComment {
@@ -787,7 +743,7 @@ mod tests {
         assert!(store.list(list_id).is_none(), "stale snapshot must not revive removed list");
 
         // Re-granting access at a newer seq restores the list.
-        store.apply(EventSeq(9), Event::ListUpdated { list });
+        store.apply(EventSeq(9), Event::ListUpdated { list, access: None });
         assert!(store.list(list_id).is_some());
     }
 
@@ -803,7 +759,7 @@ mod tests {
         for i in 0..(MAX_CACHED_LISTS + 40) {
             seq += 1;
             let list = sample_list(ListId::new(), me, None, i as i64);
-            store.apply(EventSeq(seq), Event::ListUpdated { list });
+            store.apply(EventSeq(seq), Event::ListUpdated { list, access: None });
         }
         assert_eq!(store.cached_list_count(), MAX_CACHED_LISTS);
 
@@ -866,11 +822,67 @@ mod tests {
 
         let channel_list = ListId::new();
         let standalone_list = ListId::new();
-        store.apply(EventSeq(2), Event::ListUpdated { list: sample_list(channel_list, me, Some(general), 1) });
-        store.apply(EventSeq(3), Event::ListUpdated { list: sample_list(standalone_list, me, None, 2) });
+        store.apply(EventSeq(2), Event::ListUpdated { list: sample_list(channel_list, me, Some(general), 1), access: None });
+        store.apply(EventSeq(3), Event::ListUpdated { list: sample_list(standalone_list, me, None, 2), access: None });
 
         store.apply(EventSeq(4), Event::ChannelDeleted { channel: general });
         assert!(store.list(channel_list).is_none());
         assert!(store.list(standalone_list).is_some());
+    }
+
+    /// Late pages must respect newer permissions, ranks and parent deletions.
+    #[test]
+    fn older_snapshots_cannot_reverse_list_events() {
+        let boot = samples::boot();
+        let me = boot.me;
+        let mut store = Store::new(boot).unwrap();
+        let id = ListId::new();
+        let list = sample_list(id, me, None, 1);
+        let detail = ListDetail { list: list.clone(), access: ListAccess::View, fields: vec![], views: vec![], seq: EventSeq(2) };
+        store.apply_list_detail(detail.clone());
+        store.apply(EventSeq(3), Event::ListUpdated { list: list.clone(), access: Some(ListAccess::Edit) });
+        store.apply_list_detail(detail);
+        store.apply_lists_snapshot(vec![ListSummary { list, access: ListAccess::View }], EventSeq(2));
+        assert_eq!(store.list_access(id), Some(ListAccess::Edit));
+
+        let parent = sample_item(id, ListItemId::new(), None, me, "B");
+        let child = sample_item(id, ListItemId::new(), Some(parent.id), me, "C");
+        store.apply_list_items_page(id, vec![parent.clone()], EventSeq(3));
+        store.apply(EventSeq(4), Event::ListPositionsUpdated { list: id, positions: vec![(parent.id, "A".into())] });
+        store.apply_list_items_page(id, vec![parent.clone()], EventSeq(3));
+        assert_eq!(store.list_item(id, parent.id).unwrap().position, "A");
+        store.apply(EventSeq(5), Event::ListItemDeleted { list: id, item: parent.id });
+        store.apply_list_items_page(id, vec![parent, child], EventSeq(4));
+        assert!(store.list_items(id).is_empty());
+    }
+
+    /// Edits and removals can arrive before the first comment page for an item.
+    #[test]
+    fn early_comment_events_win_over_the_first_page() {
+        let boot = samples::boot();
+        let me = boot.me;
+        let mut store = Store::new(boot).unwrap();
+        let list = ListId::new();
+        let item = ListItemId::new();
+        store.apply_list_items_page(list, vec![sample_item(list, item, None, me, "V")], EventSeq(2));
+        let original = ListComment {
+            id: ListCommentId::new(),
+            list,
+            item,
+            author: me,
+            seq: EventSeq(2),
+            text: String::new(),
+            created_at: Timestamp::UNIX_EPOCH,
+            edited_at: None,
+        };
+        let edited = ListComment { edited_at: Some(Timestamp::from_second(1).unwrap()), ..original.clone() };
+        let deleted = ListComment { id: ListCommentId::new(), item: ListItemId::new(), ..original.clone() };
+        store.apply(EventSeq(3), Event::ListCommentDeleted { list, item: deleted.item, comment: deleted.id });
+        store.apply(EventSeq(4), Event::ListCommentUpdated { comment: edited.clone() });
+        let other = deleted.item;
+        store.apply_list_comments_page(list, other, vec![deleted], EventSeq(2));
+        assert!(store.list_comments(list, other).unwrap().is_empty());
+        store.apply_list_comments_page(list, item, vec![original], EventSeq(2));
+        assert_eq!(store.list_comments(list, item).unwrap(), &[edited]);
     }
 }

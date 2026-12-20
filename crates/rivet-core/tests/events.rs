@@ -74,6 +74,7 @@ stored_events!(
     ListFieldsUpdated,
     ListViewsUpdated,
     ListItemUpdated,
+    ListPositionsUpdated,
     ListItemDeleted,
     ListCommentAdded,
     ListCommentUpdated,
