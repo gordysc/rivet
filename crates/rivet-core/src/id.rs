@@ -84,10 +84,22 @@ ids! {
     BotTokenId,
     /// One incoming webhook that posts into a fixed channel as an app's bot.
     WebhookId,
+    /// One outgoing app event delivery, stable across retries so receivers can drop repeats.
+    AppEventId,
     /// A member status scheduled to start later.
     ScheduledStatusId,
     /// An organisation's OpenID Connect identity provider.
     SsoProviderId,
+    /// A legal hold preserving content for a member or channel.
+    LegalHoldId,
+    /// One preserved message snapshot held under a legal hold.
+    PreservedMessageId,
+    /// One preserved file record held under a legal hold.
+    PreservedFileId,
+    /// One bearer token issued for an organisation's SCIM 2.0 provisioning client.
+    ScimTokenId,
+    /// A workspace data export job.
+    ExportId,
 }
 
 /// A position in a workspace's event log.

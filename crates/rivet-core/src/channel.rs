@@ -3,6 +3,7 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::compliance::RetentionPolicy;
 use crate::notify::ChannelOverride;
 use crate::workspace::Role;
 use crate::{ApiError, ChannelId, Empty, EventSeq, MemberId, MessageId, method};
@@ -59,6 +60,10 @@ pub struct Channel {
     pub dm_members: Vec<MemberId>,
     /// The newest text message's position. Notices don't advance it; zero when there are none.
     pub last_seq: EventSeq,
+    /// Channel-specific message retention override. `None` follows the workspace default.
+    // Events logged before retention existed omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<RetentionPolicy>,
 }
 
 /// A channel the caller is in, with what's theirs alone.

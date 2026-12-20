@@ -4,6 +4,7 @@
 //! carries calls to the server and their answers back. [`demo`] fills it with an invented team, for
 //! snapshots, tests and trying the app without a server.
 
+pub mod activity;
 pub mod app;
 pub mod attach;
 pub mod autostart;
@@ -12,10 +13,12 @@ pub mod cache;
 pub mod compose;
 pub mod deep_link;
 pub mod demo;
+pub mod demo_files;
 pub mod draft_sync;
 pub mod emoji_images;
 pub mod emoji_manager;
 pub mod emoji_picker;
+pub mod files;
 pub mod find;
 pub mod icons;
 pub mod image_cache;
@@ -34,7 +37,9 @@ pub mod saved;
 pub mod shortcuts;
 pub mod sidebar;
 pub mod sound;
+pub mod status;
 pub mod theme;
+pub mod threads_page;
 pub mod ui;
 pub mod updater;
 

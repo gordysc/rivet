@@ -31,6 +31,8 @@ pub const DEFAULT_SIGN_UP_PER_IP: u32 = 200;
 pub const DEFAULT_MAIL_PER_IP: u32 = 200;
 /// Default per-webhook request cap per 1-minute window.
 pub const DEFAULT_WEBHOOK_PER_MINUTE: u32 = 60;
+/// Default per-SCIM-token request cap per 1-minute window.
+pub const DEFAULT_SCIM_PER_MINUTE: u32 = 300;
 
 /// How long to wait on Redis before falling back to local memory.
 const REDIS_TIMEOUT: Duration = Duration::from_secs(2);
@@ -87,6 +89,8 @@ pub struct LimitRules {
     pub code_verify: Rule,
     /// Incoming webhook posts, per webhook ID.
     pub webhook: Rule,
+    /// SCIM 2.0 provisioning requests, per SCIM token ID.
+    pub scim_token: Rule,
 }
 
 impl Default for LimitRules {
@@ -100,6 +104,7 @@ impl Default for LimitRules {
             mail_ip: Rule { max: DEFAULT_MAIL_PER_IP, window: Duration::from_secs(15 * 60) },
             code_verify: Rule { max: 10, window: Duration::from_secs(15 * 60) },
             webhook: Rule { max: DEFAULT_WEBHOOK_PER_MINUTE, window: Duration::from_secs(60) },
+            scim_token: Rule { max: DEFAULT_SCIM_PER_MINUTE, window: Duration::from_secs(60) },
         }
     }
 }
@@ -135,6 +140,8 @@ pub enum Bucket {
     CodeVerify,
     /// Incoming webhook calls, keyed by webhook ID.
     Webhook,
+    /// SCIM 2.0 requests, keyed by SCIM token ID.
+    ScimToken,
 }
 
 impl Bucket {
@@ -149,6 +156,7 @@ impl Bucket {
             Self::MailIp => "mail_ip",
             Self::CodeVerify => "code_verify",
             Self::Webhook => "webhook",
+            Self::ScimToken => "scim_token",
         }
     }
 
@@ -163,6 +171,7 @@ impl Bucket {
             Self::MailIp => rules.mail_ip,
             Self::CodeVerify => rules.code_verify,
             Self::Webhook => rules.webhook,
+            Self::ScimToken => rules.scim_token,
         }
     }
 }

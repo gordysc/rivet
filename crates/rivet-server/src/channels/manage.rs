@@ -7,9 +7,9 @@ use rivet_core::{ApiError, Empty, Event, GroupId, MemberId, markup};
 
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
-use crate::channels::{Access, access, announce, check_purpose, fetch};
+use crate::channels::{Access, access, announce, announce_tagged, check_purpose, fetch};
 use crate::error::is_duplicate;
-use crate::{App, Result, groups, members, messages, reminders, scheduled};
+use crate::{App, Result, compliance, groups, members, messages, reminders, scheduled};
 
 /// Trims and validates a channel topic against [`MAX_TOPIC`].
 fn check_topic(input: &str) -> Result<&str> {
@@ -65,7 +65,7 @@ pub(super) async fn update(app: App, actor: Actor, req: Update) -> Result<Channe
     }
 
     let updated = fetch(change.db(), channel.id).await?;
-    announce(&mut change, updated.clone()).await?;
+    announce_tagged(&mut change, updated.clone(), renamed.map(|_| "channel.renamed")).await?;
     if let Some(new_name) = renamed {
         let text = format!("renamed the channel from #{} to #{new_name}.", channel.name);
         messages::record(&mut change, &actor, channel.id, MessageKind::Notice, &text).await?;
@@ -121,7 +121,7 @@ pub(super) async fn archive(app: App, actor: Actor, req: Archive) -> Result<Chan
 
     sqlx::query("update channels set archived_at = now() where id = $1").bind(channel.id).execute(change.db()).await?;
     let updated = fetch(change.db(), channel.id).await?;
-    announce(&mut change, updated.clone()).await?;
+    announce_tagged(&mut change, updated.clone(), Some("channel.archived")).await?;
     messages::record(&mut change, &actor, channel.id, MessageKind::Notice, "archived the channel.").await?;
     change.commit().await?;
     Ok(updated)
@@ -173,6 +173,7 @@ pub(super) async fn make_private(app: App, actor: Actor, req: MakePrivate) -> Re
         return Err(ApiError::invalid("That channel is already private.").into());
     }
 
+    let activity_affected = crate::activity::affected_by_make_private(change.db(), actor.workspace, channel.id).await?;
     sqlx::query("update channels set kind = 'private' where id = $1").bind(channel.id).execute(change.db()).await?;
     let affected_groups: Vec<GroupId> = sqlx::query_scalar("delete from group_channels where channel_id = $1 returning group_id")
         .bind(channel.id)
@@ -181,6 +182,7 @@ pub(super) async fn make_private(app: App, actor: Actor, req: MakePrivate) -> Re
     let updated = fetch(change.db(), channel.id).await?;
     // Regulars outside the channel previously knew it existed; tell their copies to drop it.
     change.log(Audience::Outsiders(channel.id), &Event::ChannelDeleted { channel: channel.id }).await?;
+    crate::activity::notify_members(&mut change, actor.workspace, &activity_affected, now).await?;
     announce(&mut change, updated.clone()).await?;
     for group_id in affected_groups {
         groups::announce_by_id(&mut change, actor.workspace, group_id, now).await?;
@@ -237,8 +239,15 @@ pub(super) async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty>
     // Keep pending scheduled messages as failed (with their text and reason for each author) and
     // clear dead message links on reminders, notifying only their owners in this same change.
     let now = reminders::pg_timestamp(now)?;
+    let activity_affected = crate::activity::affected_by_channel_delete(change.db(), actor.workspace, channel.id, now).await?;
     scheduled::on_channel_deleted(&mut change, channel.id, now).await?;
     reminders::on_channel_deleted(&mut change, channel.id, now).await?;
+
+    // Preserve any messages and files in this channel covered by an active legal hold, then scrub
+    // message-bearing events and sent scheduled messages before cascading the channel delete.
+    compliance::preserve_channel_on_delete(&mut change, channel.id, now).await?;
+    compliance::scrub_channel_events(change.db(), actor.workspace, channel.id).await?;
+    compliance::purge_sent_scheduled_for_channel(change.db(), actor.workspace, channel.id).await?;
 
     // Rows that hang off a channel go by cascade, so anything stored outside the database (such as
     // files) must be queued for deletion here before removing the row.
@@ -250,6 +259,7 @@ pub(super) async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty>
     for member in individual {
         change.log(Audience::Member(member), &event).await?;
     }
+    crate::activity::notify_members(&mut change, actor.workspace, &activity_affected, now).await?;
     for group_id in affected_groups {
         groups::announce_by_id(&mut change, actor.workspace, group_id, now).await?;
     }

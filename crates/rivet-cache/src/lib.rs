@@ -332,6 +332,21 @@ pub enum CacheOp {
         /// Deleted message's ID.
         message: MessageId,
     },
+    /// Deletes expired messages from every cached timeline and thread in a channel when
+    /// `Event::MessagesPurged` arrives, along with the cached thread of each deleted root.
+    ///
+    /// The workspace's retention rules say this text must be gone, so it can't wait for the next
+    /// page load to overwrite it.
+    PurgeMessages {
+        /// Channel that held the messages.
+        channel: ChannelId,
+        /// Messages the server deleted for good.
+        messages: Vec<MessageId>,
+        /// Event position of this purge.
+        seq: EventSeq,
+        /// Time used for oldest-channel-first size eviction.
+        touched_at: Timestamp,
+    },
     /// Deletes every cached message, timeline, thread, and queued send for a lost channel.
     RemoveChannel {
         /// Channel the member left or that was deleted.
@@ -405,6 +420,9 @@ impl fmt::Debug for CacheOp {
                 .finish(),
             Self::RemoveMessage { channel, thread, message } => {
                 f.debug_struct("RemoveMessage").field("channel", channel).field("thread", thread).field("message", message).finish()
+            }
+            Self::PurgeMessages { channel, messages, seq, .. } => {
+                f.debug_struct("PurgeMessages").field("channel", channel).field("messages", &messages.len()).field("seq", seq).finish()
             }
             Self::RemoveChannel { channel } => f.debug_struct("RemoveChannel").field("channel", channel).finish(),
             Self::SavePending { send } => f.debug_struct("SavePending").field("send", send).finish(),

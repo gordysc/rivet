@@ -299,6 +299,9 @@ impl CacheDb {
                     )
                     .map_err(map_sql_err)?;
                 }
+                CacheOp::PurgeMessages { channel, messages, seq, touched_at } => {
+                    purge_messages(&tx, self.workspace, &self.key, *channel, messages, *seq, *touched_at)?;
+                }
                 CacheOp::RemoveChannel { channel } => {
                     delete_channel_rows(&tx, *channel)?;
                 }
@@ -845,6 +848,39 @@ fn delete_message_row(tx: &Transaction<'_>, channel: ChannelId, thread_bytes: &[
     )
     .map_err(map_sql_err)?;
     Ok(())
+}
+
+/// Applies `Event::MessagesPurged`: deletes `messages` from every cached timeline and thread in
+/// `channel`, and the whole cached thread of each deleted root.
+///
+/// The connection sets `secure_delete`, so SQLite also overwrites the deleted bytes in the file.
+fn purge_messages(
+    tx: &Transaction<'_>,
+    workspace: WorkspaceId,
+    key: &CacheKey,
+    channel: ChannelId,
+    messages: &[MessageId],
+    seq: EventSeq,
+    touched_at: Timestamp,
+) -> Result<(), CacheError> {
+    let ch = channel.0.as_bytes();
+    for &id in messages {
+        // A reply also sent to the channel has two rows, so look up every place that stores it.
+        for thread_bytes in find_message_threads(tx, channel, id)? {
+            delete_message_row(tx, channel, &thread_bytes, id)?;
+            if thread_bytes != CHANNEL_THREAD_KEY {
+                let root = MessageId(Uuid::from_bytes(thread_bytes));
+                advance_thread_tail(tx, workspace, key, channel, root, seq, touched_at)?;
+            }
+        }
+        // The server deletes a root only when none of its replies survive, so its thread goes too.
+        let root = id.0.as_bytes();
+        tx.execute("DELETE FROM messages WHERE channel_id = ?1 AND thread_id = ?2", params![ch.as_slice(), root.as_slice()])
+            .map_err(map_sql_err)?;
+        tx.execute("DELETE FROM threads WHERE channel_id = ?1 AND root_id = ?2", params![ch.as_slice(), root.as_slice()])
+            .map_err(map_sql_err)?;
+    }
+    advance_timeline_tail(tx, workspace, key, channel, seq, touched_at)
 }
 
 /// Advances `tail_seq` on `channel`'s cached timeline metadata row when present.

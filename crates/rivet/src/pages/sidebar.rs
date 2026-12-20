@@ -14,7 +14,7 @@ use rune_kit::{
 };
 
 use crate::app::{App, Connection, Home};
-use crate::pages::{later, updates};
+use crate::pages::{activity, later, threads, updates};
 use crate::preferences::{Density, Section as PrefSection};
 use crate::shortcuts::{self, ShortcutId};
 use crate::sidebar::{
@@ -157,7 +157,15 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
     }
     footer = footer.child(connection(home, ui));
 
-    bar.header(find(ui)).header(later::sidebar_row(app, home, ui)).header(controls(home, ui)).body(body).footer(footer).build(k)
+    bar.header(find(ui))
+        .header(activity::sidebar_row(app, home, ui))
+        .header(threads::sidebar_row(app, home, ui))
+        .header(later::sidebar_row(app, home, ui))
+        .header(files_nav(app, ui))
+        .header(controls(home, ui))
+        .body(body)
+        .footer(footer)
+        .build(k)
 }
 
 /// Builds the filter bar below "Find a channel": an "Unread only" toggle and a "New section" button.
@@ -257,6 +265,7 @@ fn sections_body(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
             );
     }
 
+    let utility_open = app.showing_utility_page();
     let mut groups: Vec<SortableGroup> = Vec::with_capacity(3 + parts.custom.len());
 
     // 1. Starred at the top whenever the member has starred conversations (and visible under filter).
@@ -268,7 +277,7 @@ fn sections_body(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
                 .header(header)
                 .collapsed(collapse_empty)
                 .empty_placeholder(el().h(0.0))
-                .items(parts.starred.into_iter().map(|entry| channel_item(home, entry, ui))),
+                .items(parts.starred.into_iter().map(|entry| channel_item(home, entry, utility_open, ui))),
         );
     }
 
@@ -285,7 +294,7 @@ fn sections_body(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
                 .header(header)
                 .collapsed(collapse_empty)
                 .empty_placeholder(empty_section_placeholder(k))
-                .items(visible.into_iter().map(|entry| channel_item(home, entry, ui))),
+                .items(visible.into_iter().map(|entry| channel_item(home, entry, utility_open, ui))),
         );
     }
 
@@ -301,7 +310,7 @@ fn sections_body(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
                 .header(header)
                 .collapsed(collapse_empty)
                 .empty_placeholder(el().h(0.0))
-                .items(parts.channels.into_iter().map(|entry| channel_item(home, entry, ui))),
+                .items(parts.channels.into_iter().map(|entry| channel_item(home, entry, utility_open, ui))),
         );
     }
 
@@ -317,7 +326,7 @@ fn sections_body(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
                 .header(header)
                 .collapsed(collapse_empty)
                 .empty_placeholder(el().h(0.0))
-                .items(parts.directs.into_iter().map(|entry| channel_item(home, entry, ui))),
+                .items(parts.directs.into_iter().map(|entry| channel_item(home, entry, utility_open, ui))),
         );
     }
 
@@ -615,21 +624,21 @@ fn handle_section_drag(app: &mut App, id: SectionId, drag: &Drag, tx: &mut Tx) {
 /// Wraps one conversation row inside a host-role [`SortableItem`] so it keeps `SidebarRow`'s
 /// `"channel-{id}"` key, `"listitem"` role, roving focus, and `landmark_entry` while supporting
 /// pointer drag between sections and within by-hand sections.
-fn channel_item(home: &Home, entry: &ChannelEntry, ui: &mut Ui<'_>) -> SortableItem {
+fn channel_item(home: &Home, entry: &ChannelEntry, utility_open: bool, ui: &mut Ui<'_>) -> SortableItem {
     let id = entry.channel.id;
     let title = home.channel_title(&entry.channel);
-    let content = channel(home, entry, ui);
+    let content = channel(home, entry, utility_open, ui);
     SortableItem::new(id.to_string(), title, content)
 }
 
 /// One conversation row. Unread rows are bold, muted rows are dimmed and never bold, and mention
 /// counts show as copper badges. Supports roving arrows, `F6` landing, `Ctrl/Cmd+Shift+Up/Down`
 /// move, right-click, `Shift+F10` menu, and drag-and-drop.
-fn channel(home: &Home, entry: &ChannelEntry, ui: &mut Ui<'_>) -> El {
+fn channel(home: &Home, entry: &ChannelEntry, utility_open: bool, ui: &mut Ui<'_>) -> El {
     let k = ui.k;
     let id = entry.channel.id;
     let unread = home.store.unread(id);
-    let open = !home.later.open && home.channel().is_some_and(|shown| shown.id == id);
+    let open = !utility_open && home.channel().is_some_and(|shown| shown.id == id);
     let loud = unread.has_unread && !entry.membership.muted && !open;
     let row_height = k.text_size(if ui.prefs.density == Density::Compact { COMPACT_ROW_HEIGHT } else { ROW_HEIGHT });
 
@@ -706,7 +715,8 @@ fn channel(home: &Home, entry: &ChannelEntry, ui: &mut Ui<'_>) -> El {
             // Arrow keys select too, so only a real change moves (or leaving Later to open a
             // channel), and keyboard roving keeps focus in the sidebar rather than jumping to the
             // composer.
-            let already_open = s.home.as_ref().is_some_and(|home| !home.later.open && home.channel().is_some_and(|shown| shown.id == id));
+            let already_open =
+                !s.showing_utility_page() && s.home.as_ref().is_some_and(|home| home.channel().is_some_and(|shown| shown.id == id));
             if !already_open {
                 if tx.focus_visible() {
                     s.select_channel(id);
@@ -1218,6 +1228,12 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         .item(MenuItem::new("User groups…").key("user-groups").on_select(|s: &mut App| {
             s.open_groups();
         }))
+        .item(
+            MenuItem::new("Files")
+                .key("workspace-files")
+                .shortcut(shortcuts::hint(ShortcutId::FileBrowser))
+                .on_select_tx(|s: &mut App, tx: &mut Tx| s.open_file_browser(tx)),
+        )
         .item(MenuItem::new("Custom emoji…").key("custom-emoji").on_select_tx(|s: &mut App, tx: &mut Tx| {
             s.open_emoji_manager(tx);
         }));
@@ -1256,6 +1272,19 @@ fn find(ui: &Ui<'_>) -> El {
         .on_select(|s: &mut App, tx| s.open_quick_switcher(Some("find".to_owned()), tx))
         .build(k)
         .key("find")
+}
+
+/// Draws the Files browser shortcut row in the sidebar header.
+fn files_nav(app: &App, ui: &Ui<'_>) -> El {
+    let k = ui.k;
+    SidebarRow::new("Files")
+        .icon(&icons::FILE)
+        .detail(shortcuts::hint(ShortcutId::FileBrowser))
+        .selected(app.file_browser.open)
+        .height(k.text_size(ROW_HEIGHT))
+        .on_select(|s: &mut App, tx| s.open_file_browser(tx))
+        .build(k)
+        .key("sidebar-files")
 }
 
 /// What stands before a conversation's name: a face for one person, a count for several, or a sign.

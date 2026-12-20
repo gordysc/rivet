@@ -6,6 +6,11 @@ use std::path::PathBuf;
 use clap::{Parser, ValueEnum};
 use rivet_core::account::Secret;
 
+use crate::compliance::DEFAULT_EVENT_LOG_DAYS;
+use crate::exports::{
+    DEFAULT_EXPORT_MAX_CONCURRENT_SERVER, DEFAULT_EXPORT_MAX_CONCURRENT_WORKSPACE, DEFAULT_EXPORT_MAX_DURATION_SECS, DEFAULT_EXPORT_MAX_MB,
+    DEFAULT_EXPORT_RETENTION_DAYS,
+};
 use crate::limits::{DEFAULT_MAIL_PER_IP, DEFAULT_SIGN_IN_PER_IP, DEFAULT_SIGN_UP_PER_IP};
 use crate::ops::{DEFAULT_DRAIN_TIMEOUT_SECS, DEFAULT_DRAIN_WAIT_SECS, DEFAULT_GATEWAY_DRAIN_JITTER_SECS, DEFAULT_READINESS_TIMEOUT_SECS};
 
@@ -161,6 +166,30 @@ pub struct Config {
     /// Use path-style S3 URLs instead of virtual-hosted bucket subdomains.
     #[arg(long, env = "RIVET_S3_PATH_STYLE")]
     pub s3_path_style: bool,
+
+    /// How many days to keep gateway events in Postgres before trimming them (at least 1).
+    #[arg(long, env = "RIVET_EVENT_LOG_DAYS", default_value_t = DEFAULT_EVENT_LOG_DAYS)]
+    pub event_log_days: u32,
+
+    /// How many days finished workspace export ZIPs remain downloadable before expiring (at least 1).
+    #[arg(long, env = "RIVET_EXPORT_RETENTION_DAYS", default_value_t = DEFAULT_EXPORT_RETENTION_DAYS)]
+    pub export_retention_days: u32,
+
+    /// Maximum size of one generated workspace export ZIP, in megabytes (at least 1).
+    #[arg(long, env = "RIVET_EXPORT_MAX_MB", default_value_t = DEFAULT_EXPORT_MAX_MB)]
+    pub export_max_mb: u64,
+
+    /// Maximum time a worker may spend building one workspace export, in seconds (at least 10).
+    #[arg(long, env = "RIVET_EXPORT_MAX_DURATION_SECS", default_value_t = DEFAULT_EXPORT_MAX_DURATION_SECS)]
+    pub export_max_duration_secs: u64,
+
+    /// Maximum workspace exports one server may build simultaneously (at least 1).
+    #[arg(long, env = "RIVET_EXPORT_MAX_CONCURRENT_SERVER", default_value_t = DEFAULT_EXPORT_MAX_CONCURRENT_SERVER)]
+    pub export_max_concurrent_server: usize,
+
+    /// Maximum workspace exports that may run simultaneously for one workspace across all servers (at least 1).
+    #[arg(long, env = "RIVET_EXPORT_MAX_CONCURRENT_WORKSPACE", default_value_t = DEFAULT_EXPORT_MAX_CONCURRENT_WORKSPACE)]
+    pub export_max_concurrent_workspace: u32,
 }
 
 /// Wraps a raw command-line or environment string in [`Secret`] so clap never prints it.
@@ -229,5 +258,38 @@ mod tests {
         assert_eq!(custom.drain_wait_secs, 8);
         assert_eq!(custom.drain_timeout_secs, 45);
         assert_eq!(custom.gateway_drain_jitter_secs, 10);
+    }
+
+    /// Verifies workspace export configuration flags default and override cleanly.
+    #[test]
+    fn export_flags_default_and_override() {
+        let defaults = Config::try_parse_from(["rivet-server", "--database-url", "postgres://u:p@localhost/db"]).unwrap();
+        assert_eq!(defaults.export_retention_days, DEFAULT_EXPORT_RETENTION_DAYS);
+        assert_eq!(defaults.export_max_mb, DEFAULT_EXPORT_MAX_MB);
+        assert_eq!(defaults.export_max_duration_secs, DEFAULT_EXPORT_MAX_DURATION_SECS);
+        assert_eq!(defaults.export_max_concurrent_server, DEFAULT_EXPORT_MAX_CONCURRENT_SERVER);
+        assert_eq!(defaults.export_max_concurrent_workspace, DEFAULT_EXPORT_MAX_CONCURRENT_WORKSPACE);
+
+        let custom = Config::try_parse_from([
+            "rivet-server",
+            "--database-url",
+            "postgres://u:p@localhost/db",
+            "--export-retention-days",
+            "14",
+            "--export-max-mb",
+            "2048",
+            "--export-max-duration-secs",
+            "3600",
+            "--export-max-concurrent-server",
+            "4",
+            "--export-max-concurrent-workspace",
+            "2",
+        ])
+        .unwrap();
+        assert_eq!(custom.export_retention_days, 14);
+        assert_eq!(custom.export_max_mb, 2048);
+        assert_eq!(custom.export_max_duration_secs, 3600);
+        assert_eq!(custom.export_max_concurrent_server, 4);
+        assert_eq!(custom.export_max_concurrent_workspace, 2);
     }
 }

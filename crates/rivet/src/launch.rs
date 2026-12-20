@@ -15,7 +15,7 @@ use crate::instance::{self, Acquire, IncomingLaunch, SingleInstance};
 use crate::link::{RivetLink, SCHEME};
 use crate::notifier::SystemNotifier;
 use crate::updater::{InstallKind, UpdateConfig};
-use crate::{demo, providers, saved, ui};
+use crate::{demo, demo_files, providers, saved, ui};
 
 /// Names the app to the system, for its windows, keychain entries and links.
 pub const APP_ID: &str = "dev.rivet.Rivet";
@@ -115,7 +115,18 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("profile-deactivated", demo::profile_deactivated_scene),
     ("hover-card", demo::hover_card_scene),
     ("self-menu", demo::self_menu_scene),
+    ("self-menu-scheduled", demo::self_menu_scheduled_scene),
+    ("self-profile-scheduled", demo::self_profile_scheduled_scene),
     ("set-status", demo::set_status_scene),
+    ("set-status-schedule", demo::set_status_schedule_scene),
+    ("set-status-error", demo::set_status_error_scene),
+    ("set-status-scheduled", demo::set_status_scheduled_scene),
+    ("set-status-scheduled-edit", demo::set_status_scheduled_edit_scene),
+    ("set-status-scheduled-cancel", demo::set_status_scheduled_cancel_scene),
+    ("set-status-scheduled-empty", demo::set_status_scheduled_empty_scene),
+    ("set-status-scheduled-loading", demo::set_status_scheduled_loading_scene),
+    ("set-status-scheduled-failed", demo::set_status_scheduled_failed_scene),
+    ("set-status-large-text", demo::set_status_large_text_scene),
     ("edit-profile", demo::edit_profile_scene),
     ("details-large-text", demo::details_large_text_scene),
     ("profile-large-text", demo::profile_large_text_scene),
@@ -145,6 +156,13 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("link-preview-loading", demo::link_preview_loading_scene),
     ("link-preview-failed", demo::link_preview_failed_scene),
     ("link-expansion", demo::link_expansion_scene),
+    ("files-gallery", demo_files::files_gallery_scene),
+    ("files-messages", demo_files::files_messages_scene),
+    ("files-states", demo_files::files_states_scene),
+    ("file-viewer-image", demo_files::file_viewer_image_scene),
+    ("file-viewer-text", demo_files::file_viewer_text_scene),
+    ("file-browser", demo_files::file_browser_scene),
+    ("file-browser-empty", demo_files::file_browser_empty_scene),
     ("emoji-picker", demo::emoji_picker_scene),
     ("emoji-picker-search", demo::emoji_picker_search_scene),
     ("emoji-picker-skin-tones", demo::emoji_picker_skin_tones_scene),
@@ -165,8 +183,20 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("later-reminders", demo::later_reminders_scene),
     ("later-scheduled", demo::later_scheduled_scene),
     ("later-drafts", demo::later_drafts_scene),
+    ("later-sent", demo::later_sent_scene),
     ("later-empty", demo::later_empty_scene),
     ("later-large-text", demo::later_large_text_scene),
+    ("activity", demo::activity_scene),
+    ("activity-unread", demo::activity_unread_scene),
+    ("activity-loading", demo::activity_loading_scene),
+    ("activity-empty", demo::activity_empty_scene),
+    ("activity-error", demo::activity_error_scene),
+    ("activity-large-text", demo::activity_large_text_scene),
+    ("threads", demo::threads_scene),
+    ("threads-loading", demo::threads_loading_scene),
+    ("threads-empty", demo::threads_empty_scene),
+    ("threads-error", demo::threads_error_scene),
+    ("threads-large-text", demo::threads_large_text_scene),
     ("apps-list", demo::apps_list_scene),
     ("apps-loading", demo::apps_loading_scene),
     ("apps-empty", demo::apps_empty_scene),
@@ -191,6 +221,9 @@ pub fn spec() -> AppSpec<App> {
         scenes: SCENES,
         fonts: FONTS,
         families: ("Geist", "Geist Mono"),
+        poll: Some(|app, now, tx| {
+            app.home.as_mut().and_then(|home| home.files.viewer.as_mut()).is_some_and(|viewer| viewer.zoom.poll(now, tx))
+        }),
         on_key: Some(ui::on_key),
         ..AppSpec::new("Rivet", DEFAULT_SIZE, || demo::app(Backend::null()), ui::view)
     }

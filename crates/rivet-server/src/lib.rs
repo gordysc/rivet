@@ -10,6 +10,7 @@
 //! Servers hold nothing that matters, so any number of them can share one database.
 
 pub mod accounts;
+pub mod activity;
 pub mod admin;
 pub mod app;
 pub mod apps;
@@ -18,10 +19,12 @@ pub mod bookmarks;
 pub mod bus;
 pub mod change;
 pub mod channels;
+pub mod compliance;
 pub mod config;
 pub mod drafts;
 pub mod emoji;
 pub mod error;
+pub mod exports;
 pub mod files;
 pub mod gateway;
 pub mod groups;
@@ -41,6 +44,7 @@ pub mod rpc;
 pub mod saved;
 pub mod scheduled;
 pub mod scheduled_statuses;
+pub mod scim;
 pub mod search;
 pub mod sections;
 pub mod sso;
