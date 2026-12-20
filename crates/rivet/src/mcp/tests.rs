@@ -367,6 +367,66 @@ fn hidden_workspace() {
     }
 }
 
+/// Applies the choice of an owner, as the server announces it.
+fn owners_choose(app: &mut App, local_agents: bool) {
+    let store = &app.home.as_ref().unwrap().store;
+    let mut workspace = store.workspace().clone();
+    workspace.settings.local_agents = local_agents;
+    let seq = rivet_core::EventSeq(store.seq().0 + 1);
+    let event = rivet_core::Event::WorkspaceUpdated { workspace };
+    app.apply(rivet_client::gateway::Update::Event { seq, event });
+}
+
+/// Owners close a workspace to agents at any level, also for a call that already waits for its answer.
+#[test]
+fn owners_turn_agents_off() {
+    let (mut app, wait) = enabled();
+    let workspace = app.home.as_ref().unwrap().store.workspace().id;
+    app.agents.book.grants.push((peer(&wait).agent, Level::Act));
+    let call = |app: &mut App, name: &str, arguments: Value| {
+        let (request, rx) = job(&wait, name, arguments);
+        run(app, request, None);
+        rx
+    };
+    // No agent can touch the setting, also while it may use the workspace.
+    for choice in [true, false] {
+        let mut refused = call(&mut app, "workspaces.update_settings", json!({"local_agents":choice}));
+        assert_eq!(refused.try_recv().unwrap().unwrap_err().code, ActionErrorCode::NotAllowed);
+        assert_eq!(app.backend.pending_count("workspaces.updateSettings"), 0);
+    }
+    let channel = app.home.as_ref().unwrap().channel().unwrap().id;
+    let mut waiting = call(&mut app, "messages.history", json!({"channel":channel}));
+    assert!(waiting.try_recv().is_err());
+
+    owners_choose(&mut app, false);
+    poll(&mut app, &mut rune::Tx::default());
+    assert_eq!(waiting.try_recv().unwrap(), Err(missing()));
+    for (name, arguments) in [("channels.list", json!({})), ("messages.send", json!({"channel":"#general","text":"a"}))] {
+        let error = call(&mut app, name, arguments).try_recv().unwrap().unwrap_err();
+        assert_eq!(error.code, ActionErrorCode::NotAllowed, "{name}");
+        assert!(error.message.contains("owner"), "{name}: {}", error.message);
+    }
+    let listed = call(&mut app, "workspaces.list", json!({})).try_recv().unwrap().unwrap();
+    assert!(!listed.to_string().contains(&workspace.to_string()));
+
+    // The person's own choice comes first, and an agent learns nothing about it.
+    app.agents.book.workspaces.insert(workspace);
+    assert_eq!(call(&mut app, "channels.list", json!({})).try_recv().unwrap(), Err(missing()));
+    app.agents.book.workspaces.clear();
+
+    // The choice still counts after the person leaves the workspace, when no more events arrive.
+    let home = app.home.take();
+    let listed = call(&mut app, "workspaces.list", json!({})).try_recv().unwrap().unwrap();
+    assert!(!listed.to_string().contains(&workspace.to_string()));
+    app.home = home;
+
+    owners_choose(&mut app, true);
+    // The call now waits for the server. A refusal would come at once.
+    assert!(call(&mut app, "channels.list", json!({})).try_recv().is_err());
+    let listed = call(&mut app, "workspaces.list", json!({})).try_recv().unwrap().unwrap();
+    assert!(listed.to_string().contains(&workspace.to_string()));
+}
+
 /// A request for the items of a list names only the list, so its channel must be known first.
 #[test]
 fn hidden_lists() {
@@ -830,7 +890,7 @@ fn hidden_news() {
 #[test]
 fn live_subscription_access() {
     use actions::news::{Subscription, WaitForNews};
-    for change in ["block", "level", "workspace", "channel", "stop", "disconnect"] {
+    for change in ["block", "level", "workspace", "owners", "channel", "stop", "disconnect"] {
         let (mut app, wait) = enabled();
         let workspace = app.home.as_ref().unwrap().store.workspace().id;
         let channels: Vec<_> = app.home.as_ref().unwrap().store.channels().take(2).map(|c| c.channel.id).collect();
@@ -859,6 +919,7 @@ fn live_subscription_access() {
             "workspace" => {
                 app.agents.book.workspaces.insert(workspace);
             }
+            "owners" => owners_choose(&mut app, false),
             "channel" => {
                 app.agents.book.channels.insert(channels[1]);
             }

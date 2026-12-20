@@ -535,6 +535,21 @@ async fn workspace_settings_icon_and_enforcement(db: PgPool) {
         ErrorCode::Forbidden
     );
 
+    // Only an owner opens or closes the workspace to agents on members' computers.
+    let agents = |allowed| UpdateWorkspaceSettings { local_agents: Some(allowed), ..Default::default() };
+    assert!(bob.boot().await.workspace.settings.local_agents);
+    for caller in [&admin, &bob] {
+        assert_eq!(caller.refused(agents(false)).await, ErrorCode::Forbidden);
+    }
+    assert!(!owner.call(agents(false)).await.unwrap().settings.local_agents);
+    assert!(!bob.boot().await.workspace.settings.local_agents);
+    assert_eq!(admin.refused(agents(true)).await, ErrorCode::Forbidden);
+    // An admin can still send the value that is already set, next to another change.
+    let same = UpdateWorkspaceSettings { name: Some("Quiet Works".into()), ..agents(false) };
+    assert!(!admin.call(same).await.unwrap().settings.local_agents);
+    let audit = owner.call(ListAuditLog::default()).await.unwrap().entries;
+    assert!(audit.iter().any(|entry| entry.details["local_agents"] == serde_json::json!({"from":true,"to":false})));
+
     // Message edit window: timed limit, Never, and Always.
     owner.call(UpdateWorkspaceSettings { message_edit_window: Some(EditWindow::Seconds(60)), ..Default::default() }).await.unwrap();
     let timed = bob.post(general, "v1").await;

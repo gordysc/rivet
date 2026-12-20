@@ -54,6 +54,8 @@ struct WorkspaceRow {
     allowed_domains: Vec<String>,
     /// Whether external link previews are fetched in this workspace.
     link_previews: bool,
+    /// Whether the desktop app lets agents on members' computers use this workspace.
+    local_agents: bool,
     /// Workspace default message retention in days (`None` = keep forever).
     message_retention_days: Option<i32>,
     /// Creation time.
@@ -78,6 +80,7 @@ impl From<WorkspaceRow> for Workspace {
                 message_edit_window: EditWindow::from_db_secs(row.message_edit_window_secs),
                 allowed_domains: row.allowed_domains,
                 link_previews: row.link_previews,
+                local_agents: row.local_agents,
                 message_retention: RetentionPolicy::from_workspace_db(row.message_retention_days),
             },
             created_at: row.created_at.to_jiff(),
@@ -106,6 +109,8 @@ struct SettingsRow {
     allowed_domains: Vec<String>,
     /// Whether external link previews are fetched in this workspace.
     link_previews: bool,
+    /// Whether the desktop app lets agents on members' computers use this workspace.
+    local_agents: bool,
     /// Workspace default message retention in days (`None` = keep forever).
     message_retention_days: Option<i32>,
 }
@@ -119,7 +124,7 @@ pub(crate) async fn fetch_settings(db: &mut PgConnection, id: WorkspaceId) -> Re
     let row: SettingsRow = sqlx::query_as(
         "select who_can_create_channels, who_can_invite, who_can_mention_everyone,
                 who_can_manage_groups, who_can_add_emoji, who_can_manage_apps, message_edit_window_secs, allowed_domains,
-                link_previews, message_retention_days
+                link_previews, local_agents, message_retention_days
            from workspaces where id = $1",
     )
     .bind(id)
@@ -135,6 +140,7 @@ pub(crate) async fn fetch_settings(db: &mut PgConnection, id: WorkspaceId) -> Re
         message_edit_window: EditWindow::from_db_secs(row.message_edit_window_secs),
         allowed_domains: row.allowed_domains,
         link_previews: row.link_previews,
+        local_agents: row.local_agents,
         message_retention: RetentionPolicy::from_workspace_db(row.message_retention_days),
     })
 }
@@ -661,7 +667,7 @@ pub(crate) async fn fetch_workspace(db: &mut PgConnection, id: WorkspaceId) -> R
     let row: WorkspaceRow = sqlx::query_as(
         "select id, org_id, name, slug, icon_file_id, who_can_create_channels, who_can_invite,
                 who_can_mention_everyone, who_can_manage_groups, who_can_add_emoji, who_can_manage_apps, message_edit_window_secs,
-                allowed_domains, link_previews, message_retention_days, created_at
+                allowed_domains, link_previews, local_agents, message_retention_days, created_at
            from workspaces where id = $1",
     )
     .bind(id)
@@ -693,7 +699,7 @@ pub async fn entries(db: &PgPool, account: AccountId, now: Timestamp) -> Result<
     let rows: Vec<EntryRow> = sqlx::query_as(
         "select w.id, w.org_id, w.name, w.slug, w.icon_file_id, w.who_can_create_channels, w.who_can_invite,
                 w.who_can_mention_everyone, w.who_can_manage_groups, w.who_can_add_emoji, w.who_can_manage_apps, w.message_edit_window_secs,
-                w.allowed_domains, w.link_previews, w.message_retention_days, w.created_at,
+                w.allowed_domains, w.link_previews, w.local_agents, w.message_retention_days, w.created_at,
                 o.name as org_name, m.id as member_id, m.role
            from members m join workspaces w on w.id = m.workspace_id join organizations o on o.id = w.org_id
           where m.account_id = $1

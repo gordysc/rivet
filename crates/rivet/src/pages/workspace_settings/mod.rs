@@ -291,6 +291,28 @@ fn policy(k: &Kit, p: &Settings, label: &'static str, current: WhoCan, set: fn(&
     col().w_full().gap(4.0).child(caption(k, label)).child(options)
 }
 
+/// Lets an owner turn agents off for every member. An admin sees the choice, but cannot change it.
+fn local_agents(k: &Kit, p: &Settings) -> El {
+    let allowed = p.general.local_agents;
+    let choice = if p.role == Role::Owner {
+        line().child(choice(k, "settings-agents-on", "Allowed", allowed, |p| p.general.local_agents = true)).child(choice(
+            k,
+            "settings-agents-off",
+            "Off for everyone",
+            !allowed,
+            |p| p.general.local_agents = false,
+        ))
+    } else {
+        note(k, if allowed { "Allowed. Only an owner can change this." } else { "Off for everyone. Only an owner can change this." })
+    };
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(caption(k, "Agents on members' computers"))
+        .child(choice)
+        .child(note(k, "This setting stops the Rivet app only. It does not stop a program that signs in as a member."))
+}
+
 /// Reuses the thumbnail cache for both the active icon and an unsaved selection.
 pub(crate) fn workspace_tile(k: &Kit, home: &Home, file: Option<rivet_core::FileId>, name: &str, size: f32) -> El {
     if let Some(pixels) = file.and_then(|id| home.files.thumbs.pixels(id)) {
@@ -337,6 +359,8 @@ fn general(home: &Home, p: &Settings, k: &Kit) -> El {
         .child(settings::divider(k))
         .child(field(k, &g.domains, "Allowed email domains", "example.com, example.org", |p| &mut p.general.domains))
         .child(note(k, "People with verified addresses at these domains can join without an invite."))
+        .child(settings::divider(k))
+        .child(local_agents(k, p))
         .child(widgets::primary(k, "Save changes", App::ask_general).key("settings-save"));
     if p.probe_failed {
         form = form.child(widgets::secondary(k, "Retry sign-in access check", App::probe_provider).key("settings-probe"));

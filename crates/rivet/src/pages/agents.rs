@@ -236,12 +236,18 @@ pub(crate) fn settings(app: &App, k: &Kit) -> El {
     body = body.child(settings::divider(k)).child(settings::group_heading(k, "Hide workspaces from agents"));
     for entry in &app.workspaces {
         let id = entry.workspace.id;
+        if mcp::closed(app, id) {
+            let name = text(entry.workspace.name.clone()).font(k.ty.ui).color(k.c.text_base).wrap();
+            let why = text("An owner turned agents off for everyone.").font(k.ty.text_small).color(k.c.text_muted).wrap();
+            body = body.child(col().key(format!("closed-{id}")).w_full().gap(2.0).child(name).child(why));
+            continue;
+        }
         body = body.child(hide(k, format!("hide-{id}"), entry.workspace.name.clone(), book.workspaces.contains(&id), move |s| {
             let hidden = !s.agents.book.workspaces.contains(&id);
             actions::run(s, SetWorkspaceHidden { workspace: id, hidden }, |_| {});
         }));
     }
-    if let Some(home) = &app.home {
+    if let Some(home) = app.home.as_ref().filter(|home| !mcp::closed(app, home.store.workspace().id)) {
         body = body.child(settings::divider(k)).child(settings::group_heading(k, "Hide conversations in this workspace"));
         let mut channels: Vec<_> = home.store.channels().map(|entry| (home.channel_title(&entry.channel), entry.channel.id)).collect();
         // Include public channels from the browser even before the person joins them.

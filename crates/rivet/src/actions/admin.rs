@@ -79,6 +79,10 @@ pub struct UpdateSettings {
     /// Whether the server fetches previews of external links.
     #[serde(default)]
     pub link_previews: Option<bool>,
+    /// Whether the desktop app serves agents on members' computers. Only an owner can change it, at
+    /// the window.
+    #[serde(default)]
+    pub local_agents: Option<bool>,
 }
 
 /// Sends a settings change through the shared access checks.
@@ -100,6 +104,7 @@ pub(crate) fn dispatch_update_settings(
         message_edit_window: input.message_edit_window,
         allowed_domains: input.allowed_domains,
         link_previews: input.link_previews,
+        local_agents: input.local_agents,
         message_retention: None,
     };
     dispatch_checked(app, Role::Admin, target, request, done);

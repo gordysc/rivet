@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 /// Common policy hook for calls, returned objects, resource subscriptions and each live update.
 /// The server authorizes reads of public channels outside the sidebar. Local reads require membership.
 pub(crate) fn visible(app: &App, workspace: Option<WorkspaceId>, channel: Option<ChannelId>) -> bool {
-    if workspace.is_some_and(|w| app.agents.book.workspaces.contains(&w)) || channel.is_some_and(|c| app.agents.book.channels.contains(&c))
+    if workspace.is_some_and(|w| app.agents.book.hides(w) || super::closed(app, w))
+        || channel.is_some_and(|c| app.agents.book.channels.contains(&c))
     {
         return false;
     }

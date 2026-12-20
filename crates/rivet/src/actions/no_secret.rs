@@ -216,6 +216,7 @@ impl_no_secret!(WorkspaceSettings {
     message_edit_window,
     allowed_domains,
     link_previews,
+    local_agents,
     message_retention
 });
 impl_no_secret!(Workspace { id, org_id, name, slug, icon_file, settings, created_at });
@@ -651,7 +652,8 @@ mod admin {
         manage_apps,
         message_edit_window,
         allowed_domains,
-        link_previews
+        link_previews,
+        local_agents
     });
     impl_no_secret!(ListAuditLog { after, limit });
     impl_no_secret!(AuditLogPage { entries, next });

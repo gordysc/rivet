@@ -689,6 +689,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     let next_edit_window = edit_window.unwrap_or(before.settings.message_edit_window);
     let next_domains = allowed_domains.unwrap_or_else(|| before.settings.allowed_domains.clone());
     let next_link_previews = req.link_previews.unwrap_or(before.settings.link_previews);
+    let next_local_agents = req.local_agents.unwrap_or(before.settings.local_agents);
     let next_retention = message_retention.unwrap_or(before.settings.message_retention);
 
     // Prevent admins from lowering an owner-only restriction or locking themselves out with one.
@@ -702,6 +703,8 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     ]
     .into_iter()
     .any(|(old, new)| old != new && (old == WhoCan::Owners || new == WhoCan::Owners));
+    // Only an owner decides whether agents may read the workspace, in both directions.
+    let touches_owner_policy = touches_owner_policy || next_local_agents != before.settings.local_agents;
     if touches_owner_policy && actor.role < Role::Owner {
         return Err(ApiError::forbidden("Only an owner can change an owner-only setting.").into());
     }
@@ -740,6 +743,9 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     if next_link_previews != before.settings.link_previews {
         details.insert("link_previews".into(), json!({ "from": before.settings.link_previews, "to": next_link_previews }));
     }
+    if next_local_agents != before.settings.local_agents {
+        details.insert("local_agents".into(), json!({ "from": before.settings.local_agents, "to": next_local_agents }));
+    }
     if next_retention != before.settings.message_retention {
         details.insert("message_retention".into(), json!({ "from": before.settings.message_retention, "to": next_retention }));
     }
@@ -760,7 +766,8 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
                 message_edit_window_secs = $10,
                 allowed_domains = $11,
                 link_previews = $12,
-                message_retention_days = $13
+                message_retention_days = $13,
+                local_agents = $14
           where id = $1",
     )
     .bind(actor.workspace)
@@ -776,6 +783,7 @@ async fn update_settings(app: App, actor: Actor, req: UpdateWorkspaceSettings) -
     .bind(&next_domains)
     .bind(next_link_previews)
     .bind(next_retention.to_workspace_db())
+    .bind(next_local_agents)
     .execute(change.db())
     .await?;
 

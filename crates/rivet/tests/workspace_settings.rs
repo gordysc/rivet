@@ -397,6 +397,23 @@ fn general_merges_remote_changes_field_by_field() {
     assert!(call.request["invite_members"].is_null());
 }
 
+/// An owner can turn agents off for everyone. An admin reads the choice, but gets no buttons.
+#[test]
+fn only_owners_choose_about_agents() {
+    let mut rt = window("settings-general");
+    press(&mut rt, "settings-agents-off");
+    press(&mut rt, "settings-save");
+    press(&mut rt, "settings-confirm");
+    let call = rt.state.backend.take_call("workspaces.updateSettings").unwrap();
+    assert_eq!(call.request["local_agents"], serde_json::json!(false));
+    assert!(call.request["create_channels"].is_null());
+
+    let mut rt = window("settings-admin");
+    press(&mut rt, "settings-General");
+    assert!(rt.find("settings-save").is_some());
+    assert!(rt.find("settings-agents-off").is_none());
+}
+
 /// A different workspace default cannot erase an unsaved period.
 #[test]
 fn retention_keeps_unsaved_days_through_a_workspace_update() {

@@ -107,6 +107,8 @@ pub(crate) struct General {
     pub invitations: WhoCan,
     /// Comma-separated company domains.
     pub domains: TextEdit,
+    /// Whether the app may serve agents on members' computers. Only owners see the choice.
+    pub local_agents: bool,
 }
 
 impl General {
@@ -120,6 +122,7 @@ impl General {
             channels: ws.settings.create_channels,
             invitations: ws.settings.invite_members,
             domains: TextEdit::new(ws.settings.allowed_domains.join(", ")),
+            local_agents: ws.settings.local_agents,
         }
     }
 }
@@ -265,6 +268,9 @@ impl Settings {
         if g.invitations == old.settings.invite_members {
             g.invitations = workspace.settings.invite_members;
         }
+        if g.local_agents == old.settings.local_agents {
+            g.local_agents = workspace.settings.local_agents;
+        }
         if old.settings.allowed_domains != workspace.settings.allowed_domains && g.domains.text == old.settings.allowed_domains.join(", ") {
             g.domains = TextEdit::new(workspace.settings.allowed_domains.join(", "));
         }
@@ -292,6 +298,7 @@ impl Settings {
                         || !g.icon.is_keep()
                         || g.channels != old.settings.create_channels
                         || g.invitations != old.settings.invite_members
+                        || g.local_agents != old.settings.local_agents
                         || g.domains.text != old.settings.allowed_domains.join(", ")
                 }
                 Section::Data => self.data.days.text != Data::period(old.settings.message_retention).text,
@@ -618,6 +625,7 @@ impl App {
             create_channels: (g.channels != ws.settings.create_channels).then_some(g.channels),
             invite_members: (g.invitations != ws.settings.invite_members).then_some(g.invitations),
             allowed_domains: (domains != ws.settings.allowed_domains).then_some(domains),
+            local_agents: (g.local_agents != ws.settings.local_agents).then_some(g.local_agents),
             ..Default::default()
         };
         page.ask(

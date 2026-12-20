@@ -338,6 +338,9 @@ pub struct UpdateWorkspaceSettings {
     /// Turns external link preview fetching on or off for the workspace.
     #[serde(default)]
     pub link_previews: Option<bool>,
+    /// Lets the desktop app serve agents on members' computers, or stops it. Owners only.
+    #[serde(default)]
+    pub local_agents: Option<bool>,
     /// Updates the workspace-wide default message retention policy.
     #[serde(default)]
     pub message_retention: Option<RetentionPolicy>,

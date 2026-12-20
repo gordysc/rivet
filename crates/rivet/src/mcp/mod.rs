@@ -14,9 +14,10 @@ mod protocol;
 mod read;
 use catalog::{Groups, allowed};
 use peer::Peer;
+pub(crate) use policy::closed;
 pub use policy::{Agent, Level};
 pub(crate) use policy::{Agents, Entry, Question, Target};
-use policy::{Decision, missing, refused};
+use policy::{Decision, absent, follow_owners, missing, refused};
 pub(crate) use read::visible;
 
 use std::io;
@@ -430,6 +431,7 @@ fn run(app: &mut App, mut job: Job, approval: Option<(Level, Target, String)>) {
     if !app.preferences.mcp || !allowed(job.spec) || !live(&job) || app.mcp.as_ref().is_none_or(|s| s.jobs.is_none()) {
         return;
     }
+    follow_owners(app);
     connect(app, &job.peer);
     let Some((agent, level)) = app.agents.book.grant(&job.peer.agent) else {
         if let Some(q) = &mut app.agents.question
@@ -453,6 +455,11 @@ fn run(app: &mut App, mut job: Job, approval: Option<(Level, Target, String)>) {
             refused(level)
         };
         let _ = job.reply.send(Err(error));
+        return;
+    }
+    if job.spec.name == "workspaces.update_settings" && !job.arguments["local_agents"].is_null() {
+        // An agent must not open or close its own way into the workspace.
+        let _ = job.reply.send(Err(ActionError::new(ActionErrorCode::NotAllowed, "Only the person can change this, at the window.")));
         return;
     }
     if job.spec.effect != Effect::Read
@@ -487,7 +494,7 @@ fn run(app: &mut App, mut job: Job, approval: Option<(Level, Target, String)>) {
         app.sync_known_origins_for(file);
     }
     let Some(target) = app.agents.book.target(app, job.spec, &job.arguments) else {
-        let _ = job.reply.send(Err(missing()));
+        let _ = job.reply.send(Err(absent(app)));
         return;
     };
     if approval.as_ref().is_some_and(|(old, place, _)| *old != level || *place != target) {
@@ -542,6 +549,7 @@ fn run(app: &mut App, mut job: Job, approval: Option<(Level, Target, String)>) {
 
 /// Deliver only to the original caller, under the current visibility rules.
 fn finish(app: &mut App, mut pending: Pending) {
+    follow_owners(app);
     let job = &pending.job;
     let grant = app.agents.book.grant(&job.peer.agent);
     let reads = job.spec.effect == Effect::Read;
