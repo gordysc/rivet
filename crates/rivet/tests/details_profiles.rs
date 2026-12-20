@@ -1436,6 +1436,31 @@ fn a_new_channel_offers_to_add_people() {
     assert_eq!(invite.request["members"], serde_json::json!([peer]));
 }
 
+/// When the channel's members can't be loaded, the picker says so and lists nobody, then tries again.
+#[test]
+fn adding_people_lists_nobody_until_the_members_load() {
+    let mut runtime = window("new-channel", DEFAULT_SIZE);
+    let (_, peer) = open_channel_and_peer(&runtime);
+    let me = runtime.state.home.as_ref().unwrap().store.me().id;
+    let candidate = format!("details-add-candidate-{peer}");
+    runtime.state.backend.clear_pending();
+
+    press(&mut runtime, "start-add-people");
+    let call = runtime.state.backend.take_call(Members::NAME).expect("asks who is in the channel");
+    runtime.update(|s, _| call.deliver_err(s, ApiError::new(ErrorCode::Unreachable, "Offline")));
+    settle(&mut runtime);
+    assert!(runtime.find("details-add-loading").is_none());
+    assert!(runtime.find(&candidate).is_none(), "they may already be in the channel");
+
+    press(&mut runtime, "details-add-retry");
+    assert!(runtime.find("details-add-loading").is_some());
+    let call = runtime.state.backend.take_call(Members::NAME).expect("asks again");
+    runtime.update(|s, _| call.deliver(s, Ok(MembersOutput { members: vec![me], next: None })));
+    settle(&mut runtime);
+    assert!(runtime.find("details-add-retry").is_none());
+    assert!(runtime.find(&candidate).is_some());
+}
+
 /// A channel without a description offers to write one, and stops once it has one.
 #[test]
 fn a_new_channel_offers_to_add_a_description() {

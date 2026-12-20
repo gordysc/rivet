@@ -111,6 +111,7 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("details-about-edit", demo::details_about_edit_scene),
     ("details-members", demo::details_members_scene),
     ("details-add-members", demo::details_add_members_scene),
+    ("details-add-members-failed", demo::details_add_members_failed_scene),
     ("details-pins", demo::details_pins_scene),
     ("details-files", demo::details_files_scene),
     ("details-settings", demo::details_settings_scene),

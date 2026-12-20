@@ -1643,6 +1643,13 @@ pub fn details_add_members_scene(app: &mut App) {
     app.details.show_demo_add_members(vec![member_id(DEV), member_id(YUKI)]);
 }
 
+/// The "Add people" picker when the channel's members can't be loaded.
+pub fn details_add_members_failed_scene(app: &mut App) {
+    app.details.show_demo(channel_id(LAUNCH), details::Tab::Members);
+    app.details.members.error = Some("Can't reach the server. Check your connection.".into());
+    app.details.show_demo_add_members(Vec::new());
+}
+
 /// Channel details dialog on the Pins tab.
 pub fn details_pins_scene(app: &mut App) {
     if let Some(home) = &mut app.home {

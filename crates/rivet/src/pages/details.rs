@@ -161,11 +161,6 @@ pub struct MembersList {
 }
 
 impl MembersList {
-    /// Whether the first page is still on its way, so who is in the channel isn't known yet.
-    fn is_first_load(&self) -> bool {
-        self.busy && !self.loaded && self.members.is_empty()
-    }
-
     /// Recomputes visible [`members`](Self::members) from [`confirmed`](Self::confirmed) plus
     /// active in-flight optimistic edits.
     fn reconcile(&mut self) {
@@ -635,7 +630,8 @@ impl App {
     /// people when nothing is typed.
     fn submit_members_to_add(&mut self) {
         let Some(adding) = &self.details.adding_members else { return };
-        if self.details.members.is_first_load() {
+        // Nobody is listed until the channel's members are known, so there is no first match.
+        if !self.details.members.loaded {
             return;
         }
         if adding.query.text.trim().is_empty() {
@@ -1544,9 +1540,21 @@ fn add_members_view(app: &App, home: &Home, channel: &Channel, adding: &AddPeopl
         .build(k)
         .key(ADD_PEOPLE_SEARCH_FIELD);
 
-    let list = if app.details.members.is_first_load() {
+    let members = &app.details.members;
+    let list = if !members.loaded {
         // Until then, nobody knows who is already in the channel, and the list would offer them too.
-        col().key("details-add-loading").w_full().h_full().center().child(widgets::busy(k, "Loading people…"))
+        if let Some(error) = &members.error {
+            let channel_id = channel.id;
+            let retry = widgets::secondary(k, "Try again", move |s: &mut App, tx: &mut Tx| {
+                s.load_channel_members(channel_id);
+                // This button goes away while the members load, so the focus needs a new place.
+                tx.focus(ADD_PEOPLE_SEARCH_FIELD, false);
+            })
+            .key("details-add-retry");
+            widgets::empty(k, &icons::UNPLUG, "Couldn't load people", error, Some(retry))
+        } else {
+            col().key("details-add-loading").w_full().h_full().center().child(widgets::busy(k, "Loading people…"))
+        }
     } else if candidates.is_empty() {
         widgets::empty(k, &icons::USERS, "Nobody left to add", "Everyone matching your search is already in this channel.", None)
     } else {
