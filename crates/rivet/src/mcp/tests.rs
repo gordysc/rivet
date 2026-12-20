@@ -522,6 +522,28 @@ fn list_reads_fail_when_access_ends_in_flight() {
     assert_eq!(removed_rx.try_recv().unwrap(), Err(missing()));
 }
 
+/// Two first reads of one list both succeed, though the first answer names its channel.
+#[test]
+fn simultaneous_first_list_reads() {
+    let (mut app, wait) = enabled();
+    app.agents.book.grants.push((peer(&wait).agent, Level::Read));
+    let home = app.home.as_ref().unwrap();
+    let (channel, owner) = (home.store.channels().next().unwrap().channel.id, home.store.me().id);
+    let list = rivet_core::ListId::new();
+    let (get, mut get_rx) = job(&wait, "lists.get", json!({"list": list}));
+    let (items, mut items_rx) = job(&wait, "lists.list_items", json!({"list": list}));
+    run(&mut app, get, None);
+    run(&mut app, items, None);
+    let detail = json!({"list":{"id":list,"name":"","emoji":null,"description":"","owner":owner,"channel":channel,
+        "archived":false,"created_at":app.now,"updated_at":app.now},"access":"view","fields":[],"views":[],"seq":1});
+    app.backend.take_call("lists.get").unwrap().deliver(&mut app, Ok(detail));
+    poll(&mut app, &mut rune::Tx::default());
+    assert!(get_rx.try_recv().unwrap().is_ok());
+    app.backend.take_call("lists.listItems").unwrap().deliver(&mut app, Ok(json!({"items":[],"next":null,"seq":1})));
+    poll(&mut app, &mut rune::Tx::default());
+    assert!(items_rx.try_recv().unwrap().is_ok());
+}
+
 /// The window filters real deferred results, including snippets and file metadata.
 #[test]
 fn hidden_while_running() {

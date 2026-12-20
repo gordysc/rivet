@@ -465,7 +465,7 @@ fn finish(app: &mut App, mut pending: Pending) {
     if !app.preferences.mcp
         || !live(job)
         || grant.map(|(_, level)| level) != Some(pending.level)
-        || app.agents.book.target(app, job.spec, &job.arguments) != Some(pending.target)
+        || !app.agents.book.target(app, job.spec, &job.arguments).is_some_and(|now| now.continues(pending.target))
     {
         if let Some(id) = pending.id {
             if let Some(transfer) = app.actions.cancel(id) {
