@@ -135,6 +135,7 @@ impl Target {
             &data["post"],
             &data["pins"][0]["message"],
             &data["shares"][0],
+            &data["list"],
             data,
         ]
         .into_iter()
@@ -194,12 +195,31 @@ impl Book {
         {
             return None;
         }
-        if !self.channels.is_empty()
-            && !DOCUMENT_READS.contains(&spec.name)
-            && let Some(document) = DOCUMENTS.iter().find_map(|key| field::<Uuid>(args, key))
-            && self.owner(app, document)?.is_some_and(|c| self.channels.contains(&c))
-        {
-            return None;
+        if let Some(document) = DOCUMENTS.iter().find_map(|key| field::<Uuid>(args, key)) {
+            let home = app.home.as_ref()?;
+            if home.store.is_list_removed(ListId(document)) {
+                return None;
+            }
+            match self.owner(app, document) {
+                Some(Some(channel)) => {
+                    // Bind the owning channel to the target and check current access even when no
+                    // channel is excluded, so losing the channel blocks in-flight reads.
+                    if self.channels.contains(&channel)
+                        || home.store.channel(channel).is_none()
+                        || !super::visible(app, target.workspace, Some(channel))
+                    {
+                        return None;
+                    }
+                    target.channel.get_or_insert(channel);
+                }
+                Some(None) => {}
+                None if DOCUMENT_READS.contains(&spec.name) => {}
+                // Refuse unknown documents when channels are excluded because item and comment
+                // replies do not include the owning channel. Allow direct reads by ID when nothing
+                // is excluded so normal agent workflows do not require an extra `lists.get` first.
+                None if !self.channels.is_empty() => return None,
+                None => {}
+            }
         }
         if spec.name == "messages.link" {
             // The action can construct a URL for any ID. Unknown and excluded IDs must both fail.

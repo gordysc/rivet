@@ -401,6 +401,98 @@ fn hidden_lists() {
     }
 }
 
+/// Losing a private channel or a list in flight blocks item, comment and metadata replies,
+/// even when no channel is excluded.
+#[test]
+fn list_reads_fail_when_access_ends_in_flight() {
+    use rivet_client::gateway::Update;
+    use rivet_core::channel::ChannelKind;
+    use rivet_core::lists::{ListAccess, WorkList};
+    use rivet_core::{Event, EventSeq, ListId, ListItemId, samples};
+
+    let (mut app, wait) = enabled();
+    app.backend.clear_pending();
+    app.agents.book.grants.push((peer(&wait).agent, Level::Read));
+    assert!(app.agents.book.channels.is_empty());
+
+    // Add a private channel so leaving it removes channel access cleanly.
+    let mut private = samples::channel();
+    private.id = rivet_core::ChannelId::new();
+    private.kind = ChannelKind::Private;
+    let private_id = private.id;
+    let next_seq = |app: &App| EventSeq(app.home.as_ref().unwrap().store.seq().0 + 1);
+    app.apply(Update::Event { seq: next_seq(&app), event: Event::ChannelJoined { entry: samples::channel_entry(private) } });
+
+    let owner = app.home.as_ref().unwrap().store.me().id;
+    let now = app.now;
+    let make_list = move |channel| WorkList {
+        id: ListId::new(),
+        name: String::new(),
+        emoji: None,
+        description: String::new(),
+        owner,
+        channel,
+        archived: false,
+        created_at: now,
+        updated_at: now,
+    };
+
+    // First-use `lists.get` succeeds and teaches the owning channel, which is then bound to
+    // subsequent item and comment targets even with no excluded channels.
+    let channel_list = make_list(Some(private_id));
+    let (get_req, mut get_rx) = job(&wait, "lists.get", json!({"list": channel_list.id}));
+    run(&mut app, get_req, None);
+    let detail = json!({"list": channel_list, "access": ListAccess::View, "fields": [], "views": [], "seq": 1});
+    app.backend.take_call("lists.get").unwrap().deliver(&mut app, Ok(detail));
+    poll(&mut app, &mut rune::Tx::default());
+    assert!(get_rx.try_recv().unwrap().is_ok());
+
+    let item_args = json!({"list": channel_list.id});
+    let comment_args = json!({"list": channel_list.id, "item": ListItemId::new()});
+    let target = app.agents.book.target(&app, actions::find("lists.list_items").unwrap(), &item_args).unwrap();
+    assert_eq!(target.channel, Some(private_id));
+
+    let (items_req, mut items_rx) = job(&wait, "lists.list_items", item_args);
+    let (comments_req, mut comments_rx) = job(&wait, "lists.list_comments", comment_args);
+    run(&mut app, items_req, None);
+    run(&mut app, comments_req, None);
+    let items_call = app.backend.take_call("lists.listItems").unwrap();
+    let comments_call = app.backend.take_call("lists.listComments").unwrap();
+
+    // First-use `lists.get` on another list in the same private channel starts before removal.
+    let late_list = make_list(Some(private_id));
+    let (late_get_req, mut late_get_rx) = job(&wait, "lists.get", json!({"list": late_list.id}));
+    run(&mut app, late_get_req, None);
+    let late_get_call = app.backend.take_call("lists.get").unwrap();
+
+    // Removing the user from the private channel revokes all three in-flight reads.
+    app.apply(Update::Event { seq: next_seq(&app), event: Event::ChannelLeft { channel: private_id } });
+    items_call.deliver(&mut app, Ok(json!({"items": [], "next": null, "seq": 1})));
+    comments_call.deliver(&mut app, Ok(json!({"comments": [], "next": null, "seq": 1})));
+    late_get_call.deliver(&mut app, Ok(json!({"list": late_list, "access": ListAccess::View, "fields": [], "views": [], "seq": 1})));
+    poll(&mut app, &mut rune::Tx::default());
+    assert_eq!(items_rx.try_recv().unwrap(), Err(missing()));
+    assert_eq!(comments_rx.try_recv().unwrap(), Err(missing()));
+    assert_eq!(late_get_rx.try_recv().unwrap(), Err(missing()));
+
+    // With no excluded channels, an unknown standalone list still works directly by ID,
+    // and removing the list in flight blocks its late answer.
+    let standalone = make_list(None);
+    let (direct_req, mut direct_rx) = job(&wait, "lists.list_items", json!({"list": standalone.id}));
+    run(&mut app, direct_req, None);
+    app.backend.take_call("lists.listItems").unwrap().deliver(&mut app, Ok(json!({"items": [], "next": null, "seq": 1})));
+    poll(&mut app, &mut rune::Tx::default());
+    assert!(direct_rx.try_recv().unwrap().is_ok());
+
+    let (removed_req, mut removed_rx) = job(&wait, "lists.list_items", json!({"list": standalone.id}));
+    run(&mut app, removed_req, None);
+    let removed_call = app.backend.take_call("lists.listItems").unwrap();
+    app.apply(Update::Event { seq: next_seq(&app), event: Event::ListRemoved { list: standalone.id } });
+    removed_call.deliver(&mut app, Ok(json!({"items": [], "next": null, "seq": 1})));
+    poll(&mut app, &mut rune::Tx::default());
+    assert_eq!(removed_rx.try_recv().unwrap(), Err(missing()));
+}
+
 /// The window filters real deferred results, including snippets and file metadata.
 #[test]
 fn hidden_while_running() {

@@ -3,6 +3,8 @@
 mod forms;
 mod settings;
 use super::{App, Home, cell_change};
+use crate::actions::lists as list_actions;
+use crate::actions::{Action, ReadTarget};
 use crate::ui::dialogs::Confirm;
 pub(crate) use forms::dialog;
 use rivet_core::lists::{self as api, FieldKind, FieldValue, ItemFilter, ItemSort, ListTemplateKind, OptionColor, OptionalChange};
@@ -279,12 +281,12 @@ impl App {
     }
 
     /// A complete detail snapshot includes dependent changes to saved layouts.
-    pub(super) fn modify_schema<M: Method>(&mut self, req: M) {
+    pub(super) fn modify_schema<M: Action + Method>(&mut self, req: M) {
         self.write_list(req, |app, _| app.refresh_lists());
     }
 
     /// Applies the row at the request's starting sequence so a newer gateway edit wins.
-    pub(super) fn save_item<M: Method<Output = api::ListItem>>(&mut self, req: M) {
+    pub(super) fn save_item<M: Action + Method<Output = api::ListItem>>(&mut self, req: M) {
         let Some(h) = &self.home else { return };
         let seq = h.store.seq();
         self.write_list(req, move |app, row| {
@@ -297,15 +299,19 @@ impl App {
     }
 
     /// Waits for one write. A late success can only dismiss its own draft.
-    pub(super) fn write_list<M: Method>(&mut self, request: M, done: impl FnOnce(&mut App, M::Output) + Send + 'static) {
-        if self.lists.saving {
+    pub(super) fn write_list<M: Action + Method>(
+        &mut self,
+        request: M,
+        done: impl FnOnce(&mut App, <M as Method>::Output) + Send + 'static,
+    ) {
+        if self.lists.saving || self.home.is_none() {
             return;
         }
         self.lists.saving = true;
         self.lists.notice = None;
         let visit = self.lists.visit;
         let edit = self.lists.draft.id;
-        self.backend.call(request, move |app, result| {
+        list_actions::dispatch(self, request, ReadTarget::Window, move |app, result| {
             if app.lists.visit != visit {
                 return;
             }
@@ -323,17 +329,17 @@ impl App {
     }
 
     /// Defers irreversible changes until the person accepts the stated loss.
-    pub(super) fn delete_list_part<M: Method + Clone>(&mut self, req: M, loss: &'static str) {
+    pub(super) fn delete_list_part<M: Action + Method + Clone>(&mut self, req: M, loss: &'static str) {
         let visit = self.lists.visit;
         self.confirm = Some(Confirm::new("Delete permanently?", loss, "Delete", move |app| {
             if app.lists.visit != visit {
                 return;
             }
             app.write_list(req.clone(), |app, _| {
-                if M::NAME == "lists.delete" {
+                if <M as Method>::NAME == "lists.delete" {
                     app.show_list(None);
                 } else {
-                    if M::NAME == "lists.deleteItem" {
+                    if <M as Method>::NAME == "lists.deleteItem" {
                         app.lists.item = None;
                     }
                     app.refresh_lists();

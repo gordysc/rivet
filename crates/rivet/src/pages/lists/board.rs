@@ -1,5 +1,6 @@
 //! Board lanes, pointer and keyboard placement, and recovery after a refused move.
 use super::{App, Home, cell_change, table, view};
+use crate::actions::{ReadTarget, lists as list_actions};
 use crate::{icons, theme};
 use rivet_core::ListItemId;
 use rivet_core::lists::{self as api, Field, FieldKind, FieldValue, GroupFilter, OptionColor, ParentChange};
@@ -190,16 +191,23 @@ fn card(
         .border(1., k.c.border_weak);
     let mut top = row().center_y().gap(6.).w_full();
     if s.editable(h) {
-        let up = index.checked_sub(1).and_then(|i| items.get(i)).copied();
-        let down = (index + 1 < items.len()).then(|| items.get(index + 2).copied());
+        let manual = !s.custom_sort(h);
+        let up = manual.then(|| index.checked_sub(1).and_then(|i| items.get(i)).copied()).flatten();
+        let down = (manual && index + 1 < items.len()).then(|| items.get(index + 2).copied());
+        let label = if manual {
+            format!("Move {} with arrow keys", item.title)
+        } else {
+            format!("Move {} between columns with left and right arrow keys", item.title)
+        };
+        let help = if manual { "Drag or use arrow keys to move" } else { "Drag or use left and right arrow keys to change column" };
         let handle = row()
             .key(format!("move-{group:?}-{id}"))
             .center()
             .size(22., 24.)
             .radius(k.radius.sm)
             .hover_fill(k.c.hover)
-            .label(format!("Move {} with arrow keys", item.title))
-            .help("Drag or use arrow keys to move")
+            .label(label)
+            .help(help)
             .role("button")
             .focusable(true)
             .on_drag(move |a: &mut App, d: &mut Drag, tx: &mut Tx| drag(a, id, group, d, tx))
@@ -261,8 +269,14 @@ fn drag(app: &mut App, item: ListItemId, source: GroupFilter, d: &Drag, tx: &mut
     tx.element_at_in("list-board", x, y, move |app: &mut App, hit, _| {
         app.lists.drag = None;
         let Some(Target(group, before)) = hit.and_then(|hit| hit.data::<Target>().copied()) else { return };
+        let sorted = app.home.as_ref().is_some_and(|h| app.lists.custom_sort(h));
+        if sorted && group == source {
+            return;
+        }
         if !released {
             app.lists.drag = Some((item, group));
+        } else if sorted {
+            app.move_card(Placement { item, source, group, before: None });
         } else if before != Some(item) {
             app.move_card(Placement { item, source, group, before });
         }
@@ -270,26 +284,24 @@ fn drag(app: &mut App, item: ListItemId, source: GroupFilter, d: &Drag, tx: &mut
 }
 
 impl App {
-    /// Moves first so a refused rank change never publishes a false assignment.
-    fn move_card(&mut self, p: Placement) {
+    /// Updates the grouping field before changing manual rank so a refused move can restore the
+    /// exact original field value instead of guessing neighbours from a filtered cache.
+    fn move_card(&mut self, mut p: Placement) {
         let Some(h) = &self.home else { return };
         if !self.lists.editable(h) || self.lists.pending.is_some() {
             return;
         }
         let Some(field) = self.lists.group(h) else { return };
+        let sorted = self.lists.custom_sort(h);
         let list = field.list;
         let item = p.item;
         let Some(row) = h.store.list_item(list, item) else { return };
-        let mut order = h.store.list_items(list).into_iter().filter(|i| i.parent.is_none()).map(|i| i.id);
-        let previous = order.by_ref().take_while(|id| *id != item).last();
-        let next = order.next();
-        let undo =
-            api::MoveItem { list, item, parent: ParentChange::Keep, after: previous, before: if previous.is_none() { next } else { None } };
+        let original = row.values.get(&field.id).cloned();
         let value = match p.group {
             GroupFilter::Unassigned => None,
             GroupFilter::Option { option } => Some(FieldValue::SingleChoice(option)),
             GroupFilter::Person { member } => {
-                let mut people = match row.values.get(&field.id) {
+                let mut people = match original.as_ref() {
                     Some(FieldValue::Person(ids)) if field.allow_multiple => ids.clone(),
                     _ => Vec::new(),
                 };
@@ -304,33 +316,53 @@ impl App {
                 Some(FieldValue::Person(people))
             }
         };
-        let same = row.values.get(&field.id) == value.as_ref();
+        let same = original == value;
+        if sorted {
+            if same {
+                return;
+            }
+            // Sorted views do not allow manual reordering, only column changes.
+            p.before = None;
+        }
         let edit = cell_change(list, item, field.id, value);
+        let undo_edit = cell_change(list, item, field.id, original);
+        let move_req = api::MoveItem { list, item, parent: ParentChange::Keep, after: None, before: p.before };
         let seq = h.store.seq();
-        let workspace = h.store.workspace().id;
         let visit = self.lists.visit;
         self.lists.pending = Some(p);
         self.lists.notice = None;
-        self.backend.call(api::MoveItem { list, item, parent: ParentChange::Keep, after: None, before: p.before }, move |app, result| {
-            if app.home.as_ref().is_none_or(|h| h.store.workspace().id != workspace) {
-                return;
-            }
-            let Ok(moved) = result else {
+        if same {
+            // Same-column reorder is a single request. If refused, nothing changed on the server.
+            list_actions::dispatch(self, move_req, ReadTarget::Window, move |app, result| match result {
+                Ok(moved) => app.moved(visit, seq, moved),
+                Err(_) => app.move_failed(visit, false),
+            });
+            return;
+        }
+        // Write the column change first. If refused, nothing changed on the server and no undo
+        // request is needed. Sorted views stop after this request so `position` stays unchanged.
+        list_actions::dispatch(self, edit, ReadTarget::Window, move |app, result| {
+            let Ok(updated) = result else {
                 app.move_failed(visit, false);
                 return;
             };
-            if same {
-                app.moved(visit, seq, moved);
+            if sorted {
+                app.moved(visit, seq, updated);
                 return;
             }
-            app.backend.call(edit, move |app, result| {
-                if app.home.as_ref().is_none_or(|h| h.store.workspace().id != workspace) {
-                    return;
-                }
-                match result {
-                    Ok(row) => app.moved(visit, seq, row),
-                    Err(_) => app.backend.call(undo, move |app, result| app.move_failed(visit, result.is_err())),
-                }
+            list_actions::dispatch(app, move_req, ReadTarget::Window, move |app, result| match result {
+                Ok(moved) => app.moved(visit, seq, moved),
+                Err(_) => list_actions::dispatch(app, undo_edit, ReadTarget::Window, move |app, result| {
+                    if let Ok(restored) = result {
+                        if let Some(h) = &mut app.home {
+                            let now_seq = h.store.seq();
+                            h.store.apply_list_items_page(list, vec![restored], now_seq);
+                        }
+                        app.move_failed(visit, false);
+                    } else {
+                        app.move_failed(visit, true);
+                    }
+                }),
             });
         });
     }
@@ -348,14 +380,14 @@ impl App {
         self.live_rows(list);
     }
 
-    /// Refreshes true order after a refusal, including a failed compensating move.
+    /// Refreshes true order after a refusal, including a failed compensating update.
     fn move_failed(&mut self, visit: uuid::Uuid, undo_failed: bool) {
         if self.lists.visit != visit {
             return;
         }
         self.lists.pending = None;
         self.lists.notice = Some(
-            if undo_failed { "Could not restore the original order. Check the list." } else { "Could not move this card. Try again." }
+            if undo_failed { "Could not restore the original column. Check the list." } else { "Could not move this card. Try again." }
                 .into(),
         );
         self.reload_rows();
