@@ -8,10 +8,14 @@
 //! definition here.
 
 pub mod account;
+pub mod activity;
 pub mod admin;
 pub mod apps;
+pub mod blocks;
 pub mod bookmarks;
 pub mod channel;
+pub mod commands;
+pub mod compliance;
 pub mod drafts;
 pub mod emoji;
 pub mod error;
@@ -19,6 +23,7 @@ pub mod event;
 pub mod file;
 pub mod group;
 pub mod id;
+pub mod imports;
 pub mod links;
 pub mod lists;
 pub mod markup;
@@ -33,6 +38,7 @@ pub mod reminders;
 pub mod samples;
 pub mod saved;
 pub mod scheduled;
+pub mod scim;
 pub mod search;
 pub mod sections;
 pub mod sso;
@@ -42,8 +48,9 @@ pub mod workspace;
 pub use error::{ApiError, ErrorCode};
 pub use event::Event;
 pub use id::{
-    AccountId, AuditLogId, BookmarkId, BotAppId, BotTokenId, ChannelId, EmojiId, EventSeq, FieldId, FileId, GroupId, InviteId,
-    ListCommentId, ListId, ListItemId, ListViewId, MemberId, MessageId, OptionId, OrgId, PreviewImageId, ReminderId, ScheduledMessageId,
-    ScheduledStatusId, SectionId, SessionId, SsoProviderId, WebhookId, WorkspaceId,
+    AccountId, AppBlockImageId, AppCommandId, AppEventId, AppResponseTokenId, AuditLogId, BookmarkId, BotAppId, BotTokenId, ChannelId,
+    EmojiId, EphemeralMessageId, EventSeq, ExportId, FieldId, FileId, GroupId, ImportId, InviteId, LegalHoldId, ListCommentId, ListId,
+    ListItemId, ListViewId, MemberId, MessageId, ModalId, OptionId, OrgId, PreservedFileId, PreservedMessageId, PreviewImageId, ReminderId,
+    ScheduledMessageId, ScheduledStatusId, ScimTokenId, SectionId, SessionId, SsoProviderId, WebhookId, WorkspaceId,
 };
 pub use method::{Empty, Method};

@@ -270,6 +270,8 @@ enum Effect {
     ListGained(ListId),
     /// A list was deleted or became inaccessible to recipients of this event.
     ListLost(ListId),
+    /// A bulk workspace import finished; open connections must reload via `workspaces.boot`.
+    Reload,
     /// A member's role, guest end date, or whether they're still here, may have changed.
     Member {
         /// Which member changed.
@@ -437,7 +439,12 @@ async fn listen_weak(bus: Bus, hub: Weak<Hub>) {
                 if let Some(feed) = hub.existing(workspace) {
                     let presence = match &signal {
                         Signal::Presence { member, presence } => Some((*member, *presence)),
-                        Signal::Typing { .. } | Signal::Unknown => None,
+                        Signal::Typing { .. }
+                        | Signal::EphemeralMessage { .. }
+                        | Signal::ModalOpened { .. }
+                        | Signal::ModalUpdated { .. }
+                        | Signal::ModalClosed { .. }
+                        | Signal::Unknown => None,
                     };
                     if let (Some(version), Some((member, _))) = (version, presence)
                         && !feed.accept_presence(member, version)
@@ -447,7 +454,11 @@ async fn listen_weak(bus: Bus, hub: Weak<Hub>) {
                     let bot_scope = match &signal {
                         Signal::Typing { .. } => Some(BotScope::MessagesRead),
                         Signal::Presence { .. } => Some(BotScope::PeopleRead),
-                        Signal::Unknown => None,
+                        Signal::EphemeralMessage { .. }
+                        | Signal::ModalOpened { .. }
+                        | Signal::ModalUpdated { .. }
+                        | Signal::ModalClosed { .. }
+                        | Signal::Unknown => None,
                     };
                     match to_frame(&ServerFrame::Signal { signal }) {
                         Ok(frame) => drop(feed.items.send(Item {
@@ -569,6 +580,7 @@ fn bot_scope_for_event_tag(tag: &str) -> Option<BotScope> {
     match tag {
         "message_posted"
         | "message_updated"
+        | "messages_purged"
         | "link_previews_updated"
         | "reaction_updated"
         | "pin_added"
@@ -598,6 +610,7 @@ fn effect(payload: &str) -> Effect {
         Ok(Event::ChannelDeleted { channel }) => Effect::Deleted(channel),
         Ok(Event::ListUpdated { list }) => Effect::ListGained(list.id),
         Ok(Event::ListRemoved { list }) => Effect::ListLost(list),
+        Ok(Event::WorkspaceImported) => Effect::Reload,
         Ok(Event::MemberUpdated { member }) => {
             Effect::Member { id: member.id, role: member.role, deactivated: member.deactivated, guest_expires_at: member.guest_expires_at }
         }
@@ -998,6 +1011,9 @@ impl Connection {
             if self.is_expired(app.now()) {
                 return Err(member_ended().into());
             }
+            if event_tag(&event.payload) == Some("workspace_imported") {
+                return Err(Ended::Reload);
+            }
             if self.actor.is_bot() && !self.bot_allows_scope(event_tag(&event.payload).and_then(bot_scope_for_event_tag)) {
                 continue;
             }
@@ -1028,6 +1044,8 @@ impl Connection {
         let wanted = match item.kind {
             // Already sent while catching up.
             ItemKind::Event(seq, _) if seq <= self.seq => return Ok(()),
+            // A bulk workspace import finished: ask every open client to reload from `workspaces.boot`.
+            ItemKind::Event(_, Effect::Reload) => return Err(Ended::Reload),
             // Stop before forwarding the event itself so the client immediately receives `Closing`.
             ItemKind::Event(_, Effect::Member { id, deactivated: true, .. }) if id == self.actor.member => {
                 return Err(if self.actor.is_bot() { app_disabled().into() } else { member_ended().into() });
@@ -1168,7 +1186,7 @@ impl Connection {
             Target::Event(Audience::Regulars) => self.actor.role > Role::Guest,
             Target::Event(Audience::Channel(id)) | Target::Signal(SignalAudience::Channel { channel: id }) => self.channels.contains(id),
             Target::Event(Audience::Outsiders(id)) => self.actor.role > Role::Guest && !self.channels.contains(id),
-            Target::Event(Audience::Member(id)) => *id == self.actor.member,
+            Target::Event(Audience::Member(id)) | Target::Signal(SignalAudience::Member { member: id }) => *id == self.actor.member,
             Target::Event(Audience::List(id)) => self.lists.contains(id),
             Target::Signal(SignalAudience::Peers { member, channels }) => {
                 self.actor.role > Role::Guest || *member == self.actor.member || channels.iter().any(|id| self.channels.contains(id))

@@ -708,6 +708,74 @@ fn direct_event_ops_update_and_delete_cached_rows_in_channel_and_thread() {
     assert_eq!(th.messages[1].reactions[0].emoji, "eyes");
 }
 
+/// Verifies a purge deletes expired messages from the channel and from threads, removes the whole
+/// thread of a purged root, and leaves every other message in place.
+#[test]
+fn purge_removes_expired_messages_from_channel_and_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("purge.sqlite");
+    let key = CacheKey::generate();
+    let ch = make_channel(87, "general");
+    let other = make_channel(88, "random");
+    let boot = make_boot(vec![ch.clone(), other.clone()], 10);
+    let workspace = boot.workspace.id;
+
+    let expired = make_message(871, ch.channel.id, None, 1, "Expired");
+    let gone_root = make_message(872, ch.channel.id, None, 2, "Expired root");
+    let gone_reply = make_message(873, ch.channel.id, Some(gone_root.id), 3, "Expired reply");
+    let kept_root = make_message(874, ch.channel.id, None, 4, "Kept root");
+    // This reply was also sent to the channel, so the cache stores it twice.
+    let mut broadcast = make_message(875, ch.channel.id, Some(kept_root.id), 5, "Expired in both places");
+    broadcast.broadcast = true;
+    let kept_reply = make_message(876, ch.channel.id, Some(kept_root.id), 6, "Kept reply");
+    let elsewhere = make_message(881, other.channel.id, None, 7, "Other channel");
+
+    let timeline =
+        |channel, messages| CacheOp::SaveTimeline { channel, messages, more_before: false, tail_seq: EventSeq(10), touched_at: t(10) };
+    let thread = |root: &Message, messages| CacheOp::SaveThread {
+        channel: ch.channel.id,
+        root: root.id,
+        messages,
+        more_before: false,
+        tail_seq: EventSeq(10),
+        touched_at: t(10),
+    };
+    let mut db = CacheDb::open(path.clone(), workspace, key.clone(), CacheLimits::default()).unwrap();
+    db.apply_batch(&[
+        CacheOp::SaveBoot { boot: Box::new(boot), saved_at: t(10), clear_timelines: false },
+        timeline(ch.channel.id, vec![expired.clone(), gone_root.clone(), kept_root.clone(), broadcast.clone()]),
+        timeline(other.channel.id, vec![elsewhere.clone()]),
+        thread(&gone_root, vec![gone_root.clone(), gone_reply.clone()]),
+        thread(&kept_root, vec![kept_root.clone(), broadcast.clone(), kept_reply.clone()]),
+    ])
+    .unwrap();
+
+    db.apply_batch(&[CacheOp::PurgeMessages {
+        channel: ch.channel.id,
+        messages: vec![expired.id, gone_root.id, gone_reply.id, broadcast.id],
+        seq: EventSeq(11),
+        touched_at: t(11),
+    }])
+    .unwrap();
+    drop(db);
+
+    let mut reopened = CacheDb::open(path, workspace, key, CacheLimits::default()).unwrap();
+    let loaded = reopened.load().unwrap();
+    let ids = |messages: &[Message]| messages.iter().map(|m| m.id).collect::<Vec<_>>();
+
+    let tl = loaded.timelines.iter().find(|tl| tl.channel == ch.channel.id).unwrap();
+    assert_eq!(ids(&tl.messages), vec![kept_root.id]);
+    assert_eq!(tl.tail_seq, EventSeq(11));
+    let untouched = loaded.timelines.iter().find(|tl| tl.channel == other.channel.id).unwrap();
+    assert_eq!(ids(&untouched.messages), vec![elsewhere.id]);
+    assert_eq!(untouched.tail_seq, EventSeq(10));
+
+    assert_eq!(loaded.threads.len(), 1, "the purged root's thread must be gone");
+    assert_eq!(loaded.threads[0].root, kept_root.id);
+    assert_eq!(ids(&loaded.threads[0].messages), vec![kept_root.id, kept_reply.id]);
+    assert_eq!(loaded.threads[0].tail_seq, EventSeq(11));
+}
+
 /// Verifies queued sends preserve uploaded file IDs (including file-only messages), keep
 /// `missing_files` flags, and remain backwards compatible with older rows lacking those fields.
 #[test]

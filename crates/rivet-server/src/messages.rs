@@ -4,13 +4,15 @@ use std::collections::{HashMap, HashSet};
 
 use jiff::Timestamp;
 use rivet_core::apps::BotScope;
+use rivet_core::blocks::{Block, fallback_text};
 use rivet_core::channel::{ChannelKind, Membership};
+use rivet_core::commands::{EphemeralMessage, resolve_response_text};
 use rivet_core::event::Mentions;
 use rivet_core::file::{File, MAX_PER_MESSAGE};
 use rivet_core::links::LinkPreview;
 use rivet_core::message::{
-    Anchor, Delete, Edit, Forward, Forwarded, History, HistoryOutput, MAX_PAGE, MAX_TEXT, Message, MessageKind, Post, React, Reaction,
-    ThreadSummary,
+    Anchor, Delete, Edit, Forward, Forwarded, History, HistoryOutput, MAX_PAGE, MAX_TEXT, Message, MessageKind, Post, PostEphemeral, React,
+    Reaction, ThreadSummary,
 };
 use rivet_core::notify::{ChannelLevel, ChannelOverride};
 use rivet_core::workspace::{EditWindow, Role};
@@ -19,11 +21,13 @@ use sqlx::PgConnection;
 use sqlx::types::Json;
 use uuid::Uuid;
 
+use crate::apps::blocks::{BlockTarget, ResolvedBlocks, bind_to_message, clear_for_messages, resolve_blocks};
+use crate::apps::commands::send_ephemeral;
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::channels::{access, writable};
 use crate::rpc::Rpc;
-use crate::{App, Result, files, links, workspaces};
+use crate::{App, Result, compliance, files, links, workspaces};
 
 /// The most different emoji one message can have.
 const MAX_REACTIONS: i64 = 50;
@@ -31,7 +35,7 @@ const MAX_REACTIONS: i64 = 50;
 /// The methods of [`rivet_core::message`].
 #[must_use]
 pub fn routes(rpc: Rpc) -> Rpc {
-    rpc.on(post).on(forward).on(edit).on(delete).on(react).on(history)
+    rpc.on(post).on(post_ephemeral).on(forward).on(edit).on(delete).on(react).on(history)
 }
 
 /// A row of `message_view`.
@@ -69,6 +73,8 @@ pub(crate) struct MessageRow {
     previews: Json<Vec<LinkPreview>>,
     /// Forwarded message snapshot, if this message forwards another.
     forwarded: Option<Json<Forwarded>>,
+    /// Interactive blocks attached to this message.
+    blocks: Json<Vec<Block>>,
     /// When the message was posted.
     created_at: jiff_sqlx::Timestamp,
     /// When the message was last edited, if ever.
@@ -91,6 +97,7 @@ impl From<MessageRow> for Message {
             seq: row.seq,
             author: row.author_id,
             text: row.text,
+            blocks: row.blocks.0,
             kind: row.kind,
             thread: row.thread_id,
             broadcast: row.broadcast,
@@ -191,7 +198,29 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
     if unique.len() != req.files.len() {
         return Err(ApiError::invalid("A file can only be attached once.").into());
     }
-    let text = check_text(&req.text, !req.files.is_empty())?;
+    if !req.blocks.is_empty() && !actor.is_bot() {
+        return Err(ApiError::forbidden("Only workspace apps can post messages with blocks.").into());
+    }
+
+    let resolved_blocks = if req.blocks.is_empty() {
+        ResolvedBlocks::default()
+    } else {
+        resolve_blocks(
+            &app,
+            actor.workspace,
+            actor.member,
+            BlockTarget::ChannelMessage { channel: req.channel, existing_message: None },
+            req.blocks,
+        )
+        .await?
+    };
+
+    let text_owned = if req.text.trim().is_empty() && !resolved_blocks.blocks.is_empty() {
+        fallback_text(&resolved_blocks.blocks)
+    } else {
+        check_text(&req.text, !req.files.is_empty() || !resolved_blocks.blocks.is_empty())?.to_owned()
+    };
+    let text = text_owned.as_str();
     let mut mentions = markup::mentions(text);
 
     let (mut change, actor) = Change::begin(&app, actor).await?;
@@ -217,8 +246,9 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
     }
     check_files(change.db(), &actor, &req.files).await?;
     let new = New {
-        kind: MessageKind::Text,
+        kind: MessageKind::from(req.kind),
         text,
+        blocks: &resolved_blocks,
         thread: req.thread,
         broadcast: req.thread.is_some() && req.broadcast,
         nonce: req.nonce,
@@ -233,6 +263,57 @@ async fn post(app: App, actor: Actor, req: Post) -> Result<Message> {
         app.links.wake();
     }
     Ok(message)
+}
+
+/// Handles `messages.postEphemeral`: delivers a private ephemeral message solely to `req.recipient`
+/// without writing to `messages`, `events`, search, or unread counts. Apps only.
+async fn post_ephemeral(app: App, actor: Actor, req: PostEphemeral) -> Result<EphemeralMessage> {
+    if !actor.is_bot() {
+        return Err(ApiError::forbidden("Only workspace apps can post ephemeral messages.").into());
+    }
+    let resolved =
+        resolve_blocks(&app, actor.workspace, actor.member, BlockTarget::Private { recipient: req.recipient, is_modal: false }, req.blocks)
+            .await?;
+    let text = resolve_response_text(&req.text, &resolved.blocks)?;
+
+    let now = app.now();
+    {
+        let mut tx = app.snapshot().await?;
+        let actor = actor.refresh(&mut tx, now).await?;
+        let channel = writable(&mut tx, &actor, req.channel).await?;
+        if let Some(root) = req.thread {
+            check_thread_root(&mut tx, req.channel, root).await?;
+        }
+        // Confirm `recipient` is an active non-bot member who can read `channel`.
+        let recipient_can_see: bool = sqlx::query_scalar(
+            "select exists(
+                 select 1
+                   from members m
+                  where m.id = $1
+                    and m.workspace_id = $2
+                    and not m.is_bot
+                    and m.deactivated_at is null
+                    and (m.role <> 'guest' or m.guest_expires_at is null or m.guest_expires_at > $5)
+                    and (
+                        exists(select from channel_members cm where cm.channel_id = $3 and cm.member_id = m.id)
+                        or ($4 and m.role <> 'guest')
+                    )
+             )",
+        )
+        .bind(req.recipient)
+        .bind(actor.workspace)
+        .bind(channel.id)
+        .bind(channel.kind == ChannelKind::Public)
+        .bind(jiff_sqlx::Timestamp::from(now))
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if !recipient_can_see {
+            return Err(ApiError::not_found("That member doesn't exist or isn't in that channel.").into());
+        }
+    }
+
+    Ok(send_ephemeral(&app, actor.workspace, req.channel, req.thread, actor.member, req.recipient, text, resolved.blocks, now).await)
 }
 
 /// Handles `messages.forward`, copying a snapshot of a readable message (or its innermost original)
@@ -272,7 +353,7 @@ async fn forward(app: App, mut actor: Actor, req: Forward) -> Result<Message> {
     if original.deleted {
         return Err(ApiError::invalid("Deleted messages can't be forwarded.").into());
     }
-    if original.kind != MessageKind::Text {
+    if !original.kind.is_user() {
         return Err(ApiError::invalid("Only regular messages can be forwarded.").into());
     }
 
@@ -293,6 +374,7 @@ async fn forward(app: App, mut actor: Actor, req: Forward) -> Result<Message> {
             author: original.author,
             created_at: original.created_at,
             text: original.text,
+            blocks: original.blocks,
             files: original.files,
         },
         |inner| *inner,
@@ -304,11 +386,14 @@ async fn forward(app: App, mut actor: Actor, req: Forward) -> Result<Message> {
         author: source.author,
         created_at: source.created_at,
         text: &source.text,
+        blocks: &source.blocks,
         files: &files,
     };
+    let empty_blocks = ResolvedBlocks::default();
     let new = New {
         kind: MessageKind::Text,
         text,
+        blocks: &empty_blocks,
         thread: req.thread,
         broadcast: req.thread.is_some() && req.broadcast,
         nonce: req.nonce,
@@ -347,11 +432,12 @@ async fn check_files(db: &mut PgConnection, actor: &Actor, files: &[FileId]) -> 
     if files.is_empty() {
         return Ok(());
     }
-    let rows: Vec<(FileId, MemberId, Option<MessageId>, bool, bool, bool, bool)> = sqlx::query_as(
+    let rows: Vec<(FileId, MemberId, Option<MessageId>, bool, bool, bool, bool, bool)> = sqlx::query_as(
         "select f.id, f.uploaded_by, f.message_id,
                 exists(select from workspaces w where w.id = $2 and w.icon_file_id = f.id),
                 exists(select from scheduled_message_files smf where smf.file_id = f.id),
                 exists(select from forwarded_files ff where ff.file_id = f.id),
+                exists(select from message_block_files mbf where mbf.file_id = f.id),
                 exists(select from list_item_values liv where liv.file_id = f.id)
            from files f
           where f.id = any($1) and f.workspace_id = $2
@@ -361,11 +447,11 @@ async fn check_files(db: &mut PgConnection, actor: &Actor, files: &[FileId]) -> 
     .bind(actor.workspace)
     .fetch_all(db)
     .await?;
-    if rows.len() != files.len() || rows.iter().any(|(_, uploader, _, _, _, _, _)| *uploader != actor.member) {
+    if rows.len() != files.len() || rows.iter().any(|(_, uploader, _, _, _, _, _, _)| *uploader != actor.member) {
         return Err(ApiError::not_found("One of those files doesn't exist, or isn't yours.").into());
     }
-    if rows.iter().any(|(_, _, message, is_icon, scheduled, forwarded, in_list)| {
-        message.is_some() || *is_icon || *scheduled || *forwarded || *in_list
+    if rows.iter().any(|(_, _, message, is_icon, scheduled, forwarded, block_file, in_list)| {
+        message.is_some() || *is_icon || *scheduled || *forwarded || *block_file || *in_list
     }) {
         return Err(ApiError::conflict("One of those files has already been shared.").into());
     }
@@ -384,6 +470,8 @@ struct ForwardedInsert<'a> {
     created_at: Timestamp,
     /// Snapshot of the original message's text.
     text: &'a str,
+    /// Snapshot of the original message's interactive blocks.
+    blocks: &'a [Block],
     /// Ordered `(file_id, name)` pairs captured at forward time to store in `forwarded_files`.
     files: &'a [(FileId, &'a str)],
 }
@@ -394,6 +482,8 @@ struct New<'a> {
     kind: MessageKind,
     /// Validated message body.
     text: &'a str,
+    /// Resolved interactive blocks and image/file bindings to attach to this message.
+    blocks: &'a ResolvedBlocks,
     /// Root message ID for a thread reply, or `None` for a top-level message.
     thread: Option<MessageId>,
     /// Whether a reply also appears in the channel timeline.
@@ -440,9 +530,11 @@ pub(crate) async fn post_scheduled(
     if let Some(root) = thread {
         check_thread_root(change.db(), channel, root).await?;
     }
+    let empty_blocks = ResolvedBlocks::default();
     let new = New {
         kind: MessageKind::Text,
         text,
+        blocks: &empty_blocks,
         thread,
         broadcast: thread.is_some() && broadcast,
         nonce,
@@ -461,8 +553,20 @@ pub(crate) async fn post_scheduled(
 ///
 /// When the database does.
 pub async fn record(change: &mut Change, actor: &Actor, channel: ChannelId, kind: MessageKind, text: &str) -> Result<Message> {
-    let new = New { kind, text, thread: None, broadcast: false, nonce: Uuid::now_v7(), client_nonce: None, files: &[], forwarded: None };
-    insert(change, actor, channel, &new, &mut Mentions::default(), Timestamp::now()).await
+    let now = change.now();
+    let empty_blocks = ResolvedBlocks::default();
+    let new = New {
+        kind,
+        text,
+        blocks: &empty_blocks,
+        thread: None,
+        broadcast: false,
+        nonce: Uuid::now_v7(),
+        client_nonce: None,
+        files: &[],
+        forwarded: None,
+    };
+    insert(change, actor, channel, &new, &mut Mentions::default(), now).await
 }
 
 /// Posts a text message inside an existing [`Change`] on behalf of an incoming webhook's bot.
@@ -481,9 +585,11 @@ pub(crate) async fn post_from_webhook(
     mentions: &mut Mentions,
     now: Timestamp,
 ) -> Result<Message> {
+    let empty_blocks = ResolvedBlocks::default();
     let new = New {
         kind: MessageKind::Text,
         text,
+        blocks: &empty_blocks,
         thread: None,
         broadcast: false,
         nonce: Uuid::now_v7(),
@@ -511,9 +617,11 @@ pub(crate) async fn post_assignment_dm(
     now: Timestamp,
 ) -> Result<Message> {
     let mut mentions = markup::mentions(text);
+    let empty_blocks = ResolvedBlocks::default();
     let new = New {
         kind: MessageKind::Text,
         text,
+        blocks: &empty_blocks,
         thread: None,
         broadcast: false,
         nonce: Uuid::now_v7(),
@@ -522,6 +630,37 @@ pub(crate) async fn post_assignment_dm(
         forwarded: None,
     };
     insert(change, actor, channel, &new, &mut mentions, now).await
+}
+
+/// Posts a channel or thread message with optional resolved blocks inside an existing [`Change`]
+/// on behalf of a workspace app answering a slash command or delayed response URL.
+///
+/// # Errors
+///
+/// When the database fails.
+#[expect(clippy::too_many_arguments, reason = "explicit arguments match post_from_webhook and insert")]
+pub(crate) async fn post_from_app(
+    change: &mut Change,
+    bot_actor: &Actor,
+    channel: ChannelId,
+    thread: Option<MessageId>,
+    text: &str,
+    blocks: &ResolvedBlocks,
+    mentions: &mut Mentions,
+    now: Timestamp,
+) -> Result<Message> {
+    let new = New {
+        kind: MessageKind::Text,
+        text,
+        blocks,
+        thread,
+        broadcast: false,
+        nonce: Uuid::now_v7(),
+        client_nonce: None,
+        files: &[],
+        forwarded: None,
+    };
+    insert(change, bot_actor, channel, &new, mentions, now).await
 }
 
 /// Adds a message, and updates everything that counts messages. `mentions` is cut down to people in
@@ -538,7 +677,7 @@ async fn insert(
     // A broadcast reply only advances its author's `last_read` when nothing in the channel was
     // already unread; run this before inserting the message or moving `channels.last_seq` so only
     // pre-existing unreads and mentions count.
-    if new.kind == MessageKind::Text && new.thread.is_some() && new.broadcast {
+    if new.kind.is_user() && new.thread.is_some() && new.broadcast {
         sqlx::query(
             "update channel_members cm
                 set last_read = $3
@@ -555,14 +694,13 @@ async fn insert(
         .execute(change.db())
         .await?;
     }
-    let has_link =
-        new.kind == MessageKind::Text && (markup::has_link(new.text) || new.forwarded.is_some_and(|fwd| markup::has_link(fwd.text)));
+    let has_link = new.kind.is_user() && (markup::has_link(new.text) || new.forwarded.is_some_and(|fwd| markup::has_link(fwd.text)));
     sqlx::query(
         "insert into messages (
-             id, workspace_id, channel_id, seq, author_id, kind, text, thread_id, broadcast, mentions_everyone, has_link, nonce, created_at,
-             forwarded_message_id, forwarded_channel_id, forwarded_author_id, forwarded_created_at, forwarded_text
+             id, workspace_id, channel_id, seq, author_id, kind, text, blocks, thread_id, broadcast, mentions_everyone, has_link, nonce, created_at,
+             forwarded_message_id, forwarded_channel_id, forwarded_author_id, forwarded_created_at, forwarded_text, forwarded_blocks
          )
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)",
     )
     .bind(id)
     .bind(actor.workspace)
@@ -571,6 +709,7 @@ async fn insert(
     .bind(actor.member)
     .bind(new.kind)
     .bind(new.text)
+    .bind(Json(&new.blocks.blocks))
     .bind(new.thread)
     .bind(new.broadcast)
     .bind(mentions.everyone)
@@ -582,8 +721,12 @@ async fn insert(
     .bind(new.forwarded.map(|f| f.author))
     .bind(new.forwarded.map(|f| jiff_sqlx::Timestamp::from(f.created_at)))
     .bind(new.forwarded.map(|f| f.text))
+    .bind(new.forwarded.map(|f| Json(f.blocks)))
     .execute(change.db())
     .await?;
+    if !new.blocks.new_image_ids.is_empty() || !new.blocks.file_ids.is_empty() {
+        bind_to_message(change.db(), actor.workspace, channel, id, new.blocks).await?;
+    }
     for (position, file_id) in new.files.iter().enumerate() {
         let position = i16::try_from(position).unwrap_or(i16::MAX);
         sqlx::query("update files set message_id = $2, channel_id = $3, position = $4 where id = $1")
@@ -617,11 +760,11 @@ async fn insert(
         mentions.groups = resolved.groups;
     }
     // Notices stay in history without marking the channel unread.
-    if new.kind == MessageKind::Text && (new.thread.is_none() || new.broadcast) {
+    if new.kind.is_user() && (new.thread.is_none() || new.broadcast) {
         sqlx::query("update channels set last_seq = $2 where id = $1").bind(channel).bind(seq).execute(change.db()).await?;
     }
     // Writing in a channel means having read it. Their devices work this out for themselves.
-    if new.thread.is_none() && new.kind == MessageKind::Text {
+    if new.thread.is_none() && new.kind.is_user() {
         sqlx::query("update channel_members set last_read = $3 where channel_id = $1 and member_id = $2")
             .bind(channel)
             .bind(actor.member)
@@ -633,11 +776,15 @@ async fn insert(
     let message = fetch(change.db(), id).await?;
     let event = Event::MessagePosted { message: message.clone(), mentions: mentions.clone(), nonce: new.client_nonce };
     change.log_at(seq, Audience::Channel(channel), &event).await?;
+    let mut newly_followed = Vec::new();
     if let Some(root) = new.thread {
         update_thread(change, root).await?;
-        if new.kind == MessageKind::Text {
-            crate::threads::on_reply(change, actor, channel, root, seq, &mentions.members, now).await?;
+        if new.kind.is_user() {
+            newly_followed = crate::threads::on_reply(change, actor, channel, root, seq, &mentions.members, now).await?;
         }
+    }
+    if new.kind.is_user() {
+        crate::activity::on_message_posted(change, actor, channel, id, new.thread, seq, mentions, &newly_followed, now).await?;
     }
     Ok(message)
 }
@@ -842,14 +989,48 @@ async fn notify_mention_changes(
 
 /// Handles `messages.edit`, refreshing mention counts for affected unread members.
 async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
+    let resolved_blocks = if let Some(new_blocks) = req.blocks {
+        if !actor.is_bot() {
+            return Err(ApiError::forbidden("Only workspace apps can edit message blocks.").into());
+        }
+        // Look up the message's channel in a short snapshot before fetching any external block images.
+        let channel = {
+            let mut tx = app.snapshot().await?;
+            let actor = actor.refresh(&mut tx, app.now()).await?;
+            let before = find(&mut tx, &actor, req.message).await?;
+            if before.author != actor.member || !before.kind.is_user() {
+                return Err(ApiError::forbidden("You can only edit your own messages.").into());
+            }
+            tx.commit().await?;
+            before.channel
+        };
+        Some(
+            resolve_blocks(
+                &app,
+                actor.workspace,
+                actor.member,
+                BlockTarget::ChannelMessage { channel, existing_message: Some(req.message) },
+                new_blocks,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
     let (mut change, actor) = Change::begin(&app, actor).await?;
     let now = app.now();
     let before = find(change.db(), &actor, req.message).await?;
-    let text = check_text(&req.text, !before.files.is_empty() || before.forwarded.is_some())?;
-    let mentions = markup::mentions(text);
-    if before.author != actor.member || before.kind != MessageKind::Text {
+    if before.author != actor.member || !before.kind.is_user() {
         return Err(ApiError::forbidden("You can only edit your own messages.").into());
     }
+    let next_blocks = resolved_blocks.as_ref().map_or(&before.blocks, |r| &r.blocks);
+    let text_owned = if req.text.trim().is_empty() && !next_blocks.is_empty() {
+        fallback_text(next_blocks)
+    } else {
+        check_text(&req.text, !before.files.is_empty() || before.forwarded.is_some() || !next_blocks.is_empty())?.to_owned()
+    };
+    let text = text_owned.as_str();
     let channel = writable(change.db(), &actor, before.channel).await?;
     let settings = workspaces::fetch_settings(change.db(), actor.workspace).await?;
     if !settings.message_edit_window.allows(before.created_at, now) {
@@ -859,40 +1040,113 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
         };
         return Err(ApiError::forbidden(msg).into());
     }
+    let (message, wake_links) = apply_edit(&mut change, &actor, &before, &channel, text, resolved_blocks.as_ref(), &settings, now).await?;
+    change.commit().await?;
+    if wake_links {
+        app.links.wake();
+    }
+    Ok(message)
+}
+
+/// Updates an app's own message text and/or resolved blocks inside an existing [`Change`] when
+/// handling an interaction response or `replace_original` response URL.
+///
+/// # Errors
+///
+/// When the message is gone, not authored by `bot_actor`, in an archived channel, or Postgres fails.
+pub(crate) async fn update_from_app(
+    change: &mut Change,
+    bot_actor: &Actor,
+    message_id: MessageId,
+    text: &str,
+    resolved_blocks: Option<&ResolvedBlocks>,
+    now: Timestamp,
+) -> Result<(Message, bool)> {
+    let gone = || ApiError::not_found("That message doesn't exist any more.");
+    let row: Option<MessageRow> = sqlx::query_as("select * from message_view where id = $1 and workspace_id = $2 and not deleted")
+        .bind(message_id)
+        .bind(bot_actor.workspace)
+        .fetch_optional(change.db())
+        .await?;
+    let before: Message = row.ok_or_else(gone)?.into();
+    if before.author != bot_actor.member || !before.kind.is_user() {
+        return Err(ApiError::forbidden("An app can only update its own messages.").into());
+    }
+    let channel = crate::channels::fetch(change.db(), before.channel).await?;
+    if channel.archived {
+        return Err(ApiError::forbidden("That channel is archived, so its messages can't be changed.").into());
+    }
+    let settings = workspaces::fetch_settings(change.db(), bot_actor.workspace).await?;
+    apply_edit(change, bot_actor, &before, &channel, text, resolved_blocks, &settings, now).await
+}
+
+/// Shared edit body applying legal-hold preservation, text/blocks update, mention recomputation,
+/// link previews, thread updates, and `MessageUpdated` event logging.
+#[expect(clippy::too_many_arguments, reason = "keeps shared edit logic explicit inside one Change")]
+async fn apply_edit(
+    change: &mut Change,
+    actor: &Actor,
+    before: &Message,
+    channel: &rivet_core::channel::Channel,
+    text: &str,
+    resolved_blocks: Option<&ResolvedBlocks>,
+    settings: &rivet_core::workspace::WorkspaceSettings,
+    now: Timestamp,
+) -> Result<(Message, bool)> {
+    let mentions = markup::mentions(text);
     if mentions.everyone && !settings.mention_everyone.allows(actor.role) {
         return Err(ApiError::forbidden("You aren't allowed to notify everyone in a channel.").into());
     }
-    if before.text == text {
-        return Ok(before);
+    let blocks_changed = resolved_blocks.is_some_and(|r| r.blocks != before.blocks);
+    if before.text == text && !blocks_changed {
+        return Ok((before.clone(), false));
     }
     let old_everyone: bool =
         sqlx::query_scalar("select mentions_everyone from messages where id = $1").bind(before.id).fetch_one(change.db()).await?;
     let old_mentions: Vec<MemberId> =
         sqlx::query_scalar("select member_id from mentions where message_id = $1").bind(before.id).fetch_all(change.db()).await?;
 
+    // Preserve the pre-edit text and blocks in the legal hold vault when an active hold covers this message.
+    compliance::preserve_message_on_edit(change, before, now).await?;
+
     let has_link = markup::has_link(text) || before.forwarded.as_deref().is_some_and(|fwd| markup::has_link(&fwd.text));
-    sqlx::query("update messages set text = $2, edited_at = $4, mentions_everyone = $3, has_link = $5 where id = $1")
-        .bind(before.id)
-        .bind(text)
-        .bind(mentions.everyone)
-        .bind(jiff_sqlx::Timestamp::from(now))
-        .bind(has_link)
-        .execute(change.db())
-        .await?;
+    if let Some(resolved) = resolved_blocks {
+        sqlx::query("update messages set text = $2, blocks = $6, edited_at = $4, mentions_everyone = $3, has_link = $5 where id = $1")
+            .bind(before.id)
+            .bind(text)
+            .bind(mentions.everyone)
+            .bind(jiff_sqlx::Timestamp::from(now))
+            .bind(has_link)
+            .bind(Json(&resolved.blocks))
+            .execute(change.db())
+            .await?;
+        bind_to_message(change.db(), actor.workspace, before.channel, before.id, resolved).await?;
+    } else {
+        sqlx::query("update messages set text = $2, edited_at = $4, mentions_everyone = $3, has_link = $5 where id = $1")
+            .bind(before.id)
+            .bind(text)
+            .bind(mentions.everyone)
+            .bind(jiff_sqlx::Timestamp::from(now))
+            .bind(has_link)
+            .execute(change.db())
+            .await?;
+    }
     sqlx::query("delete from mentions where message_id = $1").bind(before.id).execute(change.db()).await?;
     let new_mentions = if mentions.members.is_empty() && mentions.groups.is_empty() {
         Vec::new()
     } else {
-        insert_mentions(change.db(), &actor, before.channel, before.seq, before.id, before.thread, &mentions.members, &mentions.groups, now)
+        insert_mentions(change.db(), actor, before.channel, before.seq, before.id, before.thread, &mentions.members, &mentions.groups, now)
             .await?
             .members
     };
-    let wake_links = links::sync_on_edit(&mut change, before.id, text, settings.link_previews, now).await?;
+    let wake_links = links::sync_on_edit(change, before.id, text, settings.link_previews, now).await?;
     let message = fetch(change.db(), before.id).await?;
-    change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message: message.clone() }).await?;
+    change
+        .log_tagged(Audience::Channel(message.channel), &Event::MessageUpdated { message: message.clone() }, Some("message.edited"))
+        .await?;
     if let Some(root) = before.thread.or_else(|| before.replies.is_some().then_some(before.id)) {
         crate::threads::on_message_edited(
-            &mut change,
+            change,
             &crate::threads::EditedMessage {
                 workspace: actor.workspace,
                 channel: before.channel,
@@ -910,14 +1164,32 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
         )
         .await?;
     }
+    crate::activity::on_message_edited(
+        change,
+        &crate::activity::EditedActivity {
+            workspace: actor.workspace,
+            channel: before.channel,
+            message_id: before.id,
+            thread: before.thread,
+            msg_seq: before.seq,
+            msg_created_at: before.created_at,
+            author: before.author,
+            old_everyone,
+            new_everyone: mentions.everyone,
+            old_mentions: &old_mentions,
+            new_mentions: &new_mentions,
+            now,
+        },
+    )
+    .await?;
     // Direct messages count unread messages regardless of `@mentions`, so edits never change their counts.
     if !channel.kind.is_direct() {
         match (old_everyone, mentions.everyone) {
             (false, true) => {
-                notify_mention_changes(&mut change, before.channel, before.seq, before.author, true, &old_mentions).await?;
+                notify_mention_changes(change, before.channel, before.seq, before.author, true, &old_mentions).await?;
             }
             (true, false) => {
-                notify_mention_changes(&mut change, before.channel, before.seq, before.author, true, &new_mentions).await?;
+                notify_mention_changes(change, before.channel, before.seq, before.author, true, &new_mentions).await?;
             }
             (false, false) => {
                 // `into_iter().collect()` moves the vectors into `HashSet`s so `symmetric_difference`
@@ -925,16 +1197,12 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
                 let old_set: HashSet<MemberId> = old_mentions.into_iter().collect();
                 let new_set: HashSet<MemberId> = new_mentions.into_iter().collect();
                 let changed: Vec<MemberId> = old_set.symmetric_difference(&new_set).copied().collect();
-                notify_mention_changes(&mut change, before.channel, before.seq, before.author, false, &changed).await?;
+                notify_mention_changes(change, before.channel, before.seq, before.author, false, &changed).await?;
             }
             (true, true) => {}
         }
     }
-    change.commit().await?;
-    if wake_links {
-        app.links.wake();
-    }
-    Ok(message)
+    Ok((message, wake_links))
 }
 
 /// Handles `messages.delete`, soft-deleting the row and refreshing affected members' mention counts.
@@ -949,10 +1217,54 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     if before.author != actor.member && actor.role < Role::Admin {
         return Err(ApiError::forbidden("You can only delete your own messages.").into());
     }
+    let keys = apply_delete(&mut change, &actor, &before, &channel, now).await?;
+    change.commit().await?;
+    files::purge_keys(&app, keys).await;
+    Ok(Empty {})
+}
+
+/// Soft-deletes an app's own message inside an existing [`Change`] when handling a `delete_original`
+/// response URL, returning object storage keys to purge after commit.
+///
+/// # Errors
+///
+/// When the message does not exist, is not authored by `bot_actor`, is in an archived channel, or
+/// Postgres fails.
+pub(crate) async fn delete_from_app(change: &mut Change, bot_actor: &Actor, message_id: MessageId, now: Timestamp) -> Result<Vec<String>> {
+    let gone = || ApiError::not_found("That message doesn't exist any more.");
+    let row: Option<MessageRow> = sqlx::query_as("select * from message_view where id = $1 and workspace_id = $2 and not deleted")
+        .bind(message_id)
+        .bind(bot_actor.workspace)
+        .fetch_optional(change.db())
+        .await?;
+    let before: Message = row.ok_or_else(gone)?.into();
+    if before.author != bot_actor.member {
+        return Err(ApiError::forbidden("An app can only delete its own messages.").into());
+    }
+    let channel = crate::channels::fetch(change.db(), before.channel).await?;
+    if channel.archived {
+        return Err(ApiError::forbidden("That channel is archived, so its messages can't be deleted.").into());
+    }
+    apply_delete(change, bot_actor, &before, &channel, now).await
+}
+
+/// Shared soft-deletion body preserving legal holds, scrubbing events, clearing text/blocks/forwards,
+/// detaching files, deleting block images, and updating threads and mention counts.
+async fn apply_delete(
+    change: &mut Change,
+    actor: &Actor,
+    before: &Message,
+    channel: &rivet_core::channel::Channel,
+    now: Timestamp,
+) -> Result<Vec<String>> {
     let old_everyone: bool =
         sqlx::query_scalar("select mentions_everyone from messages where id = $1").bind(before.id).fetch_one(change.db()).await?;
     let old_mentions: Vec<MemberId> =
         sqlx::query_scalar("select member_id from mentions where message_id = $1").bind(before.id).fetch_all(change.db()).await?;
+
+    // Preserve content, blocks, and attached files in the hold vault BEFORE modifying or deleting
+    // any rows, so `files_queue_deletions` sees the preserved keys and keeps the stored bytes intact.
+    compliance::preserve_message_on_delete(change, before, now).await?;
 
     // Delete files attached only to this message; detach files still shown by forwarded messages so
     // readers of those forwards keep access and the sweep never removes them.
@@ -960,6 +1272,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
         "delete from files f
           where f.message_id = $1
             and not exists (select from forwarded_files ff where ff.file_id = f.id)
+            and not exists (select from message_block_files mbf where mbf.file_id = f.id and mbf.message_id <> $1)
          returning storage_key, thumbnail_key",
     )
     .bind(before.id)
@@ -969,21 +1282,24 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
         .bind(before.id)
         .execute(change.db())
         .await?;
-    let released_forwards: Vec<FileId> = sqlx::query_scalar("delete from forwarded_files where message_id = $1 returning file_id")
+    let mut released_files: Vec<FileId> = sqlx::query_scalar("delete from forwarded_files where message_id = $1 returning file_id")
         .bind(before.id)
         .fetch_all(change.db())
         .await?;
-    if !released_forwards.is_empty() {
+    // Remove fetched block images (trigger queues storage cleanup) and release workspace block file links.
+    released_files.extend(clear_for_messages(change.db(), &[before.id]).await?);
+    if !released_files.is_empty() {
         let orphaned: Vec<(String, Option<String>)> = sqlx::query_as(
             "delete from files f
               where f.id = any($1)
                 and f.message_id is null
                 and not exists (select from forwarded_files ff where ff.file_id = f.id)
+                and not exists (select from message_block_files mbf where mbf.file_id = f.id)
                 and not exists (select from scheduled_message_files smf where smf.file_id = f.id)
                 and not exists (select from workspaces w where w.icon_file_id = f.id)
              returning storage_key, thumbnail_key",
         )
-        .bind(&released_forwards)
+        .bind(&released_files)
         .fetch_all(change.db())
         .await?;
         removed_files.extend(orphaned);
@@ -995,33 +1311,54 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
             keys.push(thumb);
         }
     }
+    // Keep bytes in object storage whenever a legal hold preserved them.
+    let keys = compliance::unheld_storage_keys(change.db(), keys).await?;
+    // Scrub prior events carrying this message's text and blocks before logging the empty deletion update.
+    compliance::scrub_message_events(change.db(), actor.workspace, &[before.id]).await?;
+    compliance::purge_sent_scheduled(change.db(), actor.workspace, &[before.id]).await?;
     // The row stays, emptied, because a thread may hang from it.
     sqlx::query(
         "update messages
             set text = '',
+                blocks = '[]'::jsonb,
                 forwarded_message_id = null,
                 forwarded_channel_id = null,
                 forwarded_author_id = null,
                 forwarded_created_at = null,
                 forwarded_text = null,
+                forwarded_blocks = null,
                 mentions_everyone = false,
                 has_link = false,
-                deleted_at = now()
+                deleted_at = $2
           where id = $1",
     )
     .bind(before.id)
+    .bind(jiff_sqlx::Timestamp::from(now))
     .execute(change.db())
     .await?;
     sqlx::query("delete from mentions where message_id = $1").bind(before.id).execute(change.db()).await?;
     sqlx::query("delete from reactions where message_id = $1").bind(before.id).execute(change.db()).await?;
-    links::clear_on_delete(&mut change, before.id).await?;
-    crate::pins::drop_for_message(&mut change, before.channel, before.id).await?;
+    crate::activity::on_message_deleted(
+        change,
+        &crate::activity::DeletedActivity {
+            workspace: actor.workspace,
+            channel: before.channel,
+            message_id: before.id,
+            msg_seq: before.seq,
+            author: before.author,
+            old_everyone,
+            now,
+        },
+    )
+    .await?;
+    links::clear_on_delete(change, before.id).await?;
+    crate::pins::drop_for_message(change, before.channel, before.id).await?;
     let message = fetch(change.db(), before.id).await?;
-    change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message }).await?;
+    change.log_tagged(Audience::Channel(message.channel), &Event::MessageUpdated { message }, Some("message.deleted")).await?;
     if let Some(root) = before.thread {
-        update_thread(&mut change, root).await?;
+        update_thread(change, root).await?;
         crate::threads::on_message_deleted(
-            &mut change,
+            change,
             &crate::threads::DeletedMessage {
                 workspace: actor.workspace,
                 channel: before.channel,
@@ -1038,7 +1375,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
         .await?;
     } else if before.replies.is_some() {
         crate::threads::on_message_deleted(
-            &mut change,
+            change,
             &crate::threads::DeletedMessage {
                 workspace: actor.workspace,
                 channel: before.channel,
@@ -1055,17 +1392,15 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
         .await?;
     }
     if channel.kind.is_direct() {
-        if before.kind == MessageKind::Text && (before.thread.is_none() || before.broadcast) {
-            notify_mention_changes(&mut change, before.channel, before.seq, before.author, true, &[]).await?;
+        if before.kind.is_user() && (before.thread.is_none() || before.broadcast) {
+            notify_mention_changes(change, before.channel, before.seq, before.author, true, &[]).await?;
         }
     } else if old_everyone {
-        notify_mention_changes(&mut change, before.channel, before.seq, before.author, true, &[]).await?;
+        notify_mention_changes(change, before.channel, before.seq, before.author, true, &[]).await?;
     } else if !old_mentions.is_empty() {
-        notify_mention_changes(&mut change, before.channel, before.seq, before.author, false, &old_mentions).await?;
+        notify_mention_changes(change, before.channel, before.seq, before.author, false, &old_mentions).await?;
     }
-    change.commit().await?;
-    files::purge_keys(&app, keys).await;
-    Ok(Empty {})
+    Ok(keys)
 }
 
 /// Handles `messages.react`, adding or removing one emoji reaction by the caller.
@@ -1076,7 +1411,8 @@ async fn react(app: App, actor: Actor, req: React) -> Result<Empty> {
     let (mut change, actor) = Change::begin(&app, actor).await?;
     let message = find(change.db(), &actor, req.message).await?;
     writable(change.db(), &actor, message.channel).await?;
-    let changed = if req.on {
+    let now = app.now();
+    let (changed, seq) = if req.on {
         let others: i64 = sqlx::query_scalar("select count(distinct emoji) from reactions where message_id = $1 and emoji <> $2")
             .bind(message.id)
             .bind(&req.emoji)
@@ -1085,15 +1421,58 @@ async fn react(app: App, actor: Actor, req: React) -> Result<Empty> {
         if others >= MAX_REACTIONS {
             return Err(ApiError::invalid(format!("A message can have up to {MAX_REACTIONS} different reactions.")).into());
         }
-        sqlx::query("insert into reactions (message_id, member_id, emoji) values ($1, $2, $3) on conflict do nothing")
+        // Reserve the event sequence so the stored reaction row and the logged event share one position.
+        // If the insert is a no-op, `change` drops uncommitted without advancing `workspaces.event_seq`.
+        let seq = change.reserve();
+        let res = sqlx::query(
+            "insert into reactions (message_id, member_id, emoji, seq, created_at)
+             values ($1, $2, $3, $4, $5)
+             on conflict do nothing",
+        )
+        .bind(message.id)
+        .bind(actor.member)
+        .bind(&req.emoji)
+        .bind(seq)
+        .bind(jiff_sqlx::Timestamp::from(now))
+        .execute(change.db())
+        .await?;
+        (res, Some(seq))
     } else {
-        sqlx::query("delete from reactions where message_id = $1 and member_id = $2 and emoji = $3")
+        let res = sqlx::query("delete from reactions where message_id = $1 and member_id = $2 and emoji = $3")
+            .bind(message.id)
+            .bind(actor.member)
+            .bind(&req.emoji)
+            .execute(change.db())
+            .await?;
+        (res, None)
     };
-    let changed = changed.bind(message.id).bind(actor.member).bind(&req.emoji).execute(change.db()).await?;
     if changed.rows_affected() > 0 {
         let event =
             Event::ReactionUpdated { channel: message.channel, message: message.id, emoji: req.emoji, member: actor.member, on: req.on };
-        change.log(Audience::Channel(message.channel), &event).await?;
+        let event_seq = match seq {
+            Some(seq) => {
+                change.log_at(seq, Audience::Channel(message.channel), &event).await?;
+                seq
+            }
+            None => {
+                let seq = change.reserve();
+                change.log_at(seq, Audience::Channel(message.channel), &event).await?;
+                seq
+            }
+        };
+        crate::activity::on_reaction_changed(
+            &mut change,
+            actor.workspace,
+            message.channel,
+            message.id,
+            message.thread,
+            message.author,
+            actor.member,
+            event_seq,
+            req.on,
+            now,
+        )
+        .await?;
         change.commit().await?;
     }
     Ok(Empty {})

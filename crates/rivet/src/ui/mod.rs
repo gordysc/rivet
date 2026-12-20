@@ -6,6 +6,7 @@ pub mod composer;
 pub mod dialogs;
 pub mod emoji;
 pub mod emoji_picker;
+pub mod files;
 pub mod link_preview;
 pub mod markup;
 pub mod settings;
@@ -19,8 +20,8 @@ use rune_kit::shell::{self, SidebarToggle, SplitView, Toolbar};
 
 use crate::app::{App, Home};
 use crate::pages::{
-    apps, browse, channel, details, directory, emoji_manager, forward, groups, later, message_actions, preferences, profile,
-    quick_switcher, remind, schedule, search, sidebar, sign_in,
+    activity, apps, browse, channel, details, directory, emoji_manager, file_viewer, files as files_page, forward, groups, later,
+    message_actions, preferences, profile, quick_switcher, remind, schedule, search, sidebar, sign_in, threads,
 };
 use crate::preferences::{Preferences, Section};
 use crate::shortcuts::{self, Handler, ShortcutId};
@@ -76,6 +77,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     preferences::view(app, &mut ui, cx);
     profile::dialogs(app, &mut ui);
     dialogs::invite(app, &mut ui);
+    file_viewer::view(app, &mut ui);
     dialogs::confirm(app, &mut ui);
     toasts::view(app, &mut ui);
     rune_kit::root(body, ui.layer).chain_on_layout_tx(|s: &mut App, [_, _, width, _], tx| {
@@ -94,6 +96,12 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
         (browse::toolbar(app, home, ui), browse::page(app, home, ui))
     } else if app.directory.open {
         (directory::toolbar(app, home, ui), directory::view(app, home, ui))
+    } else if app.file_browser.open {
+        (files_page::toolbar(app, home, ui), files_page::view(app, home, ui))
+    } else if home.activity.open {
+        (activity::toolbar(app, home, ui), activity::view(app, home, ui))
+    } else if home.threads_page.open {
+        (threads::toolbar(app, home, ui), threads::view(app, home, ui))
     } else if home.later.open {
         let toolbar = later::actions(ui).into_iter().fold(Toolbar::new().leading(later::title(ui)), Toolbar::trailing);
         (toolbar, later::view(app, home, ui))
@@ -226,6 +234,18 @@ fn dispatch(app: &mut App, id: ShortcutId, handler: Handler, tx: &mut Tx) -> boo
         }
         ShortcutId::PeopleDirectory => {
             app.open_directory(tx);
+            true
+        }
+        ShortcutId::FileBrowser => {
+            app.open_file_browser(tx);
+            true
+        }
+        ShortcutId::Activity => {
+            app.open_activity(tx);
+            true
+        }
+        ShortcutId::Threads => {
+            app.open_threads(tx);
             true
         }
         ShortcutId::ChannelDetails => {

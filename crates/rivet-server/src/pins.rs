@@ -62,7 +62,7 @@ async fn add(app: App, actor: Actor, req: Add) -> Result<Pin> {
     let (mut change, actor) = Change::begin(&app, actor).await?;
     let message = messages::find(change.db(), &actor, req.message).await?;
     writable(change.db(), &actor, message.channel).await?;
-    if message.kind != MessageKind::Text {
+    if !message.kind.is_user() {
         return Err(ApiError::invalid("Only regular messages can be pinned.").into());
     }
 

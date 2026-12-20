@@ -6,6 +6,16 @@ use std::path::PathBuf;
 use clap::{Parser, ValueEnum};
 use rivet_core::account::Secret;
 
+use crate::compliance::DEFAULT_EVENT_LOG_DAYS;
+use crate::exports::{
+    DEFAULT_EXPORT_MAX_CONCURRENT_SERVER, DEFAULT_EXPORT_MAX_CONCURRENT_WORKSPACE, DEFAULT_EXPORT_MAX_DURATION_SECS, DEFAULT_EXPORT_MAX_MB,
+    DEFAULT_EXPORT_RETENTION_DAYS,
+};
+use crate::imports::{
+    DEFAULT_IMPORT_MAX_ARCHIVE_MB, DEFAULT_IMPORT_MAX_COMPRESSION_RATIO, DEFAULT_IMPORT_MAX_CONCURRENT_SERVER,
+    DEFAULT_IMPORT_MAX_CONCURRENT_WORKSPACE, DEFAULT_IMPORT_MAX_DURATION_SECS, DEFAULT_IMPORT_MAX_ENTRIES, DEFAULT_IMPORT_MAX_JSON_DEPTH,
+    DEFAULT_IMPORT_MAX_JSON_MB, DEFAULT_IMPORT_MAX_UNPACKED_MB,
+};
 use crate::limits::{DEFAULT_MAIL_PER_IP, DEFAULT_SIGN_IN_PER_IP, DEFAULT_SIGN_UP_PER_IP};
 use crate::ops::{DEFAULT_DRAIN_TIMEOUT_SECS, DEFAULT_DRAIN_WAIT_SECS, DEFAULT_GATEWAY_DRAIN_JITTER_SECS, DEFAULT_READINESS_TIMEOUT_SECS};
 
@@ -161,6 +171,66 @@ pub struct Config {
     /// Use path-style S3 URLs instead of virtual-hosted bucket subdomains.
     #[arg(long, env = "RIVET_S3_PATH_STYLE")]
     pub s3_path_style: bool,
+
+    /// How many days to keep gateway events in Postgres before trimming them (at least 1).
+    #[arg(long, env = "RIVET_EVENT_LOG_DAYS", default_value_t = DEFAULT_EVENT_LOG_DAYS)]
+    pub event_log_days: u32,
+
+    /// How many days finished workspace export ZIPs remain downloadable before expiring (at least 1).
+    #[arg(long, env = "RIVET_EXPORT_RETENTION_DAYS", default_value_t = DEFAULT_EXPORT_RETENTION_DAYS)]
+    pub export_retention_days: u32,
+
+    /// Maximum size of one generated workspace export ZIP, in megabytes (at least 1).
+    #[arg(long, env = "RIVET_EXPORT_MAX_MB", default_value_t = DEFAULT_EXPORT_MAX_MB)]
+    pub export_max_mb: u64,
+
+    /// Maximum time a worker may spend building one workspace export, in seconds (at least 10).
+    #[arg(long, env = "RIVET_EXPORT_MAX_DURATION_SECS", default_value_t = DEFAULT_EXPORT_MAX_DURATION_SECS)]
+    pub export_max_duration_secs: u64,
+
+    /// Maximum workspace exports one server may build simultaneously (at least 1).
+    #[arg(long, env = "RIVET_EXPORT_MAX_CONCURRENT_SERVER", default_value_t = DEFAULT_EXPORT_MAX_CONCURRENT_SERVER)]
+    pub export_max_concurrent_server: usize,
+
+    /// Maximum workspace exports that may run simultaneously for one workspace across all servers (at least 1).
+    #[arg(long, env = "RIVET_EXPORT_MAX_CONCURRENT_WORKSPACE", default_value_t = DEFAULT_EXPORT_MAX_CONCURRENT_WORKSPACE)]
+    pub export_max_concurrent_workspace: u32,
+
+    /// Maximum size of one uploaded Slack import ZIP archive, in megabytes (at least 1).
+    #[arg(long, env = "RIVET_IMPORT_MAX_ARCHIVE_MB", default_value_t = DEFAULT_IMPORT_MAX_ARCHIVE_MB)]
+    pub import_max_archive_mb: u64,
+
+    /// Maximum total unpacked size allowed across all entries in one Slack import archive, in megabytes (at least 1).
+    #[arg(long, env = "RIVET_IMPORT_MAX_UNPACKED_MB", default_value_t = DEFAULT_IMPORT_MAX_UNPACKED_MB)]
+    pub import_max_unpacked_mb: u64,
+
+    /// Maximum number of entries allowed inside one Slack import archive (at least 1).
+    #[arg(long, env = "RIVET_IMPORT_MAX_ENTRIES", default_value_t = DEFAULT_IMPORT_MAX_ENTRIES)]
+    pub import_max_entries: usize,
+
+    /// Maximum unpacked-to-compressed ratio allowed for large entries in one Slack import archive (at least 1).
+    #[arg(long, env = "RIVET_IMPORT_MAX_COMPRESSION_RATIO", default_value_t = DEFAULT_IMPORT_MAX_COMPRESSION_RATIO)]
+    pub import_max_compression_ratio: u64,
+
+    /// Maximum unpacked size of a single JSON entry inside a Slack import archive, in megabytes (at least 1).
+    #[arg(long, env = "RIVET_IMPORT_MAX_JSON_MB", default_value_t = DEFAULT_IMPORT_MAX_JSON_MB)]
+    pub import_max_json_mb: u64,
+
+    /// Maximum JSON object and array nesting depth allowed in a Slack import archive (at least 8).
+    #[arg(long, env = "RIVET_IMPORT_MAX_JSON_DEPTH", default_value_t = DEFAULT_IMPORT_MAX_JSON_DEPTH)]
+    pub import_max_json_depth: usize,
+
+    /// Maximum time a worker may spend on one Slack import attempt, in seconds (at least 10).
+    #[arg(long, env = "RIVET_IMPORT_MAX_DURATION_SECS", default_value_t = DEFAULT_IMPORT_MAX_DURATION_SECS)]
+    pub import_max_duration_secs: u64,
+
+    /// Maximum Slack imports one server may run simultaneously (at least 1).
+    #[arg(long, env = "RIVET_IMPORT_MAX_CONCURRENT_SERVER", default_value_t = DEFAULT_IMPORT_MAX_CONCURRENT_SERVER)]
+    pub import_max_concurrent_server: usize,
+
+    /// Maximum Slack imports that may run simultaneously for one workspace across all servers (at least 1).
+    #[arg(long, env = "RIVET_IMPORT_MAX_CONCURRENT_WORKSPACE", default_value_t = DEFAULT_IMPORT_MAX_CONCURRENT_WORKSPACE)]
+    pub import_max_concurrent_workspace: u32,
 }
 
 /// Wraps a raw command-line or environment string in [`Secret`] so clap never prints it.
@@ -229,5 +299,87 @@ mod tests {
         assert_eq!(custom.drain_wait_secs, 8);
         assert_eq!(custom.drain_timeout_secs, 45);
         assert_eq!(custom.gateway_drain_jitter_secs, 10);
+    }
+
+    /// Verifies workspace export configuration flags default and override cleanly.
+    #[test]
+    fn export_flags_default_and_override() {
+        let defaults = Config::try_parse_from(["rivet-server", "--database-url", "postgres://u:p@localhost/db"]).unwrap();
+        assert_eq!(defaults.export_retention_days, DEFAULT_EXPORT_RETENTION_DAYS);
+        assert_eq!(defaults.export_max_mb, DEFAULT_EXPORT_MAX_MB);
+        assert_eq!(defaults.export_max_duration_secs, DEFAULT_EXPORT_MAX_DURATION_SECS);
+        assert_eq!(defaults.export_max_concurrent_server, DEFAULT_EXPORT_MAX_CONCURRENT_SERVER);
+        assert_eq!(defaults.export_max_concurrent_workspace, DEFAULT_EXPORT_MAX_CONCURRENT_WORKSPACE);
+
+        let custom = Config::try_parse_from([
+            "rivet-server",
+            "--database-url",
+            "postgres://u:p@localhost/db",
+            "--export-retention-days",
+            "14",
+            "--export-max-mb",
+            "2048",
+            "--export-max-duration-secs",
+            "3600",
+            "--export-max-concurrent-server",
+            "4",
+            "--export-max-concurrent-workspace",
+            "2",
+        ])
+        .unwrap();
+        assert_eq!(custom.export_retention_days, 14);
+        assert_eq!(custom.export_max_mb, 2048);
+        assert_eq!(custom.export_max_duration_secs, 3600);
+        assert_eq!(custom.export_max_concurrent_server, 4);
+        assert_eq!(custom.export_max_concurrent_workspace, 2);
+    }
+
+    /// Verifies workspace import configuration flags default and override cleanly.
+    #[test]
+    fn import_flags_default_and_override() {
+        let defaults = Config::try_parse_from(["rivet-server", "--database-url", "postgres://u:p@localhost/db"]).unwrap();
+        assert_eq!(defaults.import_max_archive_mb, DEFAULT_IMPORT_MAX_ARCHIVE_MB);
+        assert_eq!(defaults.import_max_unpacked_mb, DEFAULT_IMPORT_MAX_UNPACKED_MB);
+        assert_eq!(defaults.import_max_entries, DEFAULT_IMPORT_MAX_ENTRIES);
+        assert_eq!(defaults.import_max_compression_ratio, DEFAULT_IMPORT_MAX_COMPRESSION_RATIO);
+        assert_eq!(defaults.import_max_json_mb, DEFAULT_IMPORT_MAX_JSON_MB);
+        assert_eq!(defaults.import_max_json_depth, DEFAULT_IMPORT_MAX_JSON_DEPTH);
+        assert_eq!(defaults.import_max_duration_secs, DEFAULT_IMPORT_MAX_DURATION_SECS);
+        assert_eq!(defaults.import_max_concurrent_server, DEFAULT_IMPORT_MAX_CONCURRENT_SERVER);
+        assert_eq!(defaults.import_max_concurrent_workspace, DEFAULT_IMPORT_MAX_CONCURRENT_WORKSPACE);
+
+        let custom = Config::try_parse_from([
+            "rivet-server",
+            "--database-url",
+            "postgres://u:p@localhost/db",
+            "--import-max-archive-mb",
+            "512",
+            "--import-max-unpacked-mb",
+            "2048",
+            "--import-max-entries",
+            "50000",
+            "--import-max-compression-ratio",
+            "50",
+            "--import-max-json-mb",
+            "8",
+            "--import-max-json-depth",
+            "32",
+            "--import-max-duration-secs",
+            "3600",
+            "--import-max-concurrent-server",
+            "2",
+            "--import-max-concurrent-workspace",
+            "1",
+        ])
+        .unwrap();
+        assert_eq!(custom.import_max_archive_mb, 512);
+        assert_eq!(custom.import_max_unpacked_mb, 2048);
+        assert_eq!(custom.import_max_entries, 50_000);
+        assert_eq!(custom.import_max_compression_ratio, 50);
+        assert_eq!(custom.import_max_json_mb, 8);
+        assert_eq!(custom.import_max_json_depth, 32);
+        assert_eq!(custom.import_max_duration_secs, 3600);
+        assert_eq!(custom.import_max_concurrent_server, 2);
+        assert_eq!(custom.import_max_concurrent_workspace, 1);
     }
 }

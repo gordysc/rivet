@@ -8,8 +8,10 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::activity::ActivityItemRef;
 use crate::bookmarks::Bookmark;
 use crate::channel::{Channel, ChannelEntry, Membership};
+use crate::commands::{EphemeralMessage, ModalView};
 use crate::drafts::Draft;
 use crate::emoji::CustomEmoji;
 use crate::group::Group;
@@ -26,8 +28,8 @@ use crate::sections::{BuiltInSection, SectionMeta};
 use crate::thread::ThreadState;
 use crate::workspace::{Member, Workspace};
 use crate::{
-    ApiError, BookmarkId, ChannelId, EmojiId, EventSeq, GroupId, ListCommentId, ListId, ListItemId, MemberId, MessageId, ReminderId,
-    ScheduledMessageId, ScheduledStatusId, SectionId,
+    ApiError, BookmarkId, ChannelId, EmojiId, EventSeq, GroupId, ListCommentId, ListId, ListItemId, MemberId, MessageId, ModalId,
+    ReminderId, ScheduledMessageId, ScheduledStatusId, SectionId,
 };
 
 /// Something that changed for good. It's in the workspace's log, at one position.
@@ -353,9 +355,51 @@ pub enum Event {
         /// The deleted comment's ID.
         comment: ListCommentId,
     },
+    /// The member's activity feed or read position changed.
+    ///
+    /// Carries no message text so event replay never leaks deleted or unreadable messages.
+    ActivityUpdated {
+        /// Position up to which all activity is marked read for this member.
+        last_read: EventSeq,
+        /// Total unread activity items across readable channels now, capped at
+        /// [`MAX_UNREAD_COUNT`](crate::activity::MAX_UNREAD_COUNT).
+        unread_activity: i64,
+        /// Single activity item just marked read, when only one item changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_item: Option<ActivityItemRef>,
+    },
+    /// Expired messages were removed from a channel by its retention policy.
+    MessagesPurged {
+        /// The channel the messages were removed from.
+        channel: ChannelId,
+        /// The IDs of the messages removed for good.
+        messages: Vec<MessageId>,
+        /// The channel's updated `last_seq` after removing those messages.
+        last_seq: EventSeq,
+    },
+    /// A bulk workspace import finished; open and catching-up clients reload via `workspaces.boot`.
+    WorkspaceImported,
+    /// A stored event whose payload was scrubbed when its message was removed.
+    Redacted,
     /// From a newer server. The position still counts.
     #[serde(other)]
     Unknown,
+}
+
+impl Event {
+    /// Returns the message ID whose content this event carries, if any.
+    ///
+    /// The server stores this ID on the `events` table so removing a message can scrub every
+    /// stored event carrying its text, previews, or files in one indexed update.
+    #[must_use]
+    pub const fn message_id(&self) -> Option<MessageId> {
+        match self {
+            Self::MessagePosted { message, .. } | Self::MessageUpdated { message } => Some(message.id),
+            Self::PinAdded { pin } => Some(pin.message.id),
+            Self::LinkPreviewsUpdated { message, .. } => Some(*message),
+            _ => None,
+        }
+    }
 }
 
 /// Whom a message calls for.
@@ -397,6 +441,26 @@ pub enum Signal {
         member: MemberId,
         /// Whether they're here now.
         presence: Presence,
+    },
+    /// An ephemeral message visible only to the receiving member. Never stored in history or the log.
+    EphemeralMessage {
+        /// The ephemeral message for this member.
+        message: Box<EphemeralMessage>,
+    },
+    /// An app opened a modal dialog for the receiving member.
+    ModalOpened {
+        /// The newly opened modal view.
+        modal: Box<ModalView>,
+    },
+    /// An app updated an open modal dialog for the receiving member.
+    ModalUpdated {
+        /// The updated modal view.
+        modal: Box<ModalView>,
+    },
+    /// An open modal dialog for the receiving member was closed.
+    ModalClosed {
+        /// The closed modal's ID.
+        modal_id: ModalId,
     },
     /// From a newer server.
     #[serde(other)]

@@ -5,17 +5,23 @@
 #![expect(clippy::unwrap_used, reason = "a failed unwrap is a failed test")]
 
 mod accounts;
+mod activity;
 mod admin;
+mod app_commands;
+mod app_events;
 mod apps;
 mod bookmarks;
 mod channels;
+mod compliance;
 mod drafts;
 mod emoji;
+mod exports;
 mod files;
 mod forward;
 mod gateway;
 mod groups;
 mod harness;
+mod imports;
 mod limits;
 mod links;
 mod lists;
@@ -29,6 +35,7 @@ mod reminders;
 mod saved;
 mod scheduled;
 mod scheduled_statuses;
+mod scim;
 mod search;
 mod sections;
 mod sessions;

@@ -2,17 +2,19 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use rivet_client::api::Api;
+use rivet_client::download::{self, DownloadEvent, DownloadHandle, DownloadProgress};
 use rivet_client::gateway::{self, GatewayHandle, Update};
 use rivet_client::upload::{self, UploadEvent, UploadHandle, UploadProgress, UploadSource};
 use rivet_core::emoji::MAX_IMAGE_BYTES;
 use rivet_core::event::ClientFrame;
 use rivet_core::file::File;
-use rivet_core::{ApiError, EmojiId, EventSeq, Method, WorkspaceId};
-use rune::{AppHandle, Pixels};
+use rivet_core::{ApiError, EmojiId, EventSeq, FileId, Method, WorkspaceId};
+use rune::{AppHandle, Pixels, Tx};
 use serde::Serialize;
 use tokio::runtime::Handle;
 
@@ -234,10 +236,159 @@ impl PendingEmojiFetch {
     }
 }
 
+/// Type-erased callback for a held-back [`Backend::Null`] file-text fetch.
+type DeliverFileText = Box<dyn FnOnce(&mut App, Result<Vec<u8>, ApiError>) + Send>;
+
+/// One workspace file image fetch (thumbnail or full resolution) held back by [`Backend::Null`].
+pub struct PendingFileImage {
+    /// File requested from `/files/{file}` or `/files/{file}/thumbnail`.
+    pub file: FileId,
+    /// Whether the thumbnail endpoint was requested (`true`) or the full file (`false`).
+    pub thumbnail: bool,
+    /// Workspace targeted by the fetch.
+    pub workspace: Option<WorkspaceId>,
+    /// Session generation captured when the fetch started.
+    session: u64,
+    /// Callback invoked on the UI thread with the decoded pixels or an error.
+    deliver: DeliverImage,
+}
+
+impl fmt::Debug for PendingFileImage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingFileImage")
+            .field("file", &self.file)
+            .field("thumbnail", &self.thumbnail)
+            .field("workspace", &self.workspace)
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingFileImage {
+    /// Delivers `answer` to `app` when the session that started this fetch is still current.
+    pub fn deliver(self, app: &mut App, answer: Result<Pixels, ApiError>) {
+        if !app.backend.is_session(self.session) {
+            return;
+        }
+        (self.deliver)(app, answer);
+        app.changed();
+    }
+}
+
+/// One bounded workspace text/code file fetch held back by [`Backend::Null`].
+pub struct PendingFileText {
+    /// File requested from `/files/{file}`.
+    pub file: FileId,
+    /// Maximum bytes allowed for this fetch.
+    pub max_bytes: usize,
+    /// Workspace targeted by the fetch.
+    pub workspace: Option<WorkspaceId>,
+    /// Session generation captured when the fetch started.
+    session: u64,
+    /// Callback invoked on the UI thread with the raw bytes or an error.
+    deliver: DeliverFileText,
+}
+
+impl fmt::Debug for PendingFileText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingFileText")
+            .field("file", &self.file)
+            .field("max_bytes", &self.max_bytes)
+            .field("workspace", &self.workspace)
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingFileText {
+    /// Delivers `answer` to `app` when the session that started this fetch is still current.
+    pub fn deliver(self, app: &mut App, answer: Result<Vec<u8>, ApiError>) {
+        if !app.backend.is_session(self.session) {
+            return;
+        }
+        (self.deliver)(app, answer);
+        app.changed();
+    }
+}
+
+/// Type-erased callback for a held-back [`Backend::Null`] download progress update.
+type DeliverDownloadProgress = Box<dyn Fn(&mut App, DownloadProgress) + Send>;
+
+/// Type-erased callback for a held-back [`Backend::Null`] download completion.
+type DeliverDownloadDone = Box<dyn FnOnce(&mut App, Result<PathBuf, ApiError>, Option<&mut Tx>) + Send>;
+
+/// One streaming file download held back by [`Backend::Null`] so tests can drive progress,
+/// completion, failure, and cancellation without talking to a server.
+pub struct PendingDownload {
+    /// Local download identifier.
+    pub id: u64,
+    /// File being downloaded.
+    pub file: FileId,
+    /// Destination directory where the file would be saved.
+    pub dest_dir: PathBuf,
+    /// Display filename requested by the download.
+    pub name: String,
+    /// Expected total bytes, if known.
+    pub expected_size: Option<u64>,
+    /// Workspace targeted by the download.
+    pub workspace: Option<WorkspaceId>,
+    /// Session generation captured when the download started.
+    session: u64,
+    /// Shared cancellation flag flipped when the app cancels this download or switches sessions.
+    cancelled: Arc<AtomicBool>,
+    /// Callback invoked on simulated progress updates.
+    on_progress: DeliverDownloadProgress,
+    /// Callback invoked once when the simulated download finishes or fails.
+    on_done: DeliverDownloadDone,
+}
+
+// Custom `Debug` omits filenames and paths so neither can reach a log.
+impl fmt::Debug for PendingDownload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingDownload")
+            .field("id", &self.id)
+            .field("file", &self.file)
+            .field("expected_size", &self.expected_size)
+            .field("workspace", &self.workspace)
+            .field("cancelled", &self.is_cancelled())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingDownload {
+    /// Whether the app cancelled this download or left the session that started it.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Delivers a progress snapshot to `app` when the download has not been cancelled and its
+    /// session is still current.
+    pub fn progress(&self, app: &mut App, received: u64, total: Option<u64>) {
+        if self.is_cancelled() || !app.backend.is_session(self.session) {
+            return;
+        }
+        (self.on_progress)(app, DownloadProgress { received, total });
+    }
+
+    /// Delivers the final download result to `app` (and optional `tx`) when the download has not
+    /// been cancelled and its session is still current.
+    pub fn finish(self, app: &mut App, answer: Result<PathBuf, ApiError>, tx: Option<&mut Tx>) {
+        if self.is_cancelled() || !app.backend.is_session(self.session) {
+            return;
+        }
+        if let Backend::Null(null) = &mut app.backend {
+            null.download_cancels.remove(&self.id);
+        }
+        (self.on_done)(app, answer, tx);
+        app.changed();
+    }
+}
+
 /// Offline backend used by snapshots, demos, and tests.
 ///
-/// Records method names, pending API calls, gateway follow state, streaming uploads, preview image
-/// fetches, emoji image downloads, delayed timers, and background jobs so tests can inspect
+/// Records method names, pending API calls, gateway follow state, streaming uploads, streaming
+/// downloads, preview, file, and emoji fetches, delayed timers, and background jobs so tests can inspect
 /// requests and deliver answers in any order.
 #[derive(Default)]
 pub struct Null {
@@ -255,8 +406,16 @@ pub struct Null {
     uploads: Vec<PendingUpload>,
     /// Active upload cancellation flags indexed by attachment ID.
     upload_cancels: HashMap<u64, Arc<AtomicBool>>,
+    /// In-flight downloads waiting for a test to drive progress or finish them.
+    downloads: Vec<PendingDownload>,
+    /// Active download cancellation flags indexed by download ID.
+    download_cancels: HashMap<u64, Arc<AtomicBool>>,
     /// In-flight preview-image fetches waiting for a test to inspect or deliver them.
     images: Vec<PendingImage>,
+    /// In-flight workspace file image fetches waiting for a test to inspect or deliver them.
+    file_images: Vec<PendingFileImage>,
+    /// In-flight workspace file text fetches waiting for a test to inspect or deliver them.
+    file_texts: Vec<PendingFileText>,
     /// In-flight custom emoji image downloads waiting for a test to deliver bytes or errors.
     emoji_fetches: Vec<PendingEmojiFetch>,
     /// Background closures queued by [`Backend::background`] for tests to run on demand.
@@ -289,6 +448,8 @@ pub struct Live {
     session: u64,
     /// Running file uploads keyed by local attachment ID; dropping a handle stops its transfer.
     uploads: HashMap<u64, (UploadHandle, Arc<AtomicBool>)>,
+    /// Running file downloads keyed by local download ID; dropping a handle stops its transfer.
+    downloads: HashMap<u64, (DownloadHandle, Arc<AtomicBool>)>,
 }
 
 impl fmt::Debug for Backend {
@@ -310,15 +471,25 @@ impl Backend {
     /// One that calls a server from `runtime`, and reports back to `window`.
     #[must_use]
     pub fn live(runtime: Handle, window: Window) -> Self {
-        Self::Live(Live { runtime, window, api: None, gateway: None, gateway_generation: 0, session: 0, uploads: HashMap::new() })
+        Self::Live(Live {
+            runtime,
+            window,
+            api: None,
+            gateway: None,
+            gateway_generation: 0,
+            session: 0,
+            uploads: HashMap::new(),
+            downloads: HashMap::new(),
+        })
     }
 
     /// Makes later calls with `api`: a server, an account and a workspace. `None` after signing out.
     ///
-    /// Advances the session generation and cancels any running uploads so answers from the
-    /// previous account or workspace are ignored.
+    /// Advances the session generation and cancels any running uploads and downloads so answers
+    /// from the previous account or workspace are ignored.
     pub fn set_api(&mut self, api: Option<Api>) {
         self.cancel_all_uploads();
+        self.cancel_all_downloads();
         match self {
             Self::Null(null) => {
                 null.workspace = api.as_ref().and_then(Api::workspace);
@@ -333,10 +504,11 @@ impl Backend {
 
     /// Changes only the targeted workspace on the active session, keeping the server and token.
     ///
-    /// Advances the session generation and cancels any running uploads so answers from the old
-    /// workspace are ignored.
+    /// Advances the session generation and cancels any running uploads and downloads so answers
+    /// from the old workspace are ignored.
     pub fn set_workspace(&mut self, workspace: Option<WorkspaceId>) {
         self.cancel_all_uploads();
+        self.cancel_all_downloads();
         match self {
             Self::Null(null) => {
                 null.workspace = workspace;
@@ -743,6 +915,276 @@ impl Backend {
         }
     }
 
+    /// Fetches a workspace file image (either its `/thumbnail` or the full `/files/{id}` bytes),
+    /// decodes it off the UI thread with `decode`, and delivers the result to `done` on the UI
+    /// thread when the session is still current.
+    pub fn fetch_file_image(
+        &mut self,
+        file: FileId,
+        thumbnail: bool,
+        max_bytes: usize,
+        decode: fn(&[u8]) -> Result<Pixels, ApiError>,
+        done: impl FnOnce(&mut App, Result<Pixels, ApiError>) + Send + 'static,
+    ) {
+        match self {
+            Self::Null(null) => {
+                null.file_images.push(PendingFileImage {
+                    file,
+                    thumbnail,
+                    workspace: null.workspace,
+                    session: null.session,
+                    deliver: Box::new(done),
+                });
+            }
+            Self::Live(live) => {
+                let Some(api) = live.api.clone() else { return };
+                let session = live.session;
+                let window = Arc::clone(&live.window);
+                let runtime = live.runtime.clone();
+                live.runtime.spawn(async move {
+                    let answer = match api.get_file_bytes(file, thumbnail, None, max_bytes).await {
+                        Ok(bytes) => match runtime.spawn_blocking(move || decode(&bytes)).await {
+                            Ok(decoded) => decoded,
+                            Err(_) => Err(ApiError::new(rivet_core::ErrorCode::Unreachable, "Couldn't decode the image.")),
+                        },
+                        Err(error) => Err(error),
+                    };
+                    if let Some(window) = window.get() {
+                        window.update(move |app, _| {
+                            if app.backend.is_session(session) {
+                                done(app, answer);
+                                app.changed();
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    }
+
+    /// Removes and returns the oldest held-back workspace file image fetch on [`Backend::Null`].
+    pub fn take_file_image(&mut self) -> Option<PendingFileImage> {
+        let Self::Null(null) = self else { return None };
+        if null.file_images.is_empty() { None } else { Some(null.file_images.remove(0)) }
+    }
+
+    /// Removes and returns the held-back workspace file image fetch matching `(file, thumbnail)`.
+    pub fn take_file_image_for(&mut self, file: FileId, thumbnail: bool) -> Option<PendingFileImage> {
+        let Self::Null(null) = self else { return None };
+        let pos = null.file_images.iter().position(|req| req.file == file && req.thumbnail == thumbnail)?;
+        Some(null.file_images.remove(pos))
+    }
+
+    /// How many held-back workspace file image fetches are waiting on [`Backend::Null`].
+    #[must_use]
+    pub fn file_image_count(&self) -> usize {
+        match self {
+            Self::Null(null) => null.file_images.len(),
+            Self::Live(_) => 0,
+        }
+    }
+
+    /// Fetches up to `max_bytes` of a workspace text or code file off the UI thread (sending an
+    /// HTTP `Range` request and enforcing `max_bytes` client-side), delivering the bytes to `done`.
+    pub fn fetch_file_text(
+        &mut self,
+        file: FileId,
+        max_bytes: usize,
+        done: impl FnOnce(&mut App, Result<Vec<u8>, ApiError>) + Send + 'static,
+    ) {
+        match self {
+            Self::Null(null) => {
+                null.file_texts.push(PendingFileText {
+                    file,
+                    max_bytes,
+                    workspace: null.workspace,
+                    session: null.session,
+                    deliver: Box::new(done),
+                });
+            }
+            Self::Live(live) => {
+                let Some(api) = live.api.clone() else { return };
+                let session = live.session;
+                let window = Arc::clone(&live.window);
+                let range_end = max_bytes.saturating_sub(1);
+                live.runtime.spawn(async move {
+                    let answer = api.get_file_bytes(file, false, Some(range_end), max_bytes).await;
+                    if let Some(window) = window.get() {
+                        window.update(move |app, _| {
+                            if app.backend.is_session(session) {
+                                done(app, answer);
+                                app.changed();
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    }
+
+    /// Removes and returns the oldest held-back file-text fetch on [`Backend::Null`].
+    pub fn take_file_text(&mut self) -> Option<PendingFileText> {
+        let Self::Null(null) = self else { return None };
+        if null.file_texts.is_empty() { None } else { Some(null.file_texts.remove(0)) }
+    }
+
+    /// Removes and returns the oldest held-back file-text fetch matching `file` on
+    /// [`Backend::Null`].
+    pub fn take_file_text_for(&mut self, file: FileId) -> Option<PendingFileText> {
+        let Self::Null(null) = self else { return None };
+        let pos = null.file_texts.iter().position(|pending| pending.file == file)?;
+        Some(null.file_texts.remove(pos))
+    }
+
+    /// How many held-back file-text fetches are waiting on [`Backend::Null`].
+    #[must_use]
+    pub fn file_text_count(&self) -> usize {
+        match self {
+            Self::Null(null) => null.file_texts.len(),
+            Self::Live(_) => 0,
+        }
+    }
+
+    /// Starts a streaming file download identified by `id`, writing safely to a temporary file
+    /// inside `dest_dir` and reporting progress and completion on the UI thread.
+    #[expect(clippy::too_many_arguments, reason = "mirrors `Backend::upload` with file ID, destination, name, size, and callbacks")]
+    pub fn download_file(
+        &mut self,
+        id: u64,
+        file: FileId,
+        dest_dir: PathBuf,
+        name: String,
+        expected_size: Option<u64>,
+        on_progress: impl Fn(&mut App, DownloadProgress) + Send + Sync + 'static,
+        on_done: impl FnOnce(&mut App, Result<PathBuf, ApiError>, Option<&mut Tx>) + Send + 'static,
+    ) {
+        self.cancel_download(id);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        match self {
+            Self::Null(null) => {
+                null.download_cancels.insert(id, Arc::clone(&cancelled));
+                null.downloads.push(PendingDownload {
+                    id,
+                    file,
+                    dest_dir,
+                    name,
+                    expected_size,
+                    workspace: null.workspace,
+                    session: null.session,
+                    cancelled,
+                    on_progress: Box::new(on_progress),
+                    on_done: Box::new(on_done),
+                });
+            }
+            Self::Live(live) => {
+                let Some(api) = live.api.clone() else { return };
+                let session = live.session;
+                let window = Arc::clone(&live.window);
+                let guard = live.runtime.enter();
+                let (handle, mut events) = download::download(api, file, dest_dir, name, expected_size);
+                drop(guard);
+                live.downloads.insert(id, (handle, Arc::clone(&cancelled)));
+                let on_progress: Arc<dyn Fn(&mut App, DownloadProgress) + Send + Sync> = Arc::new(on_progress);
+                let mut on_done = Some(on_done);
+                live.runtime.spawn(async move {
+                    while let Some(event) = events.recv().await {
+                        if cancelled.load(Ordering::Acquire) {
+                            break;
+                        }
+                        match event {
+                            DownloadEvent::Progress(progress) => {
+                                let Some(window) = window.get() else { return };
+                                let on_progress = Arc::clone(&on_progress);
+                                let cancelled = Arc::clone(&cancelled);
+                                window.update(move |app, _| {
+                                    if !cancelled.load(Ordering::Acquire) && app.backend.is_session(session) {
+                                        on_progress(app, progress);
+                                    }
+                                });
+                            }
+                            DownloadEvent::Finished(answer) => {
+                                let Some(window) = window.get() else { return };
+                                let done = on_done.take();
+                                let cancelled = Arc::clone(&cancelled);
+                                window.update(move |app, tx| {
+                                    if let Self::Live(live) = &mut app.backend
+                                        && live.downloads.get(&id).is_some_and(|(_, flag)| Arc::ptr_eq(flag, &cancelled))
+                                    {
+                                        live.downloads.remove(&id);
+                                    }
+                                    if !cancelled.load(Ordering::Acquire)
+                                        && app.backend.is_session(session)
+                                        && let Some(done) = done
+                                    {
+                                        done(app, answer, Some(tx));
+                                        app.changed();
+                                    }
+                                });
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    /// Cancels the running download for `id`, dropping its handle and cleaning up its `.part` file.
+    pub fn cancel_download(&mut self, id: u64) {
+        match self {
+            Self::Null(null) => {
+                if let Some(flag) = null.download_cancels.remove(&id) {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            Self::Live(live) => {
+                if let Some((handle, flag)) = live.downloads.remove(&id) {
+                    flag.store(true, Ordering::Release);
+                    handle.cancel();
+                }
+            }
+        }
+    }
+
+    /// Cancels every running download on this backend.
+    pub fn cancel_all_downloads(&mut self) {
+        match self {
+            Self::Null(null) => {
+                for (_, flag) in null.download_cancels.drain() {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+            Self::Live(live) => {
+                for (_, (handle, flag)) in live.downloads.drain() {
+                    flag.store(true, Ordering::Release);
+                    handle.cancel();
+                }
+            }
+        }
+    }
+
+    /// Removes and returns the oldest held-back download on [`Backend::Null`].
+    pub fn take_download(&mut self) -> Option<PendingDownload> {
+        let Self::Null(null) = self else { return None };
+        if null.downloads.is_empty() { None } else { Some(null.downloads.remove(0)) }
+    }
+
+    /// Removes and returns the held-back download matching `file` on [`Backend::Null`].
+    pub fn take_download_for(&mut self, file: FileId) -> Option<PendingDownload> {
+        let Self::Null(null) = self else { return None };
+        let pos = null.downloads.iter().position(|dl| dl.file == file)?;
+        Some(null.downloads.remove(pos))
+    }
+
+    /// How many held-back downloads are currently waiting on [`Backend::Null`].
+    #[must_use]
+    pub fn download_count(&self) -> usize {
+        match self {
+            Self::Null(null) => null.downloads.len(),
+            Self::Live(_) => 0,
+        }
+    }
+
     /// Tells the gateway something, if it's connected.
     pub fn tell(&self, frame: ClientFrame) {
         if let Self::Live(Live { gateway: Some(gateway), .. }) = self {
@@ -866,8 +1308,12 @@ impl Backend {
             null.pending.clear();
             null.uploads.clear();
             null.upload_cancels.clear();
+            null.downloads.clear();
+            null.download_cancels.clear();
             null.delayed.clear();
             null.images.clear();
+            null.file_images.clear();
+            null.file_texts.clear();
             null.emoji_fetches.clear();
         }
     }

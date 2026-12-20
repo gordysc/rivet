@@ -316,6 +316,44 @@ pub fn workspace_invite(to: &str, workspace: &str, inviter: &str, code: &str, da
     }
 }
 
+/// Notification sent to app managers when repeated delivery failures automatically pause an app's
+/// outgoing event subscription. Never includes receiver URLs, secrets, or event payloads.
+#[must_use]
+pub fn app_events_paused(to: &str, workspace: &str, app_name: &str, reason: &str) -> Outgoing {
+    let workspace = one_line(workspace);
+    let app_name = one_line(app_name);
+    let reason = one_line(reason);
+    Outgoing {
+        to: to.to_owned(),
+        kind: "app_events_paused",
+        subject: format!("Event delivery paused for {app_name} in {workspace}"),
+        body: format!(
+            "Rivet paused outgoing event delivery for {app_name} in {workspace}.\n\n\
+             Reason: {reason}\n\n\
+             Fix the receiver, then resume delivery with apps.setEventsPaused or update the subscription with apps.setEvents.\n"
+        ),
+    }
+}
+
+/// Notification sent to app managers when a receiver answers HTTP 410 Gone and ends an app's
+/// outgoing event subscription. Never includes receiver URLs, secrets, or event payloads.
+#[must_use]
+pub fn app_events_ended(to: &str, workspace: &str, app_name: &str, reason: &str) -> Outgoing {
+    let workspace = one_line(workspace);
+    let app_name = one_line(app_name);
+    let reason = one_line(reason);
+    Outgoing {
+        to: to.to_owned(),
+        kind: "app_events_ended",
+        subject: format!("Event subscription ended for {app_name} in {workspace}"),
+        body: format!(
+            "Rivet ended the outgoing event subscription for {app_name} in {workspace}.\n\n\
+             Reason: {reason}\n\n\
+             Configure a new subscription with apps.setEvents if this app should receive events again.\n"
+        ),
+    }
+}
+
 /// Strips line breaks from display names so greetings stay on one line.
 fn one_line(text: &str) -> String {
     text.chars().map(|c| if c == '\r' || c == '\n' { ' ' } else { c }).collect()

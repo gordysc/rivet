@@ -616,6 +616,7 @@ mod tests {
             seq: EventSeq(10),
             author,
             text: text.into(),
+            blocks: Vec::new(),
             kind: MessageKind::Text,
             thread: None,
             broadcast: false,
@@ -1125,6 +1126,7 @@ mod tests {
             author: bob,
             created_at: Timestamp::UNIX_EPOCH,
             text: "Time to deploy now!".into(),
+            blocks: Vec::new(),
             files: Vec::new(),
         };
         let mut forwarded_only = make_message(channel, bob, "FYI");

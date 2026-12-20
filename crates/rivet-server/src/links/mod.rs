@@ -16,7 +16,7 @@
 /// Pure IP address checks blocking private, loopback, metadata, and special-purpose ranges.
 pub mod addr;
 /// Safe HTTP/1.1 + rustls outbound fetcher with DNS pinning, redirect caps, and bounded decoding.
-mod fetch;
+pub(crate) mod fetch;
 /// HTML5 `<meta>` and `<title>` metadata extractor with entity decoding and length clamping.
 mod html;
 
@@ -36,7 +36,7 @@ use rivet_core::links::{
     Expand, ExpandOutput, LinkPreview, MAX_EXPAND_MESSAGES, MAX_EXPANSIONS_PER_MESSAGE, MAX_PREVIEWS_PER_MESSAGE, MAX_URL_LEN,
     MessageExpansion, MessageLink, RemovePreview, message_links, preview_image_path,
 };
-use rivet_core::message::{Message, MessageKind};
+use rivet_core::message::Message;
 use rivet_core::workspace::Role;
 use rivet_core::{ApiError, ChannelId, Empty, Event, MemberId, MessageId, PreviewImageId, WorkspaceId, markup};
 use sha2::{Digest as _, Sha256};
@@ -166,6 +166,18 @@ impl LinkRuntime {
             max_image_bytes: self.options.max_image_bytes,
             allowed_loopback_targets: self.options.allowed_loopback_targets.clone(),
         }
+    }
+
+    /// Builds a [`FetchConfig`] for safely fetching external app block images, merging any
+    /// test-only loopback targets configured on app events.
+    pub(crate) fn image_fetch_config(&self, extra_loopback: &[SocketAddr]) -> FetchConfig {
+        let mut config = self.fetch_config();
+        for &addr in extra_loopback {
+            if !config.allowed_loopback_targets.contains(&addr) {
+                config.allowed_loopback_targets.push(addr);
+            }
+        }
+        config
     }
 }
 
@@ -499,7 +511,7 @@ async fn expand(app: App, actor: Actor, req: Expand) -> Result<ExpandOutput> {
           where m.workspace_id = $1
             and m.id = any($2)
             and m.deleted_at is null
-            and m.kind = 'text'
+            and m.kind in ('text', 'action')
             and (
                 exists (select from channel_members cm where cm.channel_id = c.id and cm.member_id = $3)
                 or (c.kind = 'public' and $4)
@@ -537,7 +549,7 @@ async fn expand(app: App, actor: Actor, req: Expand) -> Result<ExpandOutput> {
 /// When Postgres fails.
 pub(crate) async fn expand_for_messages(db: &mut PgConnection, actor: &Actor, messages: &[Message]) -> Result<Vec<MessageExpansion>> {
     let sources: Vec<(MessageId, &str)> =
-        messages.iter().filter(|m| !m.deleted && m.kind == MessageKind::Text).map(|m| (m.id, m.text.as_str())).collect();
+        messages.iter().filter(|m| !m.deleted && m.kind.is_user()).map(|m| (m.id, m.text.as_str())).collect();
     expand_for_source_texts(db, actor, &sources).await
 }
 
@@ -582,7 +594,7 @@ async fn expand_for_source_texts(db: &mut PgConnection, actor: &Actor, sources: 
           where m.workspace_id = $1
             and m.id = any($2)
             and m.deleted_at is null
-            and m.kind = 'text'
+            and m.kind in ('text', 'action')
             and (
                 exists (select from channel_members cm where cm.channel_id = c.id and cm.member_id = $3)
                 or (c.kind = 'public' and $4)
@@ -917,7 +929,7 @@ async fn job_still_relevant(app: &App, workspace: WorkspaceId, message_id: Messa
           where m.id = $1
             and m.workspace_id = $2
             and m.deleted_at is null
-            and m.kind = 'text'
+            and m.kind in ('text', 'action')
             and c.archived_at is null",
     )
     .bind(message_id)
@@ -1191,7 +1203,7 @@ async fn attach_preview(app: &App, job: &ClaimedJob, preview: &CachedPreview) ->
           where m.id = $1
             and m.workspace_id = $2
             and m.deleted_at is null
-            and m.kind = 'text'
+            and m.kind in ('text', 'action')
             and c.archived_at is null",
     )
     .bind(job.message_id)

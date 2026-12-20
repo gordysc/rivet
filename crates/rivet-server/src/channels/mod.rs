@@ -10,6 +10,7 @@ use rivet_core::channel::{
     Browse, BrowseEntry, BrowseFilter, BrowseOutput, Channel, ChannelEntry, ChannelKind, Create, MAX_PURPOSE, Membership, OpenDirect,
     Permissions, normalize_name,
 };
+use rivet_core::compliance::RetentionPolicy;
 use rivet_core::notify::{ChannelLevel, ChannelOverride};
 use rivet_core::workspace::{Role, WhoCan};
 use rivet_core::{ApiError, ChannelId, Event, EventSeq, MemberId};
@@ -74,6 +75,8 @@ pub(crate) struct ChannelRow {
     dm_members: Vec<MemberId>,
     /// Sequence position of the newest visible message.
     last_seq: EventSeq,
+    /// Per-channel retention override (`None` = inherit, `Some(0)` = forever, `Some(n)` = N days).
+    retention_days: Option<i32>,
 }
 
 impl From<ChannelRow> for Channel {
@@ -91,6 +94,7 @@ impl From<ChannelRow> for Channel {
             member_count: row.member_count,
             dm_members: row.dm_members,
             last_seq: row.last_seq,
+            retention: RetentionPolicy::from_channel_db(row.retention_days),
         }
     }
 }
@@ -217,7 +221,11 @@ pub(crate) async fn entry(db: &mut PgConnection, channel: ChannelId, member: Mem
 }
 
 /// Loads one [`Channel`] by ID from `channel_view`.
-async fn fetch(db: &mut PgConnection, channel: ChannelId) -> Result<Channel> {
+///
+/// # Errors
+///
+/// When the channel does not exist or the database fails.
+pub(crate) async fn fetch(db: &mut PgConnection, channel: ChannelId) -> Result<Channel> {
     let row: ChannelRow = sqlx::query_as("select * from channel_view where id = $1").bind(channel).fetch_one(db).await?;
     Ok(row.into())
 }
@@ -229,11 +237,26 @@ async fn fetch(db: &mut PgConnection, channel: ChannelId) -> Result<Channel> {
 ///
 /// When the database does.
 pub async fn add(change: &mut Change, channel: ChannelId, member: MemberId, now: Timestamp) -> Result<ChannelEntry> {
-    sqlx::query("insert into channel_members (channel_id, member_id, last_read) select id, $2, last_seq from channels where id = $1")
-        .bind(channel)
-        .bind(member)
-        .execute(change.db())
-        .await?;
+    add_tagged(change, channel, member, now, None).await
+}
+
+/// Puts `member` into `channel` and logs the channel update with an optional outgoing app event tag
+/// (used by [`create`] to tag `"channel.created"`).
+async fn add_tagged(
+    change: &mut Change,
+    channel: ChannelId,
+    member: MemberId,
+    now: Timestamp,
+    app_event_kind: Option<&str>,
+) -> Result<ChannelEntry> {
+    sqlx::query(
+        "insert into channel_members (channel_id, member_id, last_read, joined_seq)
+         select id, $2, last_seq, last_seq from channels where id = $1",
+    )
+    .bind(channel)
+    .bind(member)
+    .execute(change.db())
+    .await?;
     sqlx::query("update channels set member_count = member_count + 1 where id = $1").bind(channel).execute(change.db()).await?;
     // Introduce any unseen channel peers to guests before `ChannelJoined` arrives on the gateway.
     members::introduce_on_join(change, channel, &[member]).await?;
@@ -243,7 +266,7 @@ pub async fn add(change: &mut Change, channel: ChannelId, member: MemberId, now:
     // Restore followed threads in this channel in the same order as `channels.invite`.
     threads::on_channel_access_restored(change, change.workspace(), channel, entry.channel.kind, &[member], now).await?;
     lists::on_channel_members_added(change, channel, &[member]).await?;
-    announce(change, entry.channel.clone()).await?;
+    announce_tagged(change, entry.channel.clone(), app_event_kind).await?;
     Ok(entry)
 }
 
@@ -258,8 +281,8 @@ pub(crate) async fn add_many(change: &mut Change, channel: ChannelId, candidates
         return Ok(Vec::new());
     }
     let added: Vec<MemberId> = sqlx::query_scalar(
-        "insert into channel_members (channel_id, member_id, last_read)
-         select c.id, m, c.last_seq from channels c, unnest($2::uuid[]) as m where c.id = $1
+        "insert into channel_members (channel_id, member_id, last_read, joined_seq)
+         select c.id, m, c.last_seq, c.last_seq from channels c, unnest($2::uuid[]) as m where c.id = $1
          on conflict (channel_id, member_id) do nothing
          returning member_id",
     )
@@ -308,6 +331,7 @@ pub async fn remove(change: &mut Change, channel: ChannelId, member: MemberId) -
     sqlx::query("update channels set member_count = member_count - 1 where id = $1").bind(channel).execute(change.db()).await?;
     change.log(Audience::Member(member), &Event::ChannelLeft { channel }).await?;
     lists::on_channel_member_removed(change, channel, member).await?;
+    crate::activity::on_access_changed(change, change.workspace(), member, Timestamp::now()).await?;
     groups::refresh_for_guests(change, channel, &[member]).await?;
     let updated = fetch(change.db(), channel).await?;
     announce(change, updated).await?;
@@ -321,9 +345,19 @@ pub async fn remove(change: &mut Change, channel: ChannelId, member: MemberId) -
 ///
 /// When the database does.
 pub async fn announce(change: &mut Change, channel: Channel) -> Result<()> {
+    announce_tagged(change, channel, None).await
+}
+
+/// Tells everyone who may see a channel what it's like now, tagging only the primary event row
+/// with `app_event_kind` so guest-only copies never produce duplicate outgoing app events.
+///
+/// # Errors
+///
+/// When the database does.
+pub(crate) async fn announce_tagged(change: &mut Change, channel: Channel, app_event_kind: Option<&str>) -> Result<()> {
     let audience = Audience::Channel(channel.id);
     if channel.kind == ChannelKind::Public {
-        change.log(Audience::Regulars, &Event::ChannelUpdated { channel: channel.clone() }).await?;
+        change.log_tagged(Audience::Regulars, &Event::ChannelUpdated { channel: channel.clone() }, app_event_kind).await?;
         // Guests in the channel aren't among the regulars, so they're told as its members.
         let guests: bool = sqlx::query_scalar(
             "select exists(select from channel_members cm join members m on m.id = cm.member_id where cm.channel_id = $1 and m.role = 'guest')",
@@ -334,8 +368,9 @@ pub async fn announce(change: &mut Change, channel: Channel) -> Result<()> {
         if !guests {
             return Ok(());
         }
+        return change.log(audience, &Event::ChannelUpdated { channel }).await;
     }
-    change.log(audience, &Event::ChannelUpdated { channel }).await
+    change.log_tagged(audience, &Event::ChannelUpdated { channel }, app_event_kind).await
 }
 
 /// Escapes SQL `ilike` wildcards so people search for what they type.
@@ -387,7 +422,7 @@ async fn create(app: App, actor: Actor, req: Create) -> Result<ChannelEntry> {
         }
         Err(error) => return Err(error.into()),
     }
-    let entry = add(&mut change, id, actor.member, now).await?;
+    let entry = add_tagged(&mut change, id, actor.member, now, Some("channel.created")).await?;
     change.commit().await?;
     Ok(entry)
 }
@@ -501,7 +536,18 @@ async fn open_direct(app: App, actor: Actor, req: OpenDirect) -> Result<ChannelE
         .fetch_optional(change.db())
         .await?;
     if let Some(id) = existing {
-        return entry(change.db(), id, actor.member).await;
+        let is_member: bool = sqlx::query_scalar("select exists(select from channel_members where channel_id = $1 and member_id = $2)")
+            .bind(id)
+            .bind(actor.member)
+            .fetch_one(change.db())
+            .await?;
+        if is_member {
+            return entry(change.db(), id, actor.member).await;
+        }
+        if !members::all_visible(change.db(), &actor, &members).await? {
+            return Err(ApiError::not_found("Someone you chose isn't in this workspace any more.").into());
+        }
+        return Err(ApiError::forbidden("You can't open a direct message that you are no longer a member of.").into());
     }
     if !members::all_visible(change.db(), &actor, &members).await? {
         return Err(ApiError::not_found("Someone you chose isn't in this workspace any more.").into());

@@ -808,7 +808,16 @@ impl App {
             return;
         }
         let nonce = Uuid::new_v4();
-        let post = Post { channel: target.channel, text, thread: target.thread, broadcast: false, nonce, files: Vec::new() };
+        let post = Post {
+            channel: target.channel,
+            text,
+            thread: target.thread,
+            broadcast: false,
+            nonce,
+            files: Vec::new(),
+            kind: Default::default(),
+            blocks: Vec::new(),
+        };
         self.dismiss_conversation_notice(NoticeKey { workspace: target.workspace, channel: target.channel, thread: target.thread });
 
         let same_workspace = self.home.as_ref().is_some_and(|home| home.store.workspace().id == target.workspace);

@@ -21,9 +21,9 @@ use image::codecs::jpeg::JpegEncoder;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader, Limits};
 use rivet_core::apps::BotScope;
-use rivet_core::file::{Delete, File, FileKind, List, ListOutput, Rename, clean_name};
+use rivet_core::file::{Delete, File, FileKind, FileShare, List, ListOutput, MAX_NAME, Rename, clean_name};
 use rivet_core::workspace::Role;
-use rivet_core::{ApiError, ChannelId, Empty, ErrorCode, Event, FileId, MemberId, MessageId, WorkspaceId};
+use rivet_core::{ApiError, ChannelId, Empty, ErrorCode, Event, EventSeq, FileId, MemberId, MessageId, WorkspaceId};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgConnection, PgPool};
@@ -39,14 +39,14 @@ use crate::metrics::{Metrics, Worker};
 use crate::ops::Drain;
 use crate::rpc::Rpc;
 use crate::storage::Storage;
-use crate::{App, Error, Result, messages, reminders, scheduled};
+use crate::{App, Error, Result, compliance, messages, reminders, scheduled};
 
 /// Files returned on one page of `files.list`.
 const PAGE: usize = 50;
 /// Leading bytes inspected to sniff a file's type.
-const SNIFF_BYTES: usize = 8 * 1024;
+pub(crate) const SNIFF_BYTES: usize = 8 * 1024;
 /// Largest image (in encoded bytes) we read into memory to build a thumbnail.
-const MAX_THUMBNAIL_INPUT: u64 = 50 * 1024 * 1024;
+pub(crate) const MAX_THUMBNAIL_INPUT: u64 = 50 * 1024 * 1024;
 /// Maximum decoded image side in pixels, to block decompression bombs.
 const MAX_IMAGE_SIDE: u32 = 16_384;
 /// Maximum decoded pixel allocation in bytes (200 MiB), covering 48 MP phone photos while
@@ -440,20 +440,20 @@ async fn notify_file_messages(change: &mut Change, primary: Option<MessageId>, f
 }
 
 /// Output of [`make_thumbnail`].
-struct Thumbnail {
+pub(crate) struct Thumbnail {
     /// Original image width after EXIF rotation, in pixels.
-    width: i32,
+    pub(crate) width: i32,
     /// Original image height after EXIF rotation, in pixels.
-    height: i32,
+    pub(crate) height: i32,
     /// Encoded thumbnail bytes.
-    bytes: Bytes,
+    pub(crate) bytes: Bytes,
     /// MIME type of `bytes` (`image/jpeg` or `image/png`).
-    media_type: &'static str,
+    pub(crate) media_type: &'static str,
 }
 
 /// Decodes a raster image with strict size and memory limits, applies EXIF orientation, and scales
 /// it to fit within [`THUMBNAIL_MAX_SIDE`] pixels on its longer side.
-fn make_thumbnail(bytes: &[u8]) -> Option<Thumbnail> {
+pub(crate) fn make_thumbnail(bytes: &[u8]) -> Option<Thumbnail> {
     let mut limits = Limits::no_limits();
     limits.max_image_width = Some(MAX_IMAGE_SIDE);
     limits.max_image_height = Some(MAX_IMAGE_SIDE);
@@ -567,6 +567,13 @@ pub(crate) async fn load_readable_in(db: &mut PgConnection, actor: &Actor, id: F
                     and ff.workspace_id = $2
                     and (exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $3)
                          or (c.kind = 'public' and $4))
+             ) or exists(
+                 select from message_block_files mbf
+                   join channels c on c.id = mbf.channel_id and c.workspace_id = mbf.workspace_id
+                  where mbf.file_id = $1
+                    and mbf.workspace_id = $2
+                    and (exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $3)
+                         or (c.kind = 'public' and $4))
              )",
         )
         .bind(file.id)
@@ -663,22 +670,68 @@ pub(crate) async fn serve_object(
     }
 }
 
+/// Escapes PostgreSQL `ILIKE` wildcard characters (`\`, `%`, `_`) and wraps `input` in `%…%`
+/// for a case-insensitive substring match.
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('%');
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
 /// Lists shared files in channels the caller may read, filtered and paged newest first.
 async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
+    /// File row paired with the readable channel and message where it was shared.
+    #[derive(Debug, sqlx::FromRow)]
+    struct ListedFileRow {
+        /// Public fields of the file.
+        #[sqlx(flatten)]
+        file: FileRow,
+        /// Channel where the file is readable.
+        channel_id: Option<ChannelId>,
+        /// Message carrying or forwarding the file.
+        message_id: Option<MessageId>,
+        /// Thread root when shared in a thread reply.
+        thread_id: Option<MessageId>,
+        /// Workspace sequence number of `message_id`.
+        seq: Option<EventSeq>,
+    }
+
+    let pattern = match req.query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+        Some(raw) => {
+            if raw.contains('\0') {
+                return Err(ApiError::invalid("Search text can't contain null bytes.").into());
+            }
+            if raw.chars().count() > MAX_NAME {
+                return Err(ApiError::invalid(format!("Search text can be up to {MAX_NAME} characters.")).into());
+            }
+            Some(escape_like(raw))
+        }
+        None => None,
+    };
+
     let mut tx = app.snapshot().await?;
     let actor = actor.refresh(&mut tx, app.now()).await?;
     if let Some(channel) = req.channel {
         access(&mut tx, &actor, channel).await?;
     }
     let sees_public = actor.can_read_public_channels();
-    let mut rows: Vec<FileRow> = sqlx::query_as(
+    let mut rows: Vec<ListedFileRow> = sqlx::query_as(
         "with candidates as (
              (
                  select f.id, f.name, f.size, f.media_type, f.kind, f.width, f.height,
                         f.thumbnail_key is not null as has_thumbnail, f.uploaded_by, f.created_at,
+                        f.channel_id, f.message_id, m.thread_id, m.seq,
                         0::smallint as source_rank, f.message_id as source_msg
                    from files f
                    join channels c on c.id = f.channel_id
+                   left join messages m on m.id = f.message_id
                   where f.workspace_id = $1
                     and f.channel_id is not null
                     and (
@@ -688,19 +741,22 @@ async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
                     and ($4::uuid is null or f.channel_id = $4)
                     and ($5::uuid is null or f.uploaded_by = $5)
                     and ($6::text is null or f.kind = $6)
-                    and ($7::uuid is null or f.id < $7)
+                    and ($7::text is null or f.name ilike $7 escape '\\')
+                    and ($8::uuid is null or f.id < $8)
                   order by f.id desc
-                  limit $8
+                  limit $9
              )
              union all
              (
                  select distinct on (ff.file_id)
                         f.id, ff.name, f.size, f.media_type, f.kind, f.width, f.height,
                         f.thumbnail_key is not null as has_thumbnail, f.uploaded_by, f.created_at,
+                        ff.channel_id, ff.message_id, m.thread_id, m.seq,
                         1::smallint as source_rank, ff.message_id as source_msg
                    from forwarded_files ff
                    join files f on f.id = ff.file_id
                    join channels c on c.id = ff.channel_id
+                   left join messages m on m.id = ff.message_id
                   where ff.workspace_id = $1
                     and (
                         exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $2)
@@ -709,16 +765,18 @@ async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
                     and ($4::uuid is null or ff.channel_id = $4)
                     and ($5::uuid is null or f.uploaded_by = $5)
                     and ($6::text is null or f.kind = $6)
-                    and ($7::uuid is null or ff.file_id < $7)
+                    and ($7::text is null or ff.name ilike $7 escape '\\')
+                    and ($8::uuid is null or ff.file_id < $8)
                   order by ff.file_id desc, ff.message_id desc
-                  limit $8
+                  limit $9
              )
          )
          select distinct on (id)
-                id, name, size, media_type, kind, width, height, has_thumbnail, uploaded_by, created_at
+                id, name, size, media_type, kind, width, height, has_thumbnail, uploaded_by, created_at,
+                channel_id, message_id, thread_id, seq
            from candidates
           order by id desc, source_rank asc, source_msg desc
-          limit $8",
+          limit $9",
     )
     .bind(actor.workspace)
     .bind(actor.member)
@@ -726,6 +784,7 @@ async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
     .bind(req.channel)
     .bind(req.from)
     .bind(req.kind)
+    .bind(pattern)
     .bind(req.after)
     .bind(PAGE as i64 + 1)
     .fetch_all(&mut *tx)
@@ -734,8 +793,17 @@ async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
 
     let more = rows.len() > PAGE;
     rows.truncate(PAGE);
-    let next = rows.last().filter(|_| more).map(|r| r.id);
-    Ok(ListOutput { files: rows.into_iter().map(Into::into).collect(), next })
+    let next = rows.last().filter(|_| more).map(|r| r.file.id);
+    let mut files = Vec::with_capacity(rows.len());
+    let mut shares = Vec::with_capacity(rows.len());
+    for row in rows {
+        let file: File = row.file.into();
+        if let (Some(channel), Some(message)) = (row.channel_id, row.message_id) {
+            shares.push(FileShare { file: file.id, channel, message, thread: row.thread_id, seq: row.seq });
+        }
+        files.push(file);
+    }
+    Ok(ListOutput { files, next, shares })
 }
 
 /// Deletes a file (its uploader's own, or anyone's for an admin) and removes its bytes after commit.
@@ -755,6 +823,10 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     }
     refuse_if_archived(change.db(), &file).await?;
     let affected_scheduled = scheduled::ids_using_file(change.db(), actor.workspace, file.id).await?;
+    // Preserve the file in the hold vault before deleting its row when an active hold covers it,
+    // so `files_queue_deletions` keeps the stored bytes intact.
+    compliance::preserve_file_on_delete(&mut change, actor.workspace, file.id, app.now()).await?;
+
     // Collect forwarded messages before deleting `file` cascades their `forwarded_files` rows.
     let forwarded_msgs: Vec<MessageId> =
         sqlx::query_scalar("select distinct message_id from forwarded_files where file_id = $1 order by message_id")
@@ -769,6 +841,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     if let Some(thumb) = thumbnail_key {
         keys.push(thumb);
     }
+    let keys = compliance::unheld_storage_keys(change.db(), keys).await?;
 
     notify_file_messages(&mut change, file.message_id, &forwarded_msgs).await?;
     if !affected_scheduled.is_empty() {
@@ -875,31 +948,64 @@ async fn sweep_once_inner(
         if drain.is_some_and(Drain::is_stopping) {
             return Ok(report);
         }
-        // The `files_queue_deletions` trigger queues each deleted row's storage and thumbnail keys.
-        let removed: i64 = sqlx::query_scalar(
-            "with expired as (
-                 select id
-                   from files
-                  where message_id is null
-                    and not exists (select from scheduled_message_files smf where smf.file_id = files.id)
-                    and not exists (select from forwarded_files ff where ff.file_id = files.id)
-                    and not exists (select from list_item_values liv where liv.file_id = files.id)
-                    and created_at <= now() - make_interval(secs => $1)
-                    and not exists (select from workspaces w where w.icon_file_id = files.id)
-                  order by created_at
-                  limit $2
-                  for update skip locked
-             ),
-             removed as (
-                 delete from files where id in (select id from expired)
-                 returning 1
-             )
-             select count(*) from removed",
+        // Run preservation and deletion in one transaction across two statements so the
+        // `files_queue_deletions` trigger sees any newly inserted `preserved_files` rows.
+        let mut tx = db.begin().await?;
+        let expired: Vec<FileId> = sqlx::query_scalar(
+            "select id
+               from files
+              where message_id is null
+                and not exists (select from scheduled_message_files smf where smf.file_id = files.id)
+                and not exists (select from forwarded_files ff where ff.file_id = files.id)
+                and not exists (select from message_block_files mbf where mbf.file_id = files.id)
+                and not exists (select from list_item_values liv where liv.file_id = files.id)
+                and created_at <= now() - make_interval(secs => $1)
+                and not exists (select from workspaces w where w.icon_file_id = files.id)
+              order by created_at
+              limit $2
+              for update skip locked",
         )
         .bind(age_secs)
         .bind(SWEEP_BATCH)
-        .fetch_one(db)
+        .fetch_all(&mut *tx)
         .await?;
+        if expired.is_empty() {
+            tx.rollback().await?;
+            break;
+        }
+        // Generate UUIDv7 snapshot IDs in Rust so `preserved_files` stays time-ordered for paging.
+        let snapshot_ids: Vec<rivet_core::PreservedFileId> = (0..expired.len()).map(|_| rivet_core::PreservedFileId::new()).collect();
+        sqlx::query(
+            "insert into preserved_files (
+                 id, workspace_id, file_id, message_id, channel_id, author_id, uploaded_by,
+                 name, size, media_type, kind, width, height,
+                 storage_key, thumbnail_key, thumbnail_media_type, thumbnail_size,
+                 file_created_at, reason, captured_at
+             )
+             select batch.snapshot_id, f.workspace_id, f.id, null, null, f.uploaded_by, f.uploaded_by,
+                    f.name, f.size, f.media_type, f.kind, f.width, f.height,
+                    f.storage_key, f.thumbnail_key, f.thumbnail_media_type, f.thumbnail_size,
+                    f.created_at, 'expired', now()
+               from unnest($1::uuid[], $2::uuid[]) as batch(file_id, snapshot_id)
+               join files f on f.id = batch.file_id
+              where exists (
+                    select 1 from legal_holds h
+                     where h.workspace_id = f.workspace_id
+                       and h.released_at is null
+                       and h.target_kind = 'member'
+                       and h.target_id = f.uploaded_by
+                )",
+        )
+        .bind(&expired)
+        .bind(&snapshot_ids)
+        .execute(&mut *tx)
+        .await?;
+        let removed: i64 =
+            sqlx::query_scalar("with removed as (delete from files where id = any($1) returning 1) select count(*) from removed")
+                .bind(&expired)
+                .fetch_one(&mut *tx)
+                .await?;
+        tx.commit().await?;
         report.expired_files += u64::try_from(removed).unwrap_or_default();
         if removed < SWEEP_BATCH {
             break;
@@ -915,9 +1021,25 @@ async fn sweep_once_inner(
                 set retry_after = now() + interval '5 minutes'
               where storage_key in (
                   select storage_key
-                    from storage_deletions
-                   where retry_after <= now()
-                   order by created_at
+                    from storage_deletions sd
+                   where sd.retry_after <= now()
+                     and not exists (
+                         select 1 from files f
+                          where f.storage_key = sd.storage_key or f.thumbnail_key = sd.storage_key
+                     )
+                     and not exists (
+                         select 1 from preserved_files pf
+                          where pf.storage_key = sd.storage_key or pf.thumbnail_key = sd.storage_key
+                     )
+                     and not exists (
+                         select 1 from workspace_exports we
+                          where we.storage_key = sd.storage_key
+                     )
+                     and not exists (
+                         select 1 from workspace_imports wi
+                          where wi.storage_key = sd.storage_key
+                     )
+                   order by sd.created_at
                    limit $1
                    for update skip locked
               )
@@ -975,7 +1097,7 @@ pub(crate) async fn run_sweep(db: PgPool, storage: Storage, metrics: Arc<Metrics
 }
 
 /// Infers a file's MIME type and [`FileKind`] from its leading bytes alone.
-fn sniff(head: &[u8]) -> (&'static str, FileKind) {
+pub(crate) fn sniff(head: &[u8]) -> (&'static str, FileKind) {
     if let Some(kind) = infer::get(head) {
         let mime = kind.mime_type();
         return (mime, classify_mime(mime));
@@ -1017,14 +1139,14 @@ fn classify_mime(mime: &str) -> FileKind {
 }
 
 /// Whether `media_type` is safe to show inline in a browser. Never SVG or HTML.
-fn is_inline_safe(media_type: &str) -> bool {
+pub(crate) fn is_inline_safe(media_type: &str) -> bool {
     matches!(media_type, "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp" | "image/avif" | "application/pdf")
         || media_type.starts_with("video/")
         || media_type.starts_with("audio/")
 }
 
 /// Whether the `image` crate features enabled here can decode and thumbnail this type.
-fn is_thumbnailable(media_type: &str) -> bool {
+pub(crate) fn is_thumbnailable(media_type: &str) -> bool {
     matches!(media_type, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
 }
 
@@ -1073,7 +1195,7 @@ fn is_rfc5987_attr_char(byte: u8) -> bool {
 
 /// A quoted ETag derived from the file's ID and display name, so renaming busts caches while
 /// keeping internal storage keys out of responses.
-fn file_etag(id: FileId, name: &str, thumb: bool) -> String {
+pub(crate) fn file_etag(id: FileId, name: &str, thumb: bool) -> String {
     let mut hasher = Sha256::new();
     hasher.update(id.0.as_bytes());
     hasher.update([u8::from(thumb)]);

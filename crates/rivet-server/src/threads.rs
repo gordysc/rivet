@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use jiff::Timestamp;
 use rivet_core::channel::{Channel, ChannelKind};
+use rivet_core::compliance::RetentionPolicy;
 use rivet_core::message::Message;
 use rivet_core::thread::{
     DEFAULT_PAGE, Follow, FollowedThread, Get, GetOutput, List, ListOutput, MAX_PAGE, MarkRead, PREVIEW_REPLIES, ThreadEntry, ThreadState,
@@ -54,6 +55,8 @@ struct ChannelRow {
     dm_members: Vec<MemberId>,
     /// Position of the latest top-level or broadcast text message.
     last_seq: EventSeq,
+    /// Per-channel retention override (`None` = inherit, `Some(0)` = forever, `Some(n)` = N days).
+    retention_days: Option<i32>,
 }
 
 impl From<ChannelRow> for Channel {
@@ -71,6 +74,7 @@ impl From<ChannelRow> for Channel {
             member_count: row.member_count,
             dm_members: row.dm_members,
             last_seq: row.last_seq,
+            retention: RetentionPolicy::from_channel_db(row.retention_days),
         }
     }
 }
@@ -200,7 +204,9 @@ pub async fn unread_count(db: &mut PgConnection, workspace: WorkspaceId, member:
     Ok(count)
 }
 
-/// Updates thread-follow rows for people whose state changes on a new reply.
+/// Updates thread-follow rows for people whose state changes on a new reply and returns the
+/// members whose client store did not yet know they follow this thread (newly auto-followed root
+/// authors, root-mentioned members, and first-reply manual followers).
 ///
 /// Joined followers already receive `Event::MessagePosted`, so no extra event is logged for them
 /// once the thread has replies. Unjoined followers of a public channel do not receive channel
@@ -218,7 +224,7 @@ pub async fn on_reply(
     reply_seq: EventSeq,
     mentioned: &[MemberId],
     now: Timestamp,
-) -> Result<()> {
+) -> Result<Vec<MemberId>> {
     let (root_author, root_seq, reply_count, is_public): (MemberId, EventSeq, i64, bool) = sqlx::query_as(
         "select m.author_id, m.seq, m.reply_count, c.kind = 'public'
            from messages m
@@ -230,6 +236,7 @@ pub async fn on_reply(
     .await?;
 
     let mut notified: HashSet<MemberId> = HashSet::new();
+    let mut newly_followed: Vec<MemberId> = Vec::new();
     // The replier never needs an extra follower notification below.
     notified.insert(actor.member);
 
@@ -266,8 +273,12 @@ pub async fn on_reply(
         change.log(Audience::Member(actor.member), &event).await?;
     }
 
+    // Clamp negative imported `root_seq` to zero so reviving an imported thread never marks old
+    // Slack replies unread for auto-followed participants.
+    let follow_floor = EventSeq(root_seq.0.max(0));
+
     // 2. Direct member mentions in this reply follow the thread even after an explicit unfollow.
-    notified.extend(follow_from_mentions(change, actor.workspace, channel, root, root_seq, mentioned, now).await?);
+    notified.extend(follow_from_mentions(change, actor.workspace, channel, root, follow_floor, mentioned, now).await?);
 
     // 3. Root author follows automatically unless they already have a row (such as an explicit unfollow).
     if root_author != actor.member {
@@ -280,7 +291,7 @@ pub async fn on_reply(
         .bind(root)
         .bind(root_author)
         .bind(channel)
-        .bind(root_seq)
+        .bind(follow_floor)
         .fetch_optional(change.db())
         .await?;
         if inserted.is_some() {
@@ -304,8 +315,9 @@ pub async fn on_reply(
             .fetch_optional(change.db())
             .await?;
             if let Some(role) = readable_role {
-                log_state_change(change, actor.workspace, channel, root, root_author, role, root_seq).await?;
+                log_state_change(change, actor.workspace, channel, root, root_author, role, follow_floor).await?;
                 notified.insert(root_author);
+                newly_followed.push(root_author);
             }
         }
     }
@@ -340,13 +352,14 @@ pub async fn on_reply(
     .bind(root)
     .bind(channel)
     .bind(actor.member)
-    .bind(root_seq)
+    .bind(follow_floor)
     .bind(jiff_sqlx::Timestamp::from(now))
     .fetch_all(change.db())
     .await?;
     for row in root_mentioned {
         log_state_change(change, actor.workspace, channel, root, row.member_id, row.role, row.last_read).await?;
         notified.insert(row.member_id);
+        newly_followed.push(row.member_id);
     }
 
     // 5. On the first reply ever, notify any manual pre-reply followers (they were not in boot's
@@ -354,12 +367,13 @@ pub async fn on_reply(
     // `Audience::Channel` events.
     let skip: Vec<MemberId> = notified.into_iter().collect();
     if reply_count == 1 {
-        notify_readable_followers(change, actor.workspace, channel, root, &skip, now).await?;
+        let manual = notify_readable_followers(change, actor.workspace, channel, root, &skip, now).await?;
+        newly_followed.extend(manual);
     } else if is_public {
         notify_unjoined_public_followers(change, actor.workspace, channel, root, &skip).await?;
     }
 
-    Ok(())
+    Ok(newly_followed)
 }
 
 /// Parameters describing an edit to a reply or an active thread's root message.
@@ -409,7 +423,9 @@ pub async fn on_message_edited(change: &mut Change, edited: &EditedMessage<'_>) 
     if !added.is_empty() {
         let root_seq: EventSeq =
             sqlx::query_scalar("select seq from messages where id = $1").bind(edited.root).fetch_one(change.db()).await?;
-        notified.extend(follow_from_mentions(change, edited.workspace, edited.channel, edited.root, root_seq, &added, edited.now).await?);
+        let follow_floor = EventSeq(root_seq.0.max(0));
+        notified
+            .extend(follow_from_mentions(change, edited.workspace, edited.channel, edited.root, follow_floor, &added, edited.now).await?);
     }
 
     if edited.is_reply {
@@ -704,7 +720,8 @@ async fn notify_unjoined_public_followers(
     Ok(())
 }
 
-/// Logs `ThreadUpdated` to every readable follower of `root` not in `skip` (used on the first reply).
+/// Logs `ThreadUpdated` to every readable follower of `root` not in `skip` (used on the first
+/// reply) and returns the notified member IDs.
 async fn notify_readable_followers(
     change: &mut Change,
     workspace: WorkspaceId,
@@ -712,7 +729,7 @@ async fn notify_readable_followers(
     root: MessageId,
     skip: &[MemberId],
     now: Timestamp,
-) -> Result<()> {
+) -> Result<Vec<MemberId>> {
     let rows: Vec<FollowerNotifyRow> = sqlx::query_as(
         "select tf.member_id, tf.last_read, m.role
            from thread_follows tf
@@ -737,10 +754,12 @@ async fn notify_readable_followers(
     .fetch_all(change.db())
     .await?;
 
+    let mut notified = Vec::with_capacity(rows.len());
     for row in rows {
         log_state_change(change, workspace, channel, root, row.member_id, row.role, row.last_read).await?;
+        notified.push(row.member_id);
     }
-    Ok(())
+    Ok(notified)
 }
 
 /// Logs `ThreadUpdated` to existing readable followers whose `last_read < msg_seq` and whose
@@ -836,7 +855,11 @@ async fn notify_mention_changed_followers(
 }
 
 /// Computes `member`'s thread state and workspace unread-threads count, then logs `ThreadUpdated`.
-async fn log_state_change(
+///
+/// # Errors
+///
+/// When Postgres fails.
+pub(crate) async fn log_state_change(
     change: &mut Change,
     workspace: WorkspaceId,
     channel: ChannelId,
@@ -1018,6 +1041,7 @@ async fn follow(app: App, actor: Actor, req: Follow) -> Result<ThreadState> {
     let unread_threads = unread_count(change.db(), actor.workspace, actor.member, actor.role > Role::Guest).await?;
     let event = Event::ThreadUpdated { channel: req.channel, thread: req.thread, state, unread_threads };
     change.log(Audience::Member(actor.member), &event).await?;
+    crate::activity::on_access_changed(&mut change, actor.workspace, actor.member, app.now()).await?;
     change.commit().await?;
     Ok(state)
 }
@@ -1056,6 +1080,7 @@ async fn unfollow(app: App, actor: Actor, req: Unfollow) -> Result<ThreadState> 
     let unread_threads = unread_count(change.db(), actor.workspace, actor.member, actor.role > Role::Guest).await?;
     let event = Event::ThreadUpdated { channel: req.channel, thread: req.thread, state, unread_threads };
     change.log(Audience::Member(actor.member), &event).await?;
+    crate::activity::on_access_changed(&mut change, actor.workspace, actor.member, app.now()).await?;
     change.commit().await?;
     Ok(state)
 }
@@ -1064,9 +1089,14 @@ async fn unfollow(app: App, actor: Actor, req: Unfollow) -> Result<ThreadState> 
 async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<ThreadState> {
     let (mut change, actor) = Change::begin(&app, actor).await?;
     access(change.db(), &actor, req.channel).await?;
-    let _ = find_root(change.db(), req.channel, req.thread).await?;
-    // Reading ahead of the log would hide replies nobody has written yet.
-    let read = req.seq.clamp(EventSeq::ZERO, change.position());
+    let (root_seq, _) = find_root(change.db(), req.channel, req.thread).await?;
+    // Allow negative read positions in threads containing imported history, while still clamping
+    // non-imported threads at 0 and never reading ahead of the workspace log.
+    let min_reply: Option<EventSeq> =
+        sqlx::query_scalar("select min(seq) from messages where thread_id = $1").bind(req.thread).fetch_one(change.db()).await?;
+    let earliest = min_reply.map_or(root_seq, |reply_seq| root_seq.min(reply_seq));
+    let floor = if earliest.0 < 0 { EventSeq(earliest.0.saturating_sub(1)) } else { EventSeq::ZERO };
+    let read = req.seq.clamp(floor, change.position());
 
     let existing: Option<(bool, EventSeq)> =
         sqlx::query_as("select following, last_read from thread_follows where member_id = $1 and thread_id = $2")

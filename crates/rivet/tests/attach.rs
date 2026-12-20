@@ -405,6 +405,7 @@ fn retry_failed_send_keeps_same_nonce_and_files() {
         seq: EventSeq(1_001),
         author: app.home.as_ref().unwrap().store.me().id,
         text: "Try sending these".into(),
+        blocks: Vec::new(),
         kind: MessageKind::Text,
         thread: None,
         broadcast: false,

@@ -36,6 +36,8 @@ async fn pin_unpin_list_order_notice_and_events(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: Vec::new(),
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -74,7 +76,7 @@ async fn pin_unpin_list_order_notice_and_events(db: PgPool) {
     assert_eq!(entry.channel.last_seq, m3.seq);
 
     // Editing a pinned message shows the new text in `pins.list`.
-    bob.call(Edit { message: m2.id, text: "second edited".into() }).await.unwrap();
+    bob.call(Edit { message: m2.id, text: "second edited".into(), blocks: None }).await.unwrap();
     let refreshed = ada.call(List { channel: general }).await.unwrap().pins;
     assert_eq!(refreshed.iter().find(|p| p.message.id == m2.id).unwrap().message.text, "second edited");
 

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::account::Secret;
 use crate::channel::ChannelEntry;
+use crate::compliance::RetentionPolicy;
 use crate::emoji::CustomEmoji;
 use crate::group::Group;
 pub use crate::member::Member;
@@ -136,6 +137,9 @@ pub struct WorkspaceSettings {
     /// Whether the server fetches link previews for external URLs posted in this workspace.
     #[serde(default = "default_true")]
     pub link_previews: bool,
+    /// Default message retention policy for channels without a channel-specific override.
+    #[serde(default)]
+    pub message_retention: RetentionPolicy,
 }
 
 impl Default for WorkspaceSettings {
@@ -150,6 +154,7 @@ impl Default for WorkspaceSettings {
             message_edit_window: EditWindow::Always,
             allowed_domains: Vec::new(),
             link_previews: true,
+            message_retention: RetentionPolicy::Forever,
         }
     }
 }
@@ -241,6 +246,13 @@ pub struct BootOutput {
     /// Followed threads with replies in channels the caller may read.
     #[serde(default)]
     pub followed_threads: Vec<FollowedThread>,
+    /// Unread items in the caller's activity feed across readable channels, capped at
+    /// [`MAX_UNREAD_COUNT`](crate::activity::MAX_UNREAD_COUNT).
+    #[serde(default)]
+    pub unread_activity: i64,
+    /// Position up to which all activity is marked read for the caller.
+    #[serde(default)]
+    pub activity_last_read: EventSeq,
     /// The caller's sidebar sections and built-in group preferences.
     // Snapshots recorded before sidebar sections existed omit this field.
     #[serde(default)]

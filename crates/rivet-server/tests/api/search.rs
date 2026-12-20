@@ -144,6 +144,8 @@ async fn filters_cover_author_channel_dm_dates_reactions_links_threads_and_files
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![attached.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -164,6 +166,8 @@ async fn filters_cover_author_channel_dm_dates_reactions_links_threads_and_files
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -280,7 +284,7 @@ async fn edits_deletes_and_highlights_stay_accurate(db: PgPool) {
     assert_eq!(highlighted, ["Café", "deploying"]);
 
     // Edit replaces indexed words and link status.
-    ada.call(Edit { message: msg.id, text: "switched to rust without links".into() }).await.unwrap();
+    ada.call(Edit { message: msg.id, text: "switched to rust without links".into(), blocks: None }).await.unwrap();
     assert_eq!(find_ids(&ada, "cafe").await, []);
     assert_eq!(find_ids(&ada, "has:link").await, []);
     assert_eq!(find_ids(&ada, "rust").await, [msg.id]);
@@ -294,6 +298,8 @@ async fn edits_deletes_and_highlights_stay_accurate(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -334,9 +340,18 @@ async fn file_search_finds_shared_files_by_name_and_hides_unshared_deleted_and_p
     let f_other = outsider.upload("outsider_budget.txt", b"other workspace".to_vec()).await;
 
     let share = async |who: &Person, channel: ChannelId, text: &str, file: FileId| {
-        who.call(Post { channel, text: text.into(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: vec![file] })
-            .await
-            .unwrap()
+        who.call(Post {
+            channel,
+            text: text.into(),
+            thread: None,
+            broadcast: false,
+            nonce: Uuid::new_v4(),
+            files: vec![file],
+            kind: Default::default(),
+            blocks: Vec::new(),
+        })
+        .await
+        .unwrap()
     };
 
     // File attached to an empty-text message is still found by `has:file` and `search.files`.
@@ -634,6 +649,8 @@ async fn file_search_handles_separators_in_queries_and_highlights(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![file.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -780,6 +797,8 @@ async fn file_search_returns_message_thread_and_sequence(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![top_file.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -791,6 +810,8 @@ async fn file_search_returns_message_thread_and_sequence(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![reply_file.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::compliance::RetentionPolicy;
 use crate::member::{Member, Update};
 use crate::workspace::{EditWindow, Role, WhoCan, Workspace, WorkspaceEntry};
 use crate::{ApiError, AuditLogId, ChannelId, Empty, FileId, InviteId, MemberId, WorkspaceId, method};
@@ -319,6 +320,9 @@ pub struct UpdateWorkspaceSettings {
     /// Turns external link preview fetching on or off for the workspace.
     #[serde(default)]
     pub link_previews: Option<bool>,
+    /// Updates the workspace-wide default message retention policy.
+    #[serde(default)]
+    pub message_retention: Option<RetentionPolicy>,
 }
 method!(UpdateWorkspaceSettings, "workspaces.updateSettings" => Workspace);
 
