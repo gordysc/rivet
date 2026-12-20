@@ -31,6 +31,7 @@ register_test_modules!(
     blocks,
     bookmarks,
     cache,
+    canvases,
     details_profiles,
     emoji,
     files,
