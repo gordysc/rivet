@@ -354,7 +354,7 @@ impl_no_secret!(SendScheduledNow { scheduled });
 impl Action for SendScheduledNow {
     const NAME: &'static str = "scheduled.send_now";
     const DESCRIPTION: &'static str = "Send a pending scheduled message immediately.";
-    const EFFECT: Effect = Effect::Send;
+    const EFFECT: Effect = Effect::Access;
     type Output = Message;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -495,7 +495,7 @@ impl_no_secret!(ClearDraft { channel, thread });
 impl Action for ClearDraft {
     const NAME: &'static str = "drafts.clear";
     const DESCRIPTION: &'static str = "Clear a synced draft for a channel or thread.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Destroy;
     type Output = ClearOutput;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {

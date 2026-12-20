@@ -56,6 +56,10 @@ pub enum Effect {
     Send,
     /// Permanently deletes, revokes, or irreversibly narrows access to workspace data.
     Destroy,
+    /// Changes the audience, membership or access rights.
+    Access,
+    /// Only a person at this window can change these controls.
+    Local,
 }
 
 impl Effect {
@@ -68,6 +72,8 @@ impl Effect {
             Self::Write => "write",
             Self::Send => "send",
             Self::Destroy => "destroy",
+            Self::Access => "access",
+            Self::Local => "local",
         }
     }
 }
@@ -217,6 +223,15 @@ pub struct ActionSpec {
 }
 
 impl ActionSpec {
+    /// Sharing attachments expands the audience even on an otherwise ordinary send or schedule.
+    pub(crate) fn effect_for(&self, arguments: &serde_json::Value) -> Effect {
+        if matches!(self.effect, Effect::Send | Effect::Write) && arguments["files"].as_array().is_some_and(|ids| !ids.is_empty()) {
+            Effect::Access
+        } else {
+            self.effect
+        }
+    }
+
     /// Returns the Rust type name of this action's input struct.
     #[must_use]
     pub fn input_type(&self) -> &'static str {

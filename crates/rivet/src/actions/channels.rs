@@ -138,7 +138,7 @@ impl_no_secret!(CreateChannel { name, purpose, private });
 impl Action for CreateChannel {
     const NAME: &'static str = "channels.create";
     const DESCRIPTION: &'static str = "Create a new public or private channel.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = ChannelEntry;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -180,7 +180,7 @@ impl_no_secret!(JoinChannel { channel });
 impl Action for JoinChannel {
     const NAME: &'static str = "channels.join";
     const DESCRIPTION: &'static str = "Join a public channel by ID.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = ChannelEntry;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -210,7 +210,7 @@ impl_no_secret!(LeaveChannel { channel });
 impl Action for LeaveChannel {
     const NAME: &'static str = "channels.leave";
     const DESCRIPTION: &'static str = "Leave a channel by ID.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = Empty;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -240,7 +240,7 @@ impl_no_secret!(OpenDirectChannel { members });
 impl Action for OpenDirectChannel {
     const NAME: &'static str = "channels.open_direct";
     const DESCRIPTION: &'static str = "Open or start a direct message with one or more members.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = ChannelEntry;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -347,7 +347,7 @@ impl_no_secret!(ArchiveChannel { channel });
 impl Action for ArchiveChannel {
     const NAME: &'static str = "channels.archive";
     const DESCRIPTION: &'static str = "Archive a channel so it becomes read-only.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = Channel;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -377,7 +377,7 @@ impl_no_secret!(UnarchiveChannel { channel });
 impl Action for UnarchiveChannel {
     const NAME: &'static str = "channels.unarchive";
     const DESCRIPTION: &'static str = "Unarchive a channel so members can post again.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = Channel;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -495,7 +495,7 @@ impl_no_secret!(InviteToChannel { channel, members });
 impl Action for InviteToChannel {
     const NAME: &'static str = "channels.invite";
     const DESCRIPTION: &'static str = "Add workspace members to a channel.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = Empty;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -531,7 +531,7 @@ impl_no_secret!(RemoveChannelMember { channel, member });
 impl Action for RemoveChannelMember {
     const NAME: &'static str = "channels.remove_member";
     const DESCRIPTION: &'static str = "Remove a member from a channel.";
-    const EFFECT: Effect = Effect::Write;
+    const EFFECT: Effect = Effect::Access;
     type Output = Empty;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {

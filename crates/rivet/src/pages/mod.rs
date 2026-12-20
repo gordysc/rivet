@@ -1,5 +1,6 @@
 //! What can fill the window, one module each.
 
+pub(crate) mod agents;
 pub mod apps;
 pub mod browse;
 pub mod channel;

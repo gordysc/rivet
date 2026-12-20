@@ -60,6 +60,10 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("channel-draft", demo::channel_draft_scene),
     ("preferences-agents", demo::agents_scene),
     ("preferences-agents-enabled", demo::agents_enabled_scene),
+    ("agent-question", demo::agent_question_scene),
+    ("agent-connected", demo::agent_connected_scene),
+    ("agent-settings", demo::agent_settings_scene),
+    ("agent-activity", demo::agent_activity_scene),
     ("preferences-appearance", demo::preferences_appearance_scene),
     ("preferences-notifications", demo::preferences_notifications_scene),
     ("preferences-notifications-paused", demo::preferences_notifications_paused_scene),
@@ -211,8 +215,8 @@ pub fn spec() -> AppSpec<App> {
         fonts: FONTS,
         families: ("Geist", "Geist Mono"),
         poll: Some(|app, now, tx| {
-            crate::mcp::poll(app, tx);
-            app.home.as_mut().and_then(|home| home.files.viewer.as_mut()).is_some_and(|viewer| viewer.zoom.poll(now, tx))
+            let changed = crate::mcp::poll(app, tx);
+            app.home.as_mut().and_then(|home| home.files.viewer.as_mut()).is_some_and(|viewer| viewer.zoom.poll(now, tx)) || changed
         }),
         on_key: Some(ui::on_key),
         ..AppSpec::new("Rivet", DEFAULT_SIZE, || demo::app(Backend::null()), ui::view)
@@ -285,6 +289,7 @@ pub fn run() {
     let folder = if diagnostics.is_some() { None } else { saved::folder() };
     let path = folder.as_ref().map(|dir| dir.join("state.json"));
     let cache_dir = saved::cache_folder();
+    let agents = crate::mcp::Agents::load(folder.as_ref().map(|dir| dir.join("agents.json")));
     let prefs_path = folder.map(|dir| dir.join("preferences.json"));
     // Read the small preferences file once before the window opens so the native window chrome and
     // first frame start in the user's chosen light/dark mode without flashing. All saves after
@@ -309,6 +314,7 @@ pub fn run() {
         .with_init(move || {
             let mut app = App::new(backend, SavedState::new(), Timestamp::now(), TimeZone::system());
             app.preferences = preferences;
+            app.agents = agents;
             if diagnostics.is_none() {
                 app.mcp = Some(crate::mcp::Service::start(mcp_runtime, mcp_window, preferences.mcp));
             }

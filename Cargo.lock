@@ -2549,6 +2549,7 @@ dependencies = [
  "rivet-cache",
  "rivet-client",
  "rivet-core",
+ "rivet-pipe",
  "rune",
  "rune-kit",
  "rune-notify",
@@ -2557,6 +2558,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sysinfo",
  "tempfile",
  "tokio",
  "tracing",
@@ -2664,6 +2666,13 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "rivet-pipe"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

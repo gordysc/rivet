@@ -448,6 +448,8 @@ pub struct Live {
     gateway_generation: u64,
     /// Which account and workspace session is current, so late HTTP answers are ignored.
     session: u64,
+    /// Only present while an agent starts an API request. Closing its sender cancels that request.
+    pub(crate) agent: Option<tokio::sync::watch::Receiver<()>>,
     /// Running file uploads keyed by local attachment ID; dropping a handle stops its transfer.
     uploads: HashMap<u64, (UploadHandle, Arc<AtomicBool>)>,
     /// Running file downloads keyed by local download ID; dropping a handle stops its transfer.
@@ -479,6 +481,7 @@ impl Backend {
             api: None,
             gateway: None,
             gateway_generation: 0,
+            agent: None,
             session: 0,
             uploads: HashMap::new(),
             downloads: HashMap::new(),
@@ -614,11 +617,21 @@ impl Backend {
                 let session = live.session;
                 // Clone the `Arc` pointer so the spawned task shares the `OnceLock` handle.
                 let window = Arc::clone(&live.window);
+                let mut agent = live.agent.clone();
                 live.runtime.spawn(async move {
-                    let answer = api.call(request).await;
+                    let answer = if let Some(cancel) = &mut agent {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.changed() => return,
+                            result = api.call(request) => result,
+                        }
+                    } else {
+                        api.call(request).await
+                    };
                     if let Some(window) = window.get() {
                         window.update(move |app, tx| {
-                            if app.backend.is_session(session) {
+                            // Stop can race with a reply that is already in the window queue.
+                            if app.backend.is_session(session) && agent.is_none_or(|rx| rx.has_changed().is_ok()) {
                                 done(app, answer);
                                 app.changed();
                                 app.sync_title(tx);

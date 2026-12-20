@@ -6,11 +6,16 @@ mod local;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod local;
+mod peer;
+mod policy;
 mod protocol;
+use peer::Peer;
+pub(crate) use policy::{Agent, Agents, Entry, Level, Question, Target};
+use policy::{Decision, missing};
 
 use std::io;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use schemars::{Schema, generate::SchemaSettings};
 use serde::Serialize;
@@ -38,7 +43,7 @@ pub(crate) fn schemas<A: Action>() -> (Schema, Schema) {
     (schemars::schema_for!(A), output.root_schema_for::<Output<A::Output>>())
 }
 
-/// The single authorization rule for discovery, protocol dispatch and the final window check.
+/// Only reads ship in the current tool catalog. The window checks the grant separately.
 fn allowed(spec: &ActionSpec) -> bool {
     spec.effect == Effect::Read
 }
@@ -49,13 +54,36 @@ pub(crate) fn bridge() {
         eprintln!("Cannot start the MCP bridge. Restart Rivet and try again.");
         return;
     };
-    let _ = runtime.block_on(protocol::serve(tokio::io::stdin(), tokio::io::stdout(), None));
+    runtime.block_on(async {
+        // Keep the stream for the lifetime of this bridge. Stop closes it, even between calls.
+        if let Ok(stream) = local::connect().await {
+            let (mut read, mut write) = tokio::io::split(stream);
+            let mut input = tokio::io::stdin();
+            let mut output = tokio::io::stdout();
+            // A pipeline may close stdin before reading the discovery response.
+            let responses = tokio::io::copy(&mut read, &mut output);
+            tokio::pin!(responses);
+            tokio::select! {
+                _ = tokio::io::copy(&mut input,&mut write) => {
+                    use tokio::io::AsyncWriteExt;
+                    let _ = write.shutdown().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5),responses).await;
+                },
+                _ = &mut responses => {},
+            }
+        } else {
+            // Offline discovery remains available. Each later attempt still needs window approval.
+            let _ = protocol::serve(tokio::io::stdin(), tokio::io::stdout(), None).await;
+        }
+    });
     // A blocked standard stream must not keep a closed session alive.
     runtime.shutdown_background();
 }
 
 /// One request from a local stream. The window never waits for a consumer.
 struct Job {
+    /// Identity bound to the actual peer socket.
+    peer: Peer,
     /// Registry entry, never an untrusted name.
     spec: &'static ActionSpec,
     /// JSON object for the typed dispatcher.
@@ -69,8 +97,12 @@ struct Job {
 /// The background half of a particular generation of the listener.
 #[derive(Clone)]
 struct Dispatch {
+    /// The kernel supplies the process ID for the accepted endpoint.
+    program: String,
+    /// Last strong reference goes away when the connection closes.
+    stream: Arc<Wait>,
     /// Bounded queue shared by all clients.
-    jobs: mpsc::Sender<Job>,
+    jobs: mpsc::Sender<Request>,
     /// Wakes Rune without adding a closure to its update queue.
     window: Window,
 }
@@ -94,11 +126,11 @@ impl Dispatch {
     ///
     /// # Errors
     /// Returns the action error or reports a full queue or closed window.
-    async fn call(&self, spec: &'static ActionSpec, arguments: Value) -> Result<Value, ActionError> {
+    async fn call(&self, name: &str, spec: &'static ActionSpec, arguments: Value) -> Result<Value, ActionError> {
         let wait = Arc::new(Wait { window: self.window.clone() });
         let (reply, answer) = oneshot::channel();
-        let job = Job { spec, arguments, reply, waiting: Arc::downgrade(&wait) };
-        self.jobs.try_send(job).map_err(|_| ActionError::io("Rivet is busy. Try again later."))?;
+        let job = Job { peer: self.peer(name).ok_or_else(missing)?, spec, arguments, reply, waiting: Arc::downgrade(&wait) };
+        self.jobs.try_send(Request::Call(job)).map_err(|_| ActionError::io("Rivet is busy. Try again later."))?;
         if let Some(window) = self.window.get() {
             window.wake();
         }
@@ -109,11 +141,11 @@ impl Dispatch {
 /// The window owns the switch and the only receiver for the current generation.
 pub(crate) struct Service {
     /// Each change replaces the entire listener and all its connections.
-    control: watch::Sender<Option<mpsc::Sender<Job>>>,
+    control: watch::Sender<Option<mpsc::Sender<Request>>>,
     /// The queue disappears synchronously when the person turns off access.
-    jobs: Option<mpsc::Receiver<Job>>,
+    jobs: Option<mpsc::Receiver<Request>>,
     /// The action tracker ID and caller lifetime for each deferred answer.
-    pending: Vec<(u64, Weak<Wait>)>,
+    pending: Vec<Pending>,
     /// Bounds aggregate calls even if a client opens a new socket for every call.
     rate: protocol::Rate,
 }
@@ -127,7 +159,8 @@ impl Service {
                 // Release the watch read guard before any await. A new value drops the
                 // entire server future, including the listener and the client task set.
                 let Some(jobs) = changes.borrow_and_update().clone() else { continue };
-                let dispatch = Dispatch { jobs, window: window.clone() };
+                let dispatch =
+                    Dispatch { jobs, window: window.clone(), program: String::new(), stream: Arc::new(Wait { window: window.clone() }) };
                 tokio::select! {
                     biased;
                     _ = dispatch.jobs.closed() => {}
@@ -178,8 +211,16 @@ async fn serve_agents(listener: local::Listener, dispatch: Dispatch) -> io::Resu
             stream = listener.accept() => {
                 let stream = stream?;
                 if agents.len() < 32 {
-                    let dispatch = dispatch.clone();
+                    let mut dispatch = dispatch.clone();
                     agents.spawn(async move {
+                        #[cfg(unix)]
+                        let pid = stream.peer_cred().ok().and_then(|cred|cred.pid()).and_then(|p| u32::try_from(p).ok());
+                        #[cfg(windows)]
+                        let pid = stream.0.client_process_id().ok();
+                        let Some(pid) = pid else {return};
+                        let Ok(Some(program)) = tokio::task::spawn_blocking(move ||peer::program(pid)).await else {return};
+                        dispatch.program=program;
+                        dispatch.stream=Arc::new(Wait{window:dispatch.window.clone()});
                         #[cfg(windows)]
                         let (read, write) = (&stream.0, &stream.0);
                         #[cfg(unix)]
@@ -192,114 +233,251 @@ async fn serve_agents(listener: local::Listener, dispatch: Dispatch) -> io::Resu
     }
 }
 
-/// Runs up to two actions per frame. The window owns the receiver and takes no shared lock.
-pub(crate) fn poll(app: &mut App, tx: &mut rune::Tx) {
-    let Some(service) = &mut app.mcp else { return };
-    service.pending.retain(|(id, waiting)| {
-        if waiting.upgrade().is_some() && app.preferences.mcp {
-            return true;
+/// A connection announcement needs no reply. Calls keep their own cancellation handles.
+enum Request {
+    /// The handshake or discovery introduced this client.
+    Connect(Peer),
+    /// Run one tool.
+    Call(Job),
+}
+
+/// A deferred result is still private until the window checks permission at delivery.
+struct Pending {
+    /// Action tracker key.
+    id: Option<u64>,
+    /// The original request, including the channel for the result.
+    job: Job,
+    /// Which account and destination the person authorized.
+    target: Target,
+    /// The decision that allowed this call.
+    level: Level,
+    /// Dropping this sender cancels the background API future.
+    _cancel: watch::Sender<()>,
+    /// The callback can resolve synchronously or on a later frame.
+    result: oneshot::Receiver<Result<Value, ActionError>>,
+}
+
+/// Cancel every queued question and running call immediately. No agent can invoke this.
+pub(crate) fn cancel(app: &mut App) {
+    app.agents.connected.clear();
+    revoke_pending(app);
+}
+
+/// Invalidate approvals and in-flight requests when the person edits permissions.
+pub(crate) fn revoke_pending(app: &mut App) {
+    app.agents.question = None;
+    if let Some(service) = &mut app.mcp {
+        for pending in service.pending.drain(..) {
+            if let Some(transfer) = pending.id.and_then(|id| app.actions.cancel(id)) {
+                app.backend.cancel_download(transfer);
+            }
         }
-        if let Some(transfer) = app.actions.cancel(*id) {
+    }
+}
+
+/// Check the lifetime of both the socket and this particular request.
+fn live(job: &Job) -> bool {
+    !job.reply.is_closed() && job.waiting.strong_count() > 0 && job.peer.stream.strong_count() > 0
+}
+
+/// One question at a time. Do not let repeated calls move or replace it.
+fn ask(app: &mut App, peer: Peer, job: Option<Job>, level: Option<Level>, target: Target, detail: String) {
+    if app.agents.question.is_some() || !app.agents.prompts.admit(4) {
+        return;
+    }
+    app.agents.question = Some(Question {
+        agent: peer.agent.clone(),
+        peer,
+        job,
+        level,
+        target,
+        detail,
+        id: uuid::Uuid::new_v4(),
+        deadline: Instant::now() + Duration::from_secs(45),
+    });
+}
+
+/// Register a stream once. A first call can arrive before the user answers the handshake.
+fn connect(app: &mut App, peer: &Peer) {
+    if !app.preferences.mcp || peer.stream.strong_count() == 0 {
+        return;
+    }
+    if !app.agents.connected.iter().any(|s| s.ptr_eq(&peer.stream)) {
+        app.agents.connected.push(peer.stream.clone());
+    }
+    if app.agents.book.grant(&peer.agent).is_none() {
+        ask(app, peer.clone(), None, None, Target::current(app), "Allow this agent to read messages, files and drafts?".into());
+    }
+}
+
+/// Escape, the close button and expiry all refuse the request.
+pub(crate) fn answer(app: &mut App, yes: bool) {
+    let Some(mut q) = app.agents.question.take() else { return };
+    if !app.preferences.mcp || q.peer.stream.strong_count() == 0 || app.mcp.as_ref().is_none_or(|s| s.jobs.is_none()) {
+        return;
+    }
+    let valid = q.job.as_ref().is_none_or(live)
+        && Instant::now() < q.deadline
+        && q.target.account == Target::current(app).account
+        && q.target.workspace == Target::current(app).workspace;
+    if q.level.is_none() && app.agents.book.grant(&q.agent).is_none() && valid {
+        app.agents.book.grants.push((q.agent, if yes { Level::Read } else { Level::Blocked }));
+        app.agents.save();
+    }
+    if let Some(job) = q.job.take() {
+        if yes && valid {
+            run(app, job, q.level.map(|level| (level, q.target, q.detail)));
+        } else {
+            let _ = job.reply.send(Err(missing()));
+        }
+    }
+}
+
+/// One gate decides every tool call, including calls resumed after confirmation.
+fn run(app: &mut App, job: Job, approval: Option<(Level, Target, String)>) {
+    if !app.preferences.mcp || !allowed(job.spec) || !live(&job) || app.mcp.as_ref().is_none_or(|s| s.jobs.is_none()) {
+        return;
+    }
+    connect(app, &job.peer);
+    let Some((_, level)) = app.agents.book.grant(&job.peer.agent) else {
+        if let Some(q) = &mut app.agents.question
+            && q.peer.stream.ptr_eq(&job.peer.stream)
+            && q.agent == job.peer.agent
+            && q.job.is_none()
+            && q.level.is_none()
+        {
+            q.job = Some(job);
+        } else {
+            let _ = job.reply.send(Err(missing()));
+        }
+        return;
+    };
+    let Some(target) = app.agents.book.target(app, job.spec, &job.arguments) else {
+        let _ = job.reply.send(Err(missing()));
+        return;
+    };
+    // Adding a file to a post or schedule shares it with the destination.
+    let effect = job.spec.effect_for(&job.arguments);
+    let decision = level.decide(effect);
+    if decision == Decision::Refuse || approval.as_ref().is_some_and(|(old, place, _)| *old != level || *place != target) {
+        let _ = job.reply.send(Err(missing()));
+        return;
+    }
+    if decision == Decision::Confirm {
+        let Some(detail) = policy::describe(app, target, &job) else {
+            let _ = job.reply.send(Err(missing()));
+            return;
+        };
+        match approval {
+            None => return ask(app, job.peer.clone(), Some(job), Some(level), target, detail),
+            Some((_, _, shown)) if shown != detail => {
+                let _ = job.reply.send(Err(missing()));
+                return;
+            }
+            _ => {}
+        }
+    }
+    // Only a deferred action receives a tracker ID. Never cancel a previous window action.
+    let before = app.actions.last_id();
+    let (done, result) = oneshot::channel();
+    let (cancel, rx) = watch::channel(());
+    if let crate::backend::Backend::Live(backend) = &mut app.backend {
+        backend.agent = Some(rx);
+    }
+    actions::run_json(app, job.spec.name, job.arguments.clone(), move |answer| {
+        let _ = done.send(answer);
+    });
+    if let crate::backend::Backend::Live(backend) = &mut app.backend {
+        backend.agent = None;
+    }
+    let id = app.actions.last_id();
+    let pending = Pending { id: (id != before).then_some(id), job, level, target, result, _cancel: cancel };
+    finish(app, pending);
+}
+
+/// Deliver only to the original caller, under the current visibility rules.
+fn finish(app: &mut App, mut pending: Pending) {
+    let job = &pending.job;
+    let grant = app.agents.book.grant(&job.peer.agent);
+    if !app.preferences.mcp
+        || !live(job)
+        || grant.map(|(_, level)| level) != Some(pending.level)
+        || app.agents.book.target(app, job.spec, &job.arguments) != Some(pending.target)
+    {
+        if let Some(transfer) = pending.id.and_then(|id| app.actions.cancel(id)) {
             app.backend.cancel_download(transfer);
         }
-        false
-    });
+        return;
+    }
+    let result = match pending.result.try_recv() {
+        Ok(value) => value,
+        Err(oneshot::error::TryRecvError::Empty) => {
+            if let Some(service) = &mut app.mcp {
+                service.pending.push(pending);
+            }
+            return;
+        }
+        Err(_) => return,
+    };
+    let result = result.and_then(|value| app.agents.book.visible(value));
+    if let (Some((agent, _)), Ok(data)) = (grant, &result) {
+        app.agents.record(Entry { agent, action: job.spec.name.into(), at: app.now, target: pending.target.result(data) });
+    }
+    let _ = pending.job.reply.send(result);
+}
+
+/// Runs at most two new actions per frame. Expiry works even if no other request arrives.
+pub(crate) fn poll(app: &mut App, tx: &mut rune::Tx) -> bool {
+    let Some(service) = &mut app.mcp else { return false };
+    let before = (app.agents.connected(), app.agents.question.as_ref().map(|q| q.id));
+    // Move the bounded list out so completion can borrow the whole app. Unfinished calls return to it.
+    let count = service.pending.len();
+    for call in std::mem::take(&mut service.pending) {
+        finish(app, call);
+    }
+    let mut changed = app.mcp.as_ref().is_some_and(|s| s.pending.len() != count);
+    app.agents.connected.retain(|s| s.strong_count() > 0);
+    if let Some(q) = &app.agents.question
+        && (Instant::now() >= q.deadline || q.peer.stream.strong_count() == 0 || q.job.as_ref().is_some_and(|job| !live(job)))
+    {
+        answer(app, false);
+    }
     for _ in 0..2 {
-        let Some(service) = &mut app.mcp else { return };
-        let Some(job) = service.jobs.as_mut().and_then(|jobs| jobs.try_recv().ok()) else { return };
+        let Some(service) = &mut app.mcp else { break };
+        let Some(request) = service.jobs.as_mut().and_then(|jobs| jobs.try_recv().ok()) else { break };
         if !service.rate.admit(240) || service.pending.len() >= 16 {
-            let _ = job.reply.send(Err(ActionError::io("Rivet is busy. Try again later.")));
+            if let Request::Call(job) = request {
+                let _ = job.reply.send(Err(ActionError::io("Rivet is busy. Try again later.")));
+            }
             continue;
         }
-        run(app, job);
+        changed = true;
+        match request {
+            Request::Connect(peer) => connect(app, &peer),
+            Request::Call(job) => run(app, job, None),
+        }
+    }
+    if let Some(q) = &app.agents.question {
+        tx.wake_after(q.deadline.saturating_duration_since(Instant::now()));
     }
     if app.mcp.as_ref().and_then(|s| s.jobs.as_ref()).is_some_and(|jobs| !jobs.is_empty()) {
         tx.wake_after(Duration::ZERO);
     }
+    changed || before != (app.agents.connected(), app.agents.question.as_ref().map(|q| q.id))
 }
 
-/// Checks permission again at the trust boundary, including for a direct socket client.
-fn run(app: &mut App, job: Job) {
-    if !app.preferences.mcp || !allowed(job.spec) || job.reply.is_closed() || job.waiting.upgrade().is_none() {
-        return;
-    }
-    // The window runs one action at a time. Only deferred actions register a completion.
-    let before = app.actions.last_id();
-    actions::run_json(app, job.spec.name, job.arguments, move |answer| {
-        let _ = job.reply.send(answer);
-    });
-    let id = app.actions.last_id();
-    if id != before
-        && let Some(service) = &mut app.mcp
-    {
-        service.pending.push((id, job.waiting));
+/// Draw a connection without opening a local endpoint. Only demo apps have no service.
+pub(crate) fn example(app: &mut App, question: bool) {
+    let agent = Agent { name: "Desk assistant".into(), program: "/usr/local/bin/desk-assistant".into() };
+    app.preferences.mcp = true;
+    app.agents.connected.push(Weak::new());
+    if question {
+        let peer = Peer { agent, stream: Weak::new() };
+        ask(app, peer, None, None, Target::current(app), "Allow this agent to read messages, files and drafts?".into());
+    } else {
+        app.agents.book.grants.push((agent, Level::Read));
     }
 }
 
 #[cfg(test)]
-mod tests {
-    //! The window enforces permissions independently of the protocol.
-    use super::*;
-    use crate::backend::Backend;
-    use crate::demo;
-    use serde_json::json;
-
-    /// A forged queue entry cannot change preferences or read while MCP is off.
-    #[test]
-    fn refuse_at_window() {
-        let mut app = demo::app(Backend::null());
-        let wait = Arc::new(Wait { window: Default::default() });
-        for (enabled, name) in [(false, "preferences.get"), (true, "preferences.set_mcp"), (true, "messages.send")] {
-            app.preferences.mcp = enabled;
-            let (reply, mut rx) = oneshot::channel();
-            run(
-                &mut app,
-                Job { spec: actions::find(name).unwrap(), arguments: json!({"enabled":false}), reply, waiting: Arc::downgrade(&wait) },
-            );
-            assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
-            assert_eq!(app.preferences.mcp, enabled);
-        }
-    }
-
-    /// A burst of three calls must leave work for the next frame.
-    #[test]
-    fn frame_budget() {
-        let mut app = demo::app(Backend::null());
-        let (control, changes) = watch::channel(None);
-        let mut service = Service { control, jobs: None, pending: Vec::new(), rate: Default::default() };
-        service.set_enabled(true);
-        let jobs = changes.borrow().clone().unwrap();
-        app.mcp = Some(service);
-        app.preferences.mcp = true;
-        let wait = Arc::new(Wait { window: Default::default() });
-        let mut answers = Vec::new();
-        for _ in 0..3 {
-            let (reply, rx) = oneshot::channel();
-            answers.push(rx);
-            let job = Job { spec: actions::find("preferences.get").unwrap(), arguments: json!({}), reply, waiting: Arc::downgrade(&wait) };
-            assert!(jobs.try_send(job).is_ok());
-        }
-        poll(&mut app, &mut rune::Tx::default());
-        assert!(answers[0].try_recv().unwrap().is_ok());
-        assert!(answers[1].try_recv().unwrap().is_ok());
-        assert_eq!(answers[2].try_recv(), Err(oneshot::error::TryRecvError::Empty));
-        poll(&mut app, &mut rune::Tx::default());
-        assert!(answers[2].try_recv().unwrap().is_ok());
-    }
-
-    /// Downloads require write access. Exercise cancellation through the typed action directly.
-    #[test]
-    fn cancelled_wait_stops_download() {
-        let mut app = demo::app(Backend::null());
-        let (control, _) = watch::channel(None);
-        app.mcp = Some(Service { control, jobs: None, pending: Vec::new(), rate: Default::default() });
-        app.preferences.mcp = true;
-        let file = rivet_core::samples::file().id;
-        let action = actions::files::DownloadFile { file, name: None, dest_dir: Some(".".into()), expected_size: None };
-        actions::run(&mut app, action, |_| {});
-        let pending = app.backend.take_download_for(file).unwrap();
-        app.mcp.as_mut().unwrap().pending.push((app.actions.last_id(), Weak::new()));
-        poll(&mut app, &mut rune::Tx::default());
-        assert!(pending.is_cancelled());
-    }
-}
+mod tests;
