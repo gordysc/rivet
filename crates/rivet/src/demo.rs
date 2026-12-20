@@ -1605,6 +1605,20 @@ pub fn profile_scene(app: &mut App) {
     app.open_profile(member_id(TOMAS));
 }
 
+/// Right-hand profile pane open for Tomás while his status pauses his notifications.
+pub fn profile_paused_scene(app: &mut App) {
+    if let Some(home) = &mut app.home
+        && let Some(mut member) = home.store.member(member_id(TOMAS)).cloned()
+    {
+        if let Some(status) = &mut member.status {
+            status.pause_notifications = true;
+        }
+        let next_seq = EventSeq(home.store.seq().0 + 1);
+        home.store.apply(next_seq, Event::MemberUpdated { member });
+    }
+    app.open_profile(member_id(TOMAS));
+}
+
 /// Right-hand profile pane open for a deactivated colleague.
 pub fn profile_deactivated_scene(app: &mut App) {
     if let Some(home) = &mut app.home
@@ -2845,6 +2859,24 @@ pub fn set_status_large_text_scene(app: &mut App) {
 /// Maya's own profile pane showing her active status and her next scheduled status.
 pub fn self_profile_scheduled_scene(app: &mut App) {
     load_demo_scheduled_statuses(app);
+    app.open_profile(member_id(MAYA));
+}
+
+/// Maya's own profile pane as it looks just after she joins: no status, and nothing filled in.
+pub fn self_profile_new_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let member = Member {
+            title: String::new(),
+            pronouns: String::new(),
+            phone: String::new(),
+            time_zone: None,
+            status: None,
+            dnd_schedule: None,
+            ..home.store.me().clone()
+        };
+        let next_seq = EventSeq(home.store.seq().0 + 1);
+        home.store.apply(next_seq, Event::MemberUpdated { member });
+    }
     app.open_profile(member_id(MAYA));
 }
 

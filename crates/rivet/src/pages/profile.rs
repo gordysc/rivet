@@ -12,12 +12,13 @@ use rivet_core::MemberId;
 use rivet_core::member::{
     DndSchedule, MAX_DISPLAY_NAME, MAX_FULL_NAME, MAX_PHONE, MAX_PRONOUNS, MAX_TITLE, Member, Status, Update, UpdateProfile, Weekday,
 };
+use rivet_core::search::AuthorFilter;
 use rivet_core::workspace::Role;
-use rune::{El, TextEdit, TextStyle, Tx, col, el, icon, row, text};
+use rune::{Align, El, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::shell::toolbar_height;
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, DateTimeFieldState, Dialog, HoverCard, Kit, Menu, MenuEntry,
-    MenuItem, Placement, TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, DateTimeFieldState, Dialog, HoverCard, IconButton, IconButtonVariant,
+    Kit, Menu, MenuEntry, MenuItem, Placement, TextInput,
 };
 
 use crate::app::{App, Home};
@@ -289,6 +290,15 @@ impl App {
             error: None,
         });
         tx.focus_when_shown(PROFILE_FIRST_FIELD, false);
+    }
+
+    /// Opens the "Edit profile" dialog from the reader's profile pane, with the field keyed `field`
+    /// ready for typing.
+    fn edit_profile_from_pane(&mut self, field: &'static str, tx: &mut Tx) {
+        self.open_edit_profile(tx);
+        tx.focus_when_shown(field, false);
+        // A row that adds a fact is gone once it's saved, so focus always returns to the button.
+        self.profile.dialog_return_focus = Some("profile-edit");
     }
 
     /// Validates and saves edits from [`ProfileUi::edit_dialog`] via `members.updateProfile`.
@@ -656,14 +666,21 @@ pub fn hover_card(app: &App, ui: &mut Ui<'_>) {
     card.child(content).build_overlay(k, &mut ui.layer);
 }
 
+/// Space between a details row's edge and its content, so its hover colour has a margin.
+///
+/// The rest of the pane is inset by the same amount, which keeps every left edge in one line.
+const ROW_INSET: f32 = 8.0;
+
 /// Draws the right-hand profile pane when a member profile is open.
+///
+/// From top to bottom: who they are, what the reader can do, what they're up to, and the details.
+/// The actions come before the status and any pause, so they stay put when one starts or ends.
 pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
     let k = ui.k;
     let compact = ui.prefs.density == Density::Compact;
     let member_id = app.profile.open?;
     let member = home.store.member(member_id)?;
     let is_me = member.id == home.store.me().id;
-    let active = home.store.is_active(member.id);
 
     let head = row()
         .w_full()
@@ -682,191 +699,50 @@ pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
         );
 
     let tight = compact || (k.text_scale() > 1.25 && ui.height < 600.0);
-    let pad = if tight { 14.0 } else { 20.0 };
-    let mut body = col().w_full().padding(pad).gap(if tight { 10.0 } else { 16.0 });
+    let mut top = col().w_full().px(ROW_INSET).gap(if tight { 10.0 } else { 16.0 }).child(hero(home, k, member, tight));
 
-    // Hero avatar and identity. In compact density or short 150% windows, place the avatar beside
-    // the name so primary actions stay visible above the fold.
-    let avatar_size = if tight { 56.0 } else { k.text_size(80.0).min(88.0) };
-    let face = {
-        let base = avatar::member(k, member, avatar_size);
-        if member.deactivated { base.opacity(0.5) } else { base }
-    };
-    let mut name_row = row()
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(text(member.display_name.clone()).key("profile-display-name").font(k.text(widgets::TITLE)).color(k.c.text_base).wrap());
-    if member.bot {
-        name_row = name_row.child(widgets::app_badge(k).key("profile-app-badge"));
+    if member.deactivated {
+        let (title, description) = if member.bot {
+            ("Disabled app", "This app is turned off. Its past messages remain visible.")
+        } else {
+            ("Deactivated account", "This person is no longer active in this workspace. Their past messages remain visible.")
+        };
+        top = top.child(Callout::warning().title(title).description(description).build(k).key("profile-deactivated"));
     }
-    if let Some(badge) = role_badge(k, member) {
-        name_row = name_row.child(badge);
-    }
-
-    let mut identity = col().grow(1.0).min_w(0.0).gap(if tight { 3.0 } else { 6.0 }).child(name_row);
-    if member.bot {
-        let desc = bot_description(member);
-        if !desc.is_empty() {
-            identity = identity.child(text(desc.to_owned()).key("profile-bot-description").font(k.ty.body).color(k.c.text_base).wrap());
+    top = top.child(actions(home, k, member));
+    if is_me {
+        top = top.child(own_status(app, home, k, member));
+        // Only the reader sees what they have scheduled. It's never shown on another profile.
+        if let Some(next_scheduled) = status_page::profile_next_scheduled(app, k) {
+            top = top.child(next_scheduled);
         }
-    } else {
-        let sub = full_name_and_pronouns(member);
-        if !sub.is_empty() {
-            identity = identity.child(text(sub).key("profile-full-name").font(k.ty.ui).color(k.c.text_muted).wrap());
-        }
-        if !member.title.is_empty() {
-            identity = identity.child(text(member.title.clone()).key("profile-title").font(k.ty.body).color(k.c.text_base).wrap());
-        }
-    }
-    let hero = if tight {
-        row().w_full().gap(12.0).items_start().child(face).child(identity)
-    } else {
-        col().w_full().gap(6.0).child(face).child(identity)
-    };
-    body = body.child(hero);
-
-    if member.bot {
-        if member.deactivated {
-            body = body.child(
-                Callout::warning()
-                    .title("Disabled app")
-                    .description("This app is turned off. Its past messages remain visible.")
-                    .build(k)
-                    .key("profile-deactivated"),
-            );
-        }
-    } else if member.deactivated {
-        body = body.child(
-            Callout::warning()
-                .title("Deactivated account")
-                .description("This person is no longer active in this workspace. Their past messages remain visible.")
-                .build(k)
-                .key("profile-deactivated"),
-        );
-    } else {
-        // Presence & notification state.
-        let presence_text = if active { "Active" } else { "Away" };
-        let mut state_col = col().w_full().gap(6.0).child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(avatar::presence(k, active))
-                .child(text(presence_text).font(k.ty.ui_medium).color(k.c.text_base)),
-        );
-        if member.is_paused(app.now) {
-            state_col = state_col.child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(icon(&icons::BELL_OFF, k.text_size(14.0).min(20.0)).color(k.c.icon_muted).a11y_hidden())
-                    .child(text(paused_summary(member, app.now, &app.zone)).font(k.ty.ui).color(k.c.text_muted).wrap()),
-            );
-        }
-        body = body.child(state_col);
-    }
-
-    // Active status card (humans only).
-    if !member.bot
+    } else if !member.bot
         && let Some(status) = member.active_status(app.now)
     {
-        body = body.child(status_pill(app, home, k, status).key("profile-status-card"));
+        top = top.child(status_pill(app, home, k, status).key("profile-status-card"));
     }
-
-    // Owner-only next scheduled status card. Never shown on another person's profile.
-    if is_me && let Some(next_scheduled) = status_page::profile_next_scheduled(app, k) {
-        body = body.child(next_scheduled);
-    }
-
-    // Primary actions.
-    let target = member.id;
-    let copy_value = member.display_name.clone();
-    let mut actions = row().w_full().gap(8.0).flex_wrap();
-    if member.bot {
-        if home.store.can_manage_apps() {
-            actions = actions.child(
-                widgets::secondary(k, "Manage apps", |s: &mut App, tx: &mut Tx| {
-                    s.open_apps_from(Some("profile-manage-apps".to_owned()), tx);
-                })
-                .key("profile-manage-apps"),
-            );
-        }
-        actions = actions.child(
-            widgets::secondary(k, "Copy name", move |s: &mut App, tx: &mut Tx| {
-                tx.copy(&copy_value);
-                s.toast("App name copied.");
-            })
-            .key("profile-copy-name"),
-        );
-    } else {
-        if is_me {
-            actions = actions
-                .child(
-                    widgets::primary(k, "Edit profile", |s: &mut App, tx: &mut Tx| {
-                        s.open_edit_profile(tx);
-                        s.profile.dialog_return_focus = Some("profile-edit");
-                    })
-                    .key("profile-edit"),
-                )
-                .child(
-                    widgets::secondary(
-                        k,
-                        if member.active_status(app.now).is_some() { "Edit status" } else { "Set status" },
-                        |s: &mut App, tx: &mut Tx| {
-                            s.open_status_dialog(tx);
-                            s.profile.dialog_return_focus = Some("profile-status");
-                        },
-                    )
-                    .key("profile-status"),
-                );
-        } else if !member.deactivated {
-            actions = actions.child(widgets::primary(k, "Message", move |s: &mut App| s.open_direct(vec![target])).key("profile-message"));
-        }
-        actions = actions.child(
-            widgets::secondary(k, "Copy name", move |s: &mut App, tx: &mut Tx| {
-                tx.copy(&copy_value);
-                s.toast("Display name copied.");
-            })
-            .key("profile-copy-name"),
+    // A status can pause notifications, so this too stays below the actions.
+    if !member.bot && !member.deactivated && member.is_paused(app.now) {
+        top = top.child(
+            row()
+                .key("profile-paused")
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(icon(&icons::BELL_OFF, k.text_size(16.0).min(22.0)).color(k.c.icon_muted).a11y_hidden())
+                .child(text(paused_summary(member, app.now, &app.zone)).font(k.ty.ui).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0)),
         );
     }
-    body = body.child(actions);
 
-    // Structured details card. Bots show "App" and when they were added instead of local time,
-    // status, quiet hours, and phone.
-    let mut details = col()
+    let pad = if tight { 14.0 } else { 20.0 };
+    let body = col()
         .w_full()
-        .padding(if compact { 10.0 } else { 14.0 })
-        .gap(if compact { 8.0 } else { 12.0 })
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_weak);
-
-    if member.bot {
-        details = details.child(detail_row(k, &icons::BOT, "Type", "App".to_owned(), None).key("profile-bot-type")).child(detail_row(
-            k,
-            &icons::CLOCK,
-            "Added",
-            time::date_long(member.joined_at, &app.zone),
-            None,
-        ));
-    } else {
-        if let Some(tz) = member.time_zone.as_deref()
-            && let Some((clock, diff)) = time::local_with_diff(app.now, tz, &app.zone)
-        {
-            details = details.child(detail_row(k, &icons::CLOCK, "Local time", format!("{clock} · {diff}"), Some(tz.to_owned())));
-        }
-        if !member.phone.is_empty() {
-            details = details.child(detail_row(k, &icons::PHONE, "Phone", member.phone.clone(), None));
-        }
-        if let Some(schedule) = &member.dnd_schedule {
-            details = details.child(detail_row(k, &icons::BELL_OFF, "Quiet hours", format_schedule(schedule), None));
-        }
-        let role_note = member.guest_expires_at.map(|at| format!("Expires {}", time::date_long(at, &app.zone)));
-        details = details.child(detail_row(k, &icons::USER, "Role", role_label(member.role).to_owned(), role_note));
-        details = details.child(detail_row(k, &icons::CLOCK, "Joined", time::date_long(member.joined_at, &app.zone), None));
-    }
-    body = body.child(details);
+        .px(pad - ROW_INSET)
+        .py(pad)
+        .gap(if tight { 8.0 } else { 14.0 })
+        .child(top)
+        .child(row().w_full().px(ROW_INSET).child(el().w_full().h(1.0).fill(k.c.border_weak)))
+        .child(details(app, k, member, is_me));
 
     Some(
         col()
@@ -879,29 +755,293 @@ pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
     )
 }
 
-/// Draws one labelled metadata item inside the profile details card.
+/// Draws who `member` is: their face, name, job, and whether they're here.
+///
+/// It's centred like a contact card. When `tight`, the face sits beside the name instead, so the
+/// actions stay in view in a short window.
+fn hero(home: &Home, k: &Kit, member: &Member, tight: bool) -> El {
+    let align = if tight { Align::Start } else { Align::Center };
+    // A wrapping row or a column starts at the left unless told otherwise.
+    let place = |line: El| if tight { line } else { line.justify_center() };
+
+    let face = avatar::member(k, member, if tight { 56.0 } else { k.text_size(88.0).min(104.0) });
+    let face = if member.deactivated { face.opacity(0.5) } else { face };
+
+    let (headline, other_name) = profile_names(member);
+    let mut name_row = place(row().w_full().gap(8.0).center_y().flex_wrap())
+        .child(text(headline).key("profile-display-name").font(k.text(widgets::TITLE)).color(k.c.text_base).wrap().align(align));
+    if member.bot {
+        name_row = name_row.child(widgets::app_badge(k).key("profile-app-badge"));
+    }
+    if let Some(badge) = role_badge(k, member) {
+        name_row = name_row.child(badge);
+    }
+
+    let muted = |line: String| text(line).font(k.ty.ui).color(k.c.text_muted).w_full().wrap().align(align);
+    let mut identity = col().min_w(0.0).gap(4.0).child(name_row);
+    if member.bot {
+        let description = bot_description(member);
+        if !description.is_empty() {
+            identity = identity.child(muted(description.to_owned()).key("profile-bot-description"));
+        }
+    } else {
+        if let Some(name) = other_name {
+            identity = identity.child(muted(name).key("profile-full-name"));
+        }
+        let about = [member.title.as_str(), member.pronouns.as_str()];
+        let about = about.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
+        if !about.is_empty() {
+            identity = identity.child(muted(about).key("profile-title"));
+        }
+    }
+
+    if !member.bot && !member.deactivated {
+        let active = home.store.is_active(member.id);
+        identity = identity.child(
+            place(row().w_full().pt(4.0).gap(7.0).center_y())
+                .child(avatar::presence(k, active))
+                .child(text(if active { "Active" } else { "Away" }).font(k.ty.ui_medium).color(k.c.text_base)),
+        );
+    }
+
+    if tight {
+        row().w_full().gap(12.0).items_start().child(face).child(identity.grow(1.0))
+    } else {
+        col().w_full().gap(12.0).items_center().child(face).child(identity.w_full())
+    }
+}
+
+/// Draws what the reader can do: one wide button, then small ones that find messages and copy the
+/// name.
+///
+/// Finding messages takes the wide button when there's nothing better to offer, such as for
+/// someone who left.
+fn actions(home: &Home, k: &Kit, member: &Member) -> El {
+    let target = member.id;
+    let is_me = target == home.store.me().id;
+    let main = if member.bot {
+        home.store.can_manage_apps().then(|| {
+            wide_action(k, ButtonVariant::Neutral, "Manage apps", |s: &mut App, tx: &mut Tx| {
+                s.open_apps_from(Some("profile-manage-apps".to_owned()), tx);
+            })
+            .key("profile-manage-apps")
+        })
+    } else if is_me {
+        Some(
+            wide_action(k, ButtonVariant::Neutral, "Edit profile", |s: &mut App, tx: &mut Tx| {
+                s.edit_profile_from_pane(PROFILE_FIRST_FIELD, tx)
+            })
+            .key("profile-edit"),
+        )
+    } else if member.deactivated {
+        None
+    } else {
+        Some(wide_action(k, ButtonVariant::Contrast, "Message", move |s: &mut App| s.open_direct(vec![target])).key("profile-message"))
+    };
+
+    let author = if is_me { AuthorFilter::Me } else { AuthorFilter::Member { name: member.display_name.clone() } };
+    let query = author.to_string();
+    // The closure runs on every press, so it clones the query and keeps its own for the next one.
+    let find = move |s: &mut App, tx: &mut Tx| s.open_search_with_query(query.clone(), tx);
+
+    let name = member.display_name.clone();
+    let (copy_help, copied) =
+        if member.bot { ("Copy app name", "App name copied.") } else { ("Copy display name", "Display name copied.") };
+    let copy = small_action(k, &icons::COPY, copy_help, move |s: &mut App, tx: &mut Tx| {
+        tx.copy(&name);
+        s.toast(copied);
+    })
+    .key("profile-copy-name");
+
+    let line = row().w_full().gap(8.0).center_y();
+    let line = match main {
+        Some(main) => {
+            let help = if is_me { "Find your messages" } else { "Find their messages" };
+            line.child(main).child(small_action(k, &icons::SEARCH, help, find).key("profile-find-messages"))
+        }
+        None => line.child(wide_action(k, ButtonVariant::Neutral, "Find messages", find).key("profile-find-messages")),
+    };
+    line.child(copy)
+}
+
+/// Builds the button that fills the line of actions.
+fn wide_action<M>(k: &Kit, variant: ButtonVariant, label: &str, act: impl rune::IntoPressHandler<M>) -> El {
+    Button::new(label).variant(variant).control_size(ControlSize::Large).on_press(act).build(k).grow(1.0)
+}
+
+/// Builds a square button, as tall as the wide one it sits beside, with `help` as its tooltip.
+fn small_action<M>(k: &Kit, glyph: &'static rune::Icon, help: &str, act: impl rune::IntoPressHandler<M>) -> El {
+    IconButton::new(glyph)
+        .variant(IconButtonVariant::Neutral)
+        .control_size(ControlSize::Large)
+        .label(help)
+        .help(help)
+        .on_press(act)
+        .build(k)
+}
+
+/// Draws the reader's own status as a field: press it to set or edit the status, or clear it with
+/// the button at its end.
+fn own_status(app: &App, home: &Home, k: &Kit, me: &Member) -> El {
+    let status = me.active_status(app.now);
+    let label = status.map_or_else(|| "Set a status".to_owned(), |status| format!("Edit status: {}", format_status_short(status)));
+    let field = row()
+        .key("profile-status")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(k.text_size(36.0))
+        .px(10.0)
+        .py(7.0)
+        .gap(8.0)
+        .center_y()
+        .radius(k.radius.md)
+        .hover_fill(k.c.hover)
+        .focusable(true)
+        .role("button")
+        .label(label)
+        .on_press(|s: &mut App, tx: &mut Tx| {
+            s.open_status_dialog(tx);
+            s.profile.dialog_return_focus = Some("profile-status");
+        });
+    let card = row().key("profile-status-card").w_full().center_y().radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak);
+
+    let Some(status) = status else {
+        return card.child(
+            field
+                .child(icon(&icons::SMILE, k.text_size(16.0).min(22.0)).color(k.c.icon_muted).a11y_hidden())
+                .child(text("Set a status").font(k.ty.ui).color(k.c.text_muted)),
+        );
+    };
+    card.child(status_line(app, home, k, status, field)).child(
+        row().pr(5.0).child(
+            widgets::icon_button(k, &icons::CLOSE, "Clear status", |s: &mut App, tx: &mut Tx| {
+                s.clear_status();
+                // This button goes away with the status, so focus moves to the field beside it.
+                tx.focus("profile-status", false);
+            })
+            .key("profile-clear-status"),
+        ),
+    )
+}
+
+/// Draws the facts about `member`, one on each line.
+///
+/// On the reader's own profile, each fact that's missing is a button that adds it. Nobody else
+/// sees those.
+fn details(app: &App, k: &Kit, member: &Member, is_me: bool) -> El {
+    let joined = time::date_long(member.joined_at, &app.zone);
+    let list = col().w_full().gap(2.0);
+    if member.bot {
+        return list.child(detail_row(k, &icons::BOT, "Type", "App".to_owned(), None).key("profile-bot-type")).child(detail_row(
+            k,
+            &icons::CALENDAR,
+            "Added",
+            joined,
+            None,
+        ));
+    }
+
+    let mut list = list;
+    if is_me && member.title.is_empty() {
+        list = list.child(add_row(k, "profile-add-title", "Add a title", "profile-field-title"));
+    }
+    if is_me && member.pronouns.is_empty() {
+        list = list.child(add_row(k, "profile-add-pronouns", "Add pronouns", "profile-field-pronouns"));
+    }
+    if let Some(zone) = member.time_zone.as_deref()
+        && let Some((clock, difference)) = time::local_with_diff(app.now, zone, &app.zone)
+    {
+        // Everyone knows how far they are from themselves.
+        let value = if is_me { clock } else { format!("{clock} · {difference}") };
+        list = list.child(detail_row(k, &icons::CLOCK, "Local time", value, Some(zone.replace('_', " "))));
+    } else if is_me {
+        list = list.child(add_row(k, "profile-add-time-zone", "Add a time zone", "profile-field-time-zone"));
+    }
+    if !member.phone.is_empty() {
+        list = list.child(phone_row(k, member.phone.clone()));
+    } else if is_me {
+        list = list.child(add_row(k, "profile-add-phone", "Add a phone number", "profile-field-phone"));
+    }
+    if let Some(schedule) = &member.dnd_schedule {
+        list = list.child(detail_row(k, &icons::BELL_OFF, "Quiet hours", format_schedule(schedule), None));
+    }
+    // The badge beside the name already says who is a guest, an admin or the owner.
+    if let Some(at) = member.guest_expires_at {
+        list = list.child(detail_row(k, &icons::USER, "Guest access", format!("Until {}", time::date_long(at, &app.zone)), None));
+    }
+    list.child(detail_row(k, &icons::CALENDAR, "Joined", joined, None))
+}
+
+/// Draws one labelled fact, with an optional `note` under it.
 fn detail_row(k: &Kit, glyph: &'static rune::Icon, heading: &str, value: String, note: Option<String>) -> El {
-    let mut right = col()
+    let mut right = detail_text(k, heading, text(value).selectable(true));
+    if let Some(note) = note {
+        right = right.child(text(note).font(k.ty.small).color(k.c.text_muted).wrap());
+    }
+    detail_frame(k, glyph).child(right)
+}
+
+/// Draws a phone number that copies itself when pressed.
+fn phone_row(k: &Kit, phone: String) -> El {
+    detail_frame(k, &icons::PHONE)
+        .key("profile-phone")
+        .radius(k.radius.md)
+        .hover_fill(k.c.hover)
+        .focusable(true)
+        .role("button")
+        .label(format!("Copy phone number {phone}"))
+        .child(detail_text(k, "Phone", text(phone.clone())))
+        .child(icon(&icons::COPY, k.text_size(14.0).min(20.0)).color(k.c.icon_muted).a11y_hidden())
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            tx.copy(&phone);
+            s.toast("Phone number copied.");
+        })
+}
+
+/// Draws a quiet button that opens the profile editor at `field`, for a fact the reader hasn't
+/// given.
+fn add_row(k: &Kit, key: &'static str, label: &'static str, field: &'static str) -> El {
+    detail_frame(k, &icons::PLUS)
+        .key(key)
+        .radius(k.radius.md)
+        .hover_fill(k.c.hover)
+        .focusable(true)
+        .role("button")
+        .label(label)
+        .child(text(label).font(k.ty.ui).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0))
+        .on_press(move |s: &mut App, tx: &mut Tx| s.edit_profile_from_pane(field, tx))
+}
+
+/// Starts a details row with its icon. The caller adds what goes beside it.
+fn detail_frame(k: &Kit, glyph: &'static rune::Icon) -> El {
+    row()
+        .w_full()
+        .px(ROW_INSET)
+        .py(6.0)
+        .gap(12.0)
+        .center_y()
+        .child(icon(glyph, k.text_size(16.0).min(22.0)).color(k.c.icon_muted).a11y_hidden())
+}
+
+/// Stacks a small `heading` over `value`, filling the rest of a details row.
+fn detail_text(k: &Kit, heading: &str, value: El) -> El {
+    col()
         .grow(1.0)
         .min_w(0.0)
         .gap(1.0)
-        .child(text(heading.to_owned()).font(k.ty.small_medium).color(k.c.text_muted))
-        .child(text(value).font(k.ty.ui).color(k.c.text_base).selectable(true).wrap());
-    if let Some(note) = note {
-        right = right.child(text(note).font(k.ty.small).color(k.c.text_faint).wrap());
-    }
-    row()
-        .w_full()
-        .gap(10.0)
-        .items_start()
-        .child(row().pt(2.0).child(icon(glyph, k.text_size(14.0).min(20.0)).color(k.c.icon_muted).a11y_hidden()))
-        .child(right)
+        .child(text(heading.to_owned()).font(k.ty.small).color(k.c.text_muted))
+        .child(value.font(k.ty.ui).color(k.c.text_base).wrap())
 }
 
 /// Renders a member's active status card with emoji, note, and optional clear time.
 fn status_pill(app: &App, home: &Home, k: &Kit, status: &Status) -> El {
+    let card = row().w_full().px(10.0).py(8.0).gap(8.0).center_y().radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak);
+    status_line(app, home, k, status, card)
+}
+
+/// Adds a status's emoji, note, and optional clear time to `line`.
+fn status_line(app: &App, home: &Home, k: &Kit, status: &Status, mut line: El) -> El {
     let code = status.emoji.trim().trim_matches(':');
-    let mut line = row().w_full().px(10.0).py(8.0).gap(8.0).center_y().radius(k.radius.md).fill(k.c.layer_01).border(1.0, k.c.border_weak);
     if !code.is_empty() {
         line = line.child(emoji::view(k, home, code, 16.0));
     }
@@ -1229,6 +1369,22 @@ fn full_name_and_pronouns(member: &Member) -> String {
     [full, pronouns].into_iter().flatten().collect::<Vec<_>>().join(" · ")
 }
 
+/// The name that heads a member's profile, and the other one when it says something new.
+///
+/// "Ada" is only the start of "Ada Lovelace", so the full name alone is enough. Someone called
+/// "Countess" gets both.
+fn profile_names(member: &Member) -> (String, Option<String>) {
+    let (display, full) = (member.display_name.as_str(), member.full_name.as_str());
+    if full.is_empty() || full == display {
+        return (display.to_owned(), None);
+    }
+    // The rest must start with a space, or "Al" would count as the start of "Alan Turing".
+    if full.strip_prefix(display).is_some_and(|rest| rest.starts_with(char::is_whitespace)) {
+        return (full.to_owned(), None);
+    }
+    (display.to_owned(), Some(full.to_owned()))
+}
+
 /// Returns a calm badge for notable roles or deactivated accounts, or `None` for regular members.
 #[must_use]
 pub fn role_badge(k: &Kit, member: &Member) -> Option<El> {
@@ -1315,4 +1471,29 @@ fn format_days(days: &[Weekday]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit tests for the names that head a profile.
+
+    use rivet_core::samples;
+
+    use super::*;
+
+    /// Checks that a name is never said twice, and that a different one is kept.
+    #[test]
+    fn a_profile_says_each_name_once() {
+        for (display, full, want) in [
+            ("Ada", "Ada Lovelace", ("Ada Lovelace", None)),
+            ("Ada Lovelace", "Ada Lovelace", ("Ada Lovelace", None)),
+            ("Ada", "", ("Ada", None)),
+            ("Countess", "Ada Lovelace", ("Countess", Some("Ada Lovelace"))),
+            ("Al", "Alan Turing", ("Al", Some("Alan Turing"))),
+        ] {
+            let member = Member { display_name: display.into(), full_name: full.into(), ..samples::member() };
+            let (headline, other) = profile_names(&member);
+            assert_eq!((headline.as_str(), other.as_deref()), want, "{display:?}, {full:?}");
+        }
+    }
 }
