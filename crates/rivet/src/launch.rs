@@ -597,6 +597,9 @@ pub fn run() {
             }
         })
         .on_quit(|s, _| s.flush_save());
+    if diagnostics.is_some() {
+        app = crate::profile::observe(app, runtime.handle());
+    }
     if start_in_background {
         // Start quietly in the system tray when launched at login with `--background`.
         app = app.windowless();

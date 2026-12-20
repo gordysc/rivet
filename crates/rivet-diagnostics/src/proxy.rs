@@ -98,12 +98,37 @@ async fn forward(State(proxy): State<Proxy>, mut req: Request) -> Response {
         Method::HEAD => "HEAD",
         _ => "Other",
     };
+    let trace = req.headers().get("x-request-id").and_then(|v| crate::labels::trace_id(v.to_str().ok()?));
+    let scope = req.headers_mut().remove("x-rivet-diagnostic-scope").and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
     let mut exchange = Exchange {
         start: Instant::now(),
         monitor: proxy.monitor.clone(),
         sent: Arc::default(),
-        row: Record { connection: Some(id), kind, name: route(req.uri().path()), problem: true, ..Record::default() },
+        row: Record {
+            at_ms: proxy.monitor.now(),
+            trace,
+            connection: Some(id),
+            kind,
+            name: route(req.uri().path()),
+            problem: true,
+            ..Record::default()
+        },
     };
+    {
+        let mut capture = proxy.monitor.lock();
+        if capture.pending.len() < crate::capture::LIMIT {
+            capture.pending.insert(id, exchange.row);
+        }
+    }
+    let cuts = proxy.monitor.cuts.subscribe();
+    let (delay, rule, error) = proxy.monitor.conditions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).next(exchange.row.name);
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    if let Some(status) = error {
+        exchange.row.kind = "Simulated failure";
+        return exchange.fail(StatusCode::from_u16(status).unwrap_or(StatusCode::SERVICE_UNAVAILABLE));
+    }
     let Some(path) = req.uri().path_and_query().cloned().filter(|p| p.path().starts_with('/')) else {
         return exchange.fail(StatusCode::BAD_REQUEST);
     };
@@ -120,21 +145,36 @@ async fn forward(State(proxy): State<Proxy>, mut req: Request) -> Response {
     clean(req.headers_mut(), upgrade);
     req.headers_mut().remove(header::HOST);
     req.headers_mut().remove("x-forwarded-for");
-    let request = req.map(|body| Body::new(Meter { body, monitor: proxy.monitor.clone(), sent: exchange.sent.clone(), response: None }));
+    let request = req.map(|body| {
+        Body::new(Meter { id, rule, waiting: None, body, monitor: proxy.monitor.clone(), sent: exchange.sent.clone(), response: None })
+    });
     let Ok(mut response) = proxy.client.request(request).await else {
         return exchange.fail(StatusCode::BAD_GATEWAY);
     };
     exchange.row.headers_us = Some(exchange.start.elapsed().as_micros() as u64);
     exchange.row.status = Some(response.status().as_u16());
+    exchange.row.up = exchange.sent.load(Ordering::Relaxed);
+    if let Some(row) = proxy.monitor.lock().pending.get_mut(&id) {
+        row.headers_us = exchange.row.headers_us;
+        row.status = exchange.row.status;
+    }
     let switching = response.status() == StatusCode::SWITCHING_PROTOCOLS;
     if switching {
         let Some(client) = client else { return exchange.fail(StatusCode::BAD_GATEWAY) };
-        tokio::spawn(gateway::tunnel(client, hyper::upgrade::on(&mut response), proxy.monitor.clone(), id));
+        tokio::spawn(gateway::tunnel(client, hyper::upgrade::on(&mut response), proxy.monitor.clone(), id, scope, cuts));
     }
     clean(response.headers_mut(), switching);
     exchange.row.problem = response.status().is_client_error() || response.status().is_server_error();
     response.map(|body| {
-        Body::new(Meter { body: Body::new(body), monitor: proxy.monitor, sent: exchange.sent.clone(), response: Some(exchange) })
+        Body::new(Meter {
+            id,
+            rule,
+            waiting: None,
+            body: Body::new(body),
+            monitor: proxy.monitor,
+            sent: exchange.sent.clone(),
+            response: Some(exchange),
+        })
     })
 }
 
@@ -171,12 +211,21 @@ impl Drop for Exchange {
         self.row.at_ms = self.monitor.now();
         let mut c = self.monitor.lock();
         c.active -= 1;
+        if let Some(id) = self.row.connection {
+            c.pending.remove(&id);
+        }
         c.push(self.row);
     }
 }
 
 /// Counts data frames without reading ahead, changing length hints or swallowing trailers.
 struct Meter {
+    /// Index of the matching in-flight row.
+    id: u64,
+    /// Rule active at dispatch.
+    rule: crate::conditions::Rule,
+    /// One paced frame, kept until the transfer timer expires.
+    waiting: Option<(Pin<Box<tokio::time::Sleep>>, Frame<Bytes>)>,
     /// Original body.
     body: Body,
     /// Running traffic counters.
@@ -192,6 +241,10 @@ impl HttpBody for Meter {
     type Error = axum::Error;
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if let Some((timer, _)) = &mut self.waiting {
+            std::task::ready!(timer.as_mut().poll(cx));
+            return Poll::Ready(self.waiting.take().map(|(_, chunk)| Ok(chunk)));
+        }
         let frame = Pin::new(&mut self.body).poll_frame(cx);
         // A terminal error can also set is_end_stream, so Drop alone cannot detect it.
         if let Poll::Ready(Some(Err(_))) = &frame
@@ -205,10 +258,25 @@ impl HttpBody for Meter {
             let n = bytes.len() as u64;
             if let Some(exchange) = &mut self.response {
                 exchange.row.down += n;
-                self.monitor.lock().down += n;
+                let mut c = self.monitor.lock();
+                c.down += n;
+                if let Some(row) = c.pending.get_mut(&self.id) {
+                    row.down += n;
+                }
             } else {
                 self.sent.fetch_add(n, Ordering::Relaxed);
-                self.monitor.lock().up += n;
+                let mut c = self.monitor.lock();
+                c.up += n;
+                if let Some(row) = c.pending.get_mut(&self.id) {
+                    row.up += n;
+                }
+            }
+            let delay = self.rule.pace(bytes.len());
+            if !delay.is_zero()
+                && let Poll::Ready(Some(Ok(chunk))) = frame
+            {
+                self.waiting = Some((Box::pin(tokio::time::sleep(delay)), chunk));
+                return self.poll_frame(cx);
             }
         }
         frame
@@ -218,14 +286,14 @@ impl HttpBody for Meter {
         self.body.size_hint()
     }
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.waiting.is_none() && self.body.is_end_stream()
     }
 }
 
 impl Drop for Meter {
     fn drop(&mut self) {
-        if let Some(exchange) = &mut self.response
-            && !self.body.is_end_stream()
+        if !self.is_end_stream()
+            && let Some(exchange) = &mut self.response
         {
             exchange.interrupted();
         }
@@ -279,6 +347,9 @@ mod tests {
             row: Record { status: Some(200), headers_us: Some(1), ..Record::default() },
         };
         let meter = Meter {
+            id: 0,
+            rule: Default::default(),
+            waiting: None,
             body: Body::new(BrokenDownload { ended: false }),
             monitor: monitor.clone(),
             sent: exchange.sent.clone(),
@@ -385,6 +456,59 @@ mod tests {
         assert!(capture.records.iter().any(|r| r.source == Source::Gateway && r.name == "member_updated" && r.seq == Some(5)));
         assert!(capture.records.iter().all(|r| r.connection == Some(1)));
         assert!(!serde_json::to_string(&*capture).unwrap().contains("private"));
+    }
+
+    /// A held request stays visible and cancellation cannot leave a phantom exchange.
+    #[tokio::test]
+    async fn outstanding_and_targeted_failures_use_the_live_proxy() {
+        let monitor = Monitor::new();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let started = entered.clone();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = release.clone();
+        let server = serve(Router::new().route(
+            "/api/canvases.sync",
+            post(move || async move {
+                started.notify_one();
+                gate.notified().await;
+                StatusCode::NO_CONTENT
+            }),
+        ))
+        .await;
+        let proxy = serve(router(server, monitor.clone())).await;
+        let client = reqwest::Client::new();
+        let url = format!("http://{proxy}/api/canvases.sync");
+        let task = tokio::spawn(client.post(&url).header("x-request-id", "rivet-diag-73").send());
+        tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.unwrap();
+        let pending = monitor.snapshot().outstanding().next().unwrap();
+        assert_eq!((pending.name, pending.trace, pending.status), ("canvases.sync", Some(73), None));
+        release.notify_one();
+        assert_eq!(task.await.unwrap().unwrap().status(), StatusCode::NO_CONTENT);
+        assert!(monitor.lock().pending.is_empty());
+        monitor.configure(crate::conditions::Rule::parse("method=canvases.sync status=429").unwrap());
+        let answer = tokio::time::timeout(Duration::from_secs(5), client.post(url).send()).await.unwrap().unwrap();
+        assert_eq!(answer.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(monitor.lock().pending.is_empty());
+    }
+
+    /// A cut interrupts an already-open tunnel while leaving unrelated requests alone.
+    #[tokio::test]
+    async fn gateway_only_cuts_the_live_socket() {
+        let monitor = Monitor::new();
+        let upstream = serve(Router::new().route("/health", get(|| async { "ok" })).route(
+            "/gateway",
+            get(|ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(|mut socket| async move {
+                    let _ = socket.recv().await;
+                })
+            }),
+        ))
+        .await;
+        let proxy = serve(router(upstream, monitor.clone())).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{proxy}/gateway")).await.unwrap();
+        monitor.configure(crate::conditions::Rule::parse("Gateway only").unwrap());
+        assert!(!matches!(tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap(), Some(Ok(_))));
+        assert_eq!(reqwest::get(format!("http://{proxy}/health")).await.unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]

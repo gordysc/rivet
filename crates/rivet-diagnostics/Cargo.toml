@@ -39,6 +39,13 @@ serde_json.workspace = true
 # Report startup failures with instructions.
 anyhow.workspace = true
 
+[build-dependencies]
+# Parse complete Rust files and the remaining tokens of each method declaration.
+syn = { version = "2", features = ["full"] }
+proc-macro2 = "1"
+# Report protocol parsing and file errors to Cargo.
+anyhow.workspace = true
+
 [dev-dependencies]
 # Isolate the file chosen in the native export dialog test.
 tempfile.workspace = true

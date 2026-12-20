@@ -78,7 +78,27 @@ impl fmt::Debug for Api {
     }
 }
 
+/// A process-local alias keeps independent event sequences separate across workspace switches.
+#[must_use]
+pub fn diagnostic_scope(workspace: WorkspaceId) -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    static KEY: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    KEY.hash_one(workspace) >> 12
+}
+
 impl Api {
+    /// Allocates a local operation number only for the temporary client and its proxy.
+    #[must_use]
+    pub fn diagnostic_trace(&self) -> Option<u64> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        static PORT: std::sync::LazyLock<Option<u16>> =
+            std::sync::LazyLock::new(|| std::env::var("RIVET_DIAGNOSTICS_PORT").ok()?.parse().ok());
+        let port = (*PORT)?;
+        (self.server.host_str() == Some("127.0.0.1") && self.server.port_or_known_default() == Some(port))
+            .then(|| NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
     /// Checks and normalizes a server address without creating an HTTP client.
     ///
     /// # Errors
@@ -190,6 +210,15 @@ impl Api {
     /// the connection drops, times out, or returns something other than JSON. Calling an account
     /// or workspace method without the required token or workspace fails locally before sending.
     pub async fn call<M: Method>(&self, request: M) -> Result<M::Output, ApiError> {
+        self.call_traced(request, self.diagnostic_trace()).await
+    }
+
+    /// Starts the request with the operation number allocated at desktop dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::call`].
+    pub async fn call_traced<M: Method>(&self, request: M, trace: Option<u64>) -> Result<M::Output, ApiError> {
         let mut req = self.http.post(self.endpoint(&["api", M::NAME])).timeout(self.timeout).json(&request);
         match M::SCOPE {
             Scope::Public => {}
@@ -206,15 +235,18 @@ impl Api {
             }
         }
 
-        tracing::debug!(method = M::NAME, "sending request");
+        if let Some(id) = trace {
+            req = req.header("x-request-id", format!("rivet-diag-{id}"));
+        }
+        let scope = trace.and_then(|_| self.workspace.map(diagnostic_scope));
+        tracing::debug!(method = M::NAME, trace, scope, "sending request");
         let start = std::time::Instant::now();
         // `map_err` translates `reqwest::Error` into `ApiError` before `?` returns early.
         let mut response = req.send().await.map_err(transport_error)?;
         let status = response.status();
         let lost = || ApiError::new(ErrorCode::Unreachable, "The connection to the server was lost before the answer arrived. Try again.");
 
-        tracing::debug!(method = M::NAME, status = status.as_u16(), elapsed_us = start.elapsed().as_micros() as u64, "received response");
-        if status.is_success() {
+        let result = if status.is_success() {
             let body = read_bounded(
                 &mut response,
                 MAX_API_BODY_BYTES,
@@ -234,7 +266,15 @@ impl Api {
             let body = read_bounded(&mut response, MAX_ERROR_BODY_BYTES, fallback.clone(), fallback.clone()).await.unwrap_or_default();
             let error = serde_json::from_slice::<ApiError>(&body).unwrap_or(fallback);
             Err(error)
-        }
+        };
+        tracing::debug!(
+            method = M::NAME,
+            trace,
+            status = status.as_u16(),
+            elapsed_us = start.elapsed().as_micros() as u64,
+            "received response"
+        );
+        result
     }
 
     /// Downloads one stored link-preview image from `path` (such as `/links/images/{id}`) using

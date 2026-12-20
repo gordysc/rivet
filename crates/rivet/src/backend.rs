@@ -692,21 +692,39 @@ impl Backend {
                 // Clone the `Arc` pointer so the spawned task shares the `OnceLock` handle.
                 let window = Arc::clone(&live.window);
                 let mut agent = live.agent.clone();
+                let trace = api.diagnostic_trace();
+                let dispatched = trace.map(|trace| {
+                    tracing::debug!(trace, method = M::NAME, "desktop dispatch");
+                    std::time::Instant::now()
+                });
                 live.runtime.spawn(async move {
                     let answer = if let Some(cancel) = &mut agent {
                         tokio::select! {
                             biased;
                             _ = cancel.changed() => return,
-                            result = api.call(request) => result,
+                            result = api.call_traced(request,trace) => result,
                         }
                     } else {
-                        api.call(request).await
+                        api.call_traced(request, trace).await
                     };
                     if let Some(window) = window.get() {
                         window.update(move |app, tx| {
                             // Stop can race with a reply that is already in the window queue.
                             if app.backend.is_session(session) && agent.is_none_or(|rx| rx.has_changed().is_ok()) {
+                                let start = trace.map(|_| std::time::Instant::now());
                                 deliver(app, answer);
+                                if let (Some(trace), Some(start), Some(dispatched)) = (trace, start, dispatched) {
+                                    tracing::debug!(trace, elapsed_us = start.elapsed().as_micros() as u64, "desktop callback");
+                                    tracing::debug!(
+                                        trace,
+                                        method = M::NAME,
+                                        elapsed_us = dispatched.elapsed().as_micros() as u64,
+                                        "desktop action"
+                                    );
+                                    if refresh_window {
+                                        crate::profile::link(Some(trace), None);
+                                    }
+                                }
                                 if refresh_window {
                                     app.sync_title(tx);
                                 }
