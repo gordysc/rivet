@@ -6,7 +6,7 @@
 
 use rivet_core::file::{File, FileKind};
 use rivet_core::{ChannelId, MessageId};
-use rune::{El, Icon, Span, SurfaceFit, TextStyle, Tx, col, el, icon, rich, row, text};
+use rune::{Color, El, Icon, Span, SurfaceFit, TextStyle, Tx, col, el, icon, rich, row, text};
 use rune_kit::syntax::{Highlighter, Paint, SyntaxTheme};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Progress, Spinner};
 
@@ -37,10 +37,34 @@ pub fn icon_for_file(file: &File) -> &'static Icon {
         }
         FileKind::Other => match ext.as_deref() {
             Some("zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "xz" | "zst") => &icons::ARCHIVE,
-            Some("docx" | "odt" | "rtf" | "xlsx" | "ods" | "pptx" | "odp") => &icons::FILE_TEXT,
+            Some("xlsx" | "ods") => &icons::SHEET,
+            Some("pptx" | "odp") => &icons::SLIDES,
+            Some("docx" | "odt" | "rtf") => &icons::FILE_TEXT,
             _ => &icons::FILE,
         },
     }
+}
+
+/// The ink for a [`File`]'s icon, so a person can find a kind of file by its colour. A file of no
+/// particular kind is grey.
+#[must_use]
+pub fn ink_for_file(k: &Kit, file: &File) -> Color {
+    let ext = file.name.rsplit_once('.').map(|(_, e)| e.trim().to_ascii_lowercase());
+    let hue = match file.kind {
+        FileKind::Image => 300.0,
+        FileKind::Video => 350.0,
+        FileKind::Audio => 75.0,
+        FileKind::Pdf => 25.0,
+        FileKind::Text => 250.0,
+        FileKind::Other => match ext.as_deref() {
+            Some("xlsx" | "ods") => 150.0,
+            Some("pptx" | "odp") => 50.0,
+            Some("docx" | "odt" | "rtf") => 250.0,
+            Some("zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "xz" | "zst") => 100.0,
+            _ => return k.c.icon_muted,
+        },
+    };
+    theme::hue_ink(k, hue)
 }
 
 /// Context telling [`message_files`] where a message sits so clicking a file opens the viewer

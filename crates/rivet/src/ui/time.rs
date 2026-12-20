@@ -43,6 +43,39 @@ pub fn ago(at: Timestamp, now: Timestamp, zone: &TimeZone) -> String {
     }
 }
 
+/// The heading over things from around the same time, newest first: `Today`, `Yesterday`,
+/// `Last 7 days`, then the month, such as `May`, with the year once it's another one.
+#[must_use]
+pub fn period(at: Timestamp, now: Timestamp, zone: &TimeZone) -> String {
+    let (date, today) = (zone.to_datetime(at).date(), zone.to_datetime(now).date());
+    if date >= today {
+        // A clock that runs a little fast can date something tomorrow.
+        "Today".into()
+    } else if today.yesterday().is_ok_and(|yesterday| date == yesterday) {
+        "Yesterday".into()
+    } else if today.duration_since(date).as_hours() <= 7 * 24 {
+        "Last 7 days".into()
+    } else if date.year() == today.year() {
+        date.strftime("%B").to_string()
+    } else {
+        date.strftime("%B %Y").to_string()
+    }
+}
+
+/// A short time for a narrow column under a [`period`] heading: `9:41 AM` for today and yesterday,
+/// then `Jun 2`, with the year once it's another one.
+#[must_use]
+pub fn short(at: Timestamp, now: Timestamp, zone: &TimeZone) -> String {
+    let (date, today) = (zone.to_datetime(at).date(), zone.to_datetime(now).date());
+    if date >= today || today.yesterday().is_ok_and(|yesterday| date == yesterday) {
+        clock(at, zone)
+    } else if date.year() == today.year() {
+        date.strftime("%b %-d").to_string()
+    } else {
+        date.strftime("%b %-d, %Y").to_string()
+    }
+}
+
 /// A full calendar date in `zone`, such as `June 10, 2026`.
 #[must_use]
 pub fn date_long(at: Timestamp, zone: &TimeZone) -> String {
@@ -120,6 +153,26 @@ mod tests {
         }
         assert_eq!(clock("2026-06-10T21:05:00Z".parse().unwrap(), &TimeZone::UTC), "9:05 PM");
         assert_eq!(date_long(now, &TimeZone::UTC), "June 10, 2026");
+    }
+
+    /// Checks list headings and their short times on each side of every boundary.
+    #[test]
+    fn periods_and_short_times_follow_the_calendar() {
+        let now: Timestamp = "2026-06-10T12:00:00Z".parse().unwrap();
+        for (at, heading, brief) in [
+            ("2026-06-11T00:00:10Z", "Today", "12:00 AM"),
+            ("2026-06-10T00:00:00Z", "Today", "12:00 AM"),
+            ("2026-06-09T23:59:00Z", "Yesterday", "11:59 PM"),
+            ("2026-06-08T12:00:00Z", "Last 7 days", "Jun 8"),
+            ("2026-06-03T00:00:00Z", "Last 7 days", "Jun 3"),
+            ("2026-06-02T23:59:00Z", "June", "Jun 2"),
+            ("2026-05-31T12:00:00Z", "May", "May 31"),
+            ("2025-12-31T12:00:00Z", "December 2025", "Dec 31, 2025"),
+        ] {
+            let at: Timestamp = at.parse().unwrap();
+            assert_eq!(period(at, now, &TimeZone::UTC), heading, "{at}");
+            assert_eq!(short(at, now, &TimeZone::UTC), brief, "{at}");
+        }
     }
 
     /// Checks future expiry labels and cross-zone local clock differences.

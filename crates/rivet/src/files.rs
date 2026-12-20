@@ -34,20 +34,24 @@ pub const MAX_THUMB_DOWNLOAD_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_THUMB_SIDE: u32 = 720;
 /// Maximum number of settled thumbnail entries kept in memory per workspace.
 pub const MAX_THUMB_ENTRIES: usize = 64;
-/// Maximum decoded RGBA byte budget for thumbnails per workspace (48 MiB).
-pub const MAX_THUMB_BYTES: usize = 48 * 1024 * 1024;
+/// Maximum decoded RGBA byte budget for thumbnails per workspace (72 MiB).
+pub const MAX_THUMB_BYTES: usize = 72 * 1024 * 1024;
 /// Maximum thumbnails requested for items at or near what is currently on screen.
 ///
 /// Strictly smaller than both [`MAX_THUMB_ENTRIES`] and the worst-case byte capacity of
 /// [`MAX_THUMB_BYTES`] at [`MAX_THUMB_SIDE`], so an idle window never evicts its own working set
 /// and loops requests.
 pub const MAX_PREFETCH_THUMBS: usize = 16;
+/// Maximum thumbnails requested while the File browser shows its grid, which fits more pictures on
+/// screen than a list. Bounded by memory for the same reason as [`MAX_PREFETCH_THUMBS`].
+pub const MAX_PREFETCH_GRID_THUMBS: usize = 32;
 /// Maximum concurrent thumbnail fetches allowed per workspace.
 pub const MAX_IN_FLIGHT_THUMBS: usize = 6;
 
-const _: () = assert!(MAX_PREFETCH_THUMBS <= MAX_THUMB_ENTRIES, "thumbnail prefetch working set must fit in count limit");
+const _: () = assert!(MAX_PREFETCH_THUMBS <= MAX_PREFETCH_GRID_THUMBS, "a grid must fetch at least as many pictures as a list");
+const _: () = assert!(MAX_PREFETCH_GRID_THUMBS <= MAX_THUMB_ENTRIES, "thumbnail prefetch working set must fit in count limit");
 const _: () = assert!(
-    MAX_PREFETCH_THUMBS * (MAX_THUMB_SIDE as usize) * (MAX_THUMB_SIDE as usize) * 4 <= MAX_THUMB_BYTES,
+    MAX_PREFETCH_GRID_THUMBS * (MAX_THUMB_SIDE as usize) * (MAX_THUMB_SIDE as usize) * 4 <= MAX_THUMB_BYTES,
     "thumbnail prefetch working set must fit in byte budget"
 );
 
@@ -913,13 +917,31 @@ impl FileViewer {
     }
 }
 
-/// Which dropdown filter menu is open on the workspace File browser page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How the workspace File browser arranges files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileBrowserLayout {
+    /// One line for each file, with its channel, person and time in columns.
+    #[default]
+    List,
+    /// Large previews side by side, to find a picture by how it looks.
+    Grid,
+}
+
+/// Which menu is open on the workspace File browser page.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FileBrowserMenu {
     /// Channel picker dropdown.
     Channel,
     /// Person (uploader) picker dropdown.
     Person,
+    /// Actions for one file.
+    File {
+        /// The file the actions apply to.
+        file: FileId,
+        /// Where a right-click landed, in window points. `None` opens the menu beside the file, for
+        /// the keyboard.
+        at: Option<[f32; 2]>,
+    },
 }
 
 /// One row shown in the workspace File browser page.
@@ -946,7 +968,9 @@ pub struct FileBrowserState {
     pub channel: Option<ChannelId>,
     /// Active uploader filter (`None` = Anyone).
     pub from: Option<MemberId>,
-    /// Open filter dropdown menu, if any.
+    /// Whether files show as a list or a grid.
+    pub layout: FileBrowserLayout,
+    /// Open filter or file menu, if any.
     pub menu: Option<FileBrowserMenu>,
     /// Files returned by `files.list`, newest first.
     pub items: Vec<BrowserFile>,
@@ -992,10 +1016,11 @@ impl FileBrowserState {
 
     /// Resets the entire File browser state (filters, query, rows, pagination, selection, and
     /// focus target) when switching workspaces or signing out, while preserving a monotonic
-    /// [`Self::request_gen`] so late responses from the old workspace are still rejected.
+    /// [`Self::request_gen`] so late responses from the old workspace are still rejected. The
+    /// [`Self::layout`] stays, because it's how the person likes to look at files anywhere.
     pub fn reset(&mut self) {
         let next_gen = self.request_gen.wrapping_add(1);
-        *self = Self { request_gen: next_gen, ..Self::default() };
+        *self = Self { request_gen: next_gen, layout: self.layout, ..Self::default() };
     }
 
     /// Records the visible slice of [`Self::items`] reported by the scroll container, returning
@@ -1021,7 +1046,18 @@ impl FileBrowserState {
         if self.selected == Some(file) {
             self.selected = None;
         }
+        self.close_orphaned_menu();
         self.items.len() != before
+    }
+
+    /// Closes the menu of a file that is no longer in [`Self::items`]. It isn't drawn without its
+    /// file, so it would otherwise take the next Escape with nothing to show for it.
+    fn close_orphaned_menu(&mut self) {
+        if let Some(FileBrowserMenu::File { file, .. }) = self.menu
+            && self.items.iter().all(|item| item.file.id != file)
+        {
+            self.menu = None;
+        }
     }
 
     /// Updates a renamed file's metadata in place if present.
@@ -2173,6 +2209,11 @@ impl App {
         let browser_open = self.file_browser.open;
         let browser_visible = self.file_browser.visible_range.clone();
         let browser_selected = self.file_browser.selected;
+        let thumb_limit = if browser_open && self.file_browser.layout == FileBrowserLayout::Grid {
+            MAX_PREFETCH_GRID_THUMBS
+        } else {
+            MAX_PREFETCH_THUMBS
+        };
         let details_files: Vec<File> = if open_details_files { self.details.files.files.clone() } else { Vec::new() };
         let browser_items: Vec<BrowserFile> = if browser_open { self.file_browser.items.clone() } else { Vec::new() };
 
@@ -2183,6 +2224,8 @@ impl App {
             struct PrefetchPlan<'a> {
                 /// File cache state checked for deleted markers.
                 files: &'a FilesState,
+                /// The most thumbnails to plan for.
+                thumb_limit: usize,
                 /// Thumbnail IDs prioritized for fetching.
                 thumbs: Vec<FileId>,
                 /// Deduplication set for [`Self::thumbs`].
@@ -2197,7 +2240,7 @@ impl App {
             impl PrefetchPlan<'_> {
                 /// Whether thumbnail slots remain in the prefetch working set.
                 fn need_thumbs(&self) -> bool {
-                    self.thumbs.len() < MAX_PREFETCH_THUMBS
+                    self.thumbs.len() < self.thumb_limit
                 }
 
                 /// Whether text snippet slots remain in the prefetch working set.
@@ -2214,11 +2257,7 @@ impl App {
                     if self.files.is_deleted(file.id) {
                         return;
                     }
-                    if file.kind == FileKind::Image
-                        && file.has_thumbnail
-                        && self.thumbs.len() < MAX_PREFETCH_THUMBS
-                        && self.seen_thumbs.insert(file.id)
-                    {
+                    if file.kind == FileKind::Image && file.has_thumbnail && self.need_thumbs() && self.seen_thumbs.insert(file.id) {
                         self.thumbs.push(file.id);
                     }
                     if include_text
@@ -2249,8 +2288,9 @@ impl App {
 
             let mut plan = PrefetchPlan {
                 files: &home.files,
-                thumbs: Vec::with_capacity(MAX_PREFETCH_THUMBS),
-                seen_thumbs: HashSet::with_capacity(MAX_PREFETCH_THUMBS),
+                thumb_limit,
+                thumbs: Vec::with_capacity(thumb_limit),
+                seen_thumbs: HashSet::with_capacity(thumb_limit),
                 texts: Vec::with_capacity(MAX_PREFETCH_TEXT),
                 seen_texts: HashSet::with_capacity(MAX_PREFETCH_TEXT),
                 origins: Vec::new(),
@@ -2606,6 +2646,7 @@ impl App {
     pub(crate) fn on_workspace_reloaded_files(&mut self) {
         self.file_browser.invalidate_requests();
         self.file_browser.items.clear();
+        self.file_browser.close_orphaned_menu();
         self.file_browser.next = None;
         self.file_browser.selected = None;
         self.file_browser.visible_range = None;
@@ -2692,6 +2733,24 @@ impl App {
         let debounce_gen = self.file_browser.debounce.schedule(due);
         let delay = std::time::Duration::from_millis(FILE_BROWSER_DEBOUNCE.as_millis().max(0) as u64);
         self.backend.delay(delay, move |app| app.run_debounced_file_browser(debounce_gen));
+    }
+
+    /// Shows files as a list or a grid. The caller's next [`App::changed`] loads the pictures that
+    /// come into view.
+    pub fn set_file_browser_layout(&mut self, layout: FileBrowserLayout) {
+        if self.file_browser.layout != layout {
+            self.file_browser.layout = layout;
+            // The old range counted rows of the other layout. The next frame reports the new one.
+            self.file_browser.visible_range = None;
+            self.request_file_previews();
+        }
+    }
+
+    /// Opens the menu of actions for `file` where a right-click landed, or beside the file when `at`
+    /// is `None`, and selects that file.
+    pub fn open_file_browser_item_menu(&mut self, file: FileId, at: Option<[f32; 2]>) {
+        self.file_browser.selected = Some(file);
+        self.file_browser.menu = Some(FileBrowserMenu::File { file, at });
     }
 
     /// Fires a debounced File browser refresh when `debounce_gen` is still current.
@@ -2840,6 +2899,7 @@ impl App {
                             }
                         } else {
                             app.file_browser.items = incoming;
+                            app.file_browser.close_orphaned_menu();
                         }
                         app.file_browser.next = page.next;
                         app.file_browser.error = None;
@@ -2850,6 +2910,7 @@ impl App {
                             app.file_browser.more_error = Some(error.message);
                         } else {
                             app.file_browser.items.clear();
+                            app.file_browser.close_orphaned_menu();
                             app.file_browser.next = None;
                             app.file_browser.error = Some(error.message);
                         }
