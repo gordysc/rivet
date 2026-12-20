@@ -43,6 +43,7 @@ use rivet_core::{
 };
 use uuid::Uuid;
 
+use crate::models::{Choice, Effort};
 use crate::preferences::{Appearance, Density, EmojiSkinTone, Preferences, Section as PreferencesSection, ThemeId};
 use crate::providers::Provider;
 
@@ -383,6 +384,8 @@ impl NoSecret for Density {}
 impl NoSecret for EmojiSkinTone {}
 impl NoSecret for PreferencesSection {}
 impl NoSecret for Provider {}
+impl NoSecret for Effort {}
+impl_no_secret!(Choice { model, effort });
 impl_no_secret!(Preferences {
     version,
     appearance,
@@ -392,6 +395,7 @@ impl_no_secret!(Preferences {
     reduced_motion,
     underline_links,
     refine_with,
+    refine_choices,
     show_link_previews,
     show_link_preview_images,
     emoji_skin_tone,

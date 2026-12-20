@@ -16,9 +16,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
-  # The API tests hash hundreds of passwords. Optimise just those crates to keep cold builds fast.
-  FAST_BUILD: >-
-    --config profile.dev.package."*".opt-level=0
+  # Cargo.toml optimises dependencies at level 1. The API tests hash hundreds of passwords,
+  # so use level 3 for the two crates that do that work.
+  TEST_FLAGS: >-
     --config profile.dev.package.argon2.opt-level=3
     --config profile.dev.package.blake2.opt-level=3
 
@@ -105,11 +105,12 @@ jobs:
       # Only main saves, and every branch reads what it saved. Copies for each PR would push it out.
       - uses: Swatinem/rust-cache@v2
         with:
-          # Keep the cache across small FAST_BUILD changes. Cargo rebuilds the affected crates.
-          key: fast-build
+          # Change this key when TEST_FLAGS changes how dependencies build.
+          # rust-cache ignores these flags and never replaces an exact match.
+          key: optimised-libraries
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # One run shows every failure, not only those of the first crate that fails.
-      - run: cargo test $FAST_BUILD --workspace --locked --no-fail-fast
+      - run: cargo test $TEST_FLAGS --workspace --locked --no-fail-fast
 
   server-image:
     name: Server image (Linux)
