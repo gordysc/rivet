@@ -14,6 +14,7 @@ pub mod people;
 pub mod settings;
 pub mod time;
 pub mod toasts;
+pub mod when;
 pub mod widgets;
 
 use rune::{Cx, El, KeyEvent, Tx, col};
