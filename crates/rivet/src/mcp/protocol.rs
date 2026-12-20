@@ -550,6 +550,12 @@ mod tests {
         let request =
             json!({"jsonrpc":"2.0","id":marker,"method":"tools/call","params":{"name":"files.list","arguments":{"query":marker}}});
         tracing::subscriber::with_default(subscriber, || {
+            assert!(session.receive(request.clone(), &None).is_none());
+            session.calls.clear();
+            // Tracing remembers for each log line whether anyone listens. Another test that logs this
+            // line first, on a thread without a subscriber, turns it off. The first call has made
+            // tracing know the line, so ask again on this thread and log once more.
+            tracing::callsite::rebuild_interest_cache();
             assert!(session.receive(request, &None).is_none());
             session.calls.clear();
         });
