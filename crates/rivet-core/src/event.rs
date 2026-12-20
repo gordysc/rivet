@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::activity::ActivityItemRef;
 use crate::bookmarks::Bookmark;
+use crate::canvas::CanvasSummary;
 use crate::channel::{Channel, ChannelEntry, Membership};
 use crate::commands::{EphemeralMessage, ModalView};
 use crate::drafts::Draft;
@@ -28,7 +29,7 @@ use crate::sections::{BuiltInSection, SectionMeta};
 use crate::thread::ThreadState;
 use crate::workspace::{Member, Workspace};
 use crate::{
-    ApiError, BookmarkId, ChannelId, EmojiId, EventSeq, GroupId, ListCommentId, ListId, ListItemId, MemberId, MessageId, ModalId,
+    ApiError, BookmarkId, CanvasId, ChannelId, EmojiId, EventSeq, GroupId, ListCommentId, ListId, ListItemId, MemberId, MessageId, ModalId,
     ReminderId, ScheduledMessageId, ScheduledStatusId, SectionId,
 };
 
@@ -297,6 +298,21 @@ pub enum Event {
         emoji: EmojiId,
         /// The short name that was removed.
         name: String,
+    },
+    /// A canvas was created, renamed, or shared with the receiver.
+    CanvasUpdated {
+        /// Canvas metadata as it is now.
+        canvas: CanvasSummary,
+    },
+    /// A share ended. Refresh the list because other shares can still grant access.
+    CanvasAccessChanged {
+        /// The canvas whose permissions need another check.
+        canvas: CanvasId,
+    },
+    /// A canvas was deleted or the receiver lost access to it.
+    CanvasDeleted {
+        /// The canvas to remove from local lists.
+        canvas: CanvasId,
     },
     /// A work-tracking list was created, updated, archived, unarchived, or shared with the receiver.
     ListUpdated {

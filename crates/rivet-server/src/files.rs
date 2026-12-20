@@ -23,7 +23,7 @@ use image::{DynamicImage, ImageDecoder as _, ImageFormat, ImageReader, Limits};
 use rivet_core::apps::BotScope;
 use rivet_core::file::{Delete, File, FileKind, FileShare, List, ListOutput, MAX_NAME, Rename, clean_name};
 use rivet_core::workspace::Role;
-use rivet_core::{ApiError, ChannelId, Empty, ErrorCode, Event, EventSeq, FileId, MemberId, MessageId, WorkspaceId};
+use rivet_core::{ApiError, ChannelId, Empty, Event, EventSeq, FileId, MemberId, MessageId, WorkspaceId};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgConnection, PgPool};
@@ -39,7 +39,7 @@ use crate::metrics::{Metrics, Worker};
 use crate::ops::Drain;
 use crate::rpc::Rpc;
 use crate::storage::Storage;
-use crate::{App, Error, Result, compliance, messages, reminders, scheduled};
+use crate::{App, Result, compliance, messages, reminders, scheduled};
 
 /// Files returned on one page of `files.list`.
 const PAGE: usize = 50;
@@ -129,7 +129,7 @@ impl From<FileRow> for File {
 #[derive(Debug, sqlx::FromRow)]
 pub(crate) struct StoredFile {
     /// File identifier.
-    id: FileId,
+    pub(crate) id: FileId,
     /// Member who uploaded the file.
     uploaded_by: MemberId,
     /// Message that carries this file, or `None` while unshared.
@@ -525,71 +525,74 @@ async fn load_readable(app: &App, actor: Actor, id: FileId) -> Result<StoredFile
     Ok(file)
 }
 
-/// Loads a file on an existing connection or transaction if `actor` may read it: shared in a
-/// channel they can read, shown in a forwarded message in a channel they can read, attached to a
-/// work-tracking list they can read, or their own unshared upload. Anything else is "not found".
+/// Loads one authorized file for details, download or thumbnail access.
+///
+/// # Errors
+///
+/// Returns a database error or `NotFound` if the file is absent or inaccessible.
 pub(crate) async fn load_readable_in(db: &mut PgConnection, actor: &Actor, id: FileId) -> Result<StoredFile> {
-    let gone = || ApiError::not_found("That file doesn't exist.");
-    let row: Option<StoredFile> = sqlx::query_as(
-        "select id, uploaded_by, message_id, channel_id, name, size, media_type,
-                storage_key, thumbnail_key, thumbnail_media_type, thumbnail_size
-           from files where id = $1 and workspace_id = $2",
-    )
-    .bind(id)
-    .bind(actor.workspace)
-    .fetch_optional(&mut *db)
-    .await?;
-    let file = row.ok_or_else(gone)?;
-    let readable = match file.channel_id {
-        Some(channel) => match access(db, actor, channel).await {
-            Ok(_) => true,
-            Err(Error::Api(api)) if api.code == ErrorCode::NotFound => false,
-            Err(error) => return Err(error),
-        },
-        None if file.uploaded_by == actor.member => true,
-        None => {
-            // Every active member of the workspace (including guests) may view the workspace icon.
-            sqlx::query_scalar("select exists(select from workspaces where id = $1 and icon_file_id = $2)")
-                .bind(actor.workspace)
-                .bind(file.id)
-                .fetch_one(&mut *db)
-                .await?
-        }
-    };
-    if !readable {
-        // Also allow access when a forwarded message in a channel `actor` may read shows this file.
-        let sees_public = actor.can_read_public_channels();
-        let via_forward: bool = sqlx::query_scalar(
-            "select exists(
-                 select from forwarded_files ff
-                   join channels c on c.id = ff.channel_id and c.workspace_id = ff.workspace_id
-                  where ff.file_id = $1
-                    and ff.workspace_id = $2
-                    and (exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $3)
-                         or (c.kind = 'public' and $4))
-             ) or exists(
-                 select from message_block_files mbf
-                   join channels c on c.id = mbf.channel_id and c.workspace_id = mbf.workspace_id
-                  where mbf.file_id = $1
-                    and mbf.workspace_id = $2
-                    and (exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $3)
-                         or (c.kind = 'public' and $4))
-             )",
+    readable_files(db, actor, &[id], false).await?.pop().ok_or_else(|| ApiError::not_found("That file doesn't exist.").into())
+}
+
+/// Checks file access in one statement. Editors lock readable rows until they save the grants.
+///
+/// The same channel rules apply to an original message, to each forward and to each app message
+/// that shows the file. A private upload stays with its uploader unless a workspace icon, a list
+/// or a canvas grants access.
+///
+/// # Errors
+///
+/// Returns a database error if the lookup or lock fails.
+pub(crate) async fn readable_files(db: &mut PgConnection, actor: &Actor, ids: &[FileId], lock: bool) -> Result<Vec<StoredFile>> {
+    let mut query = sqlx::QueryBuilder::new(
+        "select f.id, f.uploaded_by, f.message_id, f.channel_id, f.name, f.size, f.media_type,
+                f.storage_key, f.thumbnail_key, f.thumbnail_media_type, f.thumbnail_size
+           from files f
+          where f.id = any(",
+    );
+    query
+        .push_bind(ids)
+        .push(") and f.workspace_id = ")
+        .push_bind(actor.workspace)
+        .push(" and ((f.channel_id is null and (f.uploaded_by = ")
+        .push_bind(actor.member)
+        .push(
+            " or exists (select from workspaces w where w.id=f.workspace_id and w.icon_file_id=f.id)))
+              or exists (
+                  select from (
+                      select f.channel_id
+                      union all
+                      select ff.channel_id from forwarded_files ff
+                       where ff.file_id=f.id and ff.workspace_id=f.workspace_id
+                      union all
+                      select mbf.channel_id from message_block_files mbf
+                       where mbf.file_id=f.id and mbf.workspace_id=f.workspace_id
+                  ) source
+                  join channels ch on ch.id=source.channel_id and ch.workspace_id=f.workspace_id
+                  where (exists(select from channel_members cm where cm.channel_id=ch.id and cm.member_id=",
         )
-        .bind(file.id)
-        .bind(actor.workspace)
-        .bind(actor.member)
-        .bind(sees_public)
-        .fetch_one(&mut *db)
-        .await?;
-        if !via_forward {
-            let via_list = crate::lists::file_readable_via_list(&mut *db, actor, file.id).await?;
-            if !via_list {
-                return Err(gone().into());
-            }
-        }
+        .push_bind(actor.member)
+        .push(") or (ch.kind='public' and ")
+        .push_bind(actor.can_read_public_channels())
+        .push(
+            ")))
+              or exists (select from list_item_values v
+                           join lists l on l.id=v.list_id and l.workspace_id=v.workspace_id
+                          where v.file_id=f.id and v.workspace_id=f.workspace_id and ",
+        );
+    crate::lists::push_readable_list(&mut query, actor);
+    query.push(
+        ")
+              or exists (select from canvas_files cf join canvases c on c.id=cf.canvas_id
+                          where cf.file_id=f.id and ",
+    );
+    crate::canvases::push_readable_canvas(&mut query, actor, "c");
+    query.push("))");
+    if lock {
+        // A stable lock order prevents two simultaneous embeds from deadlocking.
+        query.push(" order by f.id for key share of f");
     }
-    Ok(file)
+    Ok(query.build_query_as().fetch_all(db).await?)
 }
 
 /// Refuses to change a file that's shared in an archived channel, whose messages can't change either.
@@ -961,7 +964,7 @@ async fn sweep_once_inner(
         // Run preservation and deletion in one transaction across two statements so the
         // `files_queue_deletions` trigger sees any newly inserted `preserved_files` rows.
         let mut tx = db.begin().await?;
-        let expired: Vec<FileId> = sqlx::query_scalar(
+        let locked: Vec<FileId> = sqlx::query_scalar(
             "select id
                from files
               where message_id is null
@@ -969,6 +972,7 @@ async fn sweep_once_inner(
                 and not exists (select from forwarded_files ff where ff.file_id = files.id)
                 and not exists (select from message_block_files mbf where mbf.file_id = files.id)
                 and not exists (select from list_item_values liv where liv.file_id = files.id)
+                and not exists (select from canvas_files cf where cf.file_id = files.id)
                 and created_at <= now() - make_interval(secs => $1)
                 and not exists (select from workspaces w where w.icon_file_id = files.id)
               order by created_at
@@ -979,10 +983,24 @@ async fn sweep_once_inner(
         .bind(SWEEP_BATCH)
         .fetch_all(&mut *tx)
         .await?;
-        if expired.is_empty() {
+        if locked.is_empty() {
             tx.rollback().await?;
             break;
         }
+        // A canvas, list or app message can start to use a file between the first statement's
+        // snapshot and its row lock. This statement sees that commit, so the file stays.
+        let expired: Vec<FileId> = sqlx::query_scalar(
+            "select id
+               from files
+              where id = any($1)
+                and not exists (select from canvas_files cf where cf.file_id = files.id)
+                and not exists (select from list_item_values liv where liv.file_id = files.id)
+                and not exists (select from message_block_files mbf where mbf.file_id = files.id)
+              order by created_at",
+        )
+        .bind(&locked)
+        .fetch_all(&mut *tx)
+        .await?;
         // Generate UUIDv7 snapshot IDs in Rust so `preserved_files` stays time-ordered for paging.
         let snapshot_ids: Vec<rivet_core::PreservedFileId> = (0..expired.len()).map(|_| rivet_core::PreservedFileId::new()).collect();
         sqlx::query(
@@ -1017,7 +1035,7 @@ async fn sweep_once_inner(
                 .await?;
         tx.commit().await?;
         report.expired_files += u64::try_from(removed).unwrap_or_default();
-        if removed < SWEEP_BATCH {
+        if locked.len() < SWEEP_BATCH as usize {
             break;
         }
     }

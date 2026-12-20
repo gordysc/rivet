@@ -2173,6 +2173,19 @@ async fn enforce_retention_in_change(
         .await?;
     }
 
+    // Canvas edits can grant file access outside the workspace lock. Lock the files first, so the
+    // statements below see each grant before they remove any bytes.
+    sqlx::query(
+        "select id from files
+          where message_id = any($1)
+             or id in (select file_id from forwarded_files where message_id = any($1))
+             or id in (select file_id from message_block_files where message_id = any($1))
+          order by id for update",
+    )
+    .bind(&all_ids)
+    .execute(change.db())
+    .await?;
+
     // 2. Files, block images & forwarded files: remove forward and block links first so files
     //    shared only inside this batch are deleted, while files still referenced by another kept
     //    message stay intact.
@@ -2189,6 +2202,7 @@ async fn enforce_retention_in_change(
             and (
                 exists (select 1 from forwarded_files ff where ff.file_id = f.id)
                 or exists (select 1 from list_item_values v where v.file_id = f.id)
+                or exists (select 1 from canvas_files cf where cf.file_id = f.id)
                 or exists (select 1 from message_block_files mbf where mbf.file_id = f.id)
                 or exists (select 1 from scheduled_message_files smf where smf.file_id = f.id)
                 or exists (select 1 from workspaces w where w.icon_file_id = f.id)
@@ -2211,6 +2225,7 @@ async fn enforce_retention_in_change(
                 and f.message_id is null
                 and not exists (select 1 from forwarded_files ff where ff.file_id = f.id)
                 and not exists (select 1 from list_item_values v where v.file_id = f.id)
+                and not exists (select 1 from canvas_files cf where cf.file_id = f.id)
                 and not exists (select 1 from message_block_files mbf where mbf.file_id = f.id)
                 and not exists (select 1 from scheduled_message_files smf where smf.file_id = f.id)
                 and not exists (select 1 from workspaces w where w.icon_file_id = f.id)

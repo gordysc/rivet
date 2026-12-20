@@ -6,6 +6,7 @@ use rivet_core::workspace::Role;
 use rivet_core::{ApiError, Empty, Event, GroupId, MemberId, markup};
 
 use crate::auth::Actor;
+use crate::bus::Notice;
 use crate::change::{Audience, Change};
 use crate::channels::{Access, access, announce, announce_tagged, check_purpose, fetch};
 use crate::error::is_duplicate;
@@ -125,6 +126,7 @@ pub(super) async fn archive(app: App, actor: Actor, req: Archive) -> Result<Chan
     messages::record(&mut change, &actor, channel.id, MessageKind::Notice, "archived the channel.").await?;
     lists::on_channel_archive_changed(&mut change, channel.id).await?;
     change.commit().await?;
+    app.bus.publish(Notice::CanvasChannelChanged { workspace: actor.workspace, channel: channel.id }).await;
     Ok(updated)
 }
 
@@ -149,6 +151,7 @@ pub(super) async fn unarchive(app: App, actor: Actor, req: Unarchive) -> Result<
     messages::record(&mut change, &actor, channel.id, MessageKind::Notice, "unarchived the channel.").await?;
     lists::on_channel_archive_changed(&mut change, channel.id).await?;
     change.commit().await?;
+    app.bus.publish(Notice::CanvasChannelChanged { workspace: actor.workspace, channel: channel.id }).await;
     Ok(updated)
 }
 
@@ -192,6 +195,7 @@ pub(super) async fn make_private(app: App, actor: Actor, req: MakePrivate) -> Re
     }
     messages::record(&mut change, &actor, channel.id, MessageKind::Notice, "made the channel private.").await?;
     change.commit().await?;
+    app.bus.publish(Notice::CanvasChannelChanged { workspace: actor.workspace, channel: channel.id }).await;
     Ok(updated)
 }
 
@@ -270,5 +274,6 @@ pub(super) async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty>
     }
     members::announce_removed(&mut change, lost_peers).await?;
     change.commit().await?;
+    app.bus.publish(Notice::CanvasChannelChanged { workspace: actor.workspace, channel: channel.id }).await;
     Ok(Empty {})
 }

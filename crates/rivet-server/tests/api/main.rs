@@ -11,6 +11,7 @@ mod app_commands;
 mod app_events;
 mod apps;
 mod bookmarks;
+mod canvases;
 mod channels;
 mod compliance;
 mod drafts;

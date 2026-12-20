@@ -17,6 +17,7 @@ use tower_http::compression::CompressionLayer;
 
 use crate::apps::{AppEventsOptions, AppEventsRuntime};
 use crate::bus::Bus;
+use crate::canvases::live::CanvasHub;
 use crate::compliance::ComplianceOptions;
 use crate::config::Config;
 use crate::exports::{ExportOptions, ExportRuntime};
@@ -34,9 +35,9 @@ use crate::sso::{SsoOptions, SsoRuntime};
 use crate::storage::Storage;
 use crate::totp::SecretKey;
 use crate::{
-    accounts, activity, admin, apps, bookmarks, channels, compliance, drafts, emoji, exports, files, groups, imports, invites, links,
-    lists, members, messages, metrics, notify, ops, pins, presence, reminders, saved, scheduled, scim, search, sections, sso, threads,
-    workspaces,
+    accounts, activity, admin, apps, bookmarks, canvases, channels, compliance, drafts, emoji, exports, files, groups, imports, invites,
+    links, lists, members, messages, metrics, notify, ops, pins, presence, reminders, saved, scheduled, scim, search, sections, sso,
+    threads, workspaces,
 };
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
@@ -143,6 +144,10 @@ impl Default for AuthTiming {
 /// Optional settings for [`App::with_options`].
 #[derive(Clone, Debug)]
 pub struct AppOptions {
+    /// Deleted characters to keep before rebuilding the canvas snapshot.
+    pub canvas_max_dead_chars: usize,
+    /// Deleted blocks to keep before rebuilding the canvas snapshot.
+    pub canvas_max_dead_blocks: usize,
     /// Rate-limit windows and caps.
     pub limits: LimitRules,
     /// Prefix for Redis rate-limit keys.
@@ -186,6 +191,8 @@ pub struct AppOptions {
 impl Default for AppOptions {
     fn default() -> Self {
         Self {
+            canvas_max_dead_chars: rivet_core::canvas_crdt::MAX_DEAD_CHARS,
+            canvas_max_dead_blocks: rivet_core::canvas_crdt::MAX_DEAD_BLOCKS,
             limits: LimitRules::default(),
             limit_prefix: "rivet:limit".into(),
             mailer: Mailer::discard(),
@@ -218,6 +225,10 @@ pub struct App {
     pub bus: Bus,
     /// The clients connected to this one.
     pub hub: Arc<Hub>,
+    /// Live collaborative canvas feeds and ephemeral viewer presence on this server.
+    pub canvases: Arc<CanvasHub>,
+    /// Cleanup thresholds for deleted characters and blocks, respectively.
+    pub(crate) canvas_cleanup: (usize, usize),
     /// Tracks who is here and announces presence changes.
     pub presence: Arc<Presence>,
     /// Rate limits, shared through Redis when configured.
@@ -335,6 +346,8 @@ impl App {
         let drain = Arc::new(Drain::new(options.drain));
         let hub = Arc::new(Hub::new(db.clone()));
         hub.attach(bus.clone());
+        let canvases = Arc::new(CanvasHub::new(db.clone()));
+        canvases.attach(bus.clone());
         let presence =
             Arc::new(Presence::start_with_ops(db.clone(), bus.clone(), options.presence, Arc::clone(&metrics), Arc::clone(&drain)));
         let limits = Limiter::with_prefix(bus.redis_connection(), options.limit_prefix, options.clock.clone(), options.limits);
@@ -344,6 +357,8 @@ impl App {
             db,
             bus,
             hub,
+            canvases,
+            canvas_cleanup: (options.canvas_max_dead_chars, options.canvas_max_dead_blocks),
             presence,
             limits,
             mailer: options.mailer,
@@ -429,6 +444,7 @@ impl App {
         let rpc = members::routes(rpc);
         let rpc = groups::routes(rpc);
         let rpc = channels::routes(rpc);
+        let rpc = canvases::routes(rpc);
         let rpc = messages::routes(rpc);
         let rpc = notify::routes(rpc);
         let rpc = presence::routes(rpc);
@@ -468,6 +484,7 @@ impl App {
             // Keep gzip off `/files`, `/links/images`, `/emoji`, `/holds/.../files/...`, and `/exports/.../download/...` so streamed downloads keep exact lengths.
             .merge(rpc.into_router().layer(CompressionLayer::new()))
             .merge(apps::http_routes())
+            .merge(canvases::http_routes())
             .merge(files::http_routes())
             .merge(links::http_routes())
             .merge(emoji::http_routes())

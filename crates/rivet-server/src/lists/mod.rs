@@ -33,8 +33,8 @@ use rivet_core::lists::{
     check_list_name, template_spec,
 };
 use rivet_core::workspace::Role;
-use rivet_core::{ApiError, ChannelId, Empty, ErrorCode, Event, EventSeq, FileId, ListId, MemberId, WorkspaceId};
-use sqlx::PgConnection;
+use rivet_core::{ApiError, ChannelId, Empty, ErrorCode, Event, EventSeq, ListId, MemberId, WorkspaceId};
+use sqlx::{PgConnection, Postgres, QueryBuilder};
 
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
@@ -461,50 +461,28 @@ pub(crate) async fn member_can_read(
     Ok(readable)
 }
 
-/// Returns whether `file` is attached to any `file` field cell in a list that `actor` may read.
+/// Adds a condition that keeps only lists, under the alias `l`, that `actor` may read.
 ///
-/// Called by [`crate::files`] so people with access to a list can download files attached to its
-/// items without leaking files from unreadable lists.
-///
-/// # Errors
-///
-/// When the database query fails.
-pub(crate) async fn file_readable_via_list(db: &mut PgConnection, actor: &Actor, file: FileId) -> Result<bool> {
-    let sees_public = actor.can_read_public_channels();
-    let readable: bool = sqlx::query_scalar(
-        "select exists (
-             select from list_item_values v
-             join lists l on l.id = v.list_id and l.workspace_id = v.workspace_id
-            where v.workspace_id = $1
-              and v.file_id = $2
-              and (
-                  (l.channel_id is not null and exists (
-                      select from channels c
-                       where c.id = l.channel_id
-                         and (exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $3)
-                              or (c.kind = 'public' and $4))
-                  ))
-                  or (l.channel_id is null and (
-                      l.owner_id = $3
-                      or exists(select from list_member_shares lms where lms.list_id = l.id and lms.member_id = $3)
-                      or exists(
-                          select from list_channel_shares lcs
-                          join channels c on c.id = lcs.channel_id
-                          where lcs.list_id = l.id
-                            and (exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $3)
-                                 or (c.kind = 'public' and $4))
-                      )
-                  ))
-              )
-         )",
-    )
-    .bind(actor.workspace)
-    .bind(file)
-    .bind(actor.member)
-    .bind(sees_public)
-    .fetch_one(db)
-    .await?;
-    Ok(readable)
+/// [`crate::files`] uses it so that people with access to a list can download the files in its
+/// cells, without a way to reach files in other lists.
+pub(crate) fn push_readable_list(query: &mut QueryBuilder<Postgres>, actor: &Actor) {
+    // A list belongs to one channel, or stands alone and is shared with people and channels.
+    query
+        .push("((l.channel_id is not null and exists (select from channels c where c.id = l.channel_id and ")
+        .push("(exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = ")
+        .push_bind(actor.member)
+        .push(") or (c.kind = 'public' and ")
+        .push_bind(actor.can_read_public_channels())
+        .push(")))) or (l.channel_id is null and (l.owner_id = ")
+        .push_bind(actor.member)
+        .push(" or exists(select from list_member_shares lms where lms.list_id = l.id and lms.member_id = ")
+        .push_bind(actor.member)
+        .push(") or exists(select from list_channel_shares lcs join channels c on c.id = lcs.channel_id where lcs.list_id = l.id and ")
+        .push("(exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = ")
+        .push_bind(actor.member)
+        .push(") or (c.kind = 'public' and ")
+        .push_bind(actor.can_read_public_channels())
+        .push("))))))");
 }
 
 // ---------------------------------------------------------------------------

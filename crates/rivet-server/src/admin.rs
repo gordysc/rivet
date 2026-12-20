@@ -325,6 +325,7 @@ async fn set_role(app: App, actor: Actor, req: SetRole) -> Result<Member> {
         invites::revoke_for_member(&mut change, actor.workspace, actor.member, req.member, Some(req.role), "role_changed", now).await?;
     }
     change.commit().await?;
+    app.bus.publish(Notice::CanvasMemberAccessChanged { workspace: actor.workspace, member: req.member }).await;
     Ok(member)
 }
 
@@ -590,6 +591,7 @@ async fn set_guest_access(app: App, actor: Actor, req: SetGuestAccess) -> Result
     )
     .await?;
     change.commit().await?;
+    app.bus.publish(Notice::CanvasMemberAccessChanged { workspace: actor.workspace, member: req.member }).await;
     Ok(member)
 }
 

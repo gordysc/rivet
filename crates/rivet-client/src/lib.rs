@@ -9,6 +9,7 @@
 
 mod activity;
 pub mod api;
+pub mod canvas;
 pub mod download;
 pub mod gateway;
 pub mod lists;
@@ -19,6 +20,7 @@ mod threads;
 pub mod upload;
 
 pub use api::{Api, ClientError};
+pub use canvas::{CanvasBatch, CanvasDocument, RenderedBlock, TextRange, TextRangeKind};
 pub use download::{DownloadEvent, DownloadHandle, DownloadProgress, safe_download_name};
 pub use gateway::{GatewayHandle, Update};
 pub use sections::SectionStore;

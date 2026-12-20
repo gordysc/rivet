@@ -12,6 +12,7 @@ use rivet_core::{ApiError, Empty, Event, EventSeq, MemberId};
 use uuid::Uuid;
 
 use crate::auth::Actor;
+use crate::bus::Notice;
 use crate::change::{Audience, Change};
 use crate::channels::{Access, PAGE, access, add, announce, entry, escape_like, fetch, remove};
 use crate::{App, Error, Result, groups, lists, members, messages, threads};
@@ -29,6 +30,7 @@ pub(super) async fn join(app: App, actor: Actor, req: Join) -> Result<ChannelEnt
     let entry = add(&mut change, channel.id, actor.member, app.now()).await?;
     messages::record(&mut change, &actor, channel.id, MessageKind::Joined, "").await?;
     change.commit().await?;
+    app.bus.publish(Notice::CanvasChannelChanged { workspace: actor.workspace, channel: channel.id }).await;
     Ok(entry)
 }
 
@@ -52,6 +54,7 @@ pub(super) async fn leave(app: App, actor: Actor, req: Leave) -> Result<Empty> {
     messages::record(&mut change, &actor, channel.id, MessageKind::Left, "").await?;
     remove(&mut change, channel.id, actor.member).await?;
     change.commit().await?;
+    app.bus.publish(Notice::CanvasChannelChanged { workspace: actor.workspace, channel: channel.id }).await;
     Ok(Empty {})
 }
 
@@ -130,6 +133,7 @@ pub(super) async fn invite(app: App, actor: Actor, req: Invite) -> Result<Empty>
     let notice = messages::record(&mut change, &actor, channel.id, MessageKind::Notice, &invite_notice(&to_add)).await?;
     crate::activity::on_channel_invite(&mut change, actor.workspace, channel.id, actor.member, notice.id, notice.seq, &to_add, now).await?;
     change.commit().await?;
+    app.bus.publish(Notice::CanvasChannelChanged { workspace: actor.workspace, channel: channel.id }).await;
     Ok(Empty {})
 }
 
@@ -173,6 +177,7 @@ pub(super) async fn remove_member(app: App, actor: Actor, req: Remove) -> Result
     let text = format!("removed <@{}>.", req.member);
     messages::record(&mut change, &actor, channel.id, MessageKind::Notice, &text).await?;
     change.commit().await?;
+    app.bus.publish(Notice::CanvasChannelChanged { workspace: actor.workspace, channel: channel.id }).await;
     Ok(Empty {})
 }
 

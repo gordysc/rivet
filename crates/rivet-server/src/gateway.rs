@@ -21,7 +21,9 @@ use jiff::Timestamp;
 use rivet_core::apps::{BotScope, BotScopes};
 use rivet_core::event::{ClientFrame, Presence, ServerFrame, Signal};
 use rivet_core::workspace::Role;
-use rivet_core::{ApiError, BotAppId, BotTokenId, ChannelId, ErrorCode, Event, EventSeq, ListId, MemberId, SessionId, WorkspaceId};
+use rivet_core::{
+    ApiError, BotAppId, BotTokenId, CanvasId, ChannelId, ErrorCode, Event, EventSeq, ListId, MemberId, SessionId, WorkspaceId,
+};
 use sqlx::PgPool;
 use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::AbortHandle;
@@ -32,7 +34,7 @@ use crate::auth::{Actor, ActorAuth, BotAuth};
 use crate::bus::{Bus, Notice, SignalAudience};
 use crate::change::Audience;
 use crate::metrics::Metrics;
-use crate::{App, Error, Result, lists, members, rpc};
+use crate::{App, Error, Result, canvases, lists, members, rpc};
 
 /// Events a connection may fall behind by before it reads them from the database instead.
 const BACKLOG: usize = 1024;
@@ -82,7 +84,7 @@ impl Drop for Hub {
 }
 
 /// Watches whether a session has been ended, and cleans up the hub entry when dropped.
-struct SessionWatch {
+pub(crate) struct SessionWatch {
     /// Owning hub whose `sessions` map this guard cleans up on drop.
     hub: Arc<Hub>,
     /// The session ID being watched.
@@ -93,7 +95,7 @@ struct SessionWatch {
 
 impl SessionWatch {
     /// Resolves once the session has ended.
-    async fn wait_ended(&mut self) {
+    pub(crate) async fn wait_ended(&mut self) {
         if self.ended.wait_for(|ended| *ended).await.is_err() {
             // Only possible if the sender was dropped without ending the session.
             std::future::pending::<()>().await;
@@ -112,7 +114,7 @@ impl Drop for SessionWatch {
 }
 
 /// Watches whether a member lost access to one workspace, cleaning up the hub entry on drop.
-struct MemberWatch {
+pub(crate) struct MemberWatch {
     /// Owning hub whose `members` map this guard cleans up on drop.
     hub: Arc<Hub>,
     /// The `(workspace, member)` pair being watched.
@@ -123,7 +125,7 @@ struct MemberWatch {
 
 impl MemberWatch {
     /// Resolves once the member has been deactivated or left this workspace.
-    async fn wait_ended(&mut self) {
+    pub(crate) async fn wait_ended(&mut self) {
         if self.ended.wait_for(|ended| *ended).await.is_err() {
             std::future::pending::<()>().await;
         }
@@ -312,7 +314,7 @@ impl Hub {
     }
 
     /// Registers a gateway connection for `session` so it wakes if that session is ended.
-    fn watch_session(self: &Arc<Self>, session: SessionId) -> SessionWatch {
+    pub(crate) fn watch_session(self: &Arc<Self>, session: SessionId) -> SessionWatch {
         let mut sessions = self.sessions.lock().expect("the sessions lock is never poisoned");
         let ended = sessions.entry(session).or_insert_with(|| watch::channel(false).0).subscribe();
         SessionWatch { hub: Arc::clone(self), session, ended }
@@ -330,7 +332,7 @@ impl Hub {
 
     /// Registers a gateway connection for `(workspace, member)` so it wakes if that member loses
     /// workspace access.
-    fn watch_member(self: &Arc<Self>, workspace: WorkspaceId, member: MemberId) -> MemberWatch {
+    pub(crate) fn watch_member(self: &Arc<Self>, workspace: WorkspaceId, member: MemberId) -> MemberWatch {
         let key = (workspace, member);
         let mut members = self.members.lock().expect("the members lock is never poisoned");
         let ended = members.entry(key).or_insert_with(|| watch::channel(false).0).subscribe();
@@ -487,6 +489,16 @@ async fn listen_weak(bus: Bus, hub: Weak<Hub>) {
                 let Some(hub) = hub.upgrade() else { return };
                 hub.update_bot_app(app);
             }
+            // Canvas live-sync notices are consumed by `canvases::live::CanvasHub`.
+            Ok(
+                Notice::CanvasGrew { .. }
+                | Notice::CanvasCursor { .. }
+                | Notice::CanvasViewer { .. }
+                | Notice::CanvasAccessChanged { .. }
+                | Notice::CanvasChannelChanged { .. }
+                | Notice::CanvasMemberAccessChanged { .. }
+                | Notice::CanvasCommentsChanged { .. },
+            ) => {}
             // Each feed looks at its log by itself before long.
             Err(broadcast::error::RecvError::Lagged(missed)) => tracing::warn!(missed, "fell behind the bus"),
             Err(broadcast::error::RecvError::Closed) => return,
@@ -1001,12 +1013,16 @@ impl Connection {
         .bind(&visible_list_vec)
         .fetch_all(&mut *tx)
         .await?;
-        // Release the database connection before awaiting WebSocket writes to the client.
-        tx.commit().await?;
-
         if missed.len() > MAX_REPLAY as usize {
             return Err(Ended::Reload);
         }
+        // A channel share can end before a new member joins that channel. Check the canvases named
+        // in old events against today's shares, in the same snapshot as the events.
+        let named: Vec<CanvasId> = missed.iter().filter_map(updated_canvas).collect();
+        let readable_canvases = canvases::readable_ids(&mut tx, &self.actor, &named).await?;
+        // Release the database connection before awaiting WebSocket writes to the client.
+        tx.commit().await?;
+
         for event in missed {
             if self.is_expired(app.now()) {
                 return Err(member_ended().into());
@@ -1027,6 +1043,9 @@ impl Connection {
             if event_tag(&event.payload) == Some("list_updated")
                 && !matches!(effect(&event.payload), Effect::ListGained(id) if self.lists.contains(&id))
             {
+                continue;
+            }
+            if updated_canvas(&event).is_some_and(|canvas| !readable_canvases.contains(&canvas)) {
                 continue;
             }
             // Suppress broad `regulars`/`outsiders` `ListRemoved` frames when the member still has
@@ -1410,6 +1429,19 @@ fn is_suppressed_list_removed(event: &Logged, visible_lists: &HashSet<ListId>) -
         return false;
     }
     matches!(serde_json::from_str::<Event>(&event.payload), Ok(Event::ListRemoved { list }) if visible_lists.contains(&list))
+}
+
+/// Returns the canvas whose title and owner a [`Event::CanvasUpdated`] shows, or `None` for any
+/// other event.
+fn updated_canvas(event: &Logged) -> Option<CanvasId> {
+    // Read the tag first, so replay decodes only the few events that need it.
+    if event_tag(&event.payload) != Some("canvas_updated") {
+        return None;
+    }
+    match serde_json::from_str(&event.payload) {
+        Ok(Event::CanvasUpdated { canvas }) => Some(canvas.id),
+        _ => None,
+    }
 }
 
 /// Serialises a [`ServerFrame`] to a WebSocket UTF-8 text payload.

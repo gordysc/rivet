@@ -6,19 +6,22 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use rivet_core::canvas::CanvasSummary;
 use rivet_core::channel::Channel;
 use rivet_core::file::File;
 use rivet_core::markup::{self, Block, Inline};
 use rivet_core::member::Member;
 use rivet_core::message::Message;
 use rivet_core::search::{
-    AuthorFilter, DEFAULT_PAGE, DEFAULT_QUICK_PAGE, Day, Excerpt, FileHit, Files, FilesOutput, Has, Highlight, InFilter, Is, MAX_FILTERS,
-    MAX_PAGE, MAX_QUERY, MAX_QUICK_PAGE, MAX_TERMS, MessageHit, Messages, MessagesOutput, Query, Quick, QuickChannel, QuickOutput, Sort,
+    AuthorFilter, CanvasHit, Canvases, CanvasesOutput, DEFAULT_PAGE, DEFAULT_QUICK_PAGE, Day, Excerpt, FileHit, Files, FilesOutput, Has,
+    Highlight, InFilter, Is, MAX_FILTERS, MAX_PAGE, MAX_QUERY, MAX_QUICK_PAGE, MAX_TERMS, MessageHit, Messages, MessagesOutput, Query,
+    Quick, QuickChannel, QuickOutput, Sort,
 };
-use rivet_core::{ApiError, ChannelId, EventSeq, FileId, GroupId, MemberId, MessageId};
+use rivet_core::{ApiError, CanvasId, CanvasSeq, ChannelId, EventSeq, FileId, GroupId, MemberId, MessageId};
 use sqlx::{PgConnection, Postgres, QueryBuilder, Transaction};
 
 use crate::auth::Actor;
+use crate::canvases::push_readable_canvas;
 use crate::channels::ChannelRow;
 use crate::files::FileRow;
 use crate::members::{self, MemberRow, member_columns};
@@ -36,7 +39,7 @@ const MAX_CURSOR_BYTES: usize = 128;
 /// The methods of [`rivet_core::search`].
 #[must_use]
 pub fn routes(rpc: Rpc) -> Rpc {
-    rpc.on(messages).on(files).on(quick)
+    rpc.on(messages).on(files).on(canvases).on(quick)
 }
 
 /// Restricts channel `alias` to channels in `actor.workspace` that `actor` may read: channels
@@ -412,6 +415,235 @@ async fn messages_inner(app: App, actor: Actor, req: Messages) -> Result<Message
 /// Handles `search.files`: finds shared files by name in channels the caller may read.
 async fn files(app: App, actor: Actor, req: Files) -> Result<FilesOutput> {
     files_inner(app, actor, req).await.map_err(map_search_error)
+}
+
+/// Keyset position for [`canvases`].
+#[derive(Clone, Copy, Debug)]
+enum CanvasCursor {
+    /// Ranked match position: exact `ts_rank_cd` bits, `updated_at` micros, and `CanvasId`.
+    Relevance {
+        /// Exact `real` rank score from the previous page's last row.
+        rank: f32,
+        /// Microseconds since Unix epoch of `updated_at`.
+        updated_micros: i64,
+        /// Canvas ID breaking ties.
+        id: CanvasId,
+    },
+    /// Reverse chronological position by `(updated_at, id)`.
+    Newest {
+        /// Microseconds since Unix epoch of `updated_at`.
+        updated_micros: i64,
+        /// Canvas ID breaking ties.
+        id: CanvasId,
+    },
+}
+
+impl CanvasCursor {
+    /// Encodes this cursor as an opaque URL-safe base64 token.
+    fn encode(self) -> String {
+        let raw = match self {
+            Self::Relevance { rank, updated_micros, id } => format!("cr:{:08x}:{updated_micros}:{id}", rank.to_bits()),
+            Self::Newest { updated_micros, id } => format!("cn:{updated_micros}:{id}"),
+        };
+        URL_SAFE_NO_PAD.encode(raw.as_bytes())
+    }
+
+    /// Decodes a canvas search cursor token and checks that it matches `sort`.
+    fn decode(encoded: &str, sort: Sort) -> Result<Self> {
+        let raw = decode_cursor_raw(encoded)?;
+        let bad = || Error::from(ApiError::invalid("That search cursor isn't valid."));
+        match sort {
+            Sort::Newest => {
+                let rest = raw.strip_prefix("cn:").ok_or_else(bad)?;
+                let (micros_str, id_str) = rest.split_once(':').ok_or_else(bad)?;
+                let updated_micros = micros_str.parse::<i64>().map_err(|_| bad())?;
+                let id = id_str.parse::<CanvasId>().map_err(|_| bad())?;
+                Ok(Self::Newest { updated_micros, id })
+            }
+            Sort::Relevance => {
+                let rest = raw.strip_prefix("cr:").ok_or_else(bad)?;
+                let (hex, rest) = rest.split_once(':').ok_or_else(bad)?;
+                let (micros_str, id_str) = rest.split_once(':').ok_or_else(bad)?;
+                let rank = parse_rank_hex(hex)?;
+                let updated_micros = micros_str.parse::<i64>().map_err(|_| bad())?;
+                let id = id_str.parse::<CanvasId>().map_err(|_| bad())?;
+                Ok(Self::Relevance { rank, updated_micros, id })
+            }
+        }
+    }
+}
+
+/// One matching row returned by the canvas full-text search query.
+#[derive(Debug, sqlx::FromRow)]
+struct CanvasMatchRow {
+    /// Canvas ID.
+    id: CanvasId,
+    /// Owning channel, if any.
+    channel_id: Option<ChannelId>,
+    /// Owner member ID.
+    owner_id: MemberId,
+    /// Canvas title.
+    title: String,
+    /// Current per-canvas operation sequence.
+    seq: CanvasSeq,
+    /// Plain searchable text extracted from live blocks.
+    plain_text: String,
+    /// Creation timestamp.
+    created_at: jiff_sqlx::Timestamp,
+    /// Last update timestamp.
+    updated_at: jiff_sqlx::Timestamp,
+    /// Last editor member ID.
+    updated_by: MemberId,
+    /// Exact `ts_rank_cd` score (`0.0` when sorting by newest or without positive terms).
+    rank: f32,
+}
+
+/// Handles `search.canvases`: full-text search over canvas titles and block text.
+async fn canvases(app: App, actor: Actor, req: Canvases) -> Result<CanvasesOutput> {
+    canvases_inner(app, actor, req).await.map_err(map_search_error)
+}
+
+/// Inner implementation of [`canvases`] so statement timeouts convert uniformly at the handler edge.
+async fn canvases_inner(app: App, actor: Actor, req: Canvases) -> Result<CanvasesOutput> {
+    let cursor = req.after.as_deref().map(|c| CanvasCursor::decode(c, req.sort)).transpose()?;
+    let now = app.now();
+    let Some(prepared) = prepare_query(&req.query, req.zone.as_deref(), req.limit, now)? else {
+        return Ok(CanvasesOutput { hits: Vec::new(), next: None });
+    };
+
+    let mut tx = begin_search(&app).await?;
+    let actor = actor.refresh(&mut tx, now).await?;
+
+    let authors = resolve_authors(&mut tx, &actor, &prepared.query.from).await?;
+    if authors.as_ref().is_some_and(Vec::is_empty) {
+        tx.commit().await?;
+        return Ok(CanvasesOutput { hits: Vec::new(), next: None });
+    }
+    let channels = resolve_channels(&mut tx, &actor, &prepared.query.r#in).await?;
+    if channels.as_ref().is_some_and(Vec::is_empty) {
+        tx.commit().await?;
+        return Ok(CanvasesOutput { hits: Vec::new(), next: None });
+    }
+
+    let query = &prepared.query;
+    let has_positive = !query.words.is_empty() || !query.phrases.is_empty();
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+        "select c.id, c.channel_id, c.owner_id, c.title, c.seq, c.plain_text, c.created_at, c.updated_at, c.updated_by, ",
+    );
+    if has_positive && req.sort == Sort::Relevance {
+        qb.push("ts_rank_cd(c.search_tsv, search_build_query(")
+            .push_bind(query.words.clone())
+            .push(", ")
+            .push_bind(query.phrases.clone())
+            .push("))::real as rank");
+    } else {
+        qb.push("0::real as rank");
+    }
+    qb.push(" from canvases c where ");
+    push_readable_canvas(&mut qb, &actor, "c");
+
+    if has_positive {
+        qb.push(" and c.search_tsv @@ search_build_query(")
+            .push_bind(query.words.clone())
+            .push(", ")
+            .push_bind(query.phrases.clone())
+            .push(")");
+    }
+    if !query.excluded.is_empty() {
+        qb.push(" and not coalesce(c.search_tsv @@ search_build_excluded(").push_bind(query.excluded.clone()).push("), false)");
+    }
+    if let Some(authors) = authors.as_deref() {
+        qb.push(" and c.owner_id = any(").push_bind(authors.to_vec()).push(")");
+    }
+    if let Some(channels) = channels.as_deref() {
+        qb.push(" and (c.channel_id = any(")
+            .push_bind(channels.to_vec())
+            .push(") or exists (select 1 from canvas_channel_shares ccs where ccs.canvas_id = c.id and ccs.channel_id = any(")
+            .push_bind(channels.to_vec())
+            .push(")))");
+    }
+    if let Some(since) = prepared.window.since {
+        qb.push(" and c.updated_at >= ").push_bind(jiff_sqlx::Timestamp::from(since));
+    }
+    if let Some(until) = prepared.window.until {
+        qb.push(" and c.updated_at < ").push_bind(jiff_sqlx::Timestamp::from(until));
+    }
+
+    match (req.sort, cursor) {
+        (Sort::Relevance, Some(CanvasCursor::Relevance { rank, updated_micros, id })) => {
+            let ts = Timestamp::from_microsecond(updated_micros).map_err(|_| ApiError::invalid("That search cursor isn't valid."))?;
+            if has_positive {
+                qb.push(" and (ts_rank_cd(c.search_tsv, search_build_query(")
+                    .push_bind(query.words.clone())
+                    .push(", ")
+                    .push_bind(query.phrases.clone())
+                    .push("))::real, c.updated_at, c.id) < (")
+                    .push_bind(rank)
+                    .push(", ")
+                    .push_bind(jiff_sqlx::Timestamp::from(ts))
+                    .push(", ")
+                    .push_bind(id)
+                    .push(")");
+            } else {
+                qb.push(" and (0::real, c.updated_at, c.id) < (")
+                    .push_bind(rank)
+                    .push(", ")
+                    .push_bind(jiff_sqlx::Timestamp::from(ts))
+                    .push(", ")
+                    .push_bind(id)
+                    .push(")");
+            }
+        }
+        (Sort::Newest, Some(CanvasCursor::Newest { updated_micros, id })) => {
+            let ts = Timestamp::from_microsecond(updated_micros).map_err(|_| ApiError::invalid("That search cursor isn't valid."))?;
+            qb.push(" and (c.updated_at, c.id) < (").push_bind(jiff_sqlx::Timestamp::from(ts)).push(", ").push_bind(id).push(")");
+        }
+        _ => {}
+    }
+
+    match req.sort {
+        Sort::Relevance => qb.push(" order by rank desc, c.updated_at desc, c.id desc"),
+        Sort::Newest => qb.push(" order by c.updated_at desc, c.id desc"),
+    };
+    let fetch = i64::try_from(prepared.limit + 1).unwrap_or(i64::from(MAX_PAGE) + 1);
+    qb.push(" limit ").push_bind(fetch);
+
+    let mut matches: Vec<CanvasMatchRow> = qb.build_query_as().fetch_all(&mut *tx).await?;
+    tx.commit().await?;
+
+    let more = matches.len() > prepared.limit;
+    matches.truncate(prepared.limit);
+    let next = matches.last().filter(|_| more).map(|last| {
+        let updated_micros = last.updated_at.to_jiff().as_microsecond();
+        let cur = match req.sort {
+            Sort::Relevance => CanvasCursor::Relevance { rank: last.rank, updated_micros, id: last.id },
+            Sort::Newest => CanvasCursor::Newest { updated_micros, id: last.id },
+        };
+        cur.encode()
+    });
+
+    let mut hits = Vec::with_capacity(matches.len());
+    for row in matches {
+        let combined = match (row.title.is_empty(), row.plain_text.is_empty()) {
+            (false, false) => format!("{} — {}", row.title, row.plain_text),
+            (false, true) => row.title.clone(),
+            (true, _) => row.plain_text.clone(),
+        };
+        let excerpt = build_excerpt(&combined, &prepared.query.words, &prepared.query.phrases);
+        let canvas = CanvasSummary {
+            id: row.id,
+            channel: row.channel_id,
+            owner: row.owner_id,
+            title: row.title,
+            seq: row.seq,
+            created_at: row.created_at.to_jiff(),
+            updated_at: row.updated_at.to_jiff(),
+            updated_by: row.updated_by,
+        };
+        hits.push(CanvasHit { canvas, excerpt });
+    }
+
+    Ok(CanvasesOutput { hits, next })
 }
 
 /// Inner implementation of [`files`] so any timeout from any statement converts at the handler edge.

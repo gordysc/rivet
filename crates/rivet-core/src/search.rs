@@ -9,6 +9,7 @@ use std::fmt;
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
+use crate::canvas::CanvasSummary;
 use crate::channel::Channel;
 use crate::file::File;
 use crate::member::Member;
@@ -630,6 +631,45 @@ pub struct QuickChannel {
     pub channel: Channel,
     /// Whether the caller is in it.
     pub joined: bool,
+}
+
+/// Finds canvases the caller may read by title and block text.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Canvases {
+    /// The search query, read by [`Query::parse`]. Up to [`MAX_QUERY`] characters.
+    pub query: String,
+    /// An IANA time zone name such as `Europe/London`, used for `today`, `yesterday` and dates.
+    /// Defaults to `UTC` when omitted.
+    #[serde(default)]
+    pub zone: Option<String>,
+    /// How to order matches.
+    #[serde(default)]
+    pub sort: Sort,
+    /// Where the last page stopped: [`CanvasesOutput::next`] from an earlier call.
+    #[serde(default)]
+    pub after: Option<String>,
+    /// Up to [`MAX_PAGE`]. Defaults to [`DEFAULT_PAGE`] when omitted.
+    #[serde(default)]
+    pub limit: Option<u16>,
+}
+method!(Canvases, "search.canvases" => CanvasesOutput);
+
+/// A page of matching canvases.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasesOutput {
+    /// The matching canvases on this page.
+    pub hits: Vec<CanvasHit>,
+    /// Ask with this as [`Canvases::after`] for the next page. `None` at the end.
+    pub next: Option<String>,
+}
+
+/// One matching canvas, with a plain-text excerpt around the match.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanvasHit {
+    /// The canvas metadata.
+    pub canvas: CanvasSummary,
+    /// Plain text from the title or body around the match, with byte ranges to highlight.
+    pub excerpt: Excerpt,
 }
 
 /// Unit tests for search query parsing and formatting.

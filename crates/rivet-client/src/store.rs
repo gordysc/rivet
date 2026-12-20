@@ -141,6 +141,8 @@ pub struct Applied {
     pub scheduled_statuses: bool,
     /// One of the current member's drafts changed.
     pub drafts: bool,
+    /// A canvas's metadata or visibility changed.
+    pub canvases: bool,
     /// A work-tracking list, its schema, views, items or comments changed.
     pub list: Option<ListId>,
     /// A message that calls for the current member in an unmuted channel.
@@ -3244,6 +3246,9 @@ impl Store {
                 self.confirmed_emoji.remove(&emoji);
                 self.reconcile_emoji();
                 applied.emoji = true;
+            }
+            Event::CanvasAccessChanged { .. } | Event::CanvasUpdated { .. } | Event::CanvasDeleted { .. } => {
+                applied.canvases = true;
             }
             Event::ListUpdated { list, access } => {
                 let id = list.id;

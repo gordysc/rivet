@@ -345,7 +345,8 @@ fn list_item(line: &str) -> Option<ListItem> {
 }
 
 /// Parses inline mrkdwn starting from plain style.
-fn parse_inline(text: &str) -> Vec<Inline> {
+#[must_use]
+pub fn parse_inline(text: &str) -> Vec<Inline> {
     let mut out = Vec::new();
     read_inline(text, Style::default(), &mut out);
     out

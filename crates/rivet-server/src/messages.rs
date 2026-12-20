@@ -442,6 +442,7 @@ async fn check_files(db: &mut PgConnection, actor: &Actor, files: &[FileId]) -> 
                 exists(select from forwarded_files ff where ff.file_id = f.id),
                 exists(select from message_block_files mbf where mbf.file_id = f.id),
                 exists(select from list_item_values liv where liv.file_id = f.id)
+                    or exists(select from canvas_files cf where cf.file_id = f.id)
            from files f
           where f.id = any($1) and f.workspace_id = $2
             for update of f",
@@ -453,8 +454,8 @@ async fn check_files(db: &mut PgConnection, actor: &Actor, files: &[FileId]) -> 
     if rows.len() != files.len() || rows.iter().any(|(_, uploader, _, _, _, _, _, _)| *uploader != actor.member) {
         return Err(ApiError::not_found("One of those files doesn't exist, or isn't yours.").into());
     }
-    if rows.iter().any(|(_, _, message, is_icon, scheduled, forwarded, block_file, in_list)| {
-        message.is_some() || *is_icon || *scheduled || *forwarded || *block_file || *in_list
+    if rows.iter().any(|(_, _, message, is_icon, scheduled, forwarded, block_file, in_document)| {
+        message.is_some() || *is_icon || *scheduled || *forwarded || *block_file || *in_document
     }) {
         return Err(ApiError::conflict("One of those files has already been shared.").into());
     }
@@ -1265,15 +1266,28 @@ async fn apply_delete(
     let old_mentions: Vec<MemberId> =
         sqlx::query_scalar("select member_id from mentions where message_id = $1").bind(before.id).fetch_all(change.db()).await?;
 
+    // Live edits can grant file access outside the workspace lock. Lock the files first,
+    // then check grants with a fresh statement snapshot before removing any bytes.
+    sqlx::query(
+        "select id from files
+          where message_id = $1
+             or id in (select file_id from forwarded_files where message_id = $1)
+             or id in (select file_id from message_block_files where message_id = $1)
+          order by id for update",
+    )
+    .bind(before.id)
+    .execute(change.db())
+    .await?;
     // Preserve content, blocks, and attached files in the hold vault BEFORE modifying or deleting
     // any rows, so `files_queue_deletions` sees the preserved keys and keeps the stored bytes intact.
     compliance::preserve_message_on_delete(change, before, now).await?;
 
-    // Detach files still visible in forwards, lists or other message blocks.
+    // Detach files still visible in forwards, canvases, lists or other message blocks.
     let mut removed_files: Vec<(String, Option<String>)> = sqlx::query_as(
         "delete from files f
           where f.message_id = $1
             and not exists (select from forwarded_files ff where ff.file_id = f.id)
+            and not exists (select from canvas_files cf where cf.file_id = f.id)
             and not exists (select from list_item_values v where v.file_id = f.id)
             and not exists (select from message_block_files mbf where mbf.file_id = f.id and mbf.message_id <> $1)
          returning storage_key, thumbnail_key",
@@ -1297,6 +1311,7 @@ async fn apply_delete(
               where f.id = any($1)
                 and f.message_id is null
                 and not exists (select from forwarded_files ff where ff.file_id = f.id)
+                and not exists (select from canvas_files cf where cf.file_id = f.id)
                 and not exists (select from list_item_values v where v.file_id = f.id)
                 and not exists (select from message_block_files mbf where mbf.file_id = f.id)
                 and not exists (select from scheduled_message_files smf where smf.file_id = f.id)
