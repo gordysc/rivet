@@ -16,11 +16,6 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
-  # Cargo.toml optimises dependencies at level 1. The API tests hash hundreds of passwords,
-  # so use level 3 for the two crates that do that work.
-  TEST_FLAGS: >-
-    --config profile.dev.package.argon2.opt-level=3
-    --config profile.dev.package.blake2.opt-level=3
 
 # Linux only: macOS and Windows runners cost too much for now.
 jobs:
@@ -77,12 +72,32 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
 
-  test:
-    name: Test (Linux)
+  # Desktop app and non-database crates: no Postgres or Redis containers and no server compile.
+  test-app:
+    name: Test app (Linux)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev
+      - run: rustup toolchain install
+      # Only main saves, and every branch reads what it saved. Copies for each PR would push it out.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-app
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --locked --no-fail-fast -p rivet-core -p rivet-cache -p rivet-load -p rivet -p rivet-diagnostics
+
+  # Server unit tests and client sync tests: no desktop libraries or Rune compile.
+  # Saves the shared server dependency cache on main for all server API shards too.
+  test-server:
+    name: Test server & client (Linux)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     # The same ports as compose.yaml, which is what .cargo/config.toml points at.
     services:
       postgres:
@@ -91,26 +106,68 @@ jobs:
           POSTGRES_USER: rivet
           POSTGRES_PASSWORD: rivet
           POSTGRES_DB: rivet
-          # Disable durability as in compose.yaml. CI discards these databases after each run.
-          POSTGRES_INITDB_ARGS: "-c fsync=off -c synchronous_commit=off -c full_page_writes=off"
+          # Disable durability and raise limits for ephemeral CI test databases.
+          POSTGRES_INITDB_ARGS: "-c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=500 -c shared_buffers=256MB"
         ports: ["54329:5432"]
-        options: --health-cmd "pg_isready -U rivet" --health-interval 1s --health-retries 30
+        options: >-
+          --tmpfs /var/lib/postgresql:rw,size=1g
+          --health-cmd "pg_isready -U rivet"
+          --health-interval 1s
+          --health-retries 30
       redis:
         image: redis:7-alpine
         ports: ["63799:6379"]
     steps:
       - uses: actions/checkout@v7
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev
       - run: rustup toolchain install
       # Only main saves, and every branch reads what it saved. Copies for each PR would push it out.
       - uses: Swatinem/rust-cache@v2
         with:
-          # Change this key when TEST_FLAGS changes how dependencies build.
-          # rust-cache ignores these flags and never replaces an exact match.
-          key: optimised-libraries
+          shared-key: test-server
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      # One run shows every failure, not only those of the first crate that fails.
-      - run: cargo test $TEST_FLAGS --workspace --locked --no-fail-fast
+      - run: cargo test --locked --no-fail-fast -p rivet-server --lib --bins
+      - run: cargo test --locked --no-fail-fast -p rivet-server --doc
+      - run: cargo test --locked --no-fail-fast -p rivet-client
+
+  # Server API integration tests split evenly across parallel shards.
+  test-server-api:
+    name: Test server API (${{ matrix.shard }}/3)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    # The same ports as compose.yaml, which is what .cargo/config.toml points at.
+    services:
+      postgres:
+        image: postgres:18.7-alpine
+        env:
+          POSTGRES_USER: rivet
+          POSTGRES_PASSWORD: rivet
+          POSTGRES_DB: rivet
+          # Disable durability and raise limits for ephemeral CI test databases.
+          POSTGRES_INITDB_ARGS: "-c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=500 -c shared_buffers=256MB"
+        ports: ["54329:5432"]
+        options: >-
+          --tmpfs /var/lib/postgresql:rw,size=1g
+          --health-cmd "pg_isready -U rivet"
+          --health-interval 1s
+          --health-retries 30
+      redis:
+        image: redis:7-alpine
+        ports: ["63799:6379"]
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      # Reads the server dependency cache saved by test-server on main.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-server
+          save-if: false
+      - run: scripts/test-server-api-shard.sh ${{ matrix.shard }} 3
 
   server-image:
     name: Server image (Linux)
@@ -153,13 +210,13 @@ jobs:
   # Let GitHub cancel this check so a superseded run doesn't report a failure.
   ci:
     name: CI
-    needs: [changes, lint, test, server-image, desktop-packages]
+    needs: [changes, lint, test-app, test-server, test-server-api, server-image, desktop-packages]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - env:
           PASSED: >-
             ${{ needs.changes.result == 'success'
-            && (needs.changes.outputs.rust == 'false' || (needs.lint.result == 'success' && needs.test.result == 'success'))
+            && (needs.changes.outputs.rust == 'false' || (needs.lint.result == 'success' && needs.test-app.result == 'success' && needs.test-server.result == 'success' && needs.test-server-api.result == 'success'))
             && (needs.changes.outputs.packaging == 'false' || (needs.server-image.result == 'success' && needs.desktop-packages.result == 'success')) }}
         run: test "$PASSED" = true
