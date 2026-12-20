@@ -859,6 +859,17 @@ pub fn people_scene(app: &mut App) {
     app.browser.show_people(vec![member_id(DEV), member_id(LUCA)]);
 }
 
+/// Searching for one more person to write to, with the chosen people still in view.
+pub fn people_search_scene(app: &mut App) {
+    people_scene(app);
+    *app.browser.query_mut() = TextEdit::new("yu");
+}
+
+/// Writing to eight people, the most a group can have, so that their chips need a second line.
+pub fn people_many_scene(app: &mut App) {
+    app.browser.show_people([DEV, LUCA, AMARA, INGRID, NOOR, SAM, TOMAS, YUKI].map(member_id).to_vec());
+}
+
 /// An invite to send.
 pub fn invite_scene(app: &mut App) {
     let expires = now().saturating_add(SignedDuration::from_hours(24 * 14)).unwrap_or(Timestamp::MAX);
