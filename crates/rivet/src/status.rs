@@ -16,10 +16,11 @@ use rivet_core::member::{
 };
 use rivet_core::{ApiError, EventSeq, ScheduledStatusId};
 use rune::{TextEdit, Tx};
-use rune_kit::{DateTimeFieldState, DateTimeValue, DateValue, TimeValue};
+use rune_kit::{DateTimeValue, DateValue, TimeValue};
 
 use crate::app::App;
 use crate::pages::profile::apply_member_answer;
+use crate::ui::when::WhenState;
 use crate::ui::{emoji, time};
 
 /// Element key focused when the status compose form opens.
@@ -188,14 +189,14 @@ pub struct StatusDialog {
     pub text: TextEdit,
     /// Whether the status starts immediately or at [`Self::start_dt`].
     pub start: StartAt,
-    /// Segmented local date-and-time state for a scheduled start time.
-    pub start_dt: DateTimeFieldState,
+    /// Chosen local date and time of a scheduled start.
+    pub start_dt: WhenState,
     /// Original start timestamp kept while editing a scheduled status until [`Self::start_dt`] changes.
     pub(crate) preserved_start: Option<PreservedTime>,
     /// Selected automatic clear option.
     pub clear_after: ClearAfter,
-    /// Segmented local date-and-time state when [`Self::clear_after`] is [`ClearAfter::Custom`].
-    pub end_dt: DateTimeFieldState,
+    /// Chosen local date and time when [`Self::clear_after`] is [`ClearAfter::Custom`].
+    pub end_dt: WhenState,
     /// Original end timestamp kept while editing a scheduled status until [`Self::end_dt`] changes.
     pub(crate) preserved_end: Option<PreservedTime>,
     /// Whether the reader has manually edited [`Self::end_dt`] (or loaded an existing scheduled end).
@@ -243,6 +244,67 @@ impl StatusDialog {
         }
     }
 
+    /// Whether the status starts at [`Self::start_dt`] instead of now.
+    #[must_use]
+    pub(crate) fn starts_later(&self) -> bool {
+        self.editing.is_some() || self.start == StartAt::Later
+    }
+
+    /// Works out when the status starts, which is `now` unless it [starts later](Self::starts_later).
+    ///
+    /// Keeps the original timestamp verbatim while the reader hasn't changed the start field, so
+    /// seconds and second-occurrence fall-back offsets are never silently rewritten.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sentence for the reader when the start is missing, in the past, too far ahead, or
+    /// skipped by a clock change.
+    pub(crate) fn check_start(&self, now: Timestamp, zone: &TimeZone) -> Result<Timestamp, String> {
+        if !self.starts_later() {
+            return Ok(now);
+        }
+        if let Some(kept) = self.kept_start() {
+            return Ok(kept);
+        }
+        let chosen = self.start_dt.value().ok_or("Enter a start date and time.")?;
+        let start = resolve_local_datetime(chosen, zone).map_err(local_time_error_message)?.timestamp;
+        if start <= now {
+            Err("Choose a start time in the future.".into())
+        } else if max_ahead(now).is_none_or(|limit| start > limit) {
+            Err(format!("Schedule a status no more than {MAX_SCHEDULED_STATUS_AHEAD_DAYS} days ahead."))
+        } else {
+            Ok(start)
+        }
+    }
+
+    /// Works out when a status that starts at `start` clears, or `None` when it doesn't.
+    ///
+    /// `start` is `None` while the start itself is wrong. Then the end isn't compared with it.
+    ///
+    /// # Errors
+    ///
+    /// Returns a sentence for the reader when the end is missing, not after `start`, too long after
+    /// it, or skipped by a clock change.
+    pub(crate) fn check_end(&self, start: Option<Timestamp>, zone: &TimeZone) -> Result<Option<Timestamp>, String> {
+        let end = match (self.clear_after, self.kept_end()) {
+            (ClearAfter::Custom, Some(kept)) => kept,
+            (ClearAfter::Custom, None) => {
+                let chosen = self.end_dt.value().ok_or("Enter an end date and time.")?;
+                resolve_local_datetime(chosen, zone).map_err(local_time_error_message)?.timestamp
+            }
+            (ClearAfter::Keep(end), _) => end,
+            (preset, _) => return Ok(start.and_then(|start| preset.resolve_preset(start, zone))),
+        };
+        let Some(start) = start else { return Ok(Some(end)) };
+        if end <= start {
+            Err(if self.starts_later() { "Choose an end time after the start time." } else { "Choose an end time in the future." }.into())
+        } else if self.starts_later() && max_ahead(start).is_none_or(|limit| end > limit) {
+            Err(format!("A scheduled status can last up to {MAX_SCHEDULED_STATUS_AHEAD_DAYS} days."))
+        } else {
+            Ok(Some(end))
+        }
+    }
+
     /// Clears all inline validation and server errors in the dialog.
     pub fn clear_errors(&mut self) {
         self.text_error = None;
@@ -254,8 +316,8 @@ impl StatusDialog {
     /// Closes the topmost inner layer inside the status dialog and restores focus.
     ///
     /// Order:
-    /// 1. Start date-time calendar popover
-    /// 2. End date-time calendar popover
+    /// 1. Calendar or list of times for the start
+    /// 2. Calendar or list of times for the end
     /// 3. Inline cancel confirmation on the Scheduled tab
     /// 4. Editing an existing scheduled status (returns to the Scheduled list)
     ///
@@ -264,14 +326,12 @@ impl StatusDialog {
     ///
     /// Returns `true` when an inner layer consumed Escape.
     pub fn close_inner_escape(&mut self, tx: &mut Tx) -> bool {
-        if self.start_dt.is_picker_open() {
-            self.start_dt.close_picker();
-            tx.focus("status-start-dt-picker", false);
+        if let Some(button) = self.start_dt.close() {
+            tx.focus(format!("status-start-dt-{button}"), false);
             return true;
         }
-        if self.end_dt.is_picker_open() {
-            self.end_dt.close_picker();
-            tx.focus("status-end-dt-picker", false);
+        if let Some(button) = self.end_dt.close() {
+            tx.focus(format!("status-end-dt-{button}"), false);
             return true;
         }
         if let Some(id) = self.confirm_cancel.take() {
@@ -302,7 +362,7 @@ impl StatusDialog {
     /// The emoji picker isn't counted: see [`App::status_emoji_picker_open`].
     #[must_use]
     pub fn has_inner_layer(&self) -> bool {
-        self.start_dt.is_picker_open() || self.end_dt.is_picker_open() || self.confirm_cancel.is_some() || self.editing.is_some()
+        self.start_dt.is_open() || self.end_dt.is_open() || self.confirm_cancel.is_some() || self.editing.is_some()
     }
 }
 
@@ -610,17 +670,23 @@ pub fn date_value_from_timestamp(ts: Timestamp, zone: &TimeZone) -> Option<DateV
 /// after `now`.
 #[must_use]
 pub fn default_start_datetime(now: Timestamp, zone: &TimeZone) -> Option<DateTimeValue> {
-    let secs = now.as_second().saturating_add(15 * 60);
-    let rounded = ((secs + 1_799) / 1_800) * 1_800;
-    let candidate = Timestamp::from_second(rounded).ok()?;
-    datetime_value_from_timestamp(candidate, zone)
+    datetime_value_from_timestamp(next_half_hour(now.checked_add(SignedDuration::from_mins(15)).ok()?, zone)?, zone)
 }
 
-/// Picks a clean default end time one hour after `base` in `zone`.
+/// Returns `at` when it falls on a half hour of the clock in `zone`, or else the next half hour.
+///
+/// It reads the local clock because some zones are 45 minutes off UTC, such as `Asia/Kathmandu`.
+fn next_half_hour(at: Timestamp, zone: &TimeZone) -> Option<Timestamp> {
+    let local = zone.to_datetime(at);
+    let past = i64::from(local.minute()) % 30 * 60 + i64::from(local.second());
+    if past == 0 { Some(at) } else { at.checked_add(SignedDuration::from_secs(30 * 60 - past)).ok() }
+}
+
+/// Picks a clean default end time in `zone`: the first half hour that is at least one hour after
+/// `base`.
 #[must_use]
 pub fn default_end_datetime(base: Timestamp, zone: &TimeZone) -> Option<DateTimeValue> {
-    let target = base.checked_add(SignedDuration::from_hours(1)).ok()?;
-    datetime_value_from_timestamp(target, zone)
+    datetime_value_from_timestamp(next_half_hour(base.checked_add(SignedDuration::from_hours(1)).ok()?, zone)?, zone)
 }
 
 /// Returns a helpful note when `dt` (or an untouched preserved timestamp `kept`) falls on a
@@ -744,6 +810,23 @@ fn max_ahead(from: Timestamp) -> Option<Timestamp> {
     from.checked_add(SignedDuration::from_hours(MAX_SCHEDULED_STATUS_AHEAD_DAYS * 24)).ok()
 }
 
+/// Writes the time from `from` to `to` in its two largest units, such as `1 hour 6 minutes` or
+/// `3 days`. Rounds up to a whole minute.
+#[must_use]
+pub fn format_span(from: Timestamp, to: Timestamp) -> String {
+    // A part of a minute counts as a minute, so a choice of 30 minutes never reads as 29.
+    let minutes = (to.duration_since(from).as_secs() + 59) / 60;
+    let parts = [(minutes / 1_440, "day"), (minutes / 60 % 24, "hour"), (minutes % 60, "minute")];
+    let words: Vec<String> = parts
+        .into_iter()
+        .skip_while(|(count, _)| *count == 0)
+        .take(2)
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, unit)| format!("{count} {unit}{}", if count == 1 { "" } else { "s" }))
+        .collect();
+    words.join(" ")
+}
+
 /// Formats a [`LocalTimeError`] into a plain sentence for the user.
 fn local_time_error_message(error: LocalTimeError) -> String {
     match error {
@@ -854,10 +937,10 @@ impl App {
                 emoji: status.emoji,
                 text: TextEdit::new(status.text),
                 start: StartAt::Now,
-                start_dt: DateTimeFieldState::new(start_default),
+                start_dt: WhenState::new(start_default),
                 preserved_start: None,
                 clear_after: status.until.map_or(ClearAfter::Never, ClearAfter::Keep),
-                end_dt: DateTimeFieldState::empty(),
+                end_dt: WhenState::default(),
                 preserved_end: None,
                 end_dt_edited: false,
                 pause_notifications: status.pause_notifications,
@@ -872,8 +955,8 @@ impl App {
                 tab: StatusTab::Compose,
                 editing: None,
                 session,
-                start_dt: DateTimeFieldState::new(start_default),
-                end_dt: DateTimeFieldState::empty(),
+                start_dt: WhenState::new(start_default),
+                end_dt: WhenState::default(),
                 ..StatusDialog::default()
             },
         };
@@ -907,10 +990,10 @@ impl App {
             dialog.text = TextEdit::default();
             dialog.start = StartAt::Later;
             let default_start = default_start_datetime(now, &zone);
-            dialog.start_dt = DateTimeFieldState::new(default_start);
+            dialog.start_dt = WhenState::new(default_start);
             dialog.preserved_start = None;
             dialog.clear_after = ClearAfter::OneHour;
-            dialog.end_dt = DateTimeFieldState::empty();
+            dialog.end_dt = WhenState::default();
             dialog.preserved_end = None;
             dialog.end_dt_edited = false;
             dialog.pause_notifications = false;
@@ -958,9 +1041,9 @@ impl App {
         let (clear_after, end_dt, preserved_end, end_dt_edited) = match existing.ends_at {
             Some(end) => {
                 let dt = datetime_value_from_timestamp(end, &zone);
-                (ClearAfter::Custom, DateTimeFieldState::new(dt), Some(PreservedTime { timestamp: end, initial_dt: dt }), true)
+                (ClearAfter::Custom, WhenState::new(dt), Some(PreservedTime { timestamp: end, initial_dt: dt }), true)
             }
-            None => (ClearAfter::Never, DateTimeFieldState::empty(), None, false),
+            None => (ClearAfter::Never, WhenState::default(), None, false),
         };
         if let Some(dialog) = &mut self.profile.status_dialog {
             dialog.tab = StatusTab::Compose;
@@ -969,7 +1052,7 @@ impl App {
             dialog.emoji = existing.emoji;
             dialog.text = TextEdit::new(existing.text);
             dialog.start = StartAt::Later;
-            dialog.start_dt = DateTimeFieldState::new(start_dt);
+            dialog.start_dt = WhenState::new(start_dt);
             dialog.preserved_start = Some(PreservedTime { timestamp: existing.starts_at, initial_dt: start_dt });
             dialog.clear_after = clear_after;
             dialog.end_dt = end_dt;
@@ -1038,101 +1121,13 @@ impl App {
         }
 
         // 2. Validate start time when scheduling or editing a scheduled status.
-        // Keep the original timestamp verbatim while the reader hasn't changed the start field so
-        // seconds and second-occurrence fall-back offsets are never silently rewritten.
-        let resolved_start = match start_mode {
-            StartAt::Now => Some(now),
-            StartAt::Later => {
-                if let Some(kept) = dialog.kept_start() {
-                    Some(kept)
-                } else {
-                    match dialog.start_dt.value() {
-                        None => {
-                            dialog.start_error = Some("Enter a start date and time.".into());
-                            None
-                        }
-                        Some(dt) => match resolve_local_datetime(dt, &zone) {
-                            Ok(resolved) => {
-                                if resolved.timestamp <= now {
-                                    dialog.start_error = Some("Choose a start time in the future.".into());
-                                    None
-                                } else if max_ahead(now).is_none_or(|limit| resolved.timestamp > limit) {
-                                    dialog.start_error =
-                                        Some(format!("Schedule a status no more than {MAX_SCHEDULED_STATUS_AHEAD_DAYS} days ahead."));
-                                    None
-                                } else {
-                                    Some(resolved.timestamp)
-                                }
-                            }
-                            Err(err) => {
-                                dialog.start_error = Some(local_time_error_message(err));
-                                None
-                            }
-                        },
-                    }
-                }
-            }
-        };
+        let resolved_start = dialog.check_start(now, &zone).map_err(|error| dialog.start_error = Some(error)).ok();
 
         // 3. Validate end / clear-after time.
-        let resolved_end = match dialog.clear_after {
-            ClearAfter::Custom => {
-                let candidate = if let Some(kept) = dialog.kept_end() {
-                    Some(kept)
-                } else {
-                    match dialog.end_dt.value() {
-                        None => {
-                            dialog.end_error = Some("Enter an end date and time.".into());
-                            None
-                        }
-                        Some(dt) => match resolve_local_datetime(dt, &zone) {
-                            Ok(resolved) => Some(resolved.timestamp),
-                            Err(err) => {
-                                dialog.end_error = Some(local_time_error_message(err));
-                                None
-                            }
-                        },
-                    }
-                };
-                match (candidate, resolved_start) {
-                    (Some(end_ts), Some(base)) => {
-                        if end_ts <= base {
-                            dialog.end_error = Some(match start_mode {
-                                StartAt::Now => "Choose an end time in the future.".into(),
-                                StartAt::Later => "Choose an end time after the start time.".into(),
-                            });
-                            None
-                        } else if start_mode == StartAt::Later && max_ahead(base).is_none_or(|limit| end_ts > limit) {
-                            dialog.end_error = Some(format!("A scheduled status can last up to {MAX_SCHEDULED_STATUS_AHEAD_DAYS} days."));
-                            None
-                        } else {
-                            Some(end_ts)
-                        }
-                    }
-                    (Some(end_ts), None) => Some(end_ts),
-                    (None, _) => None,
-                }
-            }
-            ClearAfter::Keep(ts) => {
-                if let Some(base) = resolved_start {
-                    if ts <= base {
-                        dialog.end_error = Some(match start_mode {
-                            StartAt::Now => "Choose an end time in the future.".into(),
-                            StartAt::Later => "Choose an end time after the start time.".into(),
-                        });
-                        None
-                    } else if start_mode == StartAt::Later && max_ahead(base).is_none_or(|limit| ts > limit) {
-                        dialog.end_error = Some(format!("A scheduled status can last up to {MAX_SCHEDULED_STATUS_AHEAD_DAYS} days."));
-                        None
-                    } else {
-                        Some(ts)
-                    }
-                } else {
-                    Some(ts)
-                }
-            }
-            preset => resolved_start.and_then(|base| preset.resolve_preset(base, &zone)),
-        };
+        let resolved_end = dialog.check_end(resolved_start, &zone).unwrap_or_else(|error| {
+            dialog.end_error = Some(error);
+            None
+        });
 
         if dialog.text_error.is_some() || dialog.start_error.is_some() || dialog.end_error.is_some() {
             return;
@@ -1421,6 +1416,34 @@ mod tests {
     /// Builds a wall-clock [`DateTimeValue`] from date and hour/minute parts.
     fn dt(year: i32, month: u8, day: u8, hour: u8, minute: u8) -> DateTimeValue {
         DateTimeValue::new(DateValue::new(year, month, day).expect("valid date"), TimeValue::hm(hour, minute).expect("valid time"))
+    }
+
+    /// A length of time reads in its two largest units, and rounds up to a minute.
+    #[test]
+    fn spans_read_in_two_units() {
+        let from = ts("2026-12-19T18:24:30Z");
+        for (to, words) in [
+            ("2026-12-19T18:25:00Z", "1 minute"),
+            ("2026-12-19T19:30:00Z", "1 hour 6 minutes"),
+            ("2026-12-19T20:24:30Z", "2 hours"),
+            ("2026-12-22T18:54:30Z", "3 days"),
+            ("2026-12-20T20:24:30Z", "1 day 2 hours"),
+        ] {
+            assert_eq!(format_span(from, ts(to)), words);
+        }
+    }
+
+    /// A custom end starts on a half hour, not on the minute that the dialog opened.
+    #[test]
+    fn default_end_is_a_half_hour() {
+        let end = |now| default_end_datetime(ts(now), &TimeZone::UTC);
+        assert_eq!(end("2026-12-19T18:24:30Z"), Some(dt(2026, 12, 19, 19, 30)));
+        assert_eq!(end("2026-12-19T18:30:00Z"), Some(dt(2026, 12, 19, 19, 30)));
+
+        // 18:00 and 18:10 in Nepal, which is 5 hours 45 minutes ahead of UTC.
+        let nepal = TimeZone::get("Asia/Kathmandu").expect("Nepal zone");
+        assert_eq!(default_end_datetime(ts("2026-12-19T12:15:00Z"), &nepal), Some(dt(2026, 12, 19, 19, 0)));
+        assert_eq!(default_start_datetime(ts("2026-12-19T12:25:00Z"), &nepal), Some(dt(2026, 12, 19, 18, 30)));
     }
 
     /// Spring-forward gap times are refused with the zone's name; fall-back fold times resolve to
