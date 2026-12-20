@@ -121,6 +121,14 @@ impl Target {
         }
     }
 
+    /// Whether this fresh target is the one that a call started with.
+    ///
+    /// Another answer can name the channel of a document while the call runs. The channel is then
+    /// new here, but the destination is the same. [`Book::target`] has checked that channel.
+    pub(super) fn continues(self, start: Self) -> bool {
+        self == start || (start.channel.is_none() && Self { channel: None, ..self } == start)
+    }
+
     /// Prefer the actual result, including the first matching message in a page.
     pub(super) fn result(mut self, data: &Value) -> Self {
         self.member = field(&data["member"], "id");
