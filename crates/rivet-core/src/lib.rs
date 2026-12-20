@@ -23,6 +23,7 @@ pub mod event;
 pub mod file;
 pub mod group;
 pub mod id;
+pub mod imports;
 pub mod links;
 pub mod markup;
 pub mod member;
@@ -47,7 +48,7 @@ pub use error::{ApiError, ErrorCode};
 pub use event::Event;
 pub use id::{
     AccountId, AppBlockImageId, AppCommandId, AppEventId, AppResponseTokenId, AuditLogId, BookmarkId, BotAppId, BotTokenId, ChannelId,
-    EmojiId, EphemeralMessageId, EventSeq, ExportId, FileId, GroupId, InviteId, LegalHoldId, MemberId, MessageId, ModalId, OrgId,
+    EmojiId, EphemeralMessageId, EventSeq, ExportId, FileId, GroupId, ImportId, InviteId, LegalHoldId, MemberId, MessageId, ModalId, OrgId,
     PreservedFileId, PreservedMessageId, PreviewImageId, ReminderId, ScheduledMessageId, ScheduledStatusId, ScimTokenId, SectionId,
     SessionId, SsoProviderId, WebhookId, WorkspaceId,
 };

@@ -28,6 +28,7 @@ pub mod exports;
 pub mod files;
 pub mod gateway;
 pub mod groups;
+pub mod imports;
 pub mod invites;
 pub mod limits;
 pub mod links;

@@ -2346,14 +2346,18 @@ async fn enforce_retention_in_change(
     }
 
     // 7. Recompute `channels.last_seq` from remaining visible non-deleted text messages.
+    // Clamp to zero so channels with only negative-seq imported messages stay non-negative.
     let new_last_seq: EventSeq = sqlx::query_scalar(
         "update channels
-            set last_seq = coalesce(
-                (select max(seq) from messages
-                  where channel_id = $1
-                    and kind in ('text', 'action')
-                    and deleted_at is null
-                    and (thread_id is null or broadcast)),
+            set last_seq = greatest(
+                coalesce(
+                    (select max(seq) from messages
+                      where channel_id = $1
+                        and kind in ('text', 'action')
+                        and deleted_at is null
+                        and (thread_id is null or broadcast)),
+                    0
+                ),
                 0
             )
           where id = $1

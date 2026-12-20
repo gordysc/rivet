@@ -21,6 +21,7 @@ use crate::compliance::ComplianceOptions;
 use crate::config::Config;
 use crate::exports::{ExportOptions, ExportRuntime};
 use crate::gateway::{self, Hub};
+use crate::imports::{ImportOptions, ImportRuntime};
 use crate::limits::{LimitRules, Limiter};
 use crate::links::{LinkPreviewOptions, LinkRuntime};
 use crate::mail::Mailer;
@@ -32,8 +33,8 @@ use crate::sso::{SsoOptions, SsoRuntime};
 use crate::storage::Storage;
 use crate::totp::SecretKey;
 use crate::{
-    accounts, activity, admin, apps, bookmarks, channels, compliance, drafts, emoji, exports, files, groups, invites, links, members,
-    messages, metrics, notify, ops, pins, presence, reminders, saved, scheduled, scim, search, sections, sso, threads, workspaces,
+    accounts, activity, admin, apps, bookmarks, channels, compliance, drafts, emoji, exports, files, groups, imports, invites, links,
+    members, messages, metrics, notify, ops, pins, presence, reminders, saved, scheduled, scim, search, sections, sso, threads, workspaces,
 };
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
@@ -174,6 +175,8 @@ pub struct AppOptions {
     pub app_events: AppEventsOptions,
     /// Size, duration, retention, concurrency, and lease settings for workspace data exports.
     pub exports: ExportOptions,
+    /// Archive safety, concurrency, file-download, and lease settings for workspace Slack imports.
+    pub imports: ImportOptions,
 }
 
 impl Default for AppOptions {
@@ -196,6 +199,7 @@ impl Default for AppOptions {
             compliance: ComplianceOptions::default(),
             app_events: AppEventsOptions::default(),
             exports: ExportOptions::default(),
+            imports: ImportOptions::default(),
         }
     }
 }
@@ -247,6 +251,8 @@ pub struct App {
     pub app_events: Arc<AppEventsRuntime>,
     /// Background export runtime, concurrency permits, limits, and worker wake handle.
     pub exports: Arc<ExportRuntime>,
+    /// Background Slack import runtime, concurrency permits, limits, TLS config, and worker wake handle.
+    pub imports: Arc<ImportRuntime>,
 }
 
 impl App {
@@ -262,6 +268,15 @@ impl App {
         anyhow::ensure!(config.export_max_duration_secs >= 10, "RIVET_EXPORT_MAX_DURATION_SECS must be at least 10.");
         anyhow::ensure!(config.export_max_concurrent_server >= 1, "RIVET_EXPORT_MAX_CONCURRENT_SERVER must be at least 1.");
         anyhow::ensure!(config.export_max_concurrent_workspace >= 1, "RIVET_EXPORT_MAX_CONCURRENT_WORKSPACE must be at least 1.");
+        anyhow::ensure!(config.import_max_archive_mb >= 1, "RIVET_IMPORT_MAX_ARCHIVE_MB must be at least 1.");
+        anyhow::ensure!(config.import_max_unpacked_mb >= 1, "RIVET_IMPORT_MAX_UNPACKED_MB must be at least 1.");
+        anyhow::ensure!(config.import_max_entries >= 1, "RIVET_IMPORT_MAX_ENTRIES must be at least 1.");
+        anyhow::ensure!(config.import_max_compression_ratio >= 1, "RIVET_IMPORT_MAX_COMPRESSION_RATIO must be at least 1.");
+        anyhow::ensure!(config.import_max_json_mb >= 1, "RIVET_IMPORT_MAX_JSON_MB must be at least 1.");
+        anyhow::ensure!(config.import_max_json_depth >= 8, "RIVET_IMPORT_MAX_JSON_DEPTH must be at least 8.");
+        anyhow::ensure!(config.import_max_duration_secs >= 10, "RIVET_IMPORT_MAX_DURATION_SECS must be at least 10.");
+        anyhow::ensure!(config.import_max_concurrent_server >= 1, "RIVET_IMPORT_MAX_CONCURRENT_SERVER must be at least 1.");
+        anyhow::ensure!(config.import_max_concurrent_workspace >= 1, "RIVET_IMPORT_MAX_CONCURRENT_WORKSPACE must be at least 1.");
         let secret_key = config.secret_key.as_ref().map(SecretKey::from_secret).transpose()?;
         let sso = SsoOptions::from_config(config)?;
         let mailer = Mailer::from_config(config)?;
@@ -292,6 +307,7 @@ impl App {
             },
             app_events: AppEventsOptions { public_url, ..AppEventsOptions::default() },
             exports: ExportOptions::from_config(config),
+            imports: ImportOptions::from_config(config),
             ..AppOptions::default()
         };
         Ok(Self::with_options(db, bus, options))
@@ -340,6 +356,7 @@ impl App {
             compliance: options.compliance,
             app_events: Arc::new(AppEventsRuntime::new(options.app_events)),
             exports: Arc::new(ExportRuntime::new(options.exports)),
+            imports: Arc::new(ImportRuntime::new(options.imports)),
         };
         // Clone the cheap shared handles into the spawned tasks so each future is `Send + 'static`.
         tokio::spawn(members::expire_statuses(app.clone()));
@@ -352,6 +369,9 @@ impl App {
         if options.exports.run_background_worker {
             tokio::spawn(exports::run_worker(app.clone()));
             tokio::spawn(exports::run_sweep(app.clone()));
+        }
+        if app.imports.options.run_background_worker {
+            tokio::spawn(imports::run_worker(app.clone()));
         }
         app
     }
@@ -420,7 +440,8 @@ impl App {
         let rpc = activity::routes(rpc);
         let rpc = search::routes(rpc);
         let rpc = compliance::routes(rpc);
-        exports::routes(rpc)
+        let rpc = exports::routes(rpc);
+        imports::routes(rpc)
     }
 
     /// The dedicated Prometheus metrics router, to bind on `RIVET_METRICS_LISTEN` separately from
@@ -445,6 +466,7 @@ impl App {
             .merge(compliance::http_routes())
             .merge(scim::http_routes())
             .merge(exports::http_routes())
+            .merge(imports::http_routes())
             .layer(CatchPanicLayer::new())
             .layer(middleware::from_fn(ops::trace_request))
             .with_state(self)

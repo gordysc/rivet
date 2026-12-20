@@ -545,7 +545,7 @@ async fn write_users_json(
             "select m.id, m.role, m.display_name, m.full_name, m.title, m.pronouns, m.phone,
                     m.time_zone, m.status_emoji, m.status_text, m.status_until,
                     m.is_bot, m.deactivated_at, m.guest_expires_at, m.joined_at,
-                    a.email::text as email
+                    coalesce(a.email::text, m.import_email::text) as email
                from members m
                left join accounts a on a.id = m.account_id
               where m.workspace_id = $1

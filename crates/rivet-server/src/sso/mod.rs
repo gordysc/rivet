@@ -1618,29 +1618,65 @@ async fn complete_sso_identity(
         account_id
     };
 
-    // Determine whether we should auto-join `default_workspace_id` (only if the account has never
-    // been a member there; admin-deactivated or departed members are never silently re-added).
-    let should_auto_join = if let Some(ws_id) = provider.default_workspace_id {
+    // Collect workspaces to auto-join or claim an unclaimed Slack-imported member in, strictly in
+    // ascending `WorkspaceId` order to uphold Tier 5 of the global lock hierarchy.
+    let account_email: String =
+        sqlx::query_scalar("select email::text from accounts where id = $1").bind(account_id).fetch_one(&mut *tx).await?;
+    let mut join_workspaces: Vec<WorkspaceId> = sqlx::query_scalar(
+        "select m.workspace_id
+           from members m
+           join workspaces w on w.id = m.workspace_id
+          where w.org_id = $1
+            and m.imported_unclaimed
+            and m.deactivated_at is null
+            and m.import_email = $2::citext
+            and not exists(
+                select from members existing
+                 where existing.workspace_id = m.workspace_id and existing.account_id = $3
+            )
+          order by m.workspace_id asc",
+    )
+    .bind(provider.org_id)
+    .bind(&account_email)
+    .bind(account_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    if let Some(ws_id) = provider.default_workspace_id
+        && !join_workspaces.contains(&ws_id)
+    {
         let already_has_row: bool = sqlx::query_scalar("select exists(select from members where workspace_id = $1 and account_id = $2)")
             .bind(ws_id)
             .bind(account_id)
             .fetch_one(&mut *tx)
             .await?;
-        if already_has_row { None } else { Some(ws_id) }
-    } else {
-        None
-    };
+        if !already_has_row {
+            join_workspaces.push(ws_id);
+        }
+    }
+    join_workspaces.sort_unstable();
+    join_workspaces.dedup();
 
     let code = new_token("rvo");
     let expires_at = add_duration(now, app.sso.options.exchange_code_ttl);
     let code_hash = token_hash(code.expose());
 
-    if let Some(ws_id) = should_auto_join {
-        let mut change = Change::within(app, tx, ws_id).await?;
-        let member_id = workspaces::add_member_with_guest(&mut change, ws_id, account_id, Role::Member, now, None, &[]).await?;
+    if let Some((&first_ws, rest_ws)) = join_workspaces.split_first() {
+        let mut change = Change::within(app, tx, first_ws).await?;
+        let member_id = workspaces::add_member_with_guest(
+            &mut change,
+            first_ws,
+            account_id,
+            Role::Member,
+            now,
+            None,
+            &[],
+            workspaces::ClaimPolicy::VerifiedOnly,
+        )
+        .await?;
         record_audit(
             &mut change,
-            ws_id,
+            first_ws,
             member_id,
             "member.joined",
             "member",
@@ -1649,6 +1685,31 @@ async fn complete_sso_identity(
             now,
         )
         .await?;
+        for &ws_id in rest_ws {
+            change.advance_workspace(ws_id).await?;
+            let member_id = workspaces::add_member_with_guest(
+                &mut change,
+                ws_id,
+                account_id,
+                Role::Member,
+                now,
+                None,
+                &[],
+                workspaces::ClaimPolicy::VerifiedOnly,
+            )
+            .await?;
+            record_audit(
+                &mut change,
+                ws_id,
+                member_id,
+                "member.joined",
+                "member",
+                Some(member_id.0),
+                json!({ "via": "sso", "provider_id": provider.id, "role": Role::Member }),
+                now,
+            )
+            .await?;
+        }
         insert_exchange_code(change.db(), &code_hash, account_id, provider.id, app_challenge, expires_at, now).await?;
         change.commit().await?;
     } else {

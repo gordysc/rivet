@@ -273,8 +273,12 @@ pub async fn on_reply(
         change.log(Audience::Member(actor.member), &event).await?;
     }
 
+    // Clamp negative imported `root_seq` to zero so reviving an imported thread never marks old
+    // Slack replies unread for auto-followed participants.
+    let follow_floor = EventSeq(root_seq.0.max(0));
+
     // 2. Direct member mentions in this reply follow the thread even after an explicit unfollow.
-    notified.extend(follow_from_mentions(change, actor.workspace, channel, root, root_seq, mentioned, now).await?);
+    notified.extend(follow_from_mentions(change, actor.workspace, channel, root, follow_floor, mentioned, now).await?);
 
     // 3. Root author follows automatically unless they already have a row (such as an explicit unfollow).
     if root_author != actor.member {
@@ -287,7 +291,7 @@ pub async fn on_reply(
         .bind(root)
         .bind(root_author)
         .bind(channel)
-        .bind(root_seq)
+        .bind(follow_floor)
         .fetch_optional(change.db())
         .await?;
         if inserted.is_some() {
@@ -311,7 +315,7 @@ pub async fn on_reply(
             .fetch_optional(change.db())
             .await?;
             if let Some(role) = readable_role {
-                log_state_change(change, actor.workspace, channel, root, root_author, role, root_seq).await?;
+                log_state_change(change, actor.workspace, channel, root, root_author, role, follow_floor).await?;
                 notified.insert(root_author);
                 newly_followed.push(root_author);
             }
@@ -348,7 +352,7 @@ pub async fn on_reply(
     .bind(root)
     .bind(channel)
     .bind(actor.member)
-    .bind(root_seq)
+    .bind(follow_floor)
     .bind(jiff_sqlx::Timestamp::from(now))
     .fetch_all(change.db())
     .await?;
@@ -419,7 +423,9 @@ pub async fn on_message_edited(change: &mut Change, edited: &EditedMessage<'_>) 
     if !added.is_empty() {
         let root_seq: EventSeq =
             sqlx::query_scalar("select seq from messages where id = $1").bind(edited.root).fetch_one(change.db()).await?;
-        notified.extend(follow_from_mentions(change, edited.workspace, edited.channel, edited.root, root_seq, &added, edited.now).await?);
+        let follow_floor = EventSeq(root_seq.0.max(0));
+        notified
+            .extend(follow_from_mentions(change, edited.workspace, edited.channel, edited.root, follow_floor, &added, edited.now).await?);
     }
 
     if edited.is_reply {
@@ -1083,9 +1089,14 @@ async fn unfollow(app: App, actor: Actor, req: Unfollow) -> Result<ThreadState> 
 async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<ThreadState> {
     let (mut change, actor) = Change::begin(&app, actor).await?;
     access(change.db(), &actor, req.channel).await?;
-    let _ = find_root(change.db(), req.channel, req.thread).await?;
-    // Reading ahead of the log would hide replies nobody has written yet.
-    let read = req.seq.clamp(EventSeq::ZERO, change.position());
+    let (root_seq, _) = find_root(change.db(), req.channel, req.thread).await?;
+    // Allow negative read positions in threads containing imported history, while still clamping
+    // non-imported threads at 0 and never reading ahead of the workspace log.
+    let min_reply: Option<EventSeq> =
+        sqlx::query_scalar("select min(seq) from messages where thread_id = $1").bind(req.thread).fetch_one(change.db()).await?;
+    let earliest = min_reply.map_or(root_seq, |reply_seq| root_seq.min(reply_seq));
+    let floor = if earliest.0 < 0 { EventSeq(earliest.0.saturating_sub(1)) } else { EventSeq::ZERO };
+    let read = req.seq.clamp(floor, change.position());
 
     let existing: Option<(bool, EventSeq)> =
         sqlx::query_as("select following, last_read from thread_follows where member_id = $1 and thread_id = $2")

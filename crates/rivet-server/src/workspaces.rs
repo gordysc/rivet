@@ -195,7 +195,7 @@ async fn create(app: App, caller: SignedIn, req: Create) -> Result<WorkspaceEntr
             .await?;
     }
     let now = app.now();
-    add_member_with_guest(&mut change, id, caller.account, Role::Owner, now, None, &[]).await?;
+    add_member_with_guest(&mut change, id, caller.account, Role::Owner, now, None, &[], ClaimPolicy::VerifiedOnly).await?;
     change.commit().await?;
     entry(&app.db, caller.account, id, now).await
 }
@@ -251,21 +251,93 @@ async fn insert_with_slug(db: &mut PgConnection, id: WorkspaceId, org: OrgId, na
     }
 }
 
+/// How [`add_member_with_guest`] and [`claim_unclaimed_member_inactive`] handle an unclaimed
+/// imported member whose `import_email` matches the joining account's email.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaimPolicy {
+    /// Claim only when `accounts.email_verified_at` is set; otherwise refuse so an unproven email
+    /// never claims imported private channels or direct messages and never creates a duplicate row.
+    VerifiedOnly,
+    /// Claim when `accounts.email_verified_at` is set, or when an admin/owner sent an email invite
+    /// addressed to that exact email. Otherwise refuse and ask the person to verify their email.
+    VerifiedOrAdminEmailInvite {
+        /// `true` only when an admin or owner sent an email invite directly to this account's email.
+        admin_email_invite: bool,
+    },
+    /// Refuse claiming an unclaimed imported member (for example non-admin invites or domain join)
+    /// without creating a duplicate member beside the unclaimed row.
+    Refuse {
+        /// Plain user-facing explanation returned as `Forbidden`.
+        reason: &'static str,
+    },
+}
+
+/// Checks whether `workspace` has an unclaimed imported member matching `account.email` and
+/// enforces `claim_policy` before any caller may claim or insert beside that row.
+async fn find_claimable_unclaimed(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    account: &rivet_core::account::Account,
+    claim_policy: ClaimPolicy,
+) -> Result<Option<(MemberId, Role)>> {
+    let existing_for_account: bool = sqlx::query_scalar("select exists(select from members where workspace_id = $1 and account_id = $2)")
+        .bind(workspace)
+        .bind(account.id)
+        .fetch_one(&mut *db)
+        .await?;
+    if existing_for_account {
+        return Ok(None);
+    }
+
+    let unclaimed: Option<(MemberId, Role)> = sqlx::query_as(
+        "select id, role
+           from members
+          where workspace_id = $1
+            and imported_unclaimed
+            and import_email = $2::citext
+          for update",
+    )
+    .bind(workspace)
+    .bind(&account.email)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some((id, prior_role)) = unclaimed else {
+        return Ok(None);
+    };
+
+    match claim_policy {
+        ClaimPolicy::VerifiedOnly if account.email_verified => Ok(Some((id, prior_role))),
+        ClaimPolicy::VerifiedOrAdminEmailInvite { admin_email_invite } if account.email_verified || admin_email_invite => {
+            Ok(Some((id, prior_role)))
+        }
+        ClaimPolicy::Refuse { reason } => Err(ApiError::forbidden(reason).into()),
+        ClaimPolicy::VerifiedOnly | ClaimPolicy::VerifiedOrAdminEmailInvite { .. } => {
+            Err(ApiError::forbidden("Verify your email address before claiming your imported account.").into())
+        }
+    }
+}
+
 /// Puts an account in a workspace, or back in it, and in the channels new members start with.
 ///
 /// # Errors
 ///
-/// When it's already an active member.
+/// When it's already an active member, or when an unclaimed imported member requires email
+/// verification before claiming.
 pub async fn add_member(change: &mut Change, workspace: WorkspaceId, account: AccountId, role: Role) -> Result<MemberId> {
-    add_member_with_guest(change, workspace, account, role, Timestamp::now(), None, &[]).await
+    add_member_with_guest(change, workspace, account, role, Timestamp::now(), None, &[], ClaimPolicy::VerifiedOnly).await
 }
 
 /// Puts an account in a workspace (or reactivates a deactivated/expired record), assigning
 /// `guest_expires_at` and `guest_channels` when `role == Role::Guest`.
 ///
+/// All claiming of Slack-imported unclaimed members passes through `claim_policy` here so no
+/// caller can hand over imported channels or direct messages to an unproven email address.
+///
 /// # Errors
 ///
-/// When the account is already an active member of `workspace`, or the database fails.
+/// When the account is already an active member of `workspace`, when `claim_policy` refuses
+/// claiming an unclaimed imported member, or when the database fails.
+#[expect(clippy::too_many_arguments, reason = "explicit membership fields keep every caller's claim policy visible")]
 pub(crate) async fn add_member_with_guest(
     change: &mut Change,
     workspace: WorkspaceId,
@@ -274,39 +346,71 @@ pub(crate) async fn add_member_with_guest(
     now: Timestamp,
     guest_expires_at: Option<Timestamp>,
     guest_channels: &[ChannelId],
+    claim_policy: ClaimPolicy,
 ) -> Result<MemberId> {
     let account = fetch_account(change.db(), account).await?;
     let first_name = account.name.split_whitespace().next().unwrap_or(&account.name);
     let expires_sql = (role == Role::Guest).then_some(guest_expires_at).flatten().map(jiff_sqlx::Timestamp::from);
     let now_sql = jiff_sqlx::Timestamp::from(now);
+
+    // Someone new starts with an empty activity page. A person who claims an imported place keeps
+    // theirs, so mentions written since the import still show as unread.
     let activity_last_read = change.position();
-    let added: sqlx::Result<Option<MemberRow>> = sqlx::query_as(concat!(
-        "insert into members (id, workspace_id, account_id, role, display_name, full_name, guest_expires_at, activity_last_read)
-         values ($1, $2, $3, $4, $5, $6, $7, $9)
-         on conflict (workspace_id, account_id) do update
-            set deactivated_at = null,
-                deactivated_by = null,
-                left_voluntarily = false,
-                role = excluded.role,
-                guest_expires_at = excluded.guest_expires_at,
-                activity_last_read = greatest(members.activity_last_read, excluded.activity_last_read)
-          where members.deactivated_at is not null
-             or (members.role = 'guest' and members.guest_expires_at is not null and members.guest_expires_at <= $8)
-         returning ",
-        member_columns!()
-    ))
-    .bind(MemberId::new())
-    .bind(workspace)
-    .bind(account.id)
-    .bind(role)
-    .bind(first_name)
-    .bind(&account.name)
-    .bind(expires_sql)
-    .bind(now_sql)
-    .bind(activity_last_read)
-    .fetch_optional(change.db())
-    .await;
-    let member = added?.ok_or_else(|| ApiError::conflict("You're already in that workspace."))?.into_member(now);
+    let unclaimed = find_claimable_unclaimed(change.db(), workspace, &account, claim_policy).await?;
+    let (member, claimed_prior_role) = match unclaimed {
+        Some((unclaimed_id, prior_role)) => {
+            let row: MemberRow = sqlx::query_as(concat!(
+                "update members
+                    set account_id = $2,
+                        imported_unclaimed = false,
+                        import_email = null,
+                        deactivated_at = null,
+                        deactivated_by = null,
+                        left_voluntarily = false,
+                        role = $3,
+                        guest_expires_at = $4
+                  where id = $1
+                 returning ",
+                member_columns!()
+            ))
+            .bind(unclaimed_id)
+            .bind(account.id)
+            .bind(role)
+            .bind(expires_sql)
+            .fetch_one(change.db())
+            .await?;
+            (row.into_member(now), Some(prior_role))
+        }
+        None => {
+            let added: sqlx::Result<Option<MemberRow>> = sqlx::query_as(concat!(
+                "insert into members (id, workspace_id, account_id, role, display_name, full_name, guest_expires_at, activity_last_read)
+                 values ($1, $2, $3, $4, $5, $6, $7, $9)
+                 on conflict (workspace_id, account_id) do update
+                    set deactivated_at = null,
+                        deactivated_by = null,
+                        left_voluntarily = false,
+                        role = excluded.role,
+                        guest_expires_at = excluded.guest_expires_at,
+                        activity_last_read = greatest(members.activity_last_read, excluded.activity_last_read)
+                  where members.deactivated_at is not null
+                     or (members.role = 'guest' and members.guest_expires_at is not null and members.guest_expires_at <= $8)
+                 returning ",
+                member_columns!()
+            ))
+            .bind(MemberId::new())
+            .bind(workspace)
+            .bind(account.id)
+            .bind(role)
+            .bind(first_name)
+            .bind(&account.name)
+            .bind(expires_sql)
+            .bind(now_sql)
+            .bind(activity_last_read)
+            .fetch_optional(change.db())
+            .await;
+            (added?.ok_or_else(|| ApiError::conflict("You're already in that workspace."))?.into_member(now), None)
+        }
+    };
     let id = member.id;
     members::announce_tagged(change, member, Some("member.joined_workspace")).await?;
 
@@ -315,8 +419,91 @@ pub(crate) async fn add_member_with_guest(
     } else {
         // Guests belong only to the channels explicitly chosen for them.
         sync_guest_channels(change, workspace, id, guest_channels, None, now).await?;
+        // A non-guest imported person claiming as a guest must not keep pre-guest DMs or MPIMs.
+        if claimed_prior_role.is_some_and(|prior| prior != Role::Guest) {
+            remove_direct_channels_for_guest(change, workspace, id).await?;
+        }
     }
     Ok(id)
+}
+
+/// Claims an unclaimed imported member matching `account` into a deactivated SCIM member row so
+/// provisioning an inactive SCIM user never creates a duplicate beside the imported record.
+///
+/// Uses the same [`ClaimPolicy::VerifiedOnly`] guard as [`add_member_with_guest`].
+///
+/// # Errors
+///
+/// When `account`'s email is unverified, or when the database fails.
+#[expect(clippy::too_many_arguments, reason = "explicit SCIM profile fields match the direct insert path")]
+pub(crate) async fn claim_unclaimed_member_inactive(
+    change: &mut Change,
+    workspace: WorkspaceId,
+    account: AccountId,
+    display_name: &str,
+    full_name: &str,
+    title: &str,
+    phone: &str,
+    time_zone: Option<&str>,
+    deactivated_by: Option<MemberId>,
+    now: Timestamp,
+) -> Result<Option<MemberRow>> {
+    let account = fetch_account(change.db(), account).await?;
+    let Some((unclaimed_id, _)) = find_claimable_unclaimed(change.db(), workspace, &account, ClaimPolicy::VerifiedOnly).await? else {
+        return Ok(None);
+    };
+    let now_sql = jiff_sqlx::Timestamp::from(now);
+    let row: MemberRow = sqlx::query_as(concat!(
+        "update members
+            set account_id = $2,
+                imported_unclaimed = false,
+                import_email = null,
+                role = 'member',
+                display_name = $3,
+                full_name = $4,
+                title = $5,
+                phone = $6,
+                time_zone = $7,
+                deactivated_at = coalesce(deactivated_at, $8),
+                deactivated_by = $9,
+                left_voluntarily = false,
+                guest_expires_at = null
+          where id = $1
+         returning ",
+        member_columns!()
+    ))
+    .bind(unclaimed_id)
+    .bind(account.id)
+    .bind(display_name)
+    .bind(full_name)
+    .bind(title)
+    .bind(phone)
+    .bind(time_zone)
+    .bind(now_sql)
+    .bind(deactivated_by)
+    .fetch_one(change.db())
+    .await?;
+    Ok(Some(row))
+}
+
+/// Removes `guest` from all direct and group-DM memberships imported before they became a guest so
+/// they keep only the channels named in their guest invite.
+async fn remove_direct_channels_for_guest(change: &mut Change, workspace: WorkspaceId, guest: MemberId) -> Result<()> {
+    let direct_channels: Vec<ChannelId> = sqlx::query_scalar(
+        "select cm.channel_id
+           from channel_members cm
+           join channels c on c.id = cm.channel_id
+          where cm.member_id = $1 and c.workspace_id = $2 and c.kind in ('dm', 'group')
+          order by cm.channel_id",
+    )
+    .bind(guest)
+    .bind(workspace)
+    .fetch_all(change.db())
+    .await?;
+    for channel in direct_channels {
+        channels::remove(change, channel, guest).await?;
+    }
+    Ok(())
 }
 
 /// Adds `member` to every non-archived default (`auto_join`) channel in `workspace` they aren't in.

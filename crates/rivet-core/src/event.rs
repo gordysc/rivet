@@ -319,6 +319,8 @@ pub enum Event {
         /// The channel's updated `last_seq` after removing those messages.
         last_seq: EventSeq,
     },
+    /// An import completed, stopped, or failed after changing workspace data. Clients reload via `workspaces.boot`.
+    WorkspaceImported,
     /// A stored event whose payload was scrubbed when its message was removed.
     Redacted,
     /// From a newer server. The position still counts.

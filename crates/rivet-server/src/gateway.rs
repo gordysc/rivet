@@ -266,6 +266,8 @@ enum Effect {
     Left(ChannelId),
     /// This channel was deleted, or became private without this member.
     Deleted(ChannelId),
+    /// A bulk workspace import finished; open connections must reload via `workspaces.boot`.
+    Reload,
     /// A member's role, guest end date, or whether they're still here, may have changed.
     Member {
         /// Which member changed.
@@ -600,6 +602,7 @@ fn effect(payload: &str) -> Effect {
         Ok(Event::ChannelJoined { entry }) => Effect::Joined(entry.channel.id),
         Ok(Event::ChannelLeft { channel }) => Effect::Left(channel),
         Ok(Event::ChannelDeleted { channel }) => Effect::Deleted(channel),
+        Ok(Event::WorkspaceImported) => Effect::Reload,
         Ok(Event::MemberUpdated { member }) => {
             Effect::Member { id: member.id, role: member.role, deactivated: member.deactivated, guest_expires_at: member.guest_expires_at }
         }
@@ -989,6 +992,9 @@ impl Connection {
             if self.is_expired(app.now()) {
                 return Err(member_ended().into());
             }
+            if event_tag(&event.payload) == Some("workspace_imported") {
+                return Err(Ended::Reload);
+            }
             if self.actor.is_bot() && !self.bot_allows_scope(event_tag(&event.payload).and_then(bot_scope_for_event_tag)) {
                 continue;
             }
@@ -1014,6 +1020,8 @@ impl Connection {
         let wanted = match item.kind {
             // Already sent while catching up.
             ItemKind::Event(seq, _) if seq <= self.seq => return Ok(()),
+            // A bulk workspace import finished: ask every open client to reload from `workspaces.boot`.
+            ItemKind::Event(_, Effect::Reload) => return Err(Ended::Reload),
             // Stop before forwarding the event itself so the client immediately receives `Closing`.
             ItemKind::Event(_, Effect::Member { id, deactivated: true, .. }) if id == self.actor.member => {
                 return Err(if self.actor.is_bot() { app_disabled().into() } else { member_ended().into() });

@@ -531,7 +531,13 @@ async fn accept(app: App, caller: SignedIn, req: AcceptInvite) -> Result<Workspa
         }
     }
 
-    sqlx::query("update invites set uses = uses + 1 where id = $1").bind(invite.id).execute(change.db()).await?;
+    // Add or claim the member before incrementing `invites.uses` so any refusal (including an
+    // unverified email trying to claim an imported member) never burns the invite.
+    let claim_policy = if maker_role < Role::Admin {
+        workspaces::ClaimPolicy::Refuse { reason: "An admin must invite you to claim your imported account in this workspace." }
+    } else {
+        workspaces::ClaimPolicy::VerifiedOrAdminEmailInvite { admin_email_invite: invite.email.is_some() }
+    };
     let member_id = workspaces::add_member_with_guest(
         &mut change,
         workspace,
@@ -540,8 +546,10 @@ async fn accept(app: App, caller: SignedIn, req: AcceptInvite) -> Result<Workspa
         now,
         guest_expires_at,
         &invite.guest_channels,
+        claim_policy,
     )
     .await?;
+    sqlx::query("update invites set uses = uses + 1 where id = $1").bind(invite.id).execute(change.db()).await?;
     let via = if invite.email.is_some() { "email_invite" } else { "link_invite" };
     record_audit(
         &mut change,
@@ -665,7 +673,19 @@ async fn join_by_domain(app: App, caller: SignedIn, req: JoinByDomain) -> Result
         }
     }
 
-    let member_id = workspaces::add_member_with_guest(&mut change, req.workspace, caller.account, Role::Member, now, None, &[]).await?;
+    let member_id = workspaces::add_member_with_guest(
+        &mut change,
+        req.workspace,
+        caller.account,
+        Role::Member,
+        now,
+        None,
+        &[],
+        workspaces::ClaimPolicy::Refuse {
+            reason: "Ask an admin to invite you, or sign in with single sign-on, to claim your imported account.",
+        },
+    )
+    .await?;
     record_audit(
         &mut change,
         req.workspace,

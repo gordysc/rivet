@@ -246,8 +246,12 @@ pub(super) async fn members(app: App, actor: Actor, req: Members) -> Result<Memb
 /// Handles `channels.markRead`, setting the caller's channel read cursor.
 pub(super) async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<Membership> {
     let (mut change, actor) = Change::begin(&app, actor).await?;
-    // Reading ahead of the log would hide messages nobody has written yet.
-    let read = req.seq.clamp(EventSeq::ZERO, change.position());
+    // Allow negative read positions in channels that contain imported history, while still clamping
+    // non-imported channels at 0 and never reading ahead of the workspace log.
+    let min_seq: Option<EventSeq> =
+        sqlx::query_scalar("select min(seq) from messages where channel_id = $1").bind(req.channel).fetch_one(change.db()).await?;
+    let floor = min_seq.filter(|s| s.0 < 0).map_or(EventSeq::ZERO, |s| EventSeq(s.0.saturating_sub(1)));
+    let read = req.seq.clamp(floor, change.position());
     let updated = sqlx::query("update channel_members set last_read = $3 where channel_id = $1 and member_id = $2")
         .bind(req.channel)
         .bind(actor.member)

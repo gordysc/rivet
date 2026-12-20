@@ -827,6 +827,7 @@ mod tests {
                 "exports.",
                 "groups.",
                 "holds.",
+                "imports.",
                 "interactions.",
                 "invites.",
                 "links.",
