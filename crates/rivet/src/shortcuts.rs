@@ -49,6 +49,8 @@ pub enum ShortcutId {
     ChannelBrowser,
     /// Opens the people directory (`Ctrl+Shift+E` / `Cmd+Shift+E`).
     PeopleDirectory,
+    /// Opens the workspace file browser (`Ctrl+Shift+F` / `Cmd+Shift+F`).
+    FileBrowser,
     /// Moves to the previous channel in sidebar order.
     PreviousChannel,
     /// Moves to the next channel in sidebar order.
@@ -350,6 +352,13 @@ pub const SHORTCUTS: &[Shortcut] = &[
         group: Group::Navigation,
         label: "People directory",
         chord: ChordSpec { command: true, shift: true, alt: false, key: KeySpec::Char('e') },
+        handler: Handler::Workspace,
+    },
+    Shortcut {
+        id: ShortcutId::FileBrowser,
+        group: Group::Navigation,
+        label: "Browse files",
+        chord: ChordSpec { command: true, shift: true, alt: false, key: KeySpec::Char('f') },
         handler: Handler::Workspace,
     },
     Shortcut {

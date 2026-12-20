@@ -3,7 +3,7 @@
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
-use crate::{ApiError, ChannelId, Empty, FileId, MemberId, method};
+use crate::{ApiError, ChannelId, Empty, EventSeq, FileId, MemberId, MessageId, method};
 
 /// The longest name a file can have, in characters.
 pub const MAX_NAME: usize = 255;
@@ -96,19 +96,42 @@ pub struct List {
     /// Only files of this kind.
     #[serde(default)]
     pub kind: Option<FileKind>,
+    /// Only files whose display name contains this text (case-insensitive).
+    #[serde(default)]
+    pub query: Option<String>,
     /// Where the last page stopped.
     #[serde(default)]
     pub after: Option<FileId>,
 }
 method!(List, "files.list", bot: FilesRead => ListOutput);
 
-/// A page of files.
+/// Where a listed file was shared, so clients can show its channel and jump to its message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileShare {
+    /// The file's ID.
+    pub file: FileId,
+    /// The channel where the file is readable.
+    pub channel: ChannelId,
+    /// The message that carries or forwards the file.
+    pub message: MessageId,
+    /// The thread root message when shared in a thread reply, or `None` for a channel message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<MessageId>,
+    /// Workspace event sequence of [`message`](Self::message), for jumping to older history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<EventSeq>,
+}
+
+/// A page of files.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListOutput {
     /// Shared files, newest first.
     pub files: Vec<File>,
     /// Ask with this as [`List::after`] for more. `None` at the end.
     pub next: Option<FileId>,
+    /// Where each file in [`files`](Self::files) was shared, when known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<FileShare>,
 }
 
 /// Deletes a file: the uploader's own, or anyone's for an admin.

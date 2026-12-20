@@ -7,6 +7,8 @@ pub mod composer;
 pub mod details;
 pub mod directory;
 pub mod emoji_manager;
+pub mod file_viewer;
+pub mod files;
 pub mod forward;
 pub mod groups;
 pub mod later;

@@ -36,6 +36,9 @@ impl App {
         if self.browser.is_page() {
             self.browser.close();
         }
+        if self.file_browser.open {
+            self.file_browser.close();
+        }
         if let Some(home) = &mut self.home {
             home.later.open = false;
             home.later.schedule_menu = None;
