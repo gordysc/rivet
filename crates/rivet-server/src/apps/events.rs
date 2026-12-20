@@ -475,6 +475,8 @@ pub(crate) fn parse_retry_after(raw: &str, now: Timestamp) -> Option<Duration> {
 /// Computes the next retry delay for 1-based failed `attempt`, combining exponential backoff with
 /// random equal jitter `[base/2, base]` and honouring any valid `Retry-After` header up to
 /// `options.max_retry_after`.
+///
+/// The cap applies only to the receiver's header, so a low cap never shortens the backoff.
 fn next_retry_delay(options: &AppEventsOptions, attempt: u32, retry_after: Option<&str>, now: Timestamp) -> Duration {
     let shift = attempt.saturating_sub(1).min(20);
     let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
@@ -486,11 +488,10 @@ fn next_retry_delay(options: &AppEventsOptions, attempt: u32, retry_after: Optio
         let half = base_ms / 2;
         Duration::from_millis(rand::random_range(half..=base_ms))
     };
-    let waited = match retry_after.and_then(|raw| parse_retry_after(raw, now)) {
-        Some(hint) => jittered.max(hint),
+    match retry_after.and_then(|raw| parse_retry_after(raw, now)) {
+        Some(hint) => jittered.max(hint.min(options.max_retry_after)),
         None => jittered,
-    };
-    waited.min(options.max_retry_after)
+    }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -2539,6 +2540,11 @@ mod tests {
         };
         assert_eq!(next_retry_delay(&options, 1, Some("30"), now), Duration::from_secs(30));
         assert_eq!(next_retry_delay(&options, 1, Some("9999"), now), Duration::from_secs(120));
+
+        // The cap limits the header only: backoff longer than the cap keeps its full wait.
+        let slow = AppEventsOptions { retry_base_delay: Duration::from_secs(1500), retry_max_delay: Duration::from_secs(1500), ..options };
+        assert!(next_retry_delay(&slow, 1, None, now) >= Duration::from_secs(750));
+        assert!(next_retry_delay(&slow, 1, Some("30"), now) >= Duration::from_secs(750));
     }
 
     /// Confirms per-app, per-workspace, and global delivery limits isolate slow apps and workspaces.
