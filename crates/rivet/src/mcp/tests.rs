@@ -16,6 +16,7 @@ fn refuse_at_window() {
             &mut app,
             Job {
                 key: None,
+                given: None,
                 subscription: None,
                 peer: peer(&wait),
                 spec: actions::find(name).unwrap(),
@@ -48,6 +49,7 @@ fn frame_budget() {
         answers.push(rx);
         let job = Job {
             key: None,
+            given: None,
             subscription: None,
             peer: peer(&wait),
             spec: actions::find("preferences.get").unwrap(),
@@ -55,7 +57,7 @@ fn frame_budget() {
             reply,
             waiting: Arc::downgrade(&wait),
         };
-        assert!(jobs.try_send(Request::Call(job)).is_ok());
+        assert!(jobs.try_send(Request::Call(Box::new(job))).is_ok());
     }
     poll(&mut app, &mut rune::Tx::default());
     assert!(answers[0].try_recv().unwrap().is_ok());
@@ -103,6 +105,7 @@ pub(super) fn job(wait: &Arc<Wait>, name: &str, arguments: Value) -> (Job, onesh
     (
         Job {
             key: None,
+            given: None,
             subscription: None,
             peer: peer(wait),
             spec: actions::find(name).unwrap(),
