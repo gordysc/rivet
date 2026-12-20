@@ -432,7 +432,7 @@ fn hover_link(app: &mut App, id: Option<&str>, rect: Option<[f32; 4]>, _: &mut T
 }
 
 /// Goes where a pressed link leads.
-fn follow(app: &mut App, id: &str, tx: &mut Tx) {
+pub(super) fn follow(app: &mut App, id: &str, tx: &mut Tx) {
     match Target::parse(id) {
         Some(Target::Url(url)) => {
             if let Some(parsed) = MessageLink::parse(&url) {

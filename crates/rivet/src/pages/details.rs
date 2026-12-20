@@ -1676,7 +1676,9 @@ fn pin_card(app: &App, home: &Home, k: &Kit, pin: &Pin, can_unpin: bool, compact
     if msg.deleted {
         card = card.child(text("This message was deleted.").font(k.ty.ui).color(k.c.text_faint));
     } else {
-        if !msg.text.is_empty() {
+        if !msg.blocks.is_empty() {
+            card = card.child(crate::ui::blocks::message(app, home, k, msg));
+        } else if !msg.text.is_empty() {
             card = card.child(markup::view(k, home, &msg.text));
         }
         if !msg.files.is_empty() {
@@ -1721,7 +1723,9 @@ fn pin_forwarded(app: &App, home: &Home, k: &Kit, forwarded: &Forwarded, compact
                 .children(author_is_bot.then(|| widgets::app_badge(k)))
                 .child(text(posted).font(k.ty.small).color(k.c.text_faint).truncate()),
         );
-    if !forwarded.text.is_empty() {
+    if !forwarded.blocks.is_empty() {
+        body = body.child(crate::ui::blocks::snapshot(app, home, k, &forwarded.blocks));
+    } else if !forwarded.text.is_empty() {
         body = body.child(markup::view(k, home, &forwarded.text));
     }
     if !forwarded.files.is_empty() {

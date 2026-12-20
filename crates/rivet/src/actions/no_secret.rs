@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use super::blocks::Dismiss;
 use jiff::Timestamp;
 use jiff::civil::Time;
 use rivet_core::activity::{
@@ -22,6 +23,7 @@ use rivet_core::blocks::{
 use rivet_core::channel::{
     BrowseEntry, BrowseFilter, BrowseOutput, Channel, ChannelEntry, ChannelKind, MembersOutput as ChannelMembersOutput, Membership,
 };
+use rivet_core::commands::{Act, ActModal, ActOutput, CloseModal, EphemeralMessage, GetModal, ModalView, SubmitModal, SubmitModalOutput};
 use rivet_core::compliance::RetentionPolicy;
 use rivet_core::drafts::{ClearOutput as DraftClearOutput, Draft, ListOutput as DraftsListOutput, SetOutput as DraftSetOutput};
 use rivet_core::emoji::{CustomEmoji, EmojiImage, EmojiSource, ListOutput as EmojiListOutput};
@@ -46,6 +48,7 @@ use rivet_core::{
     AccountId, BotAppId, BotTokenId, ChannelId, EmojiId, Empty, EventSeq, FileId, GroupId, InviteId, MemberId, MessageId, OrgId,
     PreviewImageId, ReminderId, ScheduledMessageId, ScheduledStatusId, SectionId, WebhookId, WorkspaceId,
 };
+use rivet_core::{EphemeralMessageId, ModalId, blocks::ActionValue};
 use uuid::Uuid;
 
 use crate::preferences::{Appearance, Density, EmojiSkinTone, Preferences, Section as PreferencesSection, ThemeId};
@@ -159,6 +162,8 @@ macro_rules! check_wrappers {
 }
 
 check_wrappers!(
+    EphemeralMessageId,
+    ModalId,
     AccountId,
     OrgId,
     WorkspaceId,
@@ -222,6 +227,19 @@ check_enum!(BrowseFilter { All, Mine, NotJoined, Private, Archived });
 impl_no_secret!(BrowseEntry { channel, joined });
 impl_no_secret!(BrowseOutput { channels, next });
 impl_no_secret!(ChannelMembersOutput { members, next });
+
+// Private answers and form values stay in memory.
+check_enum!(ActionValue {Button {value}, StaticSelect {selected}, MemberSelect {selected}, ChannelSelect {selected}, Overflow {selected}, DatePicker {selected}, TimePicker {selected}, Checkboxes {selected}, RadioButtons {selected}, PlainTextInput {value}});
+impl_no_secret!(Act { message, block_id, action_id, value });
+impl_no_secret!(ActOutput { message, ephemeral, modal });
+impl_no_secret!(EphemeralMessage { id, channel, thread, author, recipient, text, blocks, created_at });
+impl_no_secret!(Dismiss { message });
+impl_no_secret!(ModalView { id, app, bot_member, callback_id, title, submit, close, blocks, revision, expires_at });
+impl_no_secret!(GetModal { modal });
+impl_no_secret!(CloseModal { modal });
+impl_no_secret!(ActModal { modal, revision, block_id, action_id, value });
+impl_no_secret!(SubmitModal { modal, values });
+check_enum!(SubmitModalOutput {Closed, Errors {errors}, Updated {modal}});
 
 // Blocks that apps draw in a message.
 check_enum!(TextObject { PlainText { text, emoji }, Mrkdwn { text, verbatim }, Unknown });

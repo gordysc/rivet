@@ -218,6 +218,13 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("apps.revoke_token", Effect::Destroy),
     ("apps.list_webhooks", Effect::Read),
     ("apps.revoke_webhook", Effect::Destroy),
+    // Interactive messages and app dialogs
+    ("interactions.act", Effect::Send),
+    ("modals.act", Effect::Send),
+    ("modals.submit", Effect::Send),
+    ("modals.close", Effect::Write),
+    ("modals.get", Effect::Read),
+    ("messages.dismiss_ephemeral", Effect::Window),
     // Window navigation
     ("window.open_channel", Effect::Window),
     ("window.open_thread", Effect::Window),

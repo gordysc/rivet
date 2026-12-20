@@ -2,6 +2,7 @@
 
 pub mod attach;
 pub mod avatar;
+pub(crate) mod blocks;
 pub mod composer;
 pub mod dialogs;
 pub mod emoji;
@@ -78,6 +79,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     profile::dialogs(app, &mut ui);
     dialogs::invite(app, &mut ui);
     file_viewer::view(app, &mut ui);
+    blocks::dialogs(app, &mut ui);
     dialogs::confirm(app, &mut ui);
     toasts::view(app, &mut ui);
     rune_kit::root(body, ui.layer).chain_on_layout_tx(|s: &mut App, [_, _, width, _], tx| {

@@ -39,6 +39,8 @@ enum Row {
     Day(Date),
     /// What's below is new to the reader.
     New,
+    /// Index in the private replies for this conversation.
+    Private(usize),
     /// The timeline's item at this index. `lead` shows who wrote it.
     Item {
         /// Position inside [`Timeline::items`].
@@ -56,7 +58,7 @@ pub struct Transcript {
     /// Flattened display rows derived from the store's [`Timeline`].
     rows: Vec<Row>,
     /// The timeline's version that `rows` were made from.
-    version: Option<u64>,
+    version: Option<(u64, u64)>,
     /// Where the line for new messages goes: the last message that the reader has seen.
     unread_after: Option<EventSeq>,
     /// `true` when `unread_after` was explicitly set by "Mark unread", allowing `Row::New` above
@@ -340,11 +342,19 @@ impl Transcript {
     /// Brings the rows up to date with the messages. Does nothing when no message has changed.
     pub fn sync(&mut self, store: &Store, zone: &TimeZone) {
         let Some(timeline) = self.timeline(store) else { return };
-        let version = timeline.version();
+        let version = (timeline.version(), store.ephemeral_version());
         if self.version == Some(version) {
             return;
         }
-        self.rows = rows(timeline.items(), self.unread_after, self.manual_unread, store.me().id, zone);
+        let Some(place) = self.place else { return };
+        self.rows = rows(
+            timeline.items(),
+            store.ephemeral(place.channel, place.thread),
+            self.unread_after,
+            self.manual_unread,
+            store.me().id,
+            zone,
+        );
         if self.rows.is_empty() {
             self.visible_rows = None;
         }
@@ -378,13 +388,31 @@ fn is_words(item: &Item) -> bool {
 }
 
 /// Flattens `items` into display [`Row`]s with day dividers, author grouping, and one `New` line.
-fn rows(items: &[Item], unread_after: Option<EventSeq>, manual_unread: bool, me: MemberId, zone: &TimeZone) -> Vec<Row> {
+fn rows(
+    items: &[Item],
+    private: &[rivet_core::commands::EphemeralMessage],
+    unread_after: Option<EventSeq>,
+    manual_unread: bool,
+    me: MemberId,
+    zone: &TimeZone,
+) -> Vec<Row> {
     let mut rows = vec![Row::Top];
     let mut day = None;
     let mut previous: Option<&Item> = None;
     let mut new_shown = false;
+    let mut replies = private.iter().enumerate().peekable();
+    // Merge by wall time without giving a private answer a server sequence number.
     for (index, item) in items.iter().enumerate() {
         let (author, at) = written(item, me);
+        while let Some((i, reply)) = replies.next_if(|(_, reply)| reply.created_at < at) {
+            let date = zone.to_datetime(reply.created_at).date();
+            if day != Some(date) {
+                rows.push(Row::Day(date));
+                day = Some(date);
+            }
+            rows.push(Row::Private(i));
+            previous = None;
+        }
         let date = zone.to_datetime(at).date();
         let mut lead = true;
         if day != Some(date) {
@@ -408,6 +436,14 @@ fn rows(items: &[Item], unread_after: Option<EventSeq>, manual_unread: bool, me:
         }
         rows.push(Row::Item { index, lead });
         previous = Some(item);
+    }
+    for (i, reply) in replies {
+        let date = zone.to_datetime(reply.created_at).date();
+        if day != Some(date) {
+            rows.push(Row::Day(date));
+            day = Some(date);
+        }
+        rows.push(Row::Private(i));
     }
     rows
 }
@@ -479,7 +515,7 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
         // Include appearance, load state, preview states, file cache state, preference flags, and
         // custom emoji changes so virtual rows redraw immediately.
         .virtual_rows_version((
-            transcript.version,
+            (transcript.version, home.blocks.version),
             transcript.rows.len(),
             transcript.load_version,
             home.store.expansions_version(),
@@ -496,6 +532,7 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
             if !changed {
                 return false;
             }
+            s.request_preview_images();
             let before = s.home.as_ref().map(|h| h.files.version());
             s.request_file_previews();
             s.home.as_ref().map(|h| h.files.version()) != before
@@ -772,11 +809,14 @@ fn at(app: &App, place: Place) -> Option<(&Home, &Transcript, &[Item])> {
 
 /// Returns a stable element key for row `i`, using message IDs for confirmed items and nonces for pending ones.
 fn row_key(app: &App, place: Place, i: usize) -> String {
-    let Some((_, transcript, items)) = at(app, place) else { return i.to_string() };
+    let Some((home, transcript, items)) = at(app, place) else { return i.to_string() };
     match transcript.rows.get(i) {
         Some(Row::Top) => "top".into(),
         Some(Row::Day(date)) => format!("day-{date}"),
         Some(Row::New) => "new".into(),
+        Some(Row::Private(index)) => {
+            home.store.ephemeral(place.channel, place.thread).get(*index).map_or_else(|| i.to_string(), |m| format!("private-{}", m.id))
+        }
         Some(Row::Item { index, .. }) => match items.get(*index) {
             Some(Item::Message(message)) => row_dom_key(message.id),
             Some(Item::Pending { nonce, .. }) => format!("p-{nonce}"),
@@ -794,6 +834,9 @@ fn row_at(app: &App, k: &Kit, place: Place, i: usize, window_height: f32) -> El 
         Some(Row::Top) => top(home, transcript, k, place),
         Some(Row::Day(date)) => {
             divider(k, &time::day(*date, app.zone.to_datetime(app.now).date()), k.c.text_muted, k.c.border_weak, compact)
+        }
+        Some(Row::Private(index)) => {
+            home.store.ephemeral(place.channel, place.thread).get(*index).map_or_else(el, |m| crate::ui::blocks::private(app, home, k, m))
         }
         Some(Row::New) => divider(k, "New", k.c.text_accent, k.c.text_accent.alpha(0.5), compact),
         Some(Row::Item { index, lead }) => match items.get(*index) {
@@ -1139,7 +1182,9 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row_da
     } else if message.deleted {
         body = body.child(text("This message was deleted.").font(k.ty.body).color(k.c.text_faint));
     } else {
-        if !message.text.is_empty() {
+        if !message.blocks.is_empty() {
+            body = body.child(crate::ui::blocks::message(app, home, k, message));
+        } else if !message.text.is_empty() {
             body = body.child(markup::view(k, home, &message.text));
         }
         if let Some(forwarded) = &message.forwarded {
