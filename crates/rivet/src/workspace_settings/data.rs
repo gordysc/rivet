@@ -111,6 +111,19 @@ impl App {
         });
     }
 
+    /// Requires confirmation before the server can discard preserved copies.
+    pub(crate) fn ask_release(&mut self, hold: LegalHoldId) {
+        let Some(p) = &mut self.workspace_settings else { return };
+        let Some(case) = p.holds.iter().find(|h| h.id == hold && h.is_active()) else { return };
+        p.ask(
+            format!("Release “{}”?", case.name),
+            "Rivet deletes the kept copies unless another hold protects them. You cannot undo this action.",
+            "Release hold",
+            format!("hold-release-{hold}"),
+            move |app| app.save_settings(compliance::ReleaseHold { hold }),
+        );
+    }
+
     /// Copies an existing name and reason without changing the target.
     pub(crate) fn edit_hold(&mut self, id: Option<LegalHoldId>, tx: &mut Tx) {
         let Some(p) = &mut self.workspace_settings else { return };

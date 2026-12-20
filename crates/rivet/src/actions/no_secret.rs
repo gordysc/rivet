@@ -22,11 +22,20 @@ use rivet_core::blocks::{
 use rivet_core::channel::{
     BrowseEntry, BrowseFilter, BrowseOutput, Channel, ChannelEntry, ChannelKind, MembersOutput as ChannelMembersOutput, Membership,
 };
-use rivet_core::compliance::RetentionPolicy;
+use rivet_core::compliance::{
+    CancelExport, CreateHold, DeleteExport, ExportProgress, ExportStatus, GetExport, HoldItemsPage, HoldTarget, LegalHold, ListExports,
+    ListExportsOutput, ListHoldItems, ListHolds, ListHoldsOutput, PreservationReason, PreservedFile, PreservedForwarded, PreservedMessage,
+    ReleaseHold, RetentionPolicy, SetChannelRetention, StartExport, UpdateHold, WorkspaceExport,
+};
 use rivet_core::drafts::{ClearOutput as DraftClearOutput, Draft, ListOutput as DraftsListOutput, SetOutput as DraftSetOutput};
 use rivet_core::emoji::{CustomEmoji, EmojiImage, EmojiSource, ListOutput as EmojiListOutput};
 use rivet_core::file::{File, FileKind, FileShare, ListOutput as FilesListOutput};
 use rivet_core::group::{Group, ListOutput as GroupsListOutput, MembersOutput as GroupMembersOutput};
+use rivet_core::imports::{
+    ChannelClash, CheckImport, ClashResolution, DeleteImport, GetImport, ImportCheck, ImportCheckCounts, ImportIssue, ImportIssueKind,
+    ImportPhase, ImportProgress, ImportReport, ImportStatus, ListImports, ListImportsOutput, MatchedUser, StopImport, UnverifiedUserMatch,
+    WorkspaceImport,
+};
 use rivet_core::links::{LinkPreview, MessageExpansion};
 use rivet_core::member::{DndSchedule, Member, ScheduledStatus, ScheduledStatusesOutput, Status, Update as MemberUpdate, Weekday};
 use rivet_core::message::{Anchor, Forwarded, HistoryOutput, Message, MessageKind, Reaction, ThreadSummary};
@@ -46,6 +55,7 @@ use rivet_core::{
     AccountId, BotAppId, BotTokenId, ChannelId, EmojiId, Empty, EventSeq, FileId, GroupId, InviteId, MemberId, MessageId, OrgId,
     PreviewImageId, ReminderId, ScheduledMessageId, ScheduledStatusId, SectionId, WebhookId, WorkspaceId,
 };
+use rivet_core::{ExportId, ImportId, LegalHoldId, PreservedFileId, PreservedMessageId};
 use uuid::Uuid;
 
 use crate::preferences::{Appearance, Density, EmojiSkinTone, Preferences, Section as PreferencesSection, ThemeId};
@@ -133,6 +143,7 @@ impl NoSecret for i64 {}
 impl NoSecret for String {}
 impl NoSecret for Timestamp {}
 impl NoSecret for Time {}
+impl NoSecret for jiff::civil::Date {}
 impl NoSecret for Uuid {}
 
 impl<T: NoSecret> NoSecret for Option<T> {}
@@ -441,3 +452,198 @@ impl_no_secret!(Preferences {
     composer_height,
     mcp
 });
+
+// Administration records and cursors. Secret-bearing requests stay outside the registry.
+check_wrappers!(ImportId, ExportId, LegalHoldId, PreservedMessageId, PreservedFileId);
+impl_no_secret!(SetChannelRetention { channel, retention });
+check_enum!(HoldTarget { Member(value), Channel(value) });
+impl_no_secret!(LegalHold { id, name, reason, target, created_by, created_at, updated_at, released_by, released_at });
+impl_no_secret!(CreateHold { name, reason, target });
+impl_no_secret!(UpdateHold { hold, name, reason });
+impl_no_secret!(ReleaseHold { hold });
+impl_no_secret!(ListHolds { include_released });
+impl_no_secret!(ListHoldsOutput { holds });
+check_enum!(PreservationReason { Edited, Deleted, Expired, ChannelDeleted });
+impl_no_secret!(PreservedForwarded { message, channel, author, created_at, text, blocks });
+impl_no_secret!(PreservedMessage {
+    id,
+    message,
+    channel,
+    author,
+    seq,
+    kind,
+    text,
+    blocks,
+    thread,
+    broadcast,
+    forwarded,
+    message_created_at,
+    message_edited_at,
+    reason,
+    captured_at
+});
+impl_no_secret!(PreservedFile {
+    id,
+    file,
+    message,
+    channel,
+    author,
+    uploaded_by,
+    name,
+    size,
+    media_type,
+    kind,
+    width,
+    height,
+    has_thumbnail,
+    file_created_at,
+    reason,
+    captured_at
+});
+impl_no_secret!(ListHoldItems { hold, after_message, after_file, limit });
+impl_no_secret!(HoldItemsPage { messages, files, next_message, next_file });
+check_enum!(ExportStatus { Pending, Running, Ready, Failed, Cancelled, Expired });
+impl_no_secret!(ExportProgress { channels_done, channels_total, messages_written, files_written, bytes_written });
+impl_no_secret!(WorkspaceExport {
+    id,
+    requested_by,
+    status,
+    from,
+    to,
+    channels,
+    include_private,
+    include_files,
+    include_held,
+    snapshot_at,
+    progress,
+    size_bytes,
+    failure_reason,
+    created_at,
+    updated_at,
+    started_at,
+    finished_at,
+    cancelled_by,
+    cancelled_at,
+    expires_at
+});
+impl_no_secret!(StartExport { from, to, channels, include_private, include_files, include_held });
+impl_no_secret!(ListExports { after, limit });
+impl_no_secret!(ListExportsOutput { exports, next });
+impl_no_secret!(GetExport { export });
+impl_no_secret!(CancelExport { export });
+impl_no_secret!(DeleteExport { export });
+check_enum!(ImportStatus { Uploaded, Checked, Pending, Running, Stopped, Completed, Failed });
+check_enum!(ImportPhase { Users, Channels, Messages, Pins, Finalize });
+impl_no_secret!(ImportProgress {
+    phase,
+    users_done,
+    users_total,
+    channels_done,
+    channels_total,
+    day_files_done,
+    day_files_total,
+    messages_imported,
+    messages_skipped,
+    reactions_imported,
+    pins_imported,
+    files_imported,
+    files_failed
+});
+check_enum!(ImportIssueKind {
+    BrokenJson,
+    UnsupportedEntry,
+    FileSkipped,
+    FileFailed,
+    MessageTruncated,
+    UserAdjusted,
+    UnverifiedEmailMatch,
+    ChannelRenamed,
+    OrphanThreadReply,
+    OrphanChannel,
+    Other
+});
+impl_no_secret!(ImportIssue { kind, location, reason });
+check_enum!(ClashResolution { Merge, Rename });
+impl_no_secret!(MatchedUser { slack_id, email, member_id });
+impl_no_secret!(UnverifiedUserMatch { slack_id, member_id, display_name });
+impl_no_secret!(ChannelClash { slack_id, slack_name, slack_kind, existing_channel, existing_kind, resolution, resolved_name });
+impl_no_secret!(ImportCheckCounts {
+    users,
+    bots,
+    deleted_users,
+    public_channels,
+    private_channels,
+    dms,
+    mpims,
+    day_files,
+    messages,
+    files_in_archive,
+    files_remote
+});
+impl_no_secret!(ImportCheck {
+    slack_team_id,
+    counts,
+    matched_users,
+    matched_users_total,
+    unverified_matches,
+    unverified_matches_total,
+    channel_clashes,
+    channel_clashes_total,
+    not_imported,
+    issues,
+    issues_truncated
+});
+impl_no_secret!(ImportReport {
+    users_matched,
+    users_created,
+    bots_created,
+    channels_created,
+    channels_merged,
+    channels_renamed,
+    messages_imported,
+    messages_skipped,
+    orphan_replies,
+    reactions_imported,
+    reactions_skipped,
+    pins_imported,
+    pins_skipped,
+    files_imported,
+    files_skipped,
+    files_failed,
+    entries_skipped,
+    issues,
+    issues_truncated
+});
+impl_no_secret!(WorkspaceImport {
+    id,
+    requested_by,
+    status,
+    archive_name,
+    archive_size_bytes,
+    slack_team_id,
+    download_files,
+    progress,
+    check,
+    report,
+    failure_reason,
+    created_at,
+    updated_at,
+    started_at,
+    finished_at,
+    stopped_by,
+    stopped_at
+});
+impl_no_secret!(CheckImport { import });
+impl_no_secret!(ListImports { after, limit });
+impl_no_secret!(ListImportsOutput { imports, next });
+impl_no_secret!(GetImport { import });
+impl_no_secret!(StopImport { import });
+impl_no_secret!(DeleteImport { import });
+
+use super::data::{CancelTransfer, ContinueImport, DownloadExport, SetRetention, StartImport, UploadImport};
+impl_no_secret!(SetRetention { retention });
+impl_no_secret!(StartImport { import, download_files, source_team, skip_unverified_matches });
+impl_no_secret!(ContinueImport { import });
+impl_no_secret!(UploadImport { path });
+impl_no_secret!(DownloadExport { export });
+impl_no_secret!(CancelTransfer {});

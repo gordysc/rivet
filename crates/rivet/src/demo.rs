@@ -3098,6 +3098,12 @@ pub(crate) fn settings_scene(app: &mut App, example: &str) {
     crate::workspace_settings::scenes::show(app, example);
 }
 
+/// Draws one archive workflow using only synthetic counts and filenames.
+pub(crate) fn archive_scene(app: &mut App, example: &str) {
+    settings_scene(app, "general");
+    crate::workspace_settings::scenes::archive(app, example);
+}
+
 /// Seeds placeholder update configuration on `app` so demo update scenes render without network IO.
 fn configure_demo_updates(app: &mut App) {
     use std::path::PathBuf;

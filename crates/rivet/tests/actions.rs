@@ -101,6 +101,29 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("workspaces.leave_view", Effect::Window),
     ("members.list", Effect::Read),
     ("members.get", Effect::Read),
+    // Workspace data
+    ("imports.list", Effect::Read),
+    ("imports.get", Effect::Read),
+    ("imports.check", Effect::Write),
+    ("imports.stop", Effect::Write),
+    ("imports.delete", Effect::Destroy),
+    ("exports.list", Effect::Read),
+    ("exports.get", Effect::Read),
+    ("exports.start", Effect::Write),
+    ("exports.cancel", Effect::Destroy),
+    ("exports.delete", Effect::Destroy),
+    ("channels.set_retention", Effect::Destroy),
+    ("holds.list", Effect::Read),
+    ("holds.items", Effect::Read),
+    ("holds.create", Effect::Write),
+    ("holds.update", Effect::Write),
+    ("holds.release", Effect::Destroy),
+    ("workspaces.set_retention", Effect::Destroy),
+    ("imports.start", Effect::Write),
+    ("imports.continue", Effect::Write),
+    ("imports.upload", Effect::Write),
+    ("exports.download", Effect::Write),
+    ("archives.cancel_transfer", Effect::Write),
     // Channels and channel members
     ("channels.list", Effect::Read),
     ("channels.browse", Effect::Read),
@@ -1820,4 +1843,37 @@ fn workspace_switch_resolves_pending_creation() {
     assert_eq!(take_result(&create).expect_err("switch ends creation").code, ActionErrorCode::WorkspaceChanged);
     pending.deliver_err(&mut app, ApiError::forbidden("You cannot create a workspace."));
     assert!(create.lock().expect("slot lock").is_none());
+}
+
+/// An owner-only read must not return preserved records after a role change.
+#[test]
+fn data_actions_recheck_access_on_delivery() {
+    use rivet_core::compliance::{ListHolds, ListHoldsOutput};
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+    let read = start(&mut app, ListHolds::default());
+    let call = app.backend.take_call("holds.list").unwrap();
+    let home = app.home.as_mut().unwrap();
+    let mut member = home.store.me().clone();
+    member.role = Role::Admin;
+    home.store.apply(EventSeq(home.store.seq().0 + 1), Event::MemberUpdated { member });
+    call.deliver(&mut app, Ok(ListHoldsOutput { holds: vec![] }));
+    assert_eq!(take_result(&read).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Forbidden));
+    let refused = start(&mut app, rivet_core::imports::ListImports::default());
+    assert_eq!(take_result(&refused).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Forbidden));
+    assert!(app.backend.take_call("imports.list").is_none());
+}
+
+/// Automation cannot supply a Slack credential or receive a signed URL.
+#[test]
+fn archive_actions_keep_credentials_out_of_their_contract() {
+    use rivet::actions::data::{DownloadExport, StartImport};
+    let input = schemars::schema_for!(StartImport);
+    assert!(serde_json::json!(input)["properties"].get("slack_token").is_none());
+    assert_eq!(<DownloadExport as Action>::NAME, "exports.download");
+    let mut app = demo::app(Backend::null());
+    let slot = start(&mut app, DownloadExport { export: rivet_core::ExportId::new() });
+    let call = app.backend.take_call("exports.download").unwrap();
+    call.deliver_err(&mut app, ApiError::forbidden("Access denied."));
+    assert_eq!(take_result(&slot).unwrap_err().code, ActionErrorCode::Api(ErrorCode::Forbidden));
 }
