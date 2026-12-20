@@ -207,11 +207,7 @@ fn link(workspace: WorkspaceId, row: &Value) -> String {
     let Some(channel) = channel_id(row) else { return base };
     let base = format!("{base}/channels/{channel}");
     let thread = row["thread"].as_str().or_else(|| row["root"]["id"].as_str());
-    if let Some(message) = row["message"]
-        .as_str()
-        .or_else(|| row["selected"].as_str())
-        .or_else(|| row["author"].is_string().then(|| row["id"].as_str()).flatten())
-    {
+    if let Some(message) = row["message"].as_str().or_else(|| row["author"].is_string().then(|| row["id"].as_str()).flatten()) {
         let Ok(message) = message.parse() else { return base };
         return rivet_core::links::MessageLink {
             workspace,
@@ -225,8 +221,85 @@ fn link(workspace: WorkspaceId, row: &Value) -> String {
     thread.map_or(base.clone(), |root| format!("{base}/threads/{root}"))
 }
 
+/// Adds names and per-pane links to `window.location` without mixing main and thread panes.
+fn present_location(app: &App, workspace: Option<WorkspaceId>, data: &mut Value) -> Result<(), ActionError> {
+    if !data.is_object() {
+        return Ok(());
+    }
+    let workspace = data["workspace"].as_str().and_then(|id| id.parse().ok()).or(workspace);
+    let channel = channel_id(data);
+    let thread_channel = data["thread_channel"].as_str().and_then(|id| id.parse().ok());
+    if !visible(app, workspace, channel) || !visible(app, workspace, thread_channel) {
+        return Err(missing());
+    }
+    let Some(ws) = workspace else { return Ok(()) };
+    if let Some(home) = &app.home {
+        if let Some(id) = channel
+            && let Some(entry) = home.store.channel(id)
+        {
+            data["channel_name"] = json!(home.channel_title(&entry.channel));
+        }
+        if let Some(id) = thread_channel
+            && let Some(entry) = home.store.channel(id)
+        {
+            data["thread_channel_name"] = json!(home.channel_title(&entry.channel));
+        }
+    }
+    let selected = data["selected"].as_str().and_then(|id| id.parse().ok());
+    let pane = match data["selected_pane"].as_str() {
+        Some("main") => Some(crate::actions::news::SelectionPane::Main),
+        Some("thread") => Some(crate::actions::news::SelectionPane::Thread),
+        _ => None,
+    };
+    let channel_link = channel.map(|ch| {
+        if pane == Some(crate::actions::news::SelectionPane::Main)
+            && let Some(message) = selected
+        {
+            rivet_core::links::MessageLink { workspace: ws, channel: ch, message, thread: None, seq: None }.to_url_string()
+        } else {
+            format!("rivet://workspaces/{ws}/channels/{ch}")
+        }
+    });
+    let thread_root = data["thread"].as_str().and_then(|id| id.parse().ok());
+    let thread_link = thread_channel.zip(thread_root).map(|(ch, root)| {
+        if pane == Some(crate::actions::news::SelectionPane::Thread)
+            && let Some(message) = selected
+        {
+            rivet_core::links::MessageLink { workspace: ws, channel: ch, message, thread: Some(root), seq: None }.to_url_string()
+        } else {
+            format!("rivet://workspaces/{ws}/channels/{ch}/threads/{root}")
+        }
+    });
+    let id = match pane {
+        Some(crate::actions::news::SelectionPane::Main) => data["selected"].as_str().or_else(|| data["channel"].as_str()),
+        Some(crate::actions::news::SelectionPane::Thread) => data["selected"].as_str().or_else(|| data["thread"].as_str()),
+        None => data["thread"].as_str().or_else(|| data["channel"].as_str()),
+    }
+    .or_else(|| data["workspace"].as_str())
+    .map(str::to_owned);
+    if let Some(url) = &channel_link {
+        data["channel_link"] = json!(url);
+    }
+    if let Some(url) = &thread_link {
+        data["thread_link"] = json!(url);
+    }
+    let primary = match pane {
+        Some(crate::actions::news::SelectionPane::Thread) => thread_link.or(channel_link),
+        Some(crate::actions::news::SelectionPane::Main) => channel_link.or(thread_link),
+        None => thread_link.or(channel_link),
+    };
+    data["link"] = json!(primary.unwrap_or_else(|| format!("rivet://workspaces/{ws}")));
+    if let Some(id) = id {
+        data["id"] = json!(id);
+    }
+    Ok(())
+}
+
 /// Adds human names and destinations to each object while retaining the typed action fields.
 fn present(app: &App, workspace: Option<WorkspaceId>, name: &str, data: &mut Value) -> Result<(), ActionError> {
+    if name == "window.location" {
+        return present_location(app, workspace, data);
+    }
     if matches!(name, "channels.members" | "groups.members")
         && let Some(ws) = workspace
         && let Some(home) = &app.home
@@ -267,7 +340,7 @@ fn present(app: &App, workspace: Option<WorkspaceId>, name: &str, data: &mut Val
             describe(app, workspace, &mut data[key])?;
         }
     }
-    if data["channel"].is_string() || data["member"].is_object() || data["workspace"].is_object() || name == "window.location" {
+    if data["channel"].is_string() || data["member"].is_object() || data["workspace"].is_object() {
         describe(app, workspace, data)?;
     }
     Ok(())
@@ -420,6 +493,7 @@ mod tests {
         assert!(history.try_recv().unwrap().is_ok() && drafts.try_recv().unwrap().is_ok());
         let location = request(&mut app, &wait, "window.location", json!({})).try_recv().unwrap().unwrap();
         assert_eq!(location["selected"], json!(selected));
+        assert_eq!(location["selected_pane"], json!("main"));
         let home = app.home.as_ref().unwrap();
         assert_eq!(home.transcript.place(), Some(place));
         assert_eq!(home.transcript.visible_item_range(), range);
@@ -530,5 +604,91 @@ mod tests {
         app.leave_workspace();
         poll(&mut app, &mut rune::Tx::default());
         assert!(closed.try_recv().unwrap().is_err());
+    }
+
+    /// Main and thread panes keep separate channels, selection panes and links, and hidden threads disappear.
+    #[test]
+    fn window_location_separates_main_and_thread_panes() {
+        let (mut app, wait) = window();
+        let ws = app.home.as_ref().unwrap().store.workspace().id;
+        let main_ch = app.home.as_ref().unwrap().channel().unwrap().id;
+        let thread_ch = app.home.as_ref().unwrap().store.channels().find(|c| c.channel.id != main_ch).unwrap().channel.id;
+        let main_msg = MessageId::new();
+        let root = MessageId::new();
+        let reply = MessageId::new();
+
+        // Thread open in a different channel than the main pane, with selection in the thread pane.
+        let mut thread_pane = crate::pages::transcript::Transcript::new(crate::app::Place { channel: thread_ch, thread: Some(root) }, None);
+        thread_pane.select(Some(reply));
+        let home = app.home.as_mut().unwrap();
+        home.transcript.select(Some(main_msg));
+        home.thread = Some(thread_pane);
+
+        let location = request(&mut app, &wait, "window.location", json!({})).try_recv().unwrap().unwrap();
+        let expected_thread_msg =
+            rivet_core::links::MessageLink { workspace: ws, channel: thread_ch, message: reply, thread: Some(root), seq: None }
+                .to_url_string();
+        let expected_main_ch = format!("rivet://workspaces/{ws}/channels/{main_ch}");
+        assert_eq!(location["channel"], json!(main_ch));
+        assert_eq!(location["thread_channel"], json!(thread_ch));
+        assert!(location["thread_channel_name"].is_string());
+        assert_eq!(location["thread"], json!(root));
+        assert_eq!(location["selected"], json!(reply));
+        assert_eq!(location["selected_pane"], json!("thread"));
+        assert_eq!(location["link"], json!(expected_thread_msg));
+        assert_eq!(location["thread_link"], json!(expected_thread_msg));
+        assert_eq!(location["channel_link"], json!(expected_main_ch));
+        assert_eq!(app.agents.book.history[0].target.channel, Some(thread_ch));
+        assert_eq!(app.agents.book.history[0].target.message, Some(reply));
+        assert_eq!(app.agents.book.history[0].target.thread, Some(root));
+
+        // Selection in the main pane while the other channel's thread stays open: main link has no thread.
+        app.home.as_mut().unwrap().thread.as_mut().unwrap().select(None);
+        let location = request(&mut app, &wait, "window.location", json!({})).try_recv().unwrap().unwrap();
+        let expected_main_msg =
+            rivet_core::links::MessageLink { workspace: ws, channel: main_ch, message: main_msg, thread: None, seq: None }.to_url_string();
+        let expected_thread_root = format!("rivet://workspaces/{ws}/channels/{thread_ch}/threads/{root}");
+        assert_eq!(location["selected"], json!(main_msg));
+        assert_eq!(location["selected_pane"], json!("main"));
+        assert_eq!(location["link"], json!(expected_main_msg));
+        assert_eq!(location["channel_link"], json!(expected_main_msg));
+        assert_eq!(location["thread_link"], json!(expected_thread_root));
+        assert_eq!(app.agents.book.history[0].target.channel, Some(main_ch));
+        assert_eq!(app.agents.book.history[0].target.message, Some(main_msg));
+        assert_eq!(app.agents.book.history[0].target.thread, None);
+
+        // No selection in either pane: thread link uses thread_channel, not main channel.
+        app.home.as_mut().unwrap().transcript.select(None);
+        let location = request(&mut app, &wait, "window.location", json!({})).try_recv().unwrap().unwrap();
+        assert!(location["selected"].is_null());
+        assert!(location["selected_pane"].is_null());
+        assert_eq!(location["link"], json!(expected_thread_root));
+        assert_eq!(location["channel_link"], json!(expected_main_ch));
+        assert_eq!(location["thread_link"], json!(expected_thread_root));
+
+        // Hide the thread's conversation: nothing about the thread or its selection appears.
+        let home = app.home.as_mut().unwrap();
+        home.transcript.select(Some(main_msg));
+        home.thread.as_mut().unwrap().select(Some(reply));
+        app.agents.book.channels.insert(thread_ch);
+        let location = request(&mut app, &wait, "window.location", json!({})).try_recv().unwrap().unwrap();
+        assert_eq!(location["channel"], json!(main_ch));
+        assert!(location["thread_channel"].is_null());
+        assert!(location["thread"].is_null());
+        assert_eq!(location["selected"], json!(main_msg));
+        assert_eq!(location["selected_pane"], json!("main"));
+        assert_eq!(location["link"], json!(expected_main_msg));
+        assert!(location.get("thread_link").is_none());
+        assert!(location.get("thread_channel_name").is_none());
+        let text = location.to_string();
+        assert!(!text.contains(&thread_ch.to_string()));
+        assert!(!text.contains(&root.to_string()));
+        assert!(!text.contains(&reply.to_string()));
+
+        // The output schema advertises both new Position fields.
+        let (_, output) = (crate::actions::find("window.location").unwrap().schemas)();
+        let schema_text = json!(output).to_string();
+        assert!(schema_text.contains("\"thread_channel\""));
+        assert!(schema_text.contains("\"selected_pane\""));
     }
 }

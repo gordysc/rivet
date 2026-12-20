@@ -11,7 +11,8 @@ mod policy;
 mod protocol;
 mod read;
 use peer::Peer;
-pub(crate) use policy::{Agent, Agents, Entry, Level, Question, Target};
+pub use policy::{Agent, Level};
+pub(crate) use policy::{Agents, Entry, Question, Target};
 use policy::{Decision, missing};
 pub(crate) use read::visible;
 
@@ -53,6 +54,9 @@ fn allowed(spec: &ActionSpec) -> bool {
     spec.effect == Effect::Read || spec.name == "files.download"
 }
 
+/// Time the bridge keeps copying replies after stdin closes. Must outlast the server drain.
+const BRIDGE_DRAIN_TIMEOUT: Duration = Duration::from_secs(protocol::DRAIN_TIMEOUT.as_secs() + 1);
+
 /// The bridge has no window, saved state or logging subscriber.
 pub(crate) fn bridge() {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
@@ -72,7 +76,7 @@ pub(crate) fn bridge() {
                 _ = tokio::io::copy(&mut input,&mut write) => {
                     use tokio::io::AsyncWriteExt;
                     let _ = write.shutdown().await;
-                    let _ = tokio::time::timeout(Duration::from_secs(5),responses).await;
+                    let _ = tokio::time::timeout(BRIDGE_DRAIN_TIMEOUT, responses).await;
                 },
                 _ = &mut responses => {},
             }
@@ -237,7 +241,9 @@ async fn serve_agents(listener: local::Listener, dispatch: Dispatch) -> io::Resu
                         #[cfg(windows)]
                         let (read, write) = (&stream.0, &stream.0);
                         #[cfg(unix)]
-                        let (read, write) = tokio::io::split(stream);
+                        let mut stream = stream;
+                        #[cfg(unix)]
+                        let (read, write) = stream.split();
                         let _ = protocol::serve(read, write, Some(dispatch)).await;
                     });
                 }

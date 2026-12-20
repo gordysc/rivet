@@ -15,8 +15,8 @@ use crate::app::App;
 use crate::saved::Saver;
 
 /// A self-reported label paired with the executable that the OS identified.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Agent {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Agent {
     /// A short plain label. Never use it alone for a grant.
     pub name: String,
     /// Full path prevents equal file names in different directories from sharing grants.
@@ -34,8 +34,8 @@ fn unsafe_char(c: char) -> bool {
 }
 
 /// A remembered refusal or one of the three permission levels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum Level {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub enum Level {
     /// Refuse even reads until the person changes this setting.
     Blocked,
     /// Initial grant.
@@ -124,6 +124,32 @@ impl Target {
     /// Prefer the actual result, including the first matching message in a page.
     pub(super) fn result(mut self, data: &Value) -> Self {
         self.member = field(&data["member"], "id");
+        // `window.location` carries main and thread panes separately; keep Target on one pane.
+        if data.get("thread_channel").is_some() {
+            match data["selected_pane"].as_str() {
+                Some("thread") => {
+                    self.channel = field(data, "thread_channel");
+                    self.message = field(data, "selected");
+                    self.thread = field(data, "thread");
+                }
+                Some("main") => {
+                    self.channel = field(data, "channel");
+                    self.message = field(data, "selected");
+                    self.thread = None;
+                }
+                _ if field::<ChannelId>(data, "thread_channel").is_some() => {
+                    self.channel = field(data, "thread_channel");
+                    self.message = None;
+                    self.thread = field(data, "thread");
+                }
+                _ => {
+                    self.channel = field(data, "channel");
+                    self.message = None;
+                    self.thread = None;
+                }
+            }
+            return self;
+        }
         let row = [
             &data["messages"][0],
             &data["hits"][0]["message"],
@@ -167,7 +193,7 @@ pub(crate) struct Book {
 
 impl Book {
     /// Find the grant by both parts of the identity.
-    pub(super) fn grant(&self, agent: &Agent) -> Option<(usize, Level)> {
+    pub(crate) fn grant(&self, agent: &Agent) -> Option<(usize, Level)> {
         self.grants.iter().enumerate().find(|(_, (a, _))| a == agent).map(|(i, (_, level))| (i, *level))
     }
 
