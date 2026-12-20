@@ -10,7 +10,7 @@ use rivet_core::apps::{
 };
 use rivet_core::channel::{Browse, BrowseFilter, BrowseOutput, Channel, ChannelKind};
 use rivet_core::workspace::{Role, WhoCan};
-use rivet_core::{ApiError, BotAppId, BotTokenId, ChannelId, ErrorCode, MemberId, WebhookId};
+use rivet_core::{ApiError, BotAppId, BotTokenId, ChannelId, ErrorCode, WebhookId};
 use rune::{El, Key, Mods, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Callout, Checkbox, ControlSize, Dialog, Kit, SegmentedControl, TextInput};
 
@@ -71,12 +71,6 @@ impl AppsState {
     #[must_use]
     pub fn has_revealed_secret(&self) -> bool {
         self.manager.as_ref().is_some_and(AppsManager::has_revealed_secret)
-    }
-
-    /// Returns the cached description for a bot member if its app has been loaded in this session.
-    #[must_use]
-    pub fn bot_description(&self, bot_member: MemberId) -> Option<&str> {
-        self.apps.iter().find(|app| app.bot_member == bot_member).map(|app| app.description.as_str()).filter(|desc| !desc.is_empty())
     }
 
     /// Allocates the next monotonic request or editor identifier.
@@ -278,6 +272,18 @@ pub struct AppForm {
     pub editing: Option<BotAppId>,
     /// App detail to return to on cancel or save, if opened from [`AppsMode::Detail`].
     pub return_to_detail: Option<BotAppId>,
+    /// Initial trimmed name loaded into this editor, used to omit unchanged fields on update.
+    initial_name: String,
+    /// Initial trimmed description loaded into this editor, used to omit unchanged fields on update.
+    initial_description: String,
+    /// Initial normalized scopes loaded into this editor, used to omit unchanged scopes on update.
+    initial_scopes: Vec<BotScope>,
+    /// Whether the person has edited the name field since this editor opened.
+    name_dirty: bool,
+    /// Whether the person has edited the description field since this editor opened.
+    description_dirty: bool,
+    /// Whether the person has toggled any scope checkbox since this editor opened.
+    scopes_dirty: bool,
     /// App display name input.
     pub name: TextEdit,
     /// Optional app description input.
@@ -304,17 +310,45 @@ impl AppForm {
         description: &str,
         scopes: Vec<BotScope>,
     ) -> Self {
+        let scopes = normalize_scopes(&scopes);
         Self {
             editor_id,
             editing,
             return_to_detail,
+            initial_name: name.trim().to_owned(),
+            initial_description: description.trim().to_owned(),
+            initial_scopes: scopes.clone(),
+            name_dirty: false,
+            description_dirty: false,
+            scopes_dirty: false,
             name: TextEdit::new(name),
             description: TextEdit::new(description),
-            scopes: normalize_scopes(&scopes),
+            scopes,
             name_error: None,
             description_error: None,
             error: None,
             busy: false,
+        }
+    }
+
+    /// Updates untouched fields from a fresh server snapshot so concurrent edits by another admin
+    /// (such as scope removals) appear without overwriting fields the person has already edited.
+    fn sync_from_server(&mut self, fresh: &BotApp) {
+        if self.busy {
+            return;
+        }
+        if !self.name_dirty && self.name.text.trim() == self.initial_name {
+            self.name = TextEdit::new(&fresh.name);
+            self.initial_name = fresh.name.trim().to_owned();
+        }
+        if !self.description_dirty && self.description.text.trim() == self.initial_description {
+            self.description = TextEdit::new(&fresh.description);
+            self.initial_description = fresh.description.trim().to_owned();
+        }
+        let fresh_scopes = normalize_scopes(&fresh.scopes);
+        if !self.scopes_dirty && normalize_scopes(&self.scopes) == self.initial_scopes {
+            self.scopes = fresh_scopes.clone();
+            self.initial_scopes = fresh_scopes;
         }
     }
 
@@ -461,6 +495,15 @@ pub struct AppDetail {
     pub webhooks_error: Option<String>,
     /// Generation ID matching the active `apps.listWebhooks` request.
     webhooks_request: u64,
+    /// Monotonic counter bumped whenever switching tabs, so an in-flight webhook rotation started
+    /// before leaving the Webhooks tab cannot restore a secret after the tab is left.
+    webhooks_tab_epoch: u64,
+    /// In-flight `apps.rotateWebhook` calls keyed by webhook ID, allowing one rotation at a time
+    /// per webhook and dropping stale replies.
+    rotating_webhooks: HashMap<WebhookId, u64>,
+    /// Highest rotation request ID started in this detail view so an older rotation finishing
+    /// later never overwrites a newer revealed webhook URL.
+    last_rotation_id: u64,
     /// Open inline form for creating an incoming webhook, if any.
     pub creating_webhook: Option<WebhookForm>,
     /// Newly created or rotated webhook URL shown once, cleared on dismiss/tab switch/close/workspace change/sign out.
@@ -486,6 +529,9 @@ impl AppDetail {
             webhooks_loading: false,
             webhooks_error: None,
             webhooks_request: 0,
+            webhooks_tab_epoch: 0,
+            rotating_webhooks: HashMap::new(),
+            last_rotation_id: 0,
             creating_webhook: None,
             revealed_webhook: None,
         }
@@ -733,6 +779,15 @@ impl App {
                 home.apps.loaded = true;
                 home.apps.error = None;
                 home.apps.forbidden = false;
+                // Propagate fresh server fields (such as scope changes by another admin) into an
+                // open edit form for any fields the person has not locally edited yet.
+                if let Some(manager) = &mut home.apps.manager
+                    && let AppsMode::Form(form) = &mut manager.mode
+                    && let Some(app_id) = form.editing
+                    && let Some(fresh) = home.apps.apps.iter().find(|a| a.id == app_id)
+                {
+                    form.sync_from_server(fresh);
+                }
             }
             Err(error) if error.code == ErrorCode::Forbidden => {
                 home.apps.clear_secrets();
@@ -763,24 +818,31 @@ impl App {
         tx.focus_when_shown("app-form-name", false);
     }
 
-    /// Switches the Apps dialog to the Edit App form for `app_id`.
+    /// Switches the Apps dialog to the Edit App form for `app_id` and reloads the latest app
+    /// metadata and scopes from the server.
     pub fn open_edit_app(&mut self, app_id: BotAppId, return_to_detail: Option<BotAppId>, tx: &mut Tx) {
-        let Some(home) = &mut self.home else { return };
-        let Some(app) = home.apps.apps.iter().find(|a| a.id == app_id).cloned() else { return };
-        if !can_manage_app(home, &app) {
-            return;
+        {
+            let Some(home) = &mut self.home else { return };
+            let Some(app) = home.apps.apps.iter().find(|a| a.id == app_id).cloned() else { return };
+            if !can_manage_app(home, &app) {
+                return;
+            }
+            home.apps.clear_secrets();
+            let editor_id = home.apps.alloc_id();
+            let form = AppForm::new(editor_id, Some(app.id), return_to_detail, &app.name, &app.description, app.scopes);
+            let manager = home.apps.manager.get_or_insert_with(|| AppsManager {
+                query: TextEdit::default(),
+                return_focus: None,
+                mode: AppsMode::List,
+            });
+            manager.mode = AppsMode::Form(Box::new(form));
         }
-        home.apps.clear_secrets();
-        let editor_id = home.apps.alloc_id();
-        let form = AppForm::new(editor_id, Some(app.id), return_to_detail, &app.name, &app.description, app.scopes);
-        let manager =
-            home.apps.manager.get_or_insert_with(|| AppsManager { query: TextEdit::default(), return_focus: None, mode: AppsMode::List });
-        manager.mode = AppsMode::Form(Box::new(form));
         tx.focus_when_shown("app-form-name", false);
+        self.load_apps_list();
     }
 
     /// Opens the detail screen for `app_id` on `tab`, clearing any previous secrets and loading
-    /// tokens and webhooks from the server.
+    /// the latest app metadata, tokens, and webhooks from the server.
     pub fn open_app_detail(&mut self, app_id: BotAppId, tab: DetailTab, tx: &mut Tx) {
         let (tokens_req, webhooks_req) = {
             let Some(home) = &mut self.home else { return };
@@ -810,11 +872,13 @@ impl App {
             DetailTab::Webhooks => "app-tab-webhooks",
         };
         tx.focus_when_shown(focus_target, false);
+        self.load_apps_list();
         self.fetch_app_tokens(app_id, tokens_req);
         self.fetch_app_webhooks(app_id, webhooks_req);
     }
 
-    /// Switches between Tokens and Webhooks tabs in [`AppDetail`], clearing any shown secret.
+    /// Switches between Tokens and Webhooks tabs in [`AppDetail`], clearing any shown secret and
+    /// invalidating in-flight webhook rotation reveals started on the previous tab visit.
     pub fn select_app_detail_tab(&mut self, tab: DetailTab) {
         if let Some(home) = &mut self.home
             && let Some(manager) = &mut home.apps.manager
@@ -824,6 +888,7 @@ impl App {
             detail.clear_secrets();
             detail.creating_token = None;
             detail.creating_webhook = None;
+            detail.webhooks_tab_epoch = detail.webhooks_tab_epoch.wrapping_add(1);
             detail.tab = tab;
         }
     }
@@ -874,7 +939,14 @@ impl App {
             let scopes = normalize_scopes(&form.scopes);
             let call = match form.editing {
                 None => Call::Create(Create { name, description, scopes }),
-                Some(app) => Call::Update(Update { app, name: Some(name), description: Some(description), scopes: Some(scopes) }),
+                // Send only the fields that changed from this editor's baseline so editing a
+                // description never restores scopes another admin removed in the meantime.
+                Some(app) => Call::Update(Update {
+                    app,
+                    name: (name != form.initial_name).then_some(name),
+                    description: (description != form.initial_description).then_some(description),
+                    scopes: (scopes != form.initial_scopes).then_some(scopes),
+                }),
             };
             (editor_id, return_to_detail, call)
         };
@@ -1110,36 +1182,54 @@ impl App {
     }
 
     /// Handles `apps.createToken`, revealing the secret once only when the same detail and token
-    /// form are still open.
+    /// form are still open, and invalidates any older pending `apps.listTokens` fetch.
     fn finish_create_token(&mut self, detail_id: u64, form_id: u64, answer: Result<CreatedBotToken, ApiError>) {
-        let Some(home) = &mut self.home else { return };
-        let Some(manager) = &mut home.apps.manager else { return };
-        let AppsMode::Detail(detail) = &mut manager.mode else { return };
-        if detail.editor_id != detail_id {
-            return;
-        }
-        match answer {
-            Ok(created) => {
-                if detail.tokens.iter().all(|t| t.id != created.info.id) {
-                    detail.tokens.insert(0, created.info.clone());
-                }
-                let matches_form = detail.creating_token.as_ref().is_some_and(|f| f.editor_id == form_id);
-                if matches_form {
-                    detail.creating_token = None;
-                    detail.revealed_token = Some(RevealedToken { info: created.info, token: created.token });
-                }
+        let refetch = {
+            let Some(home) = &mut self.home else { return };
+            let next_req = home.apps.alloc_id();
+            let Some(manager) = &mut home.apps.manager else { return };
+            let AppsMode::Detail(detail) = &mut manager.mode else { return };
+            if detail.editor_id != detail_id {
+                return;
             }
-            Err(error) => {
-                if let Some(form) = detail.creating_token.as_mut().filter(|f| f.editor_id == form_id) {
-                    form.busy = false;
-                    let lower = error.message.to_ascii_lowercase();
-                    if lower.contains("token a name") || lower.contains("token name") {
-                        form.name_error = Some(error.message);
+            match answer {
+                Ok(created) => {
+                    if detail.tokens.iter().all(|t| t.id != created.info.id) {
+                        detail.tokens.insert(0, created.info.clone());
+                    }
+                    let matches_form = detail.creating_token.as_ref().is_some_and(|f| f.editor_id == form_id);
+                    if matches_form {
+                        detail.creating_token = None;
+                        detail.revealed_token = Some(RevealedToken { info: created.info, token: created.token });
+                    }
+                    // Invalidate any in-flight `apps.listTokens` that predates this creation, and
+                    // replace it with a fresh fetch if the list was still loading.
+                    let needs_refetch = detail.tokens_loading || !detail.tokens_loaded;
+                    detail.tokens_request = next_req;
+                    if needs_refetch {
+                        detail.tokens_loading = true;
+                        detail.tokens_error = None;
+                        Some((detail.app_id, next_req))
                     } else {
-                        form.error = Some(error.message);
+                        None
                     }
                 }
+                Err(error) => {
+                    if let Some(form) = detail.creating_token.as_mut().filter(|f| f.editor_id == form_id) {
+                        form.busy = false;
+                        let lower = error.message.to_ascii_lowercase();
+                        if lower.contains("token a name") || lower.contains("token name") {
+                            form.name_error = Some(error.message);
+                        } else {
+                            form.error = Some(error.message);
+                        }
+                    }
+                    None
+                }
             }
+        };
+        if let Some((app_id, request)) = refetch {
+            self.fetch_app_tokens(app_id, request);
         }
     }
 
@@ -1176,18 +1266,37 @@ impl App {
         ));
     }
 
-    /// Calls `apps.revokeToken` and removes the token from the open detail view on success.
+    /// Calls `apps.revokeToken`, removes the token from the open detail view, and invalidates any
+    /// older pending `apps.listTokens` fetch.
     fn revoke_token(&mut self, token_id: BotTokenId, name: String) {
         crate::actions::apps::dispatch_revoke_token(self, token_id, move |app, answer| match answer {
             Ok(_) => {
-                if let Some(home) = &mut app.home
-                    && let Some(manager) = &mut home.apps.manager
-                    && let AppsMode::Detail(detail) = &mut manager.mode
-                {
-                    detail.tokens.retain(|t| t.id != token_id);
-                    if detail.revealed_token.as_ref().is_some_and(|r| r.info.id == token_id) {
-                        detail.revealed_token = None;
+                let refetch = if let Some(home) = &mut app.home {
+                    let next_req = home.apps.alloc_id();
+                    if let Some(manager) = &mut home.apps.manager
+                        && let AppsMode::Detail(detail) = &mut manager.mode
+                    {
+                        detail.tokens.retain(|t| t.id != token_id);
+                        if detail.revealed_token.as_ref().is_some_and(|r| r.info.id == token_id) {
+                            detail.revealed_token = None;
+                        }
+                        let needs_refetch = detail.tokens_loading || !detail.tokens_loaded;
+                        detail.tokens_request = next_req;
+                        if needs_refetch {
+                            detail.tokens_loading = true;
+                            detail.tokens_error = None;
+                            Some((detail.app_id, next_req))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some((app_id, request)) = refetch {
+                    app.fetch_app_tokens(app_id, request);
                 }
                 app.toast(format!("Revoked token “{name}”."));
             }
@@ -1472,24 +1581,43 @@ impl App {
     }
 
     /// Handles `apps.createWebhook`, revealing the one-time URL only when the same detail and form
-    /// are still open.
+    /// are still open, and invalidates any older pending `apps.listWebhooks` fetch.
     fn finish_create_webhook(&mut self, detail_id: u64, form_id: u64, answer: Result<CreatedWebhook, ApiError>) {
         match answer {
             Ok(created) => {
+                let channel = created.info.channel;
                 let revealed = self.revealed_webhook(created, false);
-                let Some(home) = &mut self.home else { return };
-                let Some(manager) = &mut home.apps.manager else { return };
-                let AppsMode::Detail(detail) = &mut manager.mode else { return };
-                if detail.editor_id != detail_id {
-                    return;
+                let refetch = {
+                    let Some(home) = &mut self.home else { return };
+                    let next_req = home.apps.alloc_id();
+                    let Some(manager) = &mut home.apps.manager else { return };
+                    let AppsMode::Detail(detail) = &mut manager.mode else { return };
+                    if detail.editor_id != detail_id {
+                        return;
+                    }
+                    if detail.webhooks.iter().all(|w| w.id != revealed.info.id) {
+                        detail.webhooks.insert(0, revealed.info.clone());
+                    }
+                    if detail.creating_webhook.as_ref().is_some_and(|f| f.editor_id == form_id) {
+                        detail.creating_webhook = None;
+                        detail.revealed_webhook = Some(revealed);
+                    }
+                    // Invalidate any in-flight `apps.listWebhooks` that predates this creation,
+                    // and replace it with a fresh fetch if the list was still loading.
+                    let needs_refetch = detail.webhooks_loading || !detail.webhooks_loaded;
+                    detail.webhooks_request = next_req;
+                    if needs_refetch {
+                        detail.webhooks_loading = true;
+                        detail.webhooks_error = None;
+                        Some((detail.app_id, next_req))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((app_id, request)) = refetch {
+                    self.fetch_app_webhooks(app_id, request);
                 }
-                if detail.webhooks.iter().all(|w| w.id != revealed.info.id) {
-                    detail.webhooks.insert(0, revealed.info.clone());
-                }
-                if detail.creating_webhook.as_ref().is_some_and(|f| f.editor_id == form_id) {
-                    detail.creating_webhook = None;
-                    detail.revealed_webhook = Some(revealed);
-                }
+                self.ensure_webhook_channel_names(&[channel]);
             }
             Err(error) => {
                 if let Some(home) = &mut self.home
@@ -1505,40 +1633,121 @@ impl App {
         }
     }
 
-    /// Asks for confirmation before rotating a webhook's secret URL.
+    /// Asks for confirmation before rotating a webhook's secret URL, allowing at most one rotation
+    /// at a time per webhook.
     pub fn ask_rotate_webhook(&mut self, webhook_id: WebhookId, name: String) {
-        let detail_id = self.home.as_ref().and_then(|home| match &home.apps.manager.as_ref()?.mode {
-            AppsMode::Detail(detail) => Some(detail.editor_id),
+        let context = self.home.as_ref().and_then(|home| match &home.apps.manager.as_ref()?.mode {
+            AppsMode::Detail(detail) if detail.tab == DetailTab::Webhooks && !detail.rotating_webhooks.contains_key(&webhook_id) => {
+                Some((detail.editor_id, detail.webhooks_tab_epoch))
+            }
             _ => None,
         });
-        let Some(detail_id) = detail_id else { return };
+        let Some((detail_id, tab_epoch)) = context else { return };
         self.confirm = Some(Confirm::new(
             format!("Rotate webhook “{name}”?"),
             "A new secret URL will be created and the current URL will stop working right away.",
             "Rotate webhook",
-            move |s: &mut App| s.rotate_webhook(detail_id, webhook_id),
+            move |s: &mut App| s.rotate_webhook(detail_id, tab_epoch, webhook_id),
         ));
     }
 
-    /// Calls `apps.rotateWebhook` and reveals the new one-time URL when the same detail view is still open.
-    fn rotate_webhook(&mut self, detail_id: u64, webhook_id: WebhookId) {
-        self.backend.call(RotateWebhook { webhook: webhook_id }, move |app, answer| match answer {
-            Ok(rotated) => {
-                let revealed = app.revealed_webhook(rotated, true);
-                let Some(home) = &mut app.home else { return };
-                let Some(manager) = &mut home.apps.manager else { return };
-                let AppsMode::Detail(detail) = &mut manager.mode else { return };
-                if detail.editor_id != detail_id {
-                    return;
-                }
-                if let Some(existing) = detail.webhooks.iter_mut().find(|w| w.id == revealed.info.id) {
-                    *existing = revealed.info.clone();
-                }
-                detail.creating_webhook = None;
-                detail.revealed_webhook = Some(revealed);
+    /// Calls `apps.rotateWebhook` for `webhook_id`, rejecting overlapping rotations on the same
+    /// webhook and dropping secret reveals if the Webhooks tab was left before the reply arrived.
+    fn rotate_webhook(&mut self, detail_id: u64, tab_epoch: u64, webhook_id: WebhookId) {
+        let (app_id, rotation_id) = {
+            let Some(home) = &mut self.home else { return };
+            let rotation_id = home.apps.alloc_id();
+            let Some(manager) = &mut home.apps.manager else { return };
+            let AppsMode::Detail(detail) = &mut manager.mode else { return };
+            if detail.editor_id != detail_id
+                || detail.tab != DetailTab::Webhooks
+                || detail.webhooks_tab_epoch != tab_epoch
+                || detail.rotating_webhooks.contains_key(&webhook_id)
+            {
+                return;
             }
-            Err(error) => app.toast_error(error.message),
+            detail.rotating_webhooks.insert(webhook_id, rotation_id);
+            detail.last_rotation_id = rotation_id;
+            (detail.app_id, rotation_id)
+        };
+        self.backend.call(RotateWebhook { webhook: webhook_id }, move |app, answer| {
+            app.finish_rotate_webhook(detail_id, app_id, tab_epoch, webhook_id, rotation_id, answer);
         });
+    }
+
+    /// Applies a finished `apps.rotateWebhook` call, updating metadata, invalidating any older
+    /// pending `apps.listWebhooks`, and revealing the secret only while the same Webhooks tab
+    /// visit and latest rotation remain active.
+    fn finish_rotate_webhook(
+        &mut self,
+        detail_id: u64,
+        app_id: BotAppId,
+        tab_epoch: u64,
+        webhook_id: WebhookId,
+        rotation_id: u64,
+        answer: Result<CreatedWebhook, ApiError>,
+    ) {
+        match answer {
+            Ok(rotated) => {
+                let revealed = self.revealed_webhook(rotated, true);
+                let refetch = {
+                    let Some(home) = &mut self.home else { return };
+                    let next_req = home.apps.alloc_id();
+                    let Some(manager) = &mut home.apps.manager else { return };
+                    let AppsMode::Detail(detail) = &mut manager.mode else { return };
+                    if detail.editor_id != detail_id {
+                        return;
+                    }
+                    let tracked = detail.rotating_webhooks.get(&webhook_id).copied() == Some(rotation_id);
+                    if tracked {
+                        detail.rotating_webhooks.remove(&webhook_id);
+                    }
+                    let still_present = if let Some(existing) = detail.webhooks.iter_mut().find(|w| w.id == revealed.info.id) {
+                        *existing = revealed.info.clone();
+                        true
+                    } else if !detail.webhooks_loaded {
+                        detail.webhooks.insert(0, revealed.info.clone());
+                        true
+                    } else {
+                        false
+                    };
+                    // Drop the one-time secret if the person left the Webhooks tab, revoked the
+                    // webhook, or started a newer rotation while this request was in flight.
+                    if tracked
+                        && still_present
+                        && detail.tab == DetailTab::Webhooks
+                        && detail.webhooks_tab_epoch == tab_epoch
+                        && detail.last_rotation_id == rotation_id
+                    {
+                        detail.creating_webhook = None;
+                        detail.revealed_webhook = Some(revealed);
+                    }
+                    let needs_refetch = detail.webhooks_loading || !detail.webhooks_loaded;
+                    detail.webhooks_request = next_req;
+                    if needs_refetch {
+                        detail.webhooks_loading = true;
+                        detail.webhooks_error = None;
+                        Some(next_req)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(request) = refetch {
+                    self.fetch_app_webhooks(app_id, request);
+                }
+            }
+            Err(error) => {
+                if let Some(home) = &mut self.home
+                    && let Some(manager) = &mut home.apps.manager
+                    && let AppsMode::Detail(detail) = &mut manager.mode
+                    && detail.editor_id == detail_id
+                    && detail.rotating_webhooks.get(&webhook_id).copied() == Some(rotation_id)
+                {
+                    detail.rotating_webhooks.remove(&webhook_id);
+                }
+                self.toast_error(error.message);
+            }
+        }
     }
 
     /// Asks for confirmation before permanently revoking an incoming webhook.
@@ -1551,18 +1760,38 @@ impl App {
         ));
     }
 
-    /// Calls `apps.revokeWebhook` and removes the webhook from the open detail view on success.
+    /// Calls `apps.revokeWebhook`, removes the webhook from the open detail view, and invalidates
+    /// any older pending `apps.listWebhooks` fetch.
     fn revoke_webhook(&mut self, webhook_id: WebhookId, name: String) {
         crate::actions::apps::dispatch_revoke_webhook(self, webhook_id, move |app, answer| match answer {
             Ok(_) => {
-                if let Some(home) = &mut app.home
-                    && let Some(manager) = &mut home.apps.manager
-                    && let AppsMode::Detail(detail) = &mut manager.mode
-                {
-                    detail.webhooks.retain(|w| w.id != webhook_id);
-                    if detail.revealed_webhook.as_ref().is_some_and(|r| r.info.id == webhook_id) {
-                        detail.revealed_webhook = None;
+                let refetch = if let Some(home) = &mut app.home {
+                    let next_req = home.apps.alloc_id();
+                    if let Some(manager) = &mut home.apps.manager
+                        && let AppsMode::Detail(detail) = &mut manager.mode
+                    {
+                        detail.webhooks.retain(|w| w.id != webhook_id);
+                        detail.rotating_webhooks.remove(&webhook_id);
+                        if detail.revealed_webhook.as_ref().is_some_and(|r| r.info.id == webhook_id) {
+                            detail.revealed_webhook = None;
+                        }
+                        let needs_refetch = detail.webhooks_loading || !detail.webhooks_loaded;
+                        detail.webhooks_request = next_req;
+                        if needs_refetch {
+                            detail.webhooks_loading = true;
+                            detail.webhooks_error = None;
+                            Some((detail.app_id, next_req))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
+                } else {
+                    None
+                };
+                if let Some((app_id, request)) = refetch {
+                    app.fetch_app_webhooks(app_id, request);
                 }
                 app.toast(format!("Revoked webhook “{name}”."));
             }
@@ -1625,26 +1854,33 @@ impl App {
         &mut self.stray
     }
 
-    /// Clears the inline error on `field` inside [`AppForm`] when edited.
+    /// Marks `field` as locally edited and clears its inline error inside [`AppForm`].
     fn clear_app_form_error(&mut self, field: AppFormField) {
         if let Some(home) = &mut self.home
             && let Some(manager) = &mut home.apps.manager
             && let AppsMode::Form(form) = &mut manager.mode
         {
             match field {
-                AppFormField::Name => form.name_error = None,
-                AppFormField::Description => form.description_error = None,
+                AppFormField::Name => {
+                    form.name_dirty = true;
+                    form.name_error = None;
+                }
+                AppFormField::Description => {
+                    form.description_dirty = true;
+                    form.description_error = None;
+                }
             }
             form.error = None;
         }
     }
 
-    /// Toggles `scope` inside the open [`AppForm`].
+    /// Toggles `scope` inside the open [`AppForm`] and marks scopes as locally edited.
     fn toggle_app_scope(&mut self, scope: BotScope) {
         if let Some(home) = &mut self.home
             && let Some(manager) = &mut home.apps.manager
             && let AppsMode::Form(form) = &mut manager.mode
         {
+            form.scopes_dirty = true;
             form.error = None;
             match form.scopes.iter().position(|&s| s == scope) {
                 Some(idx) => {
@@ -2401,10 +2637,11 @@ fn tokens_tab_view(app: &App, bot_app: &BotApp, detail: &AppDetail, ui: &mut Ui<
         stack = stack.child(create_token_form_card(k, form));
     }
 
-    let list_section = if detail.tokens_loading && !detail.tokens_loaded {
+    let list_section = if detail.tokens_loading && !detail.tokens_loaded && detail.tokens.is_empty() {
         row().key("app-tokens-loading").w_full().py(24.0).center().child(widgets::busy(k, "Loading tokens…"))
     } else if let Some(error) = &detail.tokens_error
         && !detail.tokens_loaded
+        && detail.tokens.is_empty()
     {
         col()
             .key("app-tokens-error")
@@ -2585,10 +2822,11 @@ fn webhooks_tab_view(app: &App, home: &Home, bot_app: &BotApp, detail: &AppDetai
         stack = stack.child(create_webhook_form_card(k, home, form));
     }
 
-    let list_section = if detail.webhooks_loading && !detail.webhooks_loaded {
+    let list_section = if detail.webhooks_loading && !detail.webhooks_loaded && detail.webhooks.is_empty() {
         row().key("app-webhooks-loading").w_full().py(24.0).center().child(widgets::busy(k, "Loading webhooks…"))
     } else if let Some(error) = &detail.webhooks_error
         && !detail.webhooks_loaded
+        && detail.webhooks.is_empty()
     {
         col()
             .key("app-webhooks-error")
@@ -2639,6 +2877,14 @@ fn webhooks_tab_view(app: &App, home: &Home, bot_app: &BotApp, detail: &AppDetai
                     None => meta.push("Never used".to_owned()),
                 }
 
+                let rotating = detail.rotating_webhooks.contains_key(&hook_id);
+                let mut rotate_btn = Button::new(if rotating { "Rotating…" } else { "Rotate" })
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .disabled(rotating);
+                if !rotating {
+                    rotate_btn = rotate_btn.on_press(move |s: &mut App| s.ask_rotate_webhook(hook_id, rotate_name.clone()));
+                }
                 channel_rows = channel_rows.child(
                     row()
                         .key(format!("app-webhook-row-{hook_id}"))
@@ -2660,25 +2906,14 @@ fn webhooks_tab_view(app: &App, home: &Home, bot_app: &BotApp, detail: &AppDetai
                                 .child(text(meta.join(" · ")).font(k.ty.text_small).color(k.c.text_muted).wrap()),
                         )
                         .child(
-                            row()
-                                .gap(4.0)
-                                .center_y()
-                                .child(
-                                    Button::new("Rotate")
-                                        .variant(ButtonVariant::Neutral)
-                                        .control_size(ControlSize::Small)
-                                        .on_press(move |s: &mut App| s.ask_rotate_webhook(hook_id, rotate_name.clone()))
-                                        .build(k)
-                                        .key(format!("app-webhook-rotate-{hook_id}")),
-                                )
-                                .child(
-                                    Button::new("Revoke")
-                                        .variant(ButtonVariant::Ghost)
-                                        .control_size(ControlSize::Small)
-                                        .on_press(move |s: &mut App| s.ask_revoke_webhook(hook_id, hook_name.clone()))
-                                        .build(k)
-                                        .key(format!("app-webhook-revoke-{hook_id}")),
-                                ),
+                            row().gap(4.0).center_y().child(rotate_btn.build(k).key(format!("app-webhook-rotate-{hook_id}"))).child(
+                                Button::new("Revoke")
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(move |s: &mut App| s.ask_revoke_webhook(hook_id, hook_name.clone()))
+                                    .build(k)
+                                    .key(format!("app-webhook-revoke-{hook_id}")),
+                            ),
                         ),
                 );
             }

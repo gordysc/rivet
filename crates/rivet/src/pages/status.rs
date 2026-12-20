@@ -15,7 +15,7 @@ use crate::preferences::Density;
 use crate::status::{
     ClearAfter, STATUS_EMOJIS, STATUS_FIELD, STATUS_PRESETS, ScheduledLoadState, StartAt, StatusDialog, StatusTab,
     date_value_from_timestamp, default_end_datetime, default_start_datetime, format_starts_label, format_status_summary, format_window,
-    repeated_hour_note, resolve_local_datetime, zone_name,
+    repeated_hour_note_for, zone_name,
 };
 use crate::ui::{Ui, emoji, widgets};
 
@@ -45,7 +45,7 @@ pub fn dialog(app: &App, ui: &mut Ui<'_>) {
     let scroll = widgets::scroll(k, "status-dialog-scroll", content).grow(1.0).min_h(0.0);
     // Route Escape through `App::close_top` from any focused element inside the dialog body so one
     // Escape closes one layer at a time, including from focused text and date-time fields.
-    let body = col()
+    let mut body = col()
         .key("status-dialog-body")
         .w_full()
         .grow(1.0)
@@ -54,6 +54,13 @@ pub fn dialog(app: &App, ui: &mut Ui<'_>) {
         .child(header)
         .child(scroll)
         .child(footer);
+    // The preview above only runs while something in the body has focus. Focus can be elsewhere, such
+    // as after a confirmation closes, and then Escape would close the whole dialog at once.
+    if dialog.has_inner_layer() {
+        body = body.on_escape(|s: &mut App, tx: &mut Tx| {
+            let _ = s.close_top(tx);
+        });
+    }
 
     let width = (ui.width - 32.0).min(k.text_size(520.0).min(680.0));
     let height = (ui.height - 48.0).clamp(320.0, 620.0);
@@ -321,9 +328,14 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
             .role("radiogroup")
             .label("When to start status")
             .child(choice_chip(k, "status-start-now", "Now", dialog.start == StartAt::Now, |s: &mut App| {
+                let now = s.now;
+                let zone = s.status_zone();
                 if let Some(d) = &mut s.profile.status_dialog {
                     d.start = StartAt::Now;
                     d.start_dt.close_picker();
+                    if d.clear_after == ClearAfter::Custom && !d.end_dt_edited {
+                        d.end_dt.set_value(default_end_datetime(now, &zone));
+                    }
                     d.start_error = None;
                     d.end_error = None;
                     d.error = None;
@@ -336,6 +348,10 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
                     d.start = StartAt::Later;
                     if d.start_dt.is_empty() {
                         d.start_dt.set_value(default_start_datetime(now, &zone));
+                    }
+                    if d.clear_after == ClearAfter::Custom && !d.end_dt_edited {
+                        let base = d.effective_start(now, &zone);
+                        d.end_dt.set_value(default_end_datetime(base, &zone));
                     }
                     d.start_error = None;
                     d.end_error = None;
@@ -353,7 +369,14 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
             .invalid(dialog.start_error.is_some())
             .on_edit(|s: &mut App| s.profile.status_dialog.as_mut().map_or(&mut s.profile.stray_dt, |d| &mut d.start_dt))
             .on_change(|s: &mut App, _| {
+                let now = s.now;
+                let zone = s.status_zone();
                 if let Some(d) = &mut s.profile.status_dialog {
+                    d.preserved_start = None;
+                    if d.clear_after == ClearAfter::Custom && !d.end_dt_edited {
+                        let base = d.effective_start(now, &zone);
+                        d.end_dt.set_value(default_end_datetime(base, &zone));
+                    }
                     d.start_error = None;
                     d.end_error = None;
                     d.error = None;
@@ -365,7 +388,7 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
         start_section = start_section.child(
             col().key("status-start-dt-wrap").w_full().on_key_preview(escape_closes_top).child(field.build_with_picker(k, &mut ui.layer)),
         );
-        if let Some(note) = repeated_hour_note(dialog.start_dt.value(), zone) {
+        if let Some(note) = repeated_hour_note_for(dialog.start_dt.value(), dialog.kept_start(), zone) {
             start_section = start_section.child(text(note).key("status-start-tz-note").font(k.ty.small).color(k.c.text_muted).wrap());
         }
         if let Some(err) = &dialog.start_error {
@@ -375,11 +398,7 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
     form = form.child(start_section);
 
     // Clear-after options + custom end field.
-    let base_time = if effective_start == StartAt::Later {
-        dialog.start_dt.value().and_then(|dt| resolve_local_datetime(dt, zone).ok()).map_or(app.now, |r| r.timestamp)
-    } else {
-        app.now
-    };
+    let base_time = dialog.effective_start(app.now, zone);
     let mut options = vec![
         ClearAfter::Never,
         ClearAfter::ThirtyMinutes,
@@ -401,15 +420,14 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
             let zone = s.status_zone();
             if let Some(d) = &mut s.profile.status_dialog {
                 d.clear_after = opt;
-                if opt == ClearAfter::Custom && d.end_dt.is_empty() {
-                    let base = if d.editing.is_some() || d.start == StartAt::Later {
-                        d.start_dt.value().and_then(|dt| resolve_local_datetime(dt, &zone).ok()).map_or(now, |r| r.timestamp)
-                    } else {
-                        now
-                    };
-                    d.end_dt.set_value(default_end_datetime(base, &zone));
-                } else if opt != ClearAfter::Custom {
+                if opt == ClearAfter::Custom {
+                    if d.end_dt.is_empty() || !d.end_dt_edited {
+                        let base = d.effective_start(now, &zone);
+                        d.end_dt.set_value(default_end_datetime(base, &zone));
+                    }
+                } else {
                     d.end_dt.close_picker();
+                    d.preserved_end = None;
                 }
                 d.end_error = None;
                 d.error = None;
@@ -433,6 +451,8 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
             .on_edit(|s: &mut App| s.profile.status_dialog.as_mut().map_or(&mut s.profile.stray_dt, |d| &mut d.end_dt))
             .on_change(|s: &mut App, _| {
                 if let Some(d) = &mut s.profile.status_dialog {
+                    d.preserved_end = None;
+                    d.end_dt_edited = true;
                     d.end_error = None;
                     d.error = None;
                 }
@@ -443,7 +463,7 @@ fn compose_form(app: &App, dialog: &StatusDialog, zone: &TimeZone, compact: bool
         clear_section = clear_section.child(
             col().key("status-end-dt-wrap").w_full().on_key_preview(escape_closes_top).child(field.build_with_picker(k, &mut ui.layer)),
         );
-        if let Some(note) = repeated_hour_note(dialog.end_dt.value(), zone) {
+        if let Some(note) = repeated_hour_note_for(dialog.end_dt.value(), dialog.kept_end(), zone) {
             clear_section = clear_section.child(text(note).key("status-end-tz-note").font(k.ty.small).color(k.c.text_muted).wrap());
         }
     }

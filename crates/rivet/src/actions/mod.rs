@@ -345,6 +345,14 @@ impl ActionTracker {
         }
     }
 
+    /// Fails one pending action `id` with `reason` when it is superseded before finishing.
+    pub(crate) fn fail_one(&mut self, id: u64, reason: ActionError) {
+        if let Some(pos) = self.pending.iter().position(|entry| entry.id == id) {
+            let entry = self.pending.remove(pos);
+            (entry.abort)(reason);
+        }
+    }
+
     /// Fails every pending workspace-scoped action with `reason` on the current thread.
     pub(crate) fn fail_workspace_actions(&mut self, reason: ActionError) {
         let mut to_fail = Vec::new();

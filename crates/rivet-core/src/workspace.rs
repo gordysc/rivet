@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::account::Secret;
 use crate::channel::ChannelEntry;
+use crate::compliance::RetentionPolicy;
 use crate::emoji::CustomEmoji;
 use crate::group::Group;
 pub use crate::member::Member;
@@ -136,6 +137,9 @@ pub struct WorkspaceSettings {
     /// Whether the server fetches link previews for external URLs posted in this workspace.
     #[serde(default = "default_true")]
     pub link_previews: bool,
+    /// Default message retention policy for channels without a channel-specific override.
+    #[serde(default)]
+    pub message_retention: RetentionPolicy,
 }
 
 impl Default for WorkspaceSettings {
@@ -150,6 +154,7 @@ impl Default for WorkspaceSettings {
             message_edit_window: EditWindow::Always,
             allowed_domains: Vec::new(),
             link_previews: true,
+            message_retention: RetentionPolicy::Forever,
         }
     }
 }

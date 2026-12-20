@@ -750,45 +750,45 @@ impl App {
         let asked = self.details.files.asked;
         let after = if append { self.details.files.next } else { None };
         let request = file::List { channel: Some(channel), from: None, kind: None, query: None, after };
-        crate::actions::files::dispatch_list(self, request, move |app, answer| {
-            if app.details.channel != Some(channel) || app.details.files.asked != asked {
-                return;
-            }
-            if append {
-                app.details.files.loading_more = false;
-            } else {
-                app.details.files.busy = false;
-            }
-            match answer {
-                Ok(page) => {
-                    app.details.files.loaded = true;
-                    if let Some(home) = &mut app.home {
-                        for share in &page.shares {
-                            home.files.record_origin(share.file, crate::files::FileOrigin::from_share(share));
-                        }
-                    }
-                    let visible: Vec<File> = page
-                        .files
-                        .into_iter()
-                        .filter(|item| app.home.as_ref().is_none_or(|home| !home.files.is_deleted(item.id)))
-                        .collect();
-                    if append {
-                        for item in visible {
-                            if app.details.files.files.iter().all(|known| known.id != item.id) {
-                                app.details.files.files.push(item);
-                            }
-                        }
-                    } else {
-                        app.details.files.files = visible;
-                    }
-                    app.details.files.next = page.next;
-                    app.details.files.error = None;
-                    app.details.files.more_error = None;
+        crate::actions::files::dispatch_list(
+            self,
+            request,
+            move |app| app.details.channel == Some(channel) && app.details.files.asked == asked,
+            move |app, answer| {
+                if app.details.channel != Some(channel) || app.details.files.asked != asked {
+                    return;
                 }
-                Err(error) if append => app.details.files.more_error = Some(error.message),
-                Err(error) => app.details.files.error = Some(error.message),
-            }
-        });
+                if append {
+                    app.details.files.loading_more = false;
+                } else {
+                    app.details.files.busy = false;
+                }
+                match answer {
+                    Ok(page) => {
+                        app.details.files.loaded = true;
+                        let visible: Vec<File> = page
+                            .files
+                            .into_iter()
+                            .filter(|item| app.home.as_ref().is_none_or(|home| !home.files.is_deleted(item.id)))
+                            .collect();
+                        if append {
+                            for item in visible {
+                                if app.details.files.files.iter().all(|known| known.id != item.id) {
+                                    app.details.files.files.push(item);
+                                }
+                            }
+                        } else {
+                            app.details.files.files = visible;
+                        }
+                        app.details.files.next = page.next;
+                        app.details.files.error = None;
+                        app.details.files.more_error = None;
+                    }
+                    Err(error) if append => app.details.files.more_error = Some(error.message),
+                    Err(error) => app.details.files.error = Some(error.message),
+                }
+            },
+        );
     }
 
     /// Asks confirmation before leaving `channel` from the About tab.
@@ -1840,7 +1840,10 @@ fn files_tab(app: &App, home: &Home, channel: &Channel, k: &Kit, compact: bool) 
                         Button::new("Download")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut App| s.download_workspace_file(dl_file.clone(), false))
+                            .on_press(move |s: &mut App| {
+                                let origin = s.home.as_ref().and_then(|h| h.files.origin_for(dl_file.id));
+                                s.download_workspace_file_from(dl_file.clone(), origin, false);
+                            })
                             .build(k)
                             .key(format!("details-file-dl-{}", file.id)),
                     ),

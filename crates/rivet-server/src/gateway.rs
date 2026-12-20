@@ -14,8 +14,9 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use axum::extract::State;
-use axum::extract::ws::{Message as Frame, Utf8Bytes, WebSocket, WebSocketUpgrade};
-use axum::response::Response;
+use axum::extract::ws::{CloseFrame, Message as Frame, Utf8Bytes, WebSocket, WebSocketUpgrade, close_code};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse as _, Response};
 use jiff::Timestamp;
 use rivet_core::apps::{BotScope, BotScopes};
 use rivet_core::event::{ClientFrame, Presence, ServerFrame, Signal};
@@ -30,6 +31,7 @@ use uuid::Uuid;
 use crate::auth::{Actor, ActorAuth, BotAuth};
 use crate::bus::{Bus, Notice, SignalAudience};
 use crate::change::Audience;
+use crate::metrics::Metrics;
 use crate::{App, Error, Result, members, rpc};
 
 /// Events a connection may fall behind by before it reads them from the database instead.
@@ -561,6 +563,7 @@ fn bot_scope_for_event_tag(tag: &str) -> Option<BotScope> {
     match tag {
         "message_posted"
         | "message_updated"
+        | "messages_purged"
         | "link_previews_updated"
         | "reaction_updated"
         | "pin_added"
@@ -611,11 +614,19 @@ async fn read_log(db: &PgPool, workspace: WorkspaceId, after: EventSeq) -> sqlx:
 /// `GET /gateway`: opens the WebSocket described in [`rivet_core::event`]. It takes the same headers
 /// as a method of the API.
 pub async fn connect(State(app): State<App>, actor: Actor, upgrade: WebSocketUpgrade) -> Response {
+    if app.drain.is_stopping() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "draining").into_response();
+    }
     upgrade.max_message_size(MAX_FRAME).on_upgrade(move |socket| async move {
+        // Hold both guards across the whole connection task so open-connection gauges and graceful
+        // drain tracking always decrement even on early return or panic.
+        let _metric_guard = app.metrics.track_gateway();
+        let _drain_guard = app.drain.track_gateway();
         let mut connection = Connection {
             id: Uuid::now_v7(),
             socket,
             actor,
+            metrics: Arc::clone(&app.metrics),
             guest_expires_at: None,
             channels: HashSet::new(),
             known_active: HashSet::new(),
@@ -632,7 +643,8 @@ pub async fn connect(State(app): State<App>, actor: Actor, upgrade: WebSocketUpg
         }
         match result {
             Ok(()) => {}
-            Err(Ended::Gone) => tracing::debug!(member = %actor.member, "a client went away"),
+            Err(Ended::Gone) => tracing::debug!("a gateway client disconnected"),
+            Err(Ended::Draining) => connection.say_draining().await,
             Err(Ended::Reload) => connection.say_goodbye(&ServerFrame::Reload).await,
             Err(Ended::Failed(error)) => {
                 let error = match error {
@@ -652,6 +664,8 @@ pub async fn connect(State(app): State<App>, actor: Actor, upgrade: WebSocketUpg
 enum Ended {
     /// The client closed it or stopped answering.
     Gone,
+    /// The server is shutting down and told the client to reconnect with close code `1001`.
+    Draining,
     /// The client has to load everything again.
     Reload,
     /// Something went wrong, which the client is told.
@@ -692,6 +706,8 @@ struct Connection {
     socket: WebSocket,
     /// Authenticated workspace member and session behind this socket.
     actor: Actor,
+    /// Shared server metrics for counting delivered events and slow-client drops.
+    metrics: Arc<Metrics>,
     /// Optional end date when `actor` is a guest; delivery stops the moment `app.clock` passes it.
     guest_expires_at: Option<Timestamp>,
     /// The channels the member is in, kept in step with the events sent.
@@ -768,7 +784,11 @@ impl Connection {
     /// `?` inside this method converts `Error`, `ApiError`, and `sqlx::Error` into `Ended::Failed`
     /// via `From<E> for Ended`.
     async fn serve(&mut self, app: &App) -> Result<(), Ended> {
-        let hello = time::timeout(PATIENCE, self.receive()).await.map_err(|_| Ended::Gone)??;
+        let hello = tokio::select! {
+            biased;
+            () = app.drain.wait_stopping() => return Err(Ended::Draining),
+            res = time::timeout(PATIENCE, self.receive()) => res.map_err(|_| Ended::Gone)??,
+        };
         let ClientFrame::Hello { seq } = hello else {
             return Err(ApiError::invalid("Say hello first.").into());
         };
@@ -796,6 +816,9 @@ impl Connection {
         let mut check_up = time::interval(CHECK_UP);
         check_up.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut heard_from = Instant::now();
+        // Once shutdown enters `Stopping`, schedule a jittered close time so clients reconnect
+        // across the drain window instead of all at once.
+        let mut drain_at: Option<Instant> = None;
         loop {
             if self.is_expired(app.now()) {
                 return Err(member_ended().into());
@@ -808,6 +831,27 @@ impl Connection {
             let expires_at = (self.actor.role == Role::Guest).then_some(self.guest_expires_at).flatten();
             tokio::select! {
                 () = async {
+                    if drain_at.is_none() {
+                        app.drain.wait_stopping().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    let delay = app.drain.gateway_drain_delay();
+                    if delay.is_zero() {
+                        return Err(Ended::Draining);
+                    }
+                    drain_at = Some(Instant::now() + delay);
+                }
+                () = async {
+                    match drain_at {
+                        Some(at) => time::sleep_until(at).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    return Err(Ended::Draining);
+                }
+                () = async {
                     match expires_at {
                         Some(until) => app.clock.sleep_until(until).await,
                         None => std::future::pending().await,
@@ -818,8 +862,14 @@ impl Connection {
                 item = items.recv() => match item {
                     Ok(item) => self.pass_on(app, item).await?,
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        self.catch_up(app).await?;
-                        self.sync_guest_peers(app).await?;
+                        match self.catch_up(app).await {
+                            Ok(()) => self.sync_guest_peers(app).await?,
+                            Err(Ended::Reload) => {
+                                self.metrics.record_gateway_slow_client_dropped();
+                                return Err(Ended::Reload);
+                            }
+                            Err(other) => return Err(other),
+                        }
                     }
                     Err(broadcast::error::RecvError::Closed) => return Err(Ended::Gone),
                 },
@@ -939,6 +989,7 @@ impl Connection {
                 continue;
             }
             self.send_text(event.frame()).await?;
+            self.metrics.record_events_delivered(1);
         }
         self.seq = now;
         Ok(())
@@ -978,6 +1029,9 @@ impl Connection {
         let visible = self.may_see(&item.target) && !self.is_hidden_workspace_member(&item);
         if wanted && visible && self.bot_allows_scope(item.bot_scope) {
             self.send_text(item.frame).await?;
+            if matches!(item.kind, ItemKind::Event(..)) {
+                self.metrics.record_events_delivered(1);
+            }
             if self.actor.role == Role::Guest
                 && let ItemKind::Signal { presence: Some((member, state)), .. } = item.kind
             {
@@ -1244,7 +1298,11 @@ impl Connection {
     async fn send_text(&mut self, text: Utf8Bytes) -> Result<(), Ended> {
         match time::timeout(PATIENCE, self.socket.send(Frame::Text(text))).await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(_)) | Err(_) => Err(Ended::Gone),
+            Ok(Err(_)) => Err(Ended::Gone),
+            Err(_) => {
+                self.metrics.record_gateway_slow_client_dropped();
+                Err(Ended::Gone)
+            }
         }
     }
 
@@ -1253,6 +1311,13 @@ impl Connection {
         if self.send(frame).await.is_ok() {
             let _ = time::timeout(PATIENCE, self.socket.send(Frame::Close(None))).await;
         }
+    }
+
+    /// Sends RFC 6455 close code `1001` (`Going Away`) during graceful drain so clients reconnect
+    /// and resume from their last event sequence without forcing a full reload.
+    async fn say_draining(mut self) {
+        let close = CloseFrame { code: close_code::AWAY, reason: Utf8Bytes::from_static("server shutting down") };
+        let _ = time::timeout(PATIENCE, self.socket.send(Frame::Close(Some(close)))).await;
     }
 }
 

@@ -1,13 +1,12 @@
 //! What every request shares, and how the server starts.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use axum::Router;
-use axum::http::{Request, Uri};
+use axum::middleware;
 use axum::routing::get;
 use jiff::{SignedDuration, Timestamp};
 use sqlx::postgres::PgPoolOptions;
@@ -15,21 +14,24 @@ use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::{Semaphore, watch};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
-use tower_http::trace::TraceLayer;
 
 use crate::bus::Bus;
+use crate::compliance::ComplianceOptions;
 use crate::config::Config;
 use crate::gateway::{self, Hub};
 use crate::limits::{LimitRules, Limiter};
 use crate::links::{LinkPreviewOptions, LinkRuntime};
 use crate::mail::Mailer;
+use crate::metrics::Metrics;
+use crate::ops::{Drain, DrainConfig};
 use crate::presence::{Presence, PresenceTimings};
 use crate::rpc::Rpc;
+use crate::sso::{SsoOptions, SsoRuntime};
 use crate::storage::Storage;
 use crate::totp::SecretKey;
 use crate::{
-    accounts, admin, apps, bookmarks, channels, drafts, emoji, files, groups, invites, links, members, messages, notify, pins, presence,
-    reminders, saved, scheduled, search, sections, threads, workspaces,
+    accounts, admin, apps, bookmarks, channels, compliance, drafts, emoji, files, groups, invites, links, members, messages, metrics,
+    notify, ops, pins, presence, reminders, saved, scheduled, scim, search, sections, sso, threads, workspaces,
 };
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
@@ -160,6 +162,12 @@ pub struct AppOptions {
     pub search_timeout: Duration,
     /// Timeouts, size limits, cache lifetimes, and test-only targets for link preview fetches.
     pub links: LinkPreviewOptions,
+    /// Readiness timeout and graceful drain timings.
+    pub drain: DrainConfig,
+    /// OpenID Connect settings, operator-verified domains, and outbound fetch policy.
+    pub sso: SsoOptions,
+    /// Timing and TTL settings for message retention, released-hold cleanup, and event log trimming.
+    pub compliance: ComplianceOptions,
 }
 
 impl Default for AppOptions {
@@ -177,6 +185,9 @@ impl Default for AppOptions {
             max_file_bytes: 1024 * 1024 * 1024,
             search_timeout: Duration::from_secs(3),
             links: LinkPreviewOptions::default(),
+            drain: DrainConfig::default(),
+            sso: SsoOptions::default(),
+            compliance: ComplianceOptions::default(),
         }
     }
 }
@@ -216,6 +227,14 @@ pub struct App {
     pub search_timeout: Duration,
     /// Background link preview runtime, TLS config, concurrency limits, and worker wake handle.
     pub links: Arc<LinkRuntime>,
+    /// Bounded Prometheus metrics registry shared by handlers, gateways, and background workers.
+    pub metrics: Arc<Metrics>,
+    /// Readiness and graceful-shutdown coordinator shared across listeners, gateways, and workers.
+    pub drain: Arc<Drain>,
+    /// OpenID Connect runtime, discovery and JWKS caches, and operator-verified domain map.
+    pub sso: Arc<SsoRuntime>,
+    /// Timing and TTL settings for message retention, legal hold cleanup, and event log trimming.
+    pub compliance: ComplianceOptions,
 }
 
 impl App {
@@ -225,7 +244,9 @@ impl App {
     ///
     /// When Postgres, Redis or file storage can't be reached, a migration fails, or configuration is invalid.
     pub async fn start(config: &Config) -> anyhow::Result<Self> {
+        anyhow::ensure!(config.event_log_days >= 1, "RIVET_EVENT_LOG_DAYS must be at least 1.");
         let secret_key = config.secret_key.as_ref().map(SecretKey::from_secret).transpose()?;
+        let sso = SsoOptions::from_config(config)?;
         let mailer = Mailer::from_config(config)?;
         let db = PgPoolOptions::new()
             .max_connections(config.database_connections)
@@ -245,6 +266,12 @@ impl App {
             trusted_proxies: config.trusted_proxies,
             storage: Storage::from_config(config)?,
             max_file_bytes: config.max_file_mb.saturating_mul(1024 * 1024),
+            drain: DrainConfig::from_config(config),
+            sso,
+            compliance: ComplianceOptions {
+                event_log_ttl: Duration::from_secs(u64::from(config.event_log_days).saturating_mul(24 * 60 * 60)),
+                ..ComplianceOptions::default()
+            },
             ..AppOptions::default()
         };
         Ok(Self::with_options(db, bus, options))
@@ -261,12 +288,15 @@ impl App {
     /// inside a Tokio runtime.
     #[must_use]
     pub fn with_options(db: PgPool, bus: Bus, options: AppOptions) -> Self {
+        let metrics = Arc::new(Metrics::new());
+        let drain = Arc::new(Drain::new(options.drain));
         let hub = Arc::new(Hub::new(db.clone()));
         hub.attach(bus.clone());
-        let presence = Arc::new(Presence::start(db.clone(), bus.clone(), options.presence));
+        let presence =
+            Arc::new(Presence::start_with_ops(db.clone(), bus.clone(), options.presence, Arc::clone(&metrics), Arc::clone(&drain)));
         let limits = Limiter::with_prefix(bus.redis_connection(), options.limit_prefix, options.clock.clone(), options.limits);
         tokio::spawn(gateway::listen(bus.clone(), Arc::clone(&hub)));
-        tokio::spawn(files::run_sweep(db.clone(), options.storage.clone()));
+        tokio::spawn(files::run_sweep(db.clone(), options.storage.clone(), Arc::clone(&metrics), Arc::clone(&drain)));
         let app = Self {
             db,
             bus,
@@ -284,12 +314,31 @@ impl App {
             thumbnail_wait: files::THUMBNAIL_WAIT,
             search_timeout: options.search_timeout,
             links: Arc::new(LinkRuntime::new(options.links)),
+            metrics,
+            drain,
+            sso: Arc::new(SsoRuntime::new(options.sso)),
+            compliance: options.compliance,
         };
         // Clone the cheap shared handles into the spawned tasks so each future is `Send + 'static`.
         tokio::spawn(members::expire_statuses(app.clone()));
         tokio::spawn(links::run_worker(app.clone()));
         tokio::spawn(reminders::run_due_work(app.clone()));
+        tokio::spawn(sso::run_sweep(app.clone()));
+        tokio::spawn(compliance::run_retention_worker(app.clone()));
+        tokio::spawn(compliance::run_event_trim_worker(app.clone()));
         app
+    }
+
+    /// Starts a Postgres transaction and records how long acquiring a pool connection took.
+    ///
+    /// # Errors
+    ///
+    /// When Postgres can't open a connection or start the transaction.
+    pub(crate) async fn begin_db(&self) -> sqlx::Result<Transaction<'static, Postgres>> {
+        let started = Instant::now();
+        let tx = self.db.begin().await;
+        self.metrics.observe_db_pool_acquire(started.elapsed());
+        tx
     }
 
     /// The current time according to this server's clock.
@@ -305,7 +354,7 @@ impl App {
     ///
     /// When Postgres can't start the transaction.
     pub async fn snapshot(&self) -> crate::Result<Transaction<'static, Postgres>> {
-        let mut tx = self.db.begin().await?;
+        let mut tx = self.begin_db().await?;
         sqlx::query("set transaction isolation level repeatable read, read only").execute(&mut *tx).await?;
         Ok(tx)
     }
@@ -338,117 +387,36 @@ impl App {
         let rpc = files::routes(rpc);
         let rpc = links::routes(rpc);
         let rpc = emoji::routes(rpc);
+        let rpc = sso::routes(rpc);
+        let rpc = scim::routes(rpc);
         let rpc = threads::routes(rpc);
-        search::routes(rpc)
+        let rpc = search::routes(rpc);
+        compliance::routes(rpc)
+    }
+
+    /// The dedicated Prometheus metrics router, to bind on `RIVET_METRICS_LISTEN` separately from
+    /// [`Self::router`].
+    pub fn metrics_router(&self) -> Router {
+        metrics::router(self.clone())
     }
 
     /// Everything the server answers.
     pub fn router(self) -> Router {
         let rpc = Self::rpc_routes();
         Router::new()
-            .route("/health", get(health))
+            .merge(ops::health_routes())
             .route("/gateway", get(gateway::connect))
-            // Keep gzip off `/files`, `/links/images`, and `/emoji` so streamed downloads and byte ranges keep exact lengths.
+            // Keep gzip off `/files`, `/links/images`, `/emoji`, and `/holds/.../files/...` so streamed downloads keep exact lengths.
             .merge(rpc.into_router().layer(CompressionLayer::new()))
             .merge(apps::http_routes())
             .merge(files::http_routes())
             .merge(links::http_routes())
             .merge(emoji::http_routes())
+            .merge(sso::http_routes())
+            .merge(compliance::http_routes())
+            .merge(scim::http_routes())
             .layer(CatchPanicLayer::new())
-            .layer(TraceLayer::new_for_http().make_span_with(make_http_span))
+            .layer(middleware::from_fn(ops::trace_request))
             .with_state(self)
-    }
-}
-
-/// Builds the tracing span for an incoming HTTP request, redacting webhook secrets from `/hooks/`
-/// URIs so secrets never reach application or access logs.
-fn make_http_span<B>(request: &Request<B>) -> tracing::Span {
-    let uri = redact_uri(request.uri());
-    tracing::info_span!(
-        "request",
-        method = %request.method(),
-        uri = %uri,
-        version = ?request.version(),
-    )
-}
-
-/// Strips the secret path segment and any query string from `/hooks/...` request URIs before
-/// logging. All other paths are returned without allocation.
-pub(crate) fn redact_uri(uri: &Uri) -> Cow<'_, str> {
-    let path = uri.path();
-    if let Some(rest) = path.strip_prefix("/hooks/") {
-        let id = rest.split('/').next().unwrap_or("");
-        if id.is_empty() {
-            return Cow::Borrowed("/hooks/[redacted]");
-        }
-        return Cow::Owned(format!("/hooks/{id}/[redacted]"));
-    }
-    Cow::Borrowed(path)
-}
-
-/// Says whether this server can do its job, for a load balancer to ask.
-async fn health(axum::extract::State(app): axum::extract::State<App>) -> crate::Result<&'static str> {
-    sqlx::query("select 1").execute(&app.db).await?;
-    Ok("ok")
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io;
-    use std::sync::{Arc, Mutex};
-
-    use super::*;
-
-    /// In-memory `MakeWriter` capturing formatted tracing lines for span-redaction assertions.
-    #[derive(Clone, Default)]
-    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
-
-    impl io::Write for LogBuffer {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
-        type Writer = Self;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    /// Verifies `/hooks/{id}/{secret}` never logs its secret segment or query parameters.
-    #[test]
-    fn redact_uri_and_http_span_hide_webhook_secrets() {
-        let secret = "rvw_super_secret_value";
-        let uri: Uri = format!("/hooks/019ae000-0000-7000-8000-000000000001/{secret}?token=leak").parse().unwrap();
-        let redacted = redact_uri(&uri);
-        assert_eq!(redacted, "/hooks/019ae000-0000-7000-8000-000000000001/[redacted]");
-        assert!(!redacted.contains(secret));
-        assert!(!redacted.contains("leak"));
-
-        let request = Request::builder().method("POST").uri(uri).body(()).unwrap();
-        let buffer = LogBuffer::default();
-        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(buffer.clone()).finish();
-        tracing::subscriber::with_default(subscriber, || {
-            let span = make_http_span(&request);
-            let _entered = span.enter();
-            tracing::info!("handled webhook request");
-        });
-        let logged = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-        assert!(logged.contains("/hooks/019ae000-0000-7000-8000-000000000001/[redacted]"), "missing redacted path: {logged}");
-        assert!(!logged.contains(secret), "request span leaked webhook secret: {logged}");
-        assert!(!logged.contains("leak"), "request span leaked query string: {logged}");
-
-        let api: Uri = "/api/messages.post".parse().unwrap();
-        assert_eq!(redact_uri(&api), "/api/messages.post");
-
-        let bare: Uri = "/hooks/".parse().unwrap();
-        assert_eq!(redact_uri(&bare), "/hooks/[redacted]");
     }
 }

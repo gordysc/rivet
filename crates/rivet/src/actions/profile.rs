@@ -270,11 +270,16 @@ impl Action for ListScheduledStatuses {
                 return;
             }
         };
+        let reload_gen = app.profile.scheduled.reload_gen;
         let (id, completion) = app.actions.register(Some(workspace), done);
-        dispatch_list_scheduled_statuses(app, move |app, answer| {
-            app.actions.finish(id);
-            completion.resolve(answer.map_err(ActionError::from));
-        });
+        dispatch_list_scheduled_statuses(
+            app,
+            move |app| app.profile.scheduled.reload_gen == reload_gen,
+            move |app, answer| {
+                app.actions.finish(id);
+                completion.resolve(answer.map_err(ActionError::from));
+            },
+        );
     }
 }
 
@@ -635,13 +640,18 @@ pub(crate) fn dispatch_set_status(
     app.changed();
 }
 
-/// Shared path for `members.listScheduledStatuses`.
+/// Shared path for `members.listScheduledStatuses`, checking workspace and `should_apply` before
+/// mutating [`rivet_client::store::Store`] so superseded answers never overwrite newer state.
 pub(crate) fn dispatch_list_scheduled_statuses(
     app: &mut App,
+    should_apply: impl FnOnce(&App) -> bool + Send + 'static,
     on_done: impl FnOnce(&mut App, Result<ScheduledStatusesOutput, ApiError>) + Send + 'static,
 ) {
+    let workspace = app.home.as_ref().map(|home| home.store.workspace().id);
     app.backend.call(ListScheduledStatusesReq::default(), move |app, answer| {
         if let Ok(output) = &answer
+            && app.home.as_ref().is_some_and(|home| Some(home.store.workspace().id) == workspace)
+            && should_apply(app)
             && let Some(home) = &mut app.home
         {
             let _ = home.store.set_scheduled_statuses(output.clone());

@@ -254,7 +254,7 @@ fn text_snippet_card(home: &Home, k: &Kit, file: &File, ctx: MessageContext) -> 
                 .control_size(ControlSize::Small)
                 .label(format!("Download {}", file.name))
                 .help("Download")
-                .on_press(move |s: &mut App| s.download_workspace_file(dl_file.clone(), false))
+                .on_press(move |s: &mut App| s.download_workspace_file_from(dl_file.clone(), ctx.origin, false))
                 .build(k)
                 .key(format!("{}-text-dl-{id}", ctx.key_prefix)),
         );
@@ -465,7 +465,7 @@ fn media_card(home: &Home, k: &Kit, file: &File, ctx: MessageContext) -> El {
                 Button::new("Open")
                     .variant(ButtonVariant::Neutral)
                     .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut App| s.download_workspace_file(open_file.clone(), true))
+                    .on_press(move |s: &mut App| s.download_workspace_file_from(open_file.clone(), ctx.origin, true))
                     .build(k)
                     .key(format!("{}-open-{id}", ctx.key_prefix)),
             );
@@ -475,7 +475,7 @@ fn media_card(home: &Home, k: &Kit, file: &File, ctx: MessageContext) -> El {
             Button::new("Download")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press(move |s: &mut App| s.download_workspace_file(dl_file.clone(), false))
+                .on_press(move |s: &mut App| s.download_workspace_file_from(dl_file.clone(), ctx.origin, false))
                 .build(k)
                 .key(format!("{}-download-{id}", ctx.key_prefix)),
         );
@@ -565,7 +565,7 @@ fn file_card(home: &Home, k: &Kit, file: &File, ctx: MessageContext) -> El {
                 Button::new("Open")
                     .variant(ButtonVariant::Neutral)
                     .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut App| s.download_workspace_file(open_file.clone(), true))
+                    .on_press(move |s: &mut App| s.download_workspace_file_from(open_file.clone(), ctx.origin, true))
                     .build(k)
                     .key(format!("{}-open-{id}", ctx.key_prefix)),
             );
@@ -575,7 +575,7 @@ fn file_card(home: &Home, k: &Kit, file: &File, ctx: MessageContext) -> El {
             Button::new("Download")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .on_press(move |s: &mut App| s.download_workspace_file(dl_file.clone(), false))
+                .on_press(move |s: &mut App| s.download_workspace_file_from(dl_file.clone(), ctx.origin, false))
                 .build(k)
                 .key(format!("{}-download-{id}", ctx.key_prefix)),
         );

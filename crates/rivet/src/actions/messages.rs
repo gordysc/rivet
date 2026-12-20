@@ -415,7 +415,7 @@ impl Action for ListPins {
         let (id, completion) = app.actions.register(Some(workspace), done);
         dispatch_pins_list(app, self.channel, move |app, answer| {
             app.actions.finish(id);
-            completion.resolve(answer.map_err(ActionError::from));
+            completion.resolve(answer.map(|(output, _)| output).map_err(ActionError::from));
         });
     }
 }
@@ -696,30 +696,49 @@ fn find_message_anywhere(home: &Home, message: MessageId) -> Option<&Message> {
 }
 
 /// Shared path for `messages.history`: fetches a page, folds it into [`rivet_client::store::Store`],
-/// and reports `(page, stored)` where `stored` is `false` when the store refused a stale page.
+/// records file origins when accepted, and reports `(page, stored)` where `stored` is `false` when
+/// the store refused a stale page.
 pub(crate) fn dispatch_history(
     app: &mut App,
     request: History,
     on_done: impl FnOnce(&mut App, Result<(HistoryOutput, bool), ApiError>) + Send + 'static,
 ) {
+    let workspace = app.home.as_ref().map(|home| home.store.workspace().id);
     let req_for_store = request.clone();
     app.backend.call(request, move |app, answer| {
         let mapped = answer.map(|page| {
-            let stored = app.home.as_mut().is_some_and(|home| home.store.add_page(req_for_store, page.clone()));
+            let stored = app.home.as_mut().is_some_and(|home| {
+                if Some(home.store.workspace().id) != workspace {
+                    return false;
+                }
+                let origins = crate::files::collect_message_origins(&page.messages);
+                let ok = home.store.add_page(req_for_store, page.clone());
+                if ok {
+                    for (file_id, origin) in origins {
+                        home.files.record_origin(file_id, origin);
+                    }
+                }
+                ok
+            });
             (page, stored)
         });
         on_done(app, mapped);
     });
 }
 
-/// Shared path for `messages.post`: settles or fails the pending send entry in [`rivet_client::store::Store`].
+/// Shared path for `messages.post`: settles or fails the pending send entry in [`rivet_client::store::Store`]
+/// and records file origins on success.
 pub(crate) fn dispatch_post(app: &mut App, post: Post, on_done: impl FnOnce(&mut App, Result<Message, ApiError>) + Send + 'static) {
+    let workspace = app.home.as_ref().map(|home| home.store.workspace().id);
     let nonce = post.nonce;
     app.backend.call(post, move |app, answer| {
-        if let Some(home) = &mut app.home {
+        if let Some(home) = &mut app.home
+            && Some(home.store.workspace().id) == workspace
+        {
             match &answer {
                 Ok(message) => {
                     home.attach.finish_pending(nonce);
+                    home.files.record_message_origins(message);
                     home.store.post_finished(nonce, message.clone());
                 }
                 Err(error) => home.store.post_failed(nonce, error.clone()),
@@ -799,17 +818,20 @@ pub(crate) fn dispatch_react(
     app.changed();
 }
 
-/// Shared path for `messages.forward`.
+/// Shared path for `messages.forward`, recording forwarded file origins on success.
 pub(crate) fn dispatch_forward(
     app: &mut App,
     request: Forward,
     on_done: impl FnOnce(&mut App, Result<Message, ApiError>) + Send + 'static,
 ) {
+    let workspace = app.home.as_ref().map(|home| home.store.workspace().id);
     let nonce = request.nonce;
     app.backend.call(request, move |app, answer| {
         if let Ok(posted) = &answer
             && let Some(home) = &mut app.home
+            && Some(home.store.workspace().id) == workspace
         {
+            home.files.record_message_origins(posted);
             home.store.post_finished(nonce, posted.clone());
         }
         on_done(app, answer);
@@ -849,19 +871,32 @@ pub(crate) fn dispatch_mark_unread(
     app.changed();
 }
 
-/// Shared path for `pins.list`.
+/// Shared path for `pins.list`, recording pin file origins when the store accepts the snapshot,
+/// and reporting `(output, stored)`.
 pub(crate) fn dispatch_pins_list(
     app: &mut App,
     channel: ChannelId,
-    on_done: impl FnOnce(&mut App, Result<pins::ListOutput, ApiError>) + Send + 'static,
+    on_done: impl FnOnce(&mut App, Result<(pins::ListOutput, bool), ApiError>) + Send + 'static,
 ) {
+    let workspace = app.home.as_ref().map(|home| home.store.workspace().id);
     app.backend.call(pins::List { channel }, move |app, answer| {
-        if let Ok(output) = &answer
-            && let Some(home) = &mut app.home
-        {
-            let _ = home.store.set_pins(channel, output.clone());
-        }
-        on_done(app, answer);
+        let mapped = answer.map(|output| {
+            let stored = app.home.as_mut().is_some_and(|home| {
+                if Some(home.store.workspace().id) != workspace {
+                    return false;
+                }
+                let origins = crate::files::collect_pin_origins(&output.pins);
+                let ok = home.store.set_pins(channel, output.clone());
+                if ok {
+                    for (file_id, origin) in origins {
+                        home.files.record_origin(file_id, origin);
+                    }
+                }
+                ok
+            });
+            (output, stored)
+        });
+        on_done(app, mapped);
     });
 }
 
@@ -906,16 +941,29 @@ pub(crate) fn dispatch_remove_pin(
     app.changed();
 }
 
-/// Shared path for `saved.list`, reporting `(output, stored)` where `stored` is `false` when the
-/// store refused a stale snapshot.
+/// Shared path for `saved.list`, recording saved file origins when accepted and reporting
+/// `(output, stored)` where `stored` is `false` when the store refused a stale snapshot.
 pub(crate) fn dispatch_saved_list(
     app: &mut App,
     request: saved::List,
     on_done: impl FnOnce(&mut App, Result<(saved::ListOutput, bool), ApiError>) + Send + 'static,
 ) {
+    let workspace = app.home.as_ref().map(|home| home.store.workspace().id);
     app.backend.call(request, move |app, answer| {
         let mapped = answer.map(|output| {
-            let stored = app.home.as_mut().is_some_and(|home| home.store.add_saved_page(output.clone()));
+            let stored = app.home.as_mut().is_some_and(|home| {
+                if Some(home.store.workspace().id) != workspace {
+                    return false;
+                }
+                let origins = crate::files::collect_saved_origins(&output.items);
+                let ok = home.store.add_saved_page(output.clone());
+                if ok {
+                    for (file_id, origin) in origins {
+                        home.files.record_origin(file_id, origin);
+                    }
+                }
+                ok
+            });
             (output, stored)
         });
         on_done(app, mapped);

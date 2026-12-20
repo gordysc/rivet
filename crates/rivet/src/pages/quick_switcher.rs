@@ -130,6 +130,7 @@ impl App {
         crate::actions::search::dispatch_files(
             self,
             Files { query, zone, sort: Sort::Relevance, after: None, limit: Some(QUICK_FILE_LIMIT) },
+            move |app| app.quick_switcher.open && app.quick_switcher.request_gen == generation,
             move |app, answer| {
                 if !app.quick_switcher.open || app.quick_switcher.request_gen != generation {
                     return;

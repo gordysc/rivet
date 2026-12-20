@@ -51,10 +51,15 @@ impl Action for ListFiles {
         let query = self.query.map(|q| q.trim().to_owned()).filter(|q| !q.is_empty());
         let req = List { channel: self.channel, from: self.from, kind: self.kind, query, after: self.after };
         let (id, completion) = app.actions.register(Some(workspace), done);
-        dispatch_list(app, req, move |app, answer| {
-            app.actions.finish(id);
-            completion.resolve(answer.map_err(ActionError::from));
-        });
+        dispatch_list(
+            app,
+            req,
+            |_| true,
+            move |app, answer| {
+                app.actions.finish(id);
+                completion.resolve(answer.map_err(ActionError::from));
+            },
+        );
     }
 }
 
@@ -336,13 +341,20 @@ impl Action for DeleteFile {
     }
 }
 
-/// Searches already-loaded timelines, pins, file browser items, and channel details for `file_id`.
+/// Searches already-loaded metadata, timelines, pins, file browser items, search hits, and channel
+/// details for `file_id`.
 fn find_known_file(home: &Home, app: &App, file_id: FileId) -> Option<File> {
+    if let Some(found) = home.files.known_file(file_id) {
+        return Some(found.clone());
+    }
     if let Some(found) = app.file_browser.items.iter().find(|item| item.file.id == file_id) {
         return Some(found.file.clone());
     }
     if let Some(found) = app.details.files.files.iter().find(|f| f.id == file_id) {
         return Some(found.clone());
+    }
+    if let Some(found) = app.search.files.hits.iter().find(|hit| hit.file.id == file_id) {
+        return Some(found.file.clone());
     }
     for entry in home.store.channels() {
         if let Some(timeline) = home.store.timeline(entry.channel.id) {
@@ -367,14 +379,30 @@ fn find_known_file(home: &Home, app: &App, file_id: FileId) -> Option<File> {
 
 // Shared dispatch helpers called by both actions and existing `App` UI methods.
 
-/// Shared path for `files.list`, recording returned share origins in [`crate::files::FilesState`].
-pub(crate) fn dispatch_list(app: &mut App, request: List, on_done: impl FnOnce(&mut App, Result<ListOutput, ApiError>) + Send + 'static) {
+/// Shared path for `files.list`, recording returned share origins and file metadata in
+/// [`crate::files::FilesState`] only when the workspace still matches and `should_apply` allows it.
+pub(crate) fn dispatch_list(
+    app: &mut App,
+    request: List,
+    should_apply: impl FnOnce(&App) -> bool + Send + 'static,
+    on_done: impl FnOnce(&mut App, Result<ListOutput, ApiError>) + Send + 'static,
+) {
+    let workspace = app.home.as_ref().map(|home| home.store.workspace().id);
     app.backend.call(request, move |app, answer| {
         if let Ok(page) = &answer
+            && app.home.as_ref().is_some_and(|home| Some(home.store.workspace().id) == workspace)
+            && should_apply(app)
             && let Some(home) = &mut app.home
         {
             for share in &page.shares {
                 home.files.record_origin(share.file, FileOrigin::from_share(share));
+            }
+            for file in &page.files {
+                let share_lost = page.shares.iter().any(|s| s.file == file.id)
+                    && !page.shares.iter().any(|s| s.file == file.id && !home.files.is_channel_lost(s.channel));
+                if !share_lost {
+                    home.files.record_file(file.clone());
+                }
             }
         }
         on_done(app, answer);

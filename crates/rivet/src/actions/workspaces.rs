@@ -2,7 +2,7 @@
 
 use rivet_core::member::Member;
 use rivet_core::workspace::{Boot, Create, Role, Workspace, WorkspaceEntry};
-use rivet_core::{ApiError, Empty, MemberId, WorkspaceId};
+use rivet_core::{ApiError, Empty, ErrorCode, MemberId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 
 use crate::actions::no_secret::impl_no_secret;
@@ -150,7 +150,7 @@ impl Action for OpenWorkspace {
             return;
         }
         let (id, completion) = app.actions.register(None, done);
-        dispatch_open(app, self.workspace, false, move |app, answer| {
+        dispatch_open(app, self.workspace, false, Some(id), move |app, answer| {
             app.actions.finish(id);
             completion.resolve(answer);
         });
@@ -318,16 +318,59 @@ pub(crate) fn dispatch_create(
     });
 }
 
-/// Shared path for `workspaces.boot` when opening `workspace`: loads the target workspace without
-/// disturbing the currently open workspace until the boot succeeds, then switches the window and
-/// gateway cleanly.
+/// Shared path for opening `workspace`: loads from the encrypted disk cache first when
+/// available, or falls back to `workspaces.boot` without disturbing the currently open workspace
+/// until it succeeds.
+///
+/// Guarantees `on_done` runs at most once: on disk cache hit, on server boot completion or error,
+/// or with [`ActionError::workspace_changed`] if a newer workspace switch replaces this attempt.
 pub(crate) fn dispatch_open(
     app: &mut App,
     id: WorkspaceId,
     ui_feedback: bool,
+    action_id: Option<u64>,
     on_done: impl FnOnce(&mut App, Result<OpenWorkspaceOutput, ActionError>) + Send + 'static,
 ) {
-    let attempt = app.begin_workspace_switch(ui_feedback);
+    let attempt = app.begin_workspace_switch(ui_feedback, action_id);
+    if let (Some(store_cfg), Some((server, account))) = (app.cache_store.clone(), app.cache_identity()) {
+        app.backend.background(
+            move || crate::cache::load_existing_workspace(&store_cfg, &server, account, id),
+            move |app, loaded| {
+                if let Some(loaded) = loaded {
+                    if !app.is_active_switch(attempt) {
+                        on_done(app, Err(ActionError::workspace_changed()));
+                        return;
+                    }
+                    if app.open_workspace_from_cache(id, loaded) {
+                        let _ = app.finish_workspace_switch_attempt(attempt);
+                        if let Some(home) = &app.home {
+                            let output = OpenWorkspaceOutput { workspace: home.store.workspace().clone(), me: home.store.me().id };
+                            on_done(app, Ok(output));
+                        } else {
+                            on_done(app, Err(ActionError::workspace_changed()));
+                        }
+                        return;
+                    }
+                } else if !app.is_active_switch(attempt) {
+                    on_done(app, Err(ActionError::workspace_changed()));
+                    return;
+                }
+                dispatch_boot_workspace(app, id, attempt, ui_feedback, on_done);
+            },
+        );
+        return;
+    }
+    dispatch_boot_workspace(app, id, attempt, ui_feedback, on_done);
+}
+
+/// Calls `workspaces.boot` for `id` under tracked switch `attempt` when no cached copy was opened.
+fn dispatch_boot_workspace(
+    app: &mut App,
+    id: WorkspaceId,
+    attempt: u64,
+    ui_feedback: bool,
+    on_done: impl FnOnce(&mut App, Result<OpenWorkspaceOutput, ActionError>) + Send + 'static,
+) {
     app.backend.call_in(id, Boot {}, move |app, answer| {
         if !app.finish_workspace_switch_attempt(attempt) {
             on_done(app, Err(ActionError::workspace_changed()));
@@ -340,6 +383,9 @@ pub(crate) fn dispatch_open(
                 on_done(app, Ok(output));
             }
             Err(error) => {
+                if matches!(error.code, ErrorCode::Forbidden | ErrorCode::NotFound) {
+                    app.removed_from_workspace(id, None);
+                }
                 if ui_feedback {
                     // The notice would be gone before anyone who's signing in had read it.
                     if app.home.is_none() {

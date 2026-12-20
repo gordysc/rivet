@@ -184,6 +184,7 @@ impl App {
         crate::actions::search::dispatch_messages(
             self,
             Messages { query: raw.clone(), zone: zone.clone(), sort, after: None, limit: Some(SEARCH_PAGE) },
+            move |app| app.search.is_open() && app.search.request_gen == generation,
             move |app, answer| {
                 if !app.search.is_open() || app.search.request_gen != generation {
                     return;
@@ -207,6 +208,7 @@ impl App {
         crate::actions::search::dispatch_files(
             self,
             Files { query: raw, zone, sort, after: None, limit: Some(SEARCH_PAGE) },
+            move |app| app.search.is_open() && app.search.request_gen == generation,
             move |app, answer| {
                 if !app.search.is_open() || app.search.request_gen != generation {
                     return;
@@ -275,6 +277,7 @@ impl App {
                 crate::actions::search::dispatch_messages(
                     self,
                     Messages { query, zone, sort, after: Some(after), limit: Some(SEARCH_PAGE) },
+                    move |app| app.search.is_open() && app.search.request_gen == generation,
                     move |app, answer| {
                         if !app.search.is_open() || app.search.request_gen != generation {
                             return;
@@ -306,6 +309,7 @@ impl App {
                 crate::actions::search::dispatch_files(
                     self,
                     Files { query, zone, sort, after: Some(after), limit: Some(SEARCH_PAGE) },
+                    move |app| app.search.is_open() && app.search.request_gen == generation,
                     move |app, answer| {
                         if !app.search.is_open() || app.search.request_gen != generation {
                             return;

@@ -44,11 +44,14 @@ use sqlx::PgConnection;
 use tokio::sync::Notify;
 use tokio::time;
 use tokio_rustls::TlsConnector;
+use tracing::Instrument as _;
 
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::channels::access;
-use crate::links::fetch::{FetchConfig, FetchLimiter, ProcessedImage, build_tls_connector, fetch_html, fetch_image};
+pub(crate) use crate::links::fetch::build_tls_connector;
+use crate::links::fetch::{FetchConfig, FetchLimiter, ProcessedImage, fetch_html, fetch_image};
+use crate::metrics::Worker;
 use crate::rpc::Rpc;
 use crate::storage::Storage;
 use crate::{App, Result, files, messages};
@@ -706,22 +709,33 @@ struct ClaimedJob {
 /// Background worker loop that claims due `link_fetch_jobs`, spawns bounded fetches, and sweeps
 /// expired cache rows and unreferenced preview images.
 pub(crate) async fn run_worker(app: App) {
+    let _worker_guard = app.drain.track_worker();
     let mut last_sweep = app.now();
     loop {
-        if app.db.is_closed() {
+        if app.db.is_closed() || app.drain.is_stopping() {
             return;
         }
         let now = app.now();
+        // Indexed `min(available_at)` read on `link_fetch_jobs_available` reports backlog age even
+        // when all fetch slots are occupied.
+        if let Ok(oldest_due) = oldest_due_job_age(&app, now).await {
+            app.metrics.set_worker_oldest_due_age(Worker::LinkPreviews, oldest_due);
+        }
         // Claim only what can start at once, so that no lease runs out while a job waits for a slot.
         let room = app.links.limiter.free().min(CLAIM_BATCH);
         let claimed = match claim_jobs(&app, now, room).await {
             Ok(jobs) => jobs,
             Err(error) => {
-                if app.db.is_closed() {
+                if app.db.is_closed() || app.drain.is_stopping() {
                     return;
                 }
+                app.metrics.record_worker_run(Worker::LinkPreviews, false);
                 tracing::warn!(%error, "link preview worker failed to claim jobs");
-                time::sleep(app.links.options.poll_interval).await;
+                tokio::select! {
+                    biased;
+                    () = app.drain.wait_stopping() => return,
+                    () = time::sleep(app.links.options.poll_interval) => {}
+                }
                 continue;
             }
         };
@@ -739,9 +753,17 @@ pub(crate) async fn run_worker(app: App) {
                 continue;
             };
             let app_clone = app.clone();
+            // Track each spawned fetch job so graceful drain waits for in-flight fetches to finish.
+            let job_guard = app.drain.track_worker();
             tokio::spawn(async move {
-                if let Err(error) = process_job(&app_clone, job).await {
-                    tracing::warn!(%error, "link preview job failed");
+                let _job_guard = job_guard;
+                let span = tracing::info_span!("worker.run", worker = Worker::LinkPreviews.as_str());
+                match process_job(&app_clone, job).instrument(span).await {
+                    Ok(()) => app_clone.metrics.record_worker_run(Worker::LinkPreviews, true),
+                    Err(error) => {
+                        app_clone.metrics.record_worker_run(Worker::LinkPreviews, false);
+                        tracing::warn!(%error, "link preview job failed");
+                    }
                 }
                 // Free the slot before waking the worker, so that the worker sees it.
                 drop(permit);
@@ -751,8 +773,13 @@ pub(crate) async fn run_worker(app: App) {
 
         if now.duration_since(last_sweep) >= SignedDuration::try_from(SWEEP_INTERVAL).unwrap_or(SignedDuration::from_secs(600)) {
             last_sweep = now;
-            if let Err(error) = sweep_once(&app).await {
-                tracing::warn!(%error, "link preview sweep failed");
+            let span = tracing::info_span!("worker.run", worker = Worker::LinkPreviewSweep.as_str());
+            match sweep_once(&app).instrument(span).await {
+                Ok(()) => app.metrics.record_worker_run(Worker::LinkPreviewSweep, true),
+                Err(error) => {
+                    app.metrics.record_worker_run(Worker::LinkPreviewSweep, false);
+                    tracing::warn!(%error, "link preview sweep failed");
+                }
             }
         }
 
@@ -761,10 +788,21 @@ pub(crate) async fn run_worker(app: App) {
         }
         let next_poll = add_duration(app.now(), app.links.options.poll_interval);
         tokio::select! {
+            biased;
+            () = app.drain.wait_stopping() => return,
             () = app.links.wake.notified() => {}
             () = app.clock.sleep_until(next_poll) => {}
         }
     }
+}
+
+/// Reads the age of the oldest due `link_fetch_jobs` row via the `link_fetch_jobs_available` index.
+async fn oldest_due_job_age(app: &App, now: Timestamp) -> sqlx::Result<Duration> {
+    let oldest: Option<jiff_sqlx::Timestamp> = sqlx::query_scalar("select min(available_at) from link_fetch_jobs where available_at <= $1")
+        .bind(jiff_sqlx::Timestamp::from(now))
+        .fetch_one(&app.db)
+        .await?;
+    Ok(oldest.map_or(Duration::ZERO, |due| Duration::try_from(now.duration_since(due.to_jiff())).unwrap_or(Duration::ZERO)))
 }
 
 /// Atomically claims up to `limit` due jobs across competing servers using `for update skip locked`

@@ -35,10 +35,12 @@ use rivet_core::{ApiError, ChannelId, Event, MemberId, WorkspaceId, markup};
 use sqlx::types::Json;
 use sqlx::{PgConnection, Postgres, QueryBuilder};
 use tokio::time::{self, MissedTickBehavior};
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
+use crate::metrics::Worker;
 use crate::rpc::Rpc;
 use crate::{App, Error, Result, scheduled_statuses};
 
@@ -115,19 +117,19 @@ pub fn routes(rpc: Rpc) -> Rpc {
 #[derive(Debug, sqlx::FromRow)]
 pub(crate) struct MemberRow {
     /// Member ID.
-    id: MemberId,
+    pub(crate) id: MemberId,
     /// Display name shown in mentions and headers.
-    display_name: String,
+    pub(crate) display_name: String,
     /// Full name.
-    full_name: String,
+    pub(crate) full_name: String,
     /// Job title, empty when unset.
-    title: String,
+    pub(crate) title: String,
     /// Pronouns, empty when unset.
     pronouns: String,
     /// Phone number, empty when unset.
-    phone: String,
+    pub(crate) phone: String,
     /// Canonical IANA time zone name, or `None` when unset.
-    time_zone: Option<String>,
+    pub(crate) time_zone: Option<String>,
     /// Status emoji short name, empty when unset.
     status_emoji: String,
     /// Status note, empty when unset.
@@ -619,7 +621,7 @@ pub(crate) fn check_line(value: &str, max: usize, label: &str, required: bool) -
 }
 
 /// Validates and canonicalizes an IANA time zone name; an empty string clears it to `None`.
-fn check_time_zone(value: &str) -> Result<Option<String>> {
+pub(crate) fn check_time_zone(value: &str) -> Result<Option<String>> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -976,20 +978,35 @@ async fn set_dnd(app: App, actor: Actor, req: SetDnd) -> Result<Member> {
 /// order identical to live requests. After downtime, backlogs drain in batches without waiting
 /// between them.
 pub async fn expire_statuses(app: App) {
+    let _worker_guard = app.drain.track_worker();
     let mut tick = time::interval(EXPIRE_INTERVAL);
     // Avoid firing back-to-back ticks if a large backlog took longer than one interval.
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
-        tick.tick().await;
+        tokio::select! {
+            biased;
+            () = app.drain.wait_stopping() => return,
+            _ = tick.tick() => {}
+        }
         loop {
-            match clear_expired_pass(&app).await {
-                Ok(Pass::Done) => break,
-                Ok(Pass::More) => {}
+            if app.drain.is_stopping() || app.db.is_closed() {
+                return;
+            }
+            let span = tracing::info_span!("worker.run", worker = Worker::StatusExpiry.as_str());
+            match clear_expired_pass(&app).instrument(span).await {
+                Ok(Pass::Done) => {
+                    app.metrics.record_worker_run(Worker::StatusExpiry, true);
+                    break;
+                }
+                Ok(Pass::More) => {
+                    app.metrics.record_worker_run(Worker::StatusExpiry, true);
+                }
                 Err(Error::Internal(error)) if app.db.is_closed() => {
                     tracing::debug!(error = format!("{error:#}"), "stopping status expiry loop");
                     return;
                 }
                 Err(error) => {
+                    app.metrics.record_worker_run(Worker::StatusExpiry, false);
                     tracing::warn!(%error, "couldn't clear expired statuses");
                     break;
                 }
@@ -1011,8 +1028,8 @@ enum Pass {
 async fn clear_expired_pass(app: &App) -> Result<Pass> {
     let now = app.now();
     let now_sql = jiff_sqlx::Timestamp::from(now);
-    let workspaces: Vec<WorkspaceId> = sqlx::query_scalar(
-        "select workspace_id
+    let workspaces: Vec<(WorkspaceId, jiff_sqlx::Timestamp)> = sqlx::query_as(
+        "select workspace_id, min(status_until)
            from members
           where status_until <= $1
             and not exists (
@@ -1027,6 +1044,11 @@ async fn clear_expired_pass(app: &App) -> Result<Pass> {
     .bind(EXPIRE_WORKSPACES)
     .fetch_all(&app.db)
     .await?;
+    let oldest_due = workspaces
+        .first()
+        .map(|(_, due)| Duration::try_from(now.duration_since(due.to_jiff())).unwrap_or(Duration::ZERO))
+        .unwrap_or(Duration::ZERO);
+    app.metrics.set_worker_oldest_due_age(Worker::StatusExpiry, oldest_due);
     if workspaces.is_empty() {
         return Ok(Pass::Done);
     }
@@ -1034,7 +1056,10 @@ async fn clear_expired_pass(app: &App) -> Result<Pass> {
     let hit_workspace_limit = workspaces.len() >= EXPIRE_WORKSPACES as usize;
     let mut cleared = 0usize;
     let mut full_batch = false;
-    for workspace in workspaces {
+    for (workspace, _) in workspaces {
+        if app.drain.is_stopping() {
+            return Ok(Pass::Done);
+        }
         // `let else` skips any workspace currently locked by another server or live write.
         let Some(mut change) = Change::try_begin(app, workspace).await? else { continue };
         let rows: Vec<MemberRow> = sqlx::query_as(concat!(

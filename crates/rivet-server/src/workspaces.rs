@@ -1,16 +1,17 @@
 //! Workspaces and the people in them.
 
 use jiff::Timestamp;
+use rivet_core::compliance::RetentionPolicy;
 use rivet_core::workspace::{Boot, BootOutput, Create, EditWindow, Role, WhoCan, Workspace, WorkspaceEntry, WorkspaceSettings};
 use rivet_core::{AccountId, ApiError, ChannelId, EventSeq, FileId, MemberId, OrgId, WorkspaceId};
 use sqlx::{PgConnection, PgPool};
 
-use crate::accounts::fetch_account;
+use crate::accounts::{fetch_account, lock_account};
 use crate::auth::{Actor, SignedIn};
 use crate::change::Change;
 use crate::members::{MemberRow, member_columns};
 use crate::rpc::Rpc;
-use crate::{App, Result, channels, emoji, groups, members, notify, sections, threads};
+use crate::{App, Result, channels, emoji, groups, members, notify, scim, sections, threads};
 
 /// The channels every workspace starts with, and what they're for.
 const FIRST_CHANNELS: [(&str, &str); 2] =
@@ -53,6 +54,8 @@ struct WorkspaceRow {
     allowed_domains: Vec<String>,
     /// Whether external link previews are fetched in this workspace.
     link_previews: bool,
+    /// Workspace default message retention in days (`None` = keep forever).
+    message_retention_days: Option<i32>,
     /// Creation time.
     created_at: jiff_sqlx::Timestamp,
 }
@@ -75,6 +78,7 @@ impl From<WorkspaceRow> for Workspace {
                 message_edit_window: EditWindow::from_db_secs(row.message_edit_window_secs),
                 allowed_domains: row.allowed_domains,
                 link_previews: row.link_previews,
+                message_retention: RetentionPolicy::from_workspace_db(row.message_retention_days),
             },
             created_at: row.created_at.to_jiff(),
         }
@@ -102,6 +106,8 @@ struct SettingsRow {
     allowed_domains: Vec<String>,
     /// Whether external link previews are fetched in this workspace.
     link_previews: bool,
+    /// Workspace default message retention in days (`None` = keep forever).
+    message_retention_days: Option<i32>,
 }
 
 /// Reads a workspace's settings on an existing connection or transaction.
@@ -112,7 +118,8 @@ struct SettingsRow {
 pub(crate) async fn fetch_settings(db: &mut PgConnection, id: WorkspaceId) -> Result<WorkspaceSettings> {
     let row: SettingsRow = sqlx::query_as(
         "select who_can_create_channels, who_can_invite, who_can_mention_everyone,
-                who_can_manage_groups, who_can_add_emoji, who_can_manage_apps, message_edit_window_secs, allowed_domains, link_previews
+                who_can_manage_groups, who_can_add_emoji, who_can_manage_apps, message_edit_window_secs, allowed_domains,
+                link_previews, message_retention_days
            from workspaces where id = $1",
     )
     .bind(id)
@@ -128,6 +135,7 @@ pub(crate) async fn fetch_settings(db: &mut PgConnection, id: WorkspaceId) -> Re
         message_edit_window: EditWindow::from_db_secs(row.message_edit_window_secs),
         allowed_domains: row.allowed_domains,
         link_previews: row.link_previews,
+        message_retention: RetentionPolicy::from_workspace_db(row.message_retention_days),
     })
 }
 
@@ -146,6 +154,9 @@ async fn create(app: App, caller: SignedIn, req: Create) -> Result<WorkspaceEntr
     let mut tx = app.db.begin().await?;
     let org = match req.org_id {
         Some(org) => {
+            // Tier 3 (`accounts ... for update`) before reading `scim_users` (Tier 4) and locking
+            // the new workspace (Tier 5), matching the global lock order.
+            lock_account(&mut tx, caller.account).await?;
             let manages: bool = sqlx::query_scalar(
                 "select exists(select from org_members where org_id = $1 and account_id = $2 and role in ('admin', 'owner'))",
             )
@@ -156,11 +167,14 @@ async fn create(app: App, caller: SignedIn, req: Create) -> Result<WorkspaceEntr
             if !manages {
                 return Err(ApiError::forbidden("Only an organisation's admins can add workspaces to it.").into());
             }
+            if scim::is_deactivated_in_org(&mut tx, org, caller.account).await? {
+                return Err(ApiError::forbidden("Your access to this organisation has ended. Ask an admin to reactivate you.").into());
+            }
             org
         }
         None => {
             let org = OrgId::new();
-            sqlx::query("insert into organizations (id, name) values ($1, $2)").bind(org).bind(name).execute(&mut *tx).await?;
+            insert_org_with_slug(&mut tx, org, name).await?;
             sqlx::query("insert into org_members (org_id, account_id, role) values ($1, $2, 'owner')")
                 .bind(org)
                 .bind(caller.account)
@@ -186,15 +200,42 @@ async fn create(app: App, caller: SignedIn, req: Create) -> Result<WorkspaceEntr
     entry(&app.db, caller.account, id, now).await
 }
 
-/// Adds a workspace, with a slug made from its name that no other has.
-async fn insert_with_slug(db: &mut PgConnection, id: WorkspaceId, org: OrgId, name: &str) -> Result<()> {
+/// Turns a display name into a lowercase ASCII slug stem, falling back to `fallback`.
+fn slug_base(name: &str, fallback: &str) -> String {
     let mut base: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
     while base.contains("--") {
         base = base.replace("--", "-");
     }
-    let base = base.trim_matches('-');
-    let base = if base.is_empty() { "workspace" } else { base };
-    let mut slug = base.to_owned();
+    let trimmed = base.trim_matches('-');
+    if trimmed.is_empty() { fallback.to_owned() } else { trimmed.to_owned() }
+}
+
+/// Adds an organisation with a unique slug derived from its name.
+///
+/// Retries with random numeric suffixes on slug collision, then falls back to the full UUIDv7
+/// before returning a clear conflict error so creation can never loop forever.
+async fn insert_org_with_slug(db: &mut PgConnection, id: OrgId, name: &str) -> Result<()> {
+    let base = slug_base(name, "org");
+    let mut slug = base.clone();
+    for attempt in 0..=16 {
+        let added = sqlx::query("insert into organizations (id, name, slug) values ($1, $2, $3) on conflict (slug) do nothing")
+            .bind(id)
+            .bind(name)
+            .bind(&slug)
+            .execute(&mut *db)
+            .await?;
+        if added.rows_affected() == 1 {
+            return Ok(());
+        }
+        slug = if attempt < 15 { format!("{base}-{}", rand::random_range(1000..100_000)) } else { format!("{base}-{}", id.0.simple()) };
+    }
+    Err(ApiError::conflict("Couldn't pick a unique address for that organisation. Try a different name.").into())
+}
+
+/// Adds a workspace, with a slug made from its name that no other has.
+async fn insert_with_slug(db: &mut PgConnection, id: WorkspaceId, org: OrgId, name: &str) -> Result<()> {
+    let base = slug_base(name, "workspace");
+    let mut slug = base.clone();
     loop {
         let added = sqlx::query("insert into workspaces (id, org_id, name, slug) values ($1, $2, $3, $4) on conflict (slug) do nothing")
             .bind(id)
@@ -426,7 +467,7 @@ pub(crate) async fn fetch_workspace(db: &mut PgConnection, id: WorkspaceId) -> R
     let row: WorkspaceRow = sqlx::query_as(
         "select id, org_id, name, slug, icon_file_id, who_can_create_channels, who_can_invite,
                 who_can_mention_everyone, who_can_manage_groups, who_can_add_emoji, who_can_manage_apps, message_edit_window_secs,
-                allowed_domains, link_previews, created_at
+                allowed_domains, link_previews, message_retention_days, created_at
            from workspaces where id = $1",
     )
     .bind(id)
@@ -458,7 +499,7 @@ pub async fn entries(db: &PgPool, account: AccountId, now: Timestamp) -> Result<
     let rows: Vec<EntryRow> = sqlx::query_as(
         "select w.id, w.org_id, w.name, w.slug, w.icon_file_id, w.who_can_create_channels, w.who_can_invite,
                 w.who_can_mention_everyone, w.who_can_manage_groups, w.who_can_add_emoji, w.who_can_manage_apps, w.message_edit_window_secs,
-                w.allowed_domains, w.link_previews, w.created_at,
+                w.allowed_domains, w.link_previews, w.message_retention_days, w.created_at,
                 o.name as org_name, m.id as member_id, m.role
            from members m join workspaces w on w.id = m.workspace_id join organizations o on o.id = w.org_id
           where m.account_id = $1

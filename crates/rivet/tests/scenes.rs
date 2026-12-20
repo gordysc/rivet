@@ -1190,6 +1190,12 @@ fn tab_shift_tab_and_arrows_navigate_the_sidebar() {
     assert_eq!(focused_key(&runtime).as_deref(), Some("find"));
 
     key(&mut runtime, Key::Tab);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("sidebar-later"));
+
+    key(&mut runtime, Key::Tab);
+    assert_eq!(focused_key(&runtime).as_deref(), Some("sidebar-files"));
+
+    key(&mut runtime, Key::Tab);
     assert_eq!(focused_key(&runtime).as_deref(), Some("filter-unread"));
 
     key(&mut runtime, Key::Tab);
@@ -1207,7 +1213,7 @@ fn tab_shift_tab_and_arrows_navigate_the_sidebar() {
     assert_eq!(focused_key(&runtime).as_deref(), Some(format!("channel-{}", ordered[1]).as_str()));
 
     // Shift+Tab leaves the roving channel list onto the Hardware section header, then skips back
-    // over the rest of the channel focus group to the Starred header, new-section, filter, and find.
+    // over the rest of the channel focus group to the Starred header, new-section, filter, Files, Later, and find.
     key_mods(&mut runtime, Key::Tab, Mods { shift: true, ..Mods::default() });
     assert_eq!(focused_key(&runtime).as_deref(), Some(format!("section-header-{first_custom}").as_str()));
 
@@ -1219,6 +1225,12 @@ fn tab_shift_tab_and_arrows_navigate_the_sidebar() {
 
     key_mods(&mut runtime, Key::Tab, Mods { shift: true, ..Mods::default() });
     assert_eq!(focused_key(&runtime).as_deref(), Some("filter-unread"));
+
+    key_mods(&mut runtime, Key::Tab, Mods { shift: true, ..Mods::default() });
+    assert_eq!(focused_key(&runtime).as_deref(), Some("sidebar-files"));
+
+    key_mods(&mut runtime, Key::Tab, Mods { shift: true, ..Mods::default() });
+    assert_eq!(focused_key(&runtime).as_deref(), Some("sidebar-later"));
 
     key_mods(&mut runtime, Key::Tab, Mods { shift: true, ..Mods::default() });
     assert_eq!(focused_key(&runtime).as_deref(), Some("find"));

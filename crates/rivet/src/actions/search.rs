@@ -5,8 +5,9 @@ use rivet_core::search::{Files, FilesOutput, Messages, MessagesOutput, Query, Qu
 use serde::{Deserialize, Serialize};
 
 use crate::actions::no_secret::impl_no_secret;
-use crate::actions::{Action, ActionError, Effect, call_workspace_api};
+use crate::actions::{Action, ActionError, Effect, call_workspace_api, require_workspace};
 use crate::app::App;
+use crate::files::FileOrigin;
 
 /// Searches messages in readable channels via `search.messages`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +36,13 @@ impl Action for SearchMessages {
     type Output = MessagesOutput;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        let workspace = match require_workspace(app) {
+            Ok(id) => id,
+            Err(error) => {
+                done(Err(error));
+                return;
+            }
+        };
         let query = self.query.trim().to_owned();
         if Query::parse(&query).is_empty() {
             done(Err(ActionError::invalid("Enter a search query.")));
@@ -42,7 +50,16 @@ impl Action for SearchMessages {
         }
         let zone = self.zone.or_else(|| app.zone.iana_name().map(str::to_owned));
         let req = Messages { query, zone, sort: self.sort, after: self.after, limit: self.limit };
-        call_workspace_api(app, req, |_, answer| answer.map_err(ActionError::from), done);
+        let (id, completion) = app.actions.register(Some(workspace), done);
+        dispatch_messages(
+            app,
+            req,
+            |_| true,
+            move |app, answer| {
+                app.actions.finish(id);
+                completion.resolve(answer.map_err(ActionError::from));
+            },
+        );
     }
 }
 
@@ -73,6 +90,13 @@ impl Action for SearchFiles {
     type Output = FilesOutput;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        let workspace = match require_workspace(app) {
+            Ok(id) => id,
+            Err(error) => {
+                done(Err(error));
+                return;
+            }
+        };
         let query = self.query.trim().to_owned();
         if Query::parse(&query).is_empty() {
             done(Err(ActionError::invalid("Enter a search query.")));
@@ -80,7 +104,16 @@ impl Action for SearchFiles {
         }
         let zone = self.zone.or_else(|| app.zone.iana_name().map(str::to_owned));
         let req = Files { query, zone, sort: self.sort, after: self.after, limit: self.limit };
-        call_workspace_api(app, req, |_, answer| answer.map_err(ActionError::from), done);
+        let (id, completion) = app.actions.register(Some(workspace), done);
+        dispatch_files(
+            app,
+            req,
+            |_| true,
+            move |app, answer| {
+                app.actions.finish(id);
+                completion.resolve(answer.map_err(ActionError::from));
+            },
+        );
     }
 }
 
@@ -113,22 +146,54 @@ impl Action for QuickSearch {
 
 // Shared dispatch helpers called by both actions and existing `App` search pages.
 
-/// Shared path for `search.messages`.
+/// Shared path for `search.messages`, recording message file origins when the workspace still
+/// matches and `should_apply` allows it.
 pub(crate) fn dispatch_messages(
     app: &mut App,
     request: Messages,
+    should_apply: impl FnOnce(&App) -> bool + Send + 'static,
     on_done: impl FnOnce(&mut App, Result<MessagesOutput, ApiError>) + Send + 'static,
 ) {
-    app.backend.call(request, on_done);
+    let workspace = app.home.as_ref().map(|home| home.store.workspace().id);
+    app.backend.call(request, move |app, answer| {
+        if let Ok(page) = &answer
+            && app.home.as_ref().is_some_and(|home| Some(home.store.workspace().id) == workspace)
+            && should_apply(app)
+            && let Some(home) = &mut app.home
+        {
+            for hit in &page.hits {
+                home.files.record_message_origins(&hit.message);
+            }
+        }
+        on_done(app, answer);
+    });
 }
 
-/// Shared path for `search.files`.
+/// Shared path for `search.files`, recording file origins and metadata when the workspace still
+/// matches and `should_apply` allows it so returned files can be downloaded safely.
 pub(crate) fn dispatch_files(
     app: &mut App,
     request: Files,
+    should_apply: impl FnOnce(&App) -> bool + Send + 'static,
     on_done: impl FnOnce(&mut App, Result<FilesOutput, ApiError>) + Send + 'static,
 ) {
-    app.backend.call(request, on_done);
+    let workspace = app.home.as_ref().map(|home| home.store.workspace().id);
+    app.backend.call(request, move |app, answer| {
+        if let Ok(page) = &answer
+            && app.home.as_ref().is_some_and(|home| Some(home.store.workspace().id) == workspace)
+            && should_apply(app)
+            && let Some(home) = &mut app.home
+        {
+            for hit in &page.hits {
+                let origin = FileOrigin { channel: hit.channel.id, message: hit.message, thread: hit.thread, seq: hit.seq };
+                home.files.record_origin(hit.file.id, origin);
+                if !home.files.is_channel_lost(hit.channel.id) {
+                    home.files.record_file(hit.file.clone());
+                }
+            }
+        }
+        on_done(app, answer);
+    });
 }
 
 /// Shared path for `search.quick`.

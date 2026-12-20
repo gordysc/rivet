@@ -18,6 +18,8 @@ rivet-core = { workspace = true, features = ["sqlx"] }
 anyhow.workspace = true
 # Password hashing.
 argon2.workspace = true
+# Asymmetric JWS signature verification (RS256/ES256/EdDSA) for OpenID Connect ID tokens.
+aws-lc-rs.workspace = true
 # HTTP and WebSockets.
 axum.workspace = true
 # Tokens as text.

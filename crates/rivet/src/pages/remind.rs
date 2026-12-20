@@ -212,31 +212,60 @@ pub fn overlay(app: &App, home: &Home, ui: &mut Ui<'_>) {
 
 impl App {
     /// Fetches the member's reminders (`reminders.list`) with exponential backoff on failure.
+    ///
+    /// Tracks a monotonic request generation so a superseded open-only response can never erase
+    /// completed reminders after "Show completed" has been requested or loaded.
     pub(crate) fn load_reminders(&mut self, include_completed: bool) {
         let now = self.now;
         let Some(home) = &mut self.home else { return };
-        let already_loaded = if include_completed { home.later.completed_reminders_loaded } else { home.store.reminders_loaded() };
+        let already_loaded = if include_completed {
+            home.later.completed_reminders_loaded
+        } else {
+            home.store.reminders_loaded() || home.later.completed_reminders_loaded
+        };
         if already_loaded {
             home.later.reminders_retry = None;
+            return;
+        }
+        if !include_completed && home.later.show_completed_reminders {
             return;
         }
         if home.later.reminders_retry.is_some_and(|retry| !retry.ready(now)) {
             return;
         }
+        home.later.reminders_request_gen = home.later.reminders_request_gen.wrapping_add(1);
+        let request_gen = home.later.reminders_request_gen;
         home.later.reminders_retry.get_or_insert_with(LaterRetry::in_flight).next_at = None;
-        crate::actions::later::dispatch_list_reminders(self, include_completed, move |app, answer| {
-            let now = app.now;
-            let Some(home) = &mut app.home else { return };
-            let stored = answer.is_ok() && home.store.reminders_loaded();
-            if stored {
-                if include_completed {
-                    home.later.completed_reminders_loaded = true;
+        crate::actions::later::dispatch_list_reminders(
+            self,
+            include_completed,
+            move |app| {
+                app.home.as_ref().is_some_and(|home| {
+                    home.later.reminders_request_gen == request_gen
+                        && (include_completed || (!home.later.completed_reminders_loaded && !home.later.show_completed_reminders))
+                })
+            },
+            move |app, answer| {
+                let now = app.now;
+                let Some(home) = &mut app.home else { return };
+                // Drop answers superseded by a newer fetch (such as toggling "Show completed" or a
+                // store reload), and never let an open-only answer overwrite completed reminders.
+                if home.later.reminders_request_gen != request_gen
+                    || (!include_completed && (home.later.completed_reminders_loaded || home.later.show_completed_reminders))
+                {
+                    return;
                 }
-                home.later.reminders_retry = None;
-            } else {
-                home.later.reminders_retry.get_or_insert_with(LaterRetry::in_flight).failed(now);
-            }
-        });
+                let stored = matches!(answer, Ok((_, true)));
+                if stored {
+                    if include_completed {
+                        home.later.completed_reminders_loaded = true;
+                    }
+                    home.later.reminders_retry = None;
+                } else {
+                    home.later.reminders_retry.get_or_insert_with(LaterRetry::in_flight).failed(now);
+                }
+            },
+        );
     }
 
     /// Opens the standalone "New reminder" dialog (without a linked message).

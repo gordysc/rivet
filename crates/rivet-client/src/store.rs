@@ -4,6 +4,7 @@
 //! few methods where time matters (typing indicators and optimistic sends).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 
 use jiff::{SignedDuration, Timestamp};
 use rivet_core::bookmarks::{self, Bookmark};
@@ -165,6 +166,53 @@ pub struct SavedRecord {
 /// or [`Store::fail_pending`] on failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PendingId(u64);
+
+/// Full snapshot of one pending or failed message send tracked by [`Store`], used to persist
+/// offline sends and flush them in creation order when the connection returns.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PendingSendRecord {
+    /// Client-generated nonce for idempotent delivery.
+    pub nonce: Uuid,
+    /// Channel the message is being sent to.
+    pub channel: ChannelId,
+    /// Thread root message if this send is a reply.
+    pub thread: Option<MessageId>,
+    /// Whether a thread reply is also posted to the main channel timeline.
+    pub broadcast: bool,
+    /// Raw markup text originally submitted.
+    pub text: String,
+    /// Uploaded file IDs attached to this send, in tile order.
+    pub files: Vec<FileId>,
+    /// `true` when one or more attached files never finished uploading, so this message must stay
+    /// failed and never be sent without those files.
+    pub missing_files: bool,
+    /// Local wall-clock time when sending started.
+    pub created_at: Timestamp,
+    /// Error from the last failed attempt, or `None` while waiting.
+    pub failed: Option<ApiError>,
+    /// Monotonic local creation order so queued sends go out strictly in order.
+    pub order: u64,
+    /// Store event cursor when sending started, for reload reconciliation.
+    pub started_seq: EventSeq,
+}
+
+// Custom `Debug` omits `text` so message content never appears in logs.
+impl fmt::Debug for PendingSendRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingSendRecord")
+            .field("nonce", &self.nonce)
+            .field("channel", &self.channel)
+            .field("thread", &self.thread)
+            .field("broadcast", &self.broadcast)
+            .field("files", &self.files.len())
+            .field("missing_files", &self.missing_files)
+            .field("created_at", &self.created_at)
+            .field("failed", &self.failed.is_some())
+            .field("order", &self.order)
+            .field("started_seq", &self.started_seq)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Metadata of an in-flight or failed message send tracked by [`Store`], used when retrying it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -698,6 +746,8 @@ pub struct Timeline {
     deleted_at: HashMap<MessageId, EventSeq>,
     /// Highest event position covered at the newest end of this timeline when `!more_after`.
     tail_seq: EventSeq,
+    /// Lowest event position covered at the oldest end of this timeline when `more_before` is set.
+    floor_seq: EventSeq,
 }
 
 impl Timeline {
@@ -747,6 +797,13 @@ impl Timeline {
             Item::Message(msg) => Some(msg.seq),
             Item::Pending { .. } => None,
         })
+    }
+
+    /// Whether `msg_seq` falls inside the contiguous `seq` window this timeline currently covers.
+    fn in_loaded_range(&self, msg_seq: EventSeq) -> bool {
+        let after_start = !self.more_before || msg_seq >= self.floor_seq;
+        let before_end = !self.more_after || self.newest_seq().is_some_and(|newest| msg_seq <= newest);
+        after_start && before_end
     }
 
     /// Returns the channel ID of the first confirmed message in this timeline, if any.
@@ -980,6 +1037,8 @@ struct PendingPost {
     text: String,
     /// Uploaded file IDs attached to this send, in tile order.
     files: Vec<FileId>,
+    /// `true` when one or more attached files never finished uploading, preventing silent sends.
+    missing_files: bool,
     /// Local timestamp when sending started.
     created_at: Timestamp,
     /// Error from the last failed attempt, if any.
@@ -1069,6 +1128,13 @@ enum RecentEvent {
         channel: ChannelId,
         /// Bookmark IDs in their new display order.
         order: Vec<BookmarkId>,
+    },
+    /// Expired messages were removed from a channel by its retention policy.
+    MessagesPurged {
+        /// Channel whose messages were removed.
+        channel: ChannelId,
+        /// IDs of messages removed for good.
+        messages: Vec<MessageId>,
     },
 }
 
@@ -2013,6 +2079,11 @@ impl Store {
                 RecentEvent::LinkPreviewsUpdated { channel: ev_channel, message, previews } if *ev_channel == channel => {
                     apply_pin_previews(&mut pins, *message, previews);
                 }
+                RecentEvent::MessagesPurged { channel: ev_channel, messages } if *ev_channel == channel => {
+                    for &message in messages {
+                        apply_pin_removed_to(&mut pins, message);
+                    }
+                }
                 _ => {}
             }
         }
@@ -2916,6 +2987,14 @@ impl Store {
                 self.reconcile_emoji();
                 applied.emoji = true;
             }
+            Event::MessagesPurged { channel, messages, last_seq } => {
+                self.record_recent(seq, RecentEvent::MessagesPurged { channel, messages: messages.clone() });
+                if self.followed.on_messages_purged(seq, channel, &messages) {
+                    applied.threads = true;
+                }
+                self.apply_messages_purged(seq, channel, &messages, last_seq, &mut applied);
+            }
+            Event::Redacted => {}
             Event::Unknown => {
                 // We couldn't decode this event, so buffered history before it may be incomplete.
                 self.recent_floor = self.recent_floor.max(seq);
@@ -3004,6 +3083,7 @@ impl Store {
             None => {
                 let known_at: HashMap<MessageId, EventSeq> = incoming.iter().map(|m| (m.id, output.seq)).collect();
                 let tail_seq = if output.more_after { EventSeq::ZERO } else { output.seq };
+                let floor_seq = if output.more_before { incoming.first().map_or(output.seq, |m| m.seq) } else { EventSeq::ZERO };
                 Timeline {
                     items: incoming.into_iter().map(Item::Message).collect(),
                     more_before: output.more_before,
@@ -3012,6 +3092,7 @@ impl Store {
                     known_at,
                     deleted_at: HashMap::new(),
                     tail_seq,
+                    floor_seq,
                 }
             }
             Some(existing) => merge_or_replace(existing, request.from, incoming, output.more_before, output.more_after, output.seq),
@@ -3106,6 +3187,7 @@ impl Store {
                 broadcast,
                 text: post.text.clone(),
                 files: post.files.clone(),
+                missing_files: false,
                 created_at: now,
                 failed: None,
                 order,
@@ -3285,6 +3367,199 @@ impl Store {
         {
             tl.remove_pending(nonce);
         }
+    }
+
+    /// Exports the current confirmed workspace state as a [`BootOutput`] at [`Self::seq`], for
+    /// writing an on-disk copy without baking in unconfirmed local membership edits.
+    #[must_use]
+    pub fn boot_snapshot(&self) -> BootOutput {
+        let mut members: Vec<Member> = self.members.values().cloned().collect();
+        members.sort_by_key(|member| member.id);
+        let mut channels: Vec<ChannelEntry> = self
+            .channels
+            .values()
+            .map(|entry| {
+                let mut cloned = entry.clone();
+                if let Some(confirmed) = self.confirmed_memberships.get(&entry.channel.id) {
+                    cloned.membership = confirmed.clone();
+                }
+                cloned
+            })
+            .collect();
+        channels.sort_by_key(|entry| entry.channel.id);
+        let mut groups: Vec<Group> = self.groups.values().cloned().collect();
+        groups.sort_by_key(|group| group.id);
+        let mut emoji: Vec<CustomEmoji> = self.emoji.values().cloned().collect();
+        emoji.sort_by(|a, b| a.name.cmp(&b.name));
+        BootOutput {
+            workspace: self.workspace.clone(),
+            me: self.me.id,
+            away: self.away,
+            members,
+            channels,
+            groups,
+            unread_threads: self.followed.unread_threads(),
+            followed_threads: self.followed.snapshot(),
+            sections: self.sections.snapshot(),
+            emoji,
+            notifications: self.notifications.clone(),
+            max_file_bytes: self.max_file_bytes,
+            seq: self.seq,
+        }
+    }
+
+    /// Returns the confirmed messages, `more_before` flag, and `tail_seq` for `(channel, thread)`
+    /// when loaded up to the newest message (`!more_after`), stripping local optimistic overlays.
+    #[must_use]
+    pub fn confirmed_timeline(&self, channel: ChannelId, thread: Option<MessageId>) -> Option<(Vec<Message>, bool, EventSeq)> {
+        let timeline = match thread {
+            None => self.timelines.get(&channel)?,
+            Some(root) => self.threads.get(&root)?,
+        };
+        if timeline.more_after {
+            return None;
+        }
+        // Start from confirmed timeline items, swapping out any message with a local overlay for
+        // its server-confirmed snapshot so optimistic reactions or deletes never persist as truth.
+        let mut by_id: HashMap<MessageId, Message> = timeline
+            .confirmed_messages()
+            .map(|msg| {
+                let confirmed = self.confirmed_messages.get(&msg.id).map_or_else(|| msg.clone(), |cm| cm.message.clone());
+                (confirmed.id, confirmed)
+            })
+            .collect();
+        // Also restore messages temporarily hidden by an in-flight optimistic delete.
+        for cm in self.confirmed_messages.values() {
+            let belongs = match thread {
+                None => cm.channel == channel && cm.in_channel,
+                Some(root) => cm.channel == channel && cm.in_thread == Some(root),
+            };
+            if belongs {
+                by_id.entry(cm.message.id).or_insert_with(|| cm.message.clone());
+            }
+        }
+        let mut messages: Vec<Message> = by_id.into_values().collect();
+        messages.sort_by_key(|msg| (msg.seq, msg.id));
+        Some((messages, timeline.more_before, timeline.tail_seq.max(self.seq)))
+    }
+
+    /// Lists all channel IDs whose timelines are loaded up to the newest message (`!more_after`).
+    #[must_use]
+    pub fn loaded_timelines(&self) -> Vec<ChannelId> {
+        self.timelines.iter().filter(|(_, tl)| !tl.more_after).map(|(&id, _)| id).collect()
+    }
+
+    /// Lists all `(channel, root)` threads loaded up to the newest message (`!more_after`).
+    #[must_use]
+    pub fn loaded_threads(&self) -> Vec<(ChannelId, MessageId)> {
+        self.threads
+            .iter()
+            .filter(|(_, tl)| !tl.more_after)
+            .filter_map(|(&root, tl)| tl.channel_id().map(|channel| (channel, root)))
+            .collect()
+    }
+
+    /// Returns all pending and failed sends tracked by this store, ordered oldest first.
+    #[must_use]
+    pub fn pending_sends(&self) -> Vec<PendingSendRecord> {
+        let mut out: Vec<PendingSendRecord> = self
+            .pending
+            .iter()
+            .map(|(&nonce, post)| PendingSendRecord {
+                nonce,
+                channel: post.channel,
+                thread: post.thread,
+                broadcast: post.broadcast,
+                text: post.text.clone(),
+                files: post.files.clone(),
+                missing_files: post.missing_files,
+                created_at: post.created_at,
+                failed: post.failed.clone(),
+                order: post.order,
+                started_seq: post.started_seq,
+            })
+            .collect();
+        out.sort_by_key(|record| (record.order, record.created_at, record.nonce));
+        out
+    }
+
+    /// Returns the full [`PendingSendRecord`] for `nonce`, if tracked.
+    #[must_use]
+    pub fn pending_send_record(&self, nonce: Uuid) -> Option<PendingSendRecord> {
+        let post = self.pending.get(&nonce)?;
+        Some(PendingSendRecord {
+            nonce,
+            channel: post.channel,
+            thread: post.thread,
+            broadcast: post.broadcast,
+            text: post.text.clone(),
+            files: post.files.clone(),
+            missing_files: post.missing_files,
+            created_at: post.created_at,
+            failed: post.failed.clone(),
+            order: post.order,
+            started_seq: post.started_seq,
+        })
+    }
+
+    /// Whether the pending send for `nonce` is missing one or more unuploaded attachments and
+    /// must not be sent as-is.
+    #[must_use]
+    pub fn pending_missing_files(&self, nonce: Uuid) -> bool {
+        self.pending.get(&nonce).is_some_and(|post| post.missing_files)
+    }
+
+    /// Restores a pending or failed send loaded from the on-disk cache into this store and any
+    /// matching loaded timeline.
+    ///
+    /// Ignores entries targeting a channel the member is not in or whose `nonce` is already tracked.
+    pub fn restore_pending(
+        &mut self,
+        post: &Post,
+        created_at: Timestamp,
+        failed: Option<ApiError>,
+        missing_files: bool,
+        order: u64,
+        started_seq: EventSeq,
+    ) {
+        if !self.channels.contains_key(&post.channel) || self.pending.contains_key(&post.nonce) {
+            return;
+        }
+        let broadcast = post.thread.is_some() && post.broadcast;
+        self.next_pending_order = self.next_pending_order.max(order.wrapping_add(1));
+        self.pending.insert(
+            post.nonce,
+            PendingPost {
+                channel: post.channel,
+                thread: post.thread,
+                broadcast,
+                text: post.text.clone(),
+                files: post.files.clone(),
+                missing_files,
+                created_at,
+                failed: failed.clone(),
+                order,
+                started_seq,
+                carried_until: None,
+            },
+        );
+        if (post.thread.is_none() || broadcast)
+            && let Some(tl) = self.timelines.get_mut(&post.channel)
+        {
+            tl.push_pending(post.nonce, post.text.clone(), created_at, failed.clone());
+        }
+        if let Some(root) = post.thread
+            && let Some(tl) = self.threads.get_mut(&root)
+        {
+            tl.push_pending(post.nonce, post.text.clone(), created_at, failed);
+        }
+    }
+
+    /// Records a message that could not be sent because one or more attached files never finished
+    /// uploading, keeping it visible as failed so it is never sent silently without its files.
+    pub fn post_failed_missing_files(&mut self, post: &Post, now: Timestamp, error: ApiError) {
+        let order = self.next_pending_order;
+        self.restore_pending(post, now, Some(error), true, order, self.seq);
     }
 
     /// Queues an optimistic reaction toggle for `self.me` on `(channel, message)` and projects it
@@ -5423,6 +5698,98 @@ impl Store {
         }
     }
 
+    /// Removes messages purged by retention from loaded timelines, threads, pins, expansions,
+    /// and pending overlays, and updates the channel's `last_seq`.
+    fn apply_messages_purged(
+        &mut self,
+        seq: EventSeq,
+        channel: ChannelId,
+        messages: &[MessageId],
+        last_seq: EventSeq,
+        applied: &mut Applied,
+    ) {
+        if let Some(entry) = self.channels.get_mut(&channel) {
+            entry.channel.last_seq = last_seq;
+            applied.channel = Some(channel);
+        }
+        if messages.is_empty() {
+            return;
+        }
+        let purged: HashSet<MessageId> = messages.iter().copied().collect();
+        // Purge the confirmed copies too, or undoing a preview removal would bring a message back.
+        for expansions in [&mut self.expansions, &mut self.confirmed_expansions] {
+            expansions.retain(|source, list| {
+                if purged.contains(source) {
+                    return false;
+                }
+                list.retain(|exp| !purged.contains(&exp.message));
+                !list.is_empty()
+            });
+        }
+        self.expansions_version = self.expansions_version.wrapping_add(1);
+        for &id in messages {
+            self.dismissed_links.remove(&id);
+            self.message_event_seq.insert(id, seq);
+            self.pin_event_seq.insert((channel, id), seq);
+            self.confirmed_messages.remove(&id);
+            self.pending_changes.retain(|change| match &change.op {
+                PendingOp::Reaction { message, .. }
+                | PendingOp::Pin { message, .. }
+                | PendingOp::Saved { message, .. }
+                | PendingOp::RemovePreview { message, .. }
+                | PendingOp::Delete { message, .. } => *message != id,
+                PendingOp::Unread { .. }
+                | PendingOp::MarkRead { .. }
+                | PendingOp::ChannelStarred { .. }
+                | PendingOp::ChannelMuted { .. }
+                | PendingOp::ChannelPatch { .. }
+                | PendingOp::ChannelMemberCount { .. }
+                | PendingOp::ChannelNotificationLevel { .. }
+                | PendingOp::ChannelMentionEveryone { .. }
+                | PendingOp::NotificationsLevel { .. }
+                | PendingOp::NotificationsThreadReplies { .. }
+                | PendingOp::NotificationsKeywords { .. }
+                | PendingOp::NotificationsShowPreview { .. }
+                | PendingOp::NotificationsSound { .. }
+                | PendingOp::MemberPatch { .. }
+                | PendingOp::Away { .. }
+                | PendingOp::GroupDisabled { .. }
+                | PendingOp::Reminder { .. }
+                | PendingOp::Scheduled { .. }
+                | PendingOp::EmojiRename { .. }
+                | PendingOp::EmojiRemove { .. } => true,
+            });
+            if self.threads.remove(&id).is_some() {
+                applied.thread = Some(id);
+            }
+            if let Some(root) = self.message_threads.remove(&id)
+                && let Some(tl) = self.threads.get_mut(&root)
+            {
+                tl.remove_message(id, seq);
+                if !tl.more_after {
+                    tl.tail_seq = tl.tail_seq.max(seq);
+                }
+                applied.thread = Some(root);
+            }
+        }
+        if let Some(tl) = self.timelines.get_mut(&channel) {
+            for &id in messages {
+                tl.remove_message(id, seq);
+            }
+            if !tl.more_after {
+                tl.tail_seq = tl.tail_seq.max(seq);
+            }
+            applied.channel = Some(channel);
+        }
+        if let Some(list) = self.confirmed_pins.get_mut(&channel) {
+            for &id in messages {
+                apply_pin_removed_to(list, id);
+            }
+            self.pins_seq.insert(channel, seq);
+            self.reconcile_channel_pins(channel);
+        }
+    }
+
     /// Applies an edited, deleted, or summary-updated message to its channel and thread timelines,
     /// updating confirmed state even while local reaction or delete changes are pending.
     fn apply_message_updated(&mut self, seq: EventSeq, message: Message, applied: &mut Applied) {
@@ -5551,7 +5918,15 @@ impl Store {
 
         let mut channel_changed = false;
         if let Some(tl) = self.timelines.get_mut(&channel) {
-            channel_changed = if keep_in_channel { tl.replace_message(message.clone(), seq) } else { tl.remove_message(id, seq) };
+            channel_changed = if keep_in_channel {
+                if is_kept_tombstone_root(&message) && tl.in_loaded_range(message.seq) {
+                    tl.upsert_message(message.clone(), seq)
+                } else {
+                    tl.replace_message(message.clone(), seq)
+                }
+            } else {
+                tl.remove_message(id, seq)
+            };
             if !tl.more_after {
                 tl.tail_seq = tl.tail_seq.max(seq);
             }
@@ -5863,7 +6238,7 @@ fn merge_or_replace(
     let e_bounds = existing_msgs.first().zip(existing_msgs.last()).map(|(a, b)| (a.seq, b.seq));
     let p_bounds = incoming.first().zip(incoming.last()).map(|(a, b)| (a.seq, b.seq));
 
-    let (merged_msgs, more_before, more_after, known_at, deleted_at, tail_seq) = match (e_bounds, p_bounds) {
+    let (merged_msgs, more_before, more_after, known_at, deleted_at, tail_seq, floor_seq) = match (e_bounds, p_bounds) {
         (Some((e_min, e_max)), Some((p_min, p_max))) if p_min <= e_max && p_max >= e_min => {
             let mut known_at = HashMap::new();
             let deleted_at = existing.deleted_at.clone();
@@ -5909,7 +6284,8 @@ fn merge_or_replace(
                 existing.more_after
             };
             let tail_seq = if more_after { EventSeq::ZERO } else { existing.tail_seq.max(page_seq) };
-            (merged, more_before, more_after, known_at, deleted_at, tail_seq)
+            let floor_seq = if more_before { merged.first().map_or(existing.floor_seq, |m| m.seq) } else { EventSeq::ZERO };
+            (merged, more_before, more_after, known_at, deleted_at, tail_seq, floor_seq)
         }
         (Some((e_min, e_max)), Some((_, p_max)))
             if matches!(from, Anchor::Before(anchor) if e_min <= anchor && anchor <= e_max) && p_max < e_min =>
@@ -5925,10 +6301,20 @@ fn merge_or_replace(
                 merged.push(m);
             }
             merged.extend(existing_msgs);
-            (merged, in_more_before, existing.more_after, known_at, deleted_at, existing.tail_seq)
+            let floor_seq = if in_more_before { merged.first().map_or(existing.floor_seq, |m| m.seq) } else { EventSeq::ZERO };
+            (merged, in_more_before, existing.more_after, known_at, deleted_at, existing.tail_seq, floor_seq)
         }
         (Some((e_min, e_max)), None) if matches!(from, Anchor::Before(anchor) if e_min <= anchor && anchor <= e_max) => {
-            (existing_msgs, in_more_before, existing.more_after, existing.known_at.clone(), existing.deleted_at.clone(), existing.tail_seq)
+            let floor_seq = if in_more_before { existing.floor_seq } else { EventSeq::ZERO };
+            (
+                existing_msgs,
+                in_more_before,
+                existing.more_after,
+                existing.known_at.clone(),
+                existing.deleted_at.clone(),
+                existing.tail_seq,
+                floor_seq,
+            )
         }
         (Some((e_min, e_max)), Some((p_min, _)))
             if matches!(from, Anchor::After(anchor) if e_min <= anchor && anchor <= e_max) && p_min > e_max =>
@@ -5944,21 +6330,41 @@ fn merge_or_replace(
                 merged.push(m);
             }
             let tail_seq = if in_more_after { EventSeq::ZERO } else { existing.tail_seq.max(page_seq) };
-            (merged, existing.more_before, in_more_after, known_at, deleted_at, tail_seq)
+            (merged, existing.more_before, in_more_after, known_at, deleted_at, tail_seq, existing.floor_seq)
         }
         (Some((e_min, e_max)), None) if matches!(from, Anchor::After(anchor) if e_min <= anchor && anchor <= e_max) => {
             let tail_seq = if in_more_after { EventSeq::ZERO } else { existing.tail_seq.max(page_seq) };
-            (existing_msgs, existing.more_before, in_more_after, existing.known_at.clone(), existing.deleted_at.clone(), tail_seq)
+            (
+                existing_msgs,
+                existing.more_before,
+                in_more_after,
+                existing.known_at.clone(),
+                existing.deleted_at.clone(),
+                tail_seq,
+                existing.floor_seq,
+            )
         }
         _ => {
             let known_at: HashMap<MessageId, EventSeq> = incoming.iter().map(|m| (m.id, page_seq)).collect();
             let tail_seq = if in_more_after { EventSeq::ZERO } else { page_seq };
-            (incoming, in_more_before, in_more_after, known_at, HashMap::new(), tail_seq)
+            let floor_seq = if in_more_before { incoming.first().map_or(page_seq, |m| m.seq) } else { EventSeq::ZERO };
+            (incoming, in_more_before, in_more_after, known_at, HashMap::new(), tail_seq, floor_seq)
         }
     };
 
     let items: Vec<Item> = merged_msgs.into_iter().map(Item::Message).collect();
-    Timeline { items, more_before, more_after, version: existing.version, known_at, deleted_at, tail_seq }
+    Timeline { items, more_before, more_after, version: existing.version, known_at, deleted_at, tail_seq, floor_seq }
+}
+
+/// Returns whether `message` is an emptied thread root that still holds replies.
+///
+/// When retention or manual deletion scrubs a root's original `MessagePosted` event from the log,
+/// a client reconnecting from before the root was posted receives only this tombstoned
+/// `MessageUpdated` (`deleted: true`, empty text, and the reply summary). Recreating the empty
+/// root on catch-up avoids forcing full `workspaces.boot` reload storms across large workspaces
+/// on every scrub, while never carrying any expired or deleted text back to the client.
+fn is_kept_tombstone_root(message: &Message) -> bool {
+    message.thread.is_none() && message.deleted && message.replies.as_ref().is_some_and(|r| r.count > 0)
 }
 
 /// Replays buffered message events newer than `after` onto `timeline` for `(channel, thread)`.
@@ -6011,7 +6417,11 @@ fn replay_recent(
                     if already_deleted && !message.deleted {
                         continue;
                     }
-                    timeline.replace_message(message.clone(), seq);
+                    if thread.is_none() && is_kept_tombstone_root(message) && timeline.in_loaded_range(message.seq) {
+                        timeline.upsert_message(message.clone(), seq);
+                    } else {
+                        timeline.replace_message(message.clone(), seq);
+                    }
                 } else {
                     timeline.remove_message(message.id, seq);
                 }
@@ -6030,6 +6440,16 @@ fn replay_recent(
             RecentEvent::LinkPreviewsUpdated { channel: ev_channel, message, previews } => {
                 if *ev_channel == channel {
                     timeline.update_previews(*message, previews, seq);
+                    if !timeline.more_after {
+                        timeline.tail_seq = timeline.tail_seq.max(seq);
+                    }
+                }
+            }
+            RecentEvent::MessagesPurged { channel: ev_channel, messages } => {
+                if *ev_channel == channel {
+                    for &id in messages {
+                        timeline.remove_message(id, seq);
+                    }
                     if !timeline.more_after {
                         timeline.tail_seq = timeline.tail_seq.max(seq);
                     }
@@ -7847,6 +8267,7 @@ mod tests {
             message_edit_window: EditWindow::Seconds(60),
             allowed_domains: vec!["acme.example".into()],
             link_previews: true,
+            ..samples::workspace().settings
         };
         let applied = store.apply(EventSeq(6), Event::WorkspaceUpdated { workspace: updated_ws });
         assert!(applied.applied && applied.workspace);
@@ -9517,5 +9938,144 @@ mod tests {
             store.should_notify(&incoming, &mention, ts(200), notify::Viewing::none()),
             NotifyCheck::Decided(notify::Decision::Notify(notify::NotifyReason::Mention))
         );
+    }
+
+    /// Confirms `Event::MessagesPurged` removes expired messages from loaded timelines, updates
+    /// `last_seq` and unread status, and `Event::Redacted` advances `seq` without mutating state.
+    #[test]
+    fn messages_purged_drops_removed_messages_and_updates_last_seq() {
+        let (mut store, _, bob, general, _) = fixture();
+        let m1 = msg(general, bob.id, 6, "expired");
+        let m2 = msg(general, bob.id, 7, "still kept");
+        let req = History { channel: general, thread: None, from: Anchor::Latest, limit: 50 };
+        store.add_page(
+            req,
+            HistoryOutput {
+                messages: vec![m1.clone(), m2.clone()],
+                more_before: false,
+                more_after: false,
+                seq: EventSeq(7),
+                expansions: Vec::new(),
+            },
+        );
+        store.apply(EventSeq(6), Event::MessagePosted { message: m1.clone(), mentions: Mentions::default(), nonce: None });
+        store.apply(EventSeq(7), Event::MessagePosted { message: m2.clone(), mentions: Mentions::default(), nonce: None });
+        assert!(store.unread(general).has_unread);
+
+        let redacted = store.apply(EventSeq(8), Event::Redacted);
+        assert!(redacted.applied);
+        assert_eq!(store.seq(), EventSeq(8));
+
+        let purged =
+            store.apply(EventSeq(9), Event::MessagesPurged { channel: general, messages: vec![m1.id, m2.id], last_seq: EventSeq(0) });
+        assert!(purged.applied && purged.channel == Some(general));
+        assert!(store.timeline(general).unwrap().is_empty());
+        assert_eq!(store.channel(general).unwrap().channel.last_seq, EventSeq::ZERO);
+        assert!(!store.unread(general).has_unread);
+    }
+
+    /// Confirms catch-up recreates a kept deleted thread root from `Event::MessageUpdated` when
+    /// scrubbing removed its earlier `Event::MessagePosted`, while respecting loaded range bounds
+    /// and replaying onto in-flight history pages.
+    #[test]
+    fn reconnect_tombstone_root_recreates_kept_thread_in_channel_timeline() {
+        let (mut store, _, bob, general, _) = fixture();
+        let req = History { channel: general, thread: None, from: Anchor::Latest, limit: 50 };
+
+        // Case 1: Empty loaded channel before the root was posted; catch-up skips the scrubbed
+        // `MessagePosted` for `root`, delivers `reply`, then delivers the tombstoned `root`.
+        store.add_page(
+            req.clone(),
+            HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(5), expansions: Vec::new() },
+        );
+        let root_id = MessageId::new();
+        let reply = Message { thread: Some(root_id), ..msg(general, bob.id, 7, "kept reply") };
+        store.apply(EventSeq(7), Event::MessagePosted { message: reply, mentions: Mentions::default(), nonce: None });
+        let tombstone = Message {
+            id: root_id,
+            deleted: true,
+            replies: Some(ThreadSummary { count: 1, last_seq: EventSeq(7), last_at: ts(7), members: vec![bob.id] }),
+            ..msg(general, bob.id, 6, "")
+        };
+        let applied = store.apply(EventSeq(8), Event::MessageUpdated { message: tombstone });
+        assert_eq!(applied.channel, Some(general));
+        let items: Vec<&Message> = store.timeline(general).unwrap().confirmed_messages().collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, root_id);
+        assert!(items[0].deleted);
+        assert!(items[0].text.is_empty());
+        assert_eq!(items[0].replies.as_ref().unwrap().count, 1);
+
+        // Case 2: Paginated live tail (`more_before = true`, `more_after = false`) accepts an
+        // in-range tombstone (`seq >= floor_seq`), ignores an older out-of-range tombstone, and
+        // ignores non-thread deletions or non-deleted updates for unknown messages.
+        let m31 = msg(general, bob.id, 31, "oldest loaded");
+        let m50 = msg(general, bob.id, 50, "newest loaded");
+        store.add_page(
+            req.clone(),
+            HistoryOutput {
+                messages: vec![m31.clone(), m50.clone()],
+                more_before: true,
+                more_after: false,
+                seq: EventSeq(50),
+                expansions: Vec::new(),
+            },
+        );
+        let in_range = Message {
+            deleted: true,
+            replies: Some(ThreadSummary { count: 1, last_seq: EventSeq(52), last_at: ts(52), members: vec![bob.id] }),
+            ..msg(general, bob.id, 51, "")
+        };
+        let out_of_range = Message {
+            deleted: true,
+            replies: Some(ThreadSummary { count: 1, last_seq: EventSeq(52), last_at: ts(52), members: vec![bob.id] }),
+            ..msg(general, bob.id, 10, "")
+        };
+        let plain_deleted = Message { deleted: true, ..msg(general, bob.id, 52, "") };
+        let unknown_live = msg(general, bob.id, 52, "never posted");
+        store.apply(EventSeq(53), Event::MessageUpdated { message: in_range.clone() });
+        store.apply(EventSeq(54), Event::MessageUpdated { message: out_of_range });
+        store.apply(EventSeq(55), Event::MessageUpdated { message: plain_deleted });
+        store.apply(EventSeq(56), Event::MessageUpdated { message: unknown_live });
+        let ids: Vec<MessageId> = store.timeline(general).unwrap().confirmed_messages().map(|m| m.id).collect();
+        assert_eq!(ids, vec![m31.id, m50.id, in_range.id]);
+
+        // Case 3: Scrolled-up jump window (`more_after = true`) does not inject future tombstones.
+        let j10 = msg(general, bob.id, 10, "jump start");
+        let j20 = msg(general, bob.id, 20, "jump end");
+        store.add_page(
+            History { channel: general, thread: None, from: Anchor::Around(EventSeq(15)), limit: 50 },
+            HistoryOutput {
+                messages: vec![j10.clone(), j20.clone()],
+                more_before: true,
+                more_after: true,
+                seq: EventSeq(56),
+                expansions: Vec::new(),
+            },
+        );
+        let future_tombstone = Message {
+            deleted: true,
+            replies: Some(ThreadSummary { count: 1, last_seq: EventSeq(58), last_at: ts(58), members: vec![bob.id] }),
+            ..msg(general, bob.id, 57, "")
+        };
+        store.apply(EventSeq(59), Event::MessageUpdated { message: future_tombstone });
+        let ids: Vec<MessageId> = store.timeline(general).unwrap().confirmed_messages().map(|m| m.id).collect();
+        assert_eq!(ids, vec![j10.id, j20.id]);
+
+        // Case 4: In-flight `messages.list` snapshotted before the root arrived replays the
+        // buffered tombstoned `MessageUpdated` when `add_page` completes.
+        let (mut replay_store, _, bob2, general2, _) = fixture();
+        let replay_root = Message {
+            deleted: true,
+            replies: Some(ThreadSummary { count: 1, last_seq: EventSeq(7), last_at: ts(7), members: vec![bob2.id] }),
+            ..msg(general2, bob2.id, 6, "")
+        };
+        replay_store.apply(EventSeq(8), Event::MessageUpdated { message: replay_root.clone() });
+        replay_store.add_page(
+            History { channel: general2, thread: None, from: Anchor::Latest, limit: 50 },
+            HistoryOutput { messages: Vec::new(), more_before: false, more_after: false, seq: EventSeq(5), expansions: Vec::new() },
+        );
+        let ids: Vec<MessageId> = replay_store.timeline(general2).unwrap().confirmed_messages().map(|m| m.id).collect();
+        assert_eq!(ids, vec![replay_root.id]);
     }
 }

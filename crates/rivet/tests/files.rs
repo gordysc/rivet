@@ -9,18 +9,25 @@ use std::path::PathBuf;
 use rivet::backend::Backend;
 use rivet::demo;
 use rivet::files::{
-    FileImageState, FileOrigin, FileTextState, FileViewer, MAX_IN_FLIGHT_THUMBS, MAX_PREFETCH_THUMBS, MAX_SNIPPET_BYTES, MAX_THUMB_ENTRIES,
-    MAX_VIEWER_TEXT_BYTES, ViewerItem, can_open_externally,
+    BrowserFile, FileImageState, FileOrigin, FileTextState, FileViewer, MAX_IN_FLIGHT_FULL_IMAGES, MAX_IN_FLIGHT_TEXT,
+    MAX_IN_FLIGHT_THUMBS, MAX_PREFETCH_THUMBS, MAX_SNIPPET_BYTES, MAX_THUMB_ENTRIES, MAX_VIEWER_TEXT_BYTES, ViewerItem,
+    can_open_externally,
 };
 use rivet::launch::{DEFAULT_SIZE, SCENES, spec};
 use rivet::pages::files as files_page;
 use rivet::shortcuts::{self, ShortcutId};
-use rivet_client::download::{place_without_overwrite, safe_download_name};
+use rivet_client::download::{MAX_SAFE_NAME_BYTES, place_without_overwrite, safe_download_name};
 use rivet_client::gateway::Update;
+use rivet_client::store::Store;
+use rivet_core::channel::{Channel, ChannelKind};
 use rivet_core::event::{Event, Mentions};
 use rivet_core::file::{File, FileKind, FileShare, List as ListFiles, ListOutput};
-use rivet_core::message::Message;
-use rivet_core::{ChannelId, EventSeq, FileId, MessageId, Method, samples};
+use rivet_core::message::{Forwarded, History, HistoryOutput, Message};
+use rivet_core::pins::{self, Pin};
+use rivet_core::saved::{self, SavedItem, SavedState};
+use rivet_core::search::{self, Excerpt, FileHit, MessageHit};
+use rivet_core::workspace::Boot;
+use rivet_core::{ChannelId, EventSeq, FileId, MessageId, Method, WorkspaceId, samples};
 use rune::{App, Env, Key, KeyEvent, Mods, Pixels, Runtime};
 
 /// Opens a headless Rune runtime initialized to the named demo scene.
@@ -341,7 +348,8 @@ fn file_browser_filters_pagination_stale_answers_escape_and_exclusivity() {
     });
     assert!(runtime.state.file_browser.items.is_empty(), "stale files.list answer was discarded");
 
-    // Deliver fresh page 1 with a cursor, then load page 2.
+    // Deliver fresh page 1 with a cursor; because the 1-row list is shorter than the viewport,
+    // `on_scroll_tail_gap_if` triggers page 2 automatically while settling.
     runtime.update(|app, _| {
         fresh_call.deliver(
             app,
@@ -356,8 +364,9 @@ fn file_browser_filters_pagination_stale_answers_escape_and_exclusivity() {
     assert_eq!(runtime.state.file_browser.items.len(), 1);
     assert!(runtime.find(&files_page::file_row_key(pdf1.id)).is_some());
 
-    press(&mut runtime, "files-browser-load-more");
     let page2 = runtime.state.backend.take_call(ListFiles::NAME).expect("page 2 files.list");
+    let page2_req: ListFiles = serde_json::from_value(page2.request.clone()).expect("parse page 2 ListFiles");
+    assert_eq!(page2_req.after, Some(pdf1.id), "page 2 request must carry page 1 cursor");
     runtime.update(|app, _| {
         page2.deliver(app, Ok(ListOutput { files: vec![pdf2.clone()], next: None, shares: Vec::new() }));
     });
@@ -399,8 +408,9 @@ fn deleted_file_and_lost_channel_evict_viewer_browser_caches_and_reject_stale_an
     let mut app = demo::app(Backend::null());
     let (ch1, ch2) = {
         let home = app.home.as_ref().unwrap();
-        let mut ids = home.store.channels().map(|e| e.channel.id);
-        (ids.next().unwrap(), ids.next().unwrap())
+        let open = home.channel().unwrap().id;
+        let other = home.store.channels().map(|e| e.channel.id).find(|&id| id != open).unwrap();
+        (open, other)
     };
     let f_del = sample_file("secret-plan.png", "image/png", FileKind::Image, 900_000, Some((800, 600)), true);
     let f_keep = sample_file("public-chart.png", "image/png", FileKind::Image, 400_000, Some((800, 600)), true);
@@ -498,4 +508,602 @@ fn thumbnail_prefetch_respects_concurrency_and_cache_limits_and_settles_to_zero(
         app.changed();
     }
     assert_eq!(app.backend.file_image_count(), 0);
+}
+
+/// Builds a fresh [`rivet::app::App`] on a brand-new workspace with two channels (`priv_ch`
+/// private, `keep_ch` public) and no preloaded timelines, pins, or saved items.
+fn fresh_two_channel_app() -> (rivet::app::App, Channel, Channel) {
+    let mut app = demo::app(Backend::null());
+    let mut priv_ch = samples::channel();
+    priv_ch.id = ChannelId::new();
+    priv_ch.name = "secret-room".to_owned();
+    priv_ch.kind = ChannelKind::Private;
+
+    let mut keep_ch = samples::channel();
+    keep_ch.id = ChannelId::new();
+    keep_ch.name = "general".to_owned();
+    keep_ch.kind = ChannelKind::Public;
+
+    let mut boot = samples::boot();
+    boot.workspace.id = WorkspaceId::new();
+    boot.channels = vec![samples::channel_entry(priv_ch.clone()), samples::channel_entry(keep_ch.clone())];
+    let store = Store::new(boot).expect("fresh store");
+    app.backend.clear_pending();
+    app.show(store);
+    (app, priv_ch, keep_ch)
+}
+
+/// Files loaded via history, pins, threads, search, Later, and forwarded messages all record
+/// origins before any fetch or download starts; losing a private channel evicts them and cancels
+/// their downloads while keeping files still readable through another channel.
+#[test]
+fn origins_recorded_from_all_sources_before_fetch_and_shared_files_survive() {
+    let (mut app, priv_channel_obj, keep_channel_obj) = fresh_two_channel_app();
+    let priv_ch = priv_channel_obj.id;
+    let keep_ch = keep_channel_obj.id;
+    let me_id = app.home.as_ref().unwrap().store.me().id;
+
+    let f_hist = sample_file("hist.png", "image/png", FileKind::Image, 200_000, Some((640, 480)), true);
+    let f_shared = sample_file("shared.png", "image/png", FileKind::Image, 210_000, Some((640, 480)), true);
+    let f_fwd = sample_file("fwd.png", "image/png", FileKind::Image, 220_000, Some((640, 480)), true);
+    let f_pin = sample_file("pin.png", "image/png", FileKind::Image, 230_000, Some((640, 480)), true);
+    let f_thread = sample_file("thread.png", "image/png", FileKind::Image, 240_000, Some((640, 480)), true);
+    let f_search_msg = sample_file("search-msg.png", "image/png", FileKind::Image, 250_000, Some((640, 480)), true);
+    let f_search_file = sample_file("search-file.png", "image/png", FileKind::Image, 260_000, Some((640, 480)), true);
+    let f_later = sample_file("later.png", "image/png", FileKind::Image, 270_000, Some((640, 480)), true);
+
+    // 1. `fresh_two_channel_app` opens `keep_ch` (public) first and queues `messages.history`
+    // for `keep_ch` and `saved.list` (Later). Answer both first, then open `priv_ch`.
+    let mut hist_msg = sample_message_with_files(priv_ch, 10, vec![f_hist.clone(), f_shared.clone()]);
+    hist_msg.forwarded = Some(Box::new(Forwarded {
+        message: MessageId::new(),
+        channel: priv_ch,
+        author: me_id,
+        created_at: hist_msg.created_at,
+        text: "Forwarded note".to_owned(),
+        files: vec![f_fwd.clone()],
+    }));
+    let pin_msg = sample_message_with_files(priv_ch, 11, vec![f_pin.clone()]);
+    let later_msg = sample_message_with_files(priv_ch, 12, vec![f_later.clone()]);
+    let keep_msg = sample_message_with_files(keep_ch, 14, vec![f_shared.clone()]);
+
+    let keep_call = app.backend.take_call(History::NAME).expect("initial keep_ch history call");
+    keep_call.deliver(
+        &mut app,
+        Ok(HistoryOutput { messages: vec![keep_msg], expansions: Vec::new(), more_before: false, more_after: false, seq: EventSeq(14) }),
+    );
+
+    let saved_call = app.backend.take_call(saved::List::NAME).expect("initial saved.list");
+    saved_call.deliver(
+        &mut app,
+        Ok(saved::ListOutput {
+            items: vec![SavedItem {
+                message: later_msg,
+                state: SavedState::InProgress,
+                due_at: None,
+                saved_at: hist_msg.created_at,
+                updated_at: hist_msg.created_at,
+            }],
+            next: None,
+            seq: EventSeq(14),
+        }),
+    );
+
+    // 2. Open `priv_ch` and answer its `messages.history` (with forwarded files) and `pins.list`.
+    app.backend.clear_pending();
+    app.open_channel(priv_ch);
+    let hist_call = app.backend.take_call(History::NAME).expect("initial history call for priv_ch");
+    hist_call.deliver(
+        &mut app,
+        Ok(HistoryOutput {
+            messages: vec![hist_msg.clone()],
+            expansions: Vec::new(),
+            more_before: false,
+            more_after: false,
+            seq: EventSeq(14),
+        }),
+    );
+
+    let pins_call = app.backend.take_call(pins::List::NAME).expect("initial pins.list for priv_ch");
+    pins_call.deliver(
+        &mut app,
+        Ok(pins::ListOutput {
+            pins: vec![Pin { channel: priv_ch, message: pin_msg.clone(), pinned_by: me_id, pinned_at: pin_msg.created_at }],
+            seq: EventSeq(14),
+        }),
+    );
+
+    // 3. Thread reply loaded via `messages.history` in `priv_ch`.
+    let mut thread_msg = sample_message_with_files(priv_ch, 15, vec![f_thread.clone()]);
+    thread_msg.thread = Some(hist_msg.id);
+    app.open_thread(hist_msg.id);
+    let thread_call = app.backend.take_call(History::NAME).expect("thread history call");
+    thread_call.deliver(
+        &mut app,
+        Ok(HistoryOutput { messages: vec![thread_msg], expansions: Vec::new(), more_before: false, more_after: false, seq: EventSeq(15) }),
+    );
+
+    // 4. Search messages and search files hits from `priv_ch`.
+    let search_msg = sample_message_with_files(priv_ch, 15, vec![f_search_msg.clone()]);
+    let search_file_msg = MessageId::new();
+    app.search.mode = Some(rivet::find::SearchViewMode::Page);
+    app.search.query = rune::TextEdit::new("report".to_owned());
+    app.backend.clear_pending();
+    app.submit_search();
+    let sm_call = app.backend.take_call(search::Messages::NAME).expect("search.messages");
+    sm_call.deliver(
+        &mut app,
+        Ok(search::MessagesOutput {
+            hits: vec![MessageHit {
+                message: search_msg,
+                channel: priv_channel_obj.clone(),
+                excerpt: Excerpt { text: "report".to_owned(), highlights: vec![] },
+            }],
+            next: None,
+        }),
+    );
+    let sf_call = app.backend.take_call(search::Files::NAME).expect("search.files");
+    sf_call.deliver(
+        &mut app,
+        Ok(search::FilesOutput {
+            hits: vec![FileHit {
+                file: f_search_file.clone(),
+                channel: priv_channel_obj,
+                message: search_file_msg,
+                thread: None,
+                seq: Some(EventSeq(16)),
+                excerpt: Excerpt { text: f_search_file.name.clone(), highlights: vec![] },
+            }],
+            next: None,
+        }),
+    );
+
+    // Seed cached thumbnails for every file AND start active downloads for private + shared files.
+    let px = Pixels::from_rgba(4, 4, vec![120; 64]);
+    {
+        let files = &mut app.home.as_mut().unwrap().files;
+        for f in [&f_hist, &f_shared, &f_fwd, &f_pin, &f_thread, &f_search_msg, &f_search_file, &f_later] {
+            files.thumbs.seed_ready(f.id, px.clone());
+        }
+    }
+    app.download_workspace_file(f_hist.clone(), false);
+    app.download_workspace_file(f_pin.clone(), false);
+    app.download_workspace_file(f_fwd.clone(), false);
+    app.download_workspace_file(f_later.clone(), false);
+    app.download_workspace_file(f_shared.clone(), false);
+    let dl_hist = app.backend.take_download_for(f_hist.id).expect("hist download");
+    let dl_pin = app.backend.take_download_for(f_pin.id).expect("pin download");
+    let dl_fwd = app.backend.take_download_for(f_fwd.id).expect("fwd download");
+    let dl_later = app.backend.take_download_for(f_later.id).expect("later download");
+    let dl_shared = app.backend.take_download_for(f_shared.id).expect("shared download");
+
+    // Leave `priv_ch`: every file readable ONLY via `priv_ch` is evicted and its download cancelled.
+    app.apply(Update::Event { seq: EventSeq(20), event: Event::ChannelLeft { channel: priv_ch } });
+
+    let files = &app.home.as_ref().unwrap().files;
+    for evicted in [&f_hist, &f_fwd, &f_pin, &f_thread, &f_search_msg, &f_search_file, &f_later] {
+        assert!(files.thumbs.state(evicted.id).is_none(), "{} should be evicted on channel loss", evicted.name);
+    }
+    assert!(dl_hist.is_cancelled(), "history file download cancelled");
+    assert!(dl_pin.is_cancelled(), "pinned file download cancelled");
+    assert!(dl_fwd.is_cancelled(), "forwarded file download cancelled");
+    assert!(dl_later.is_cancelled(), "Later file download cancelled");
+
+    // `f_shared` is STILL readable through `keep_ch`, so its preview and download MUST survive.
+    assert!(matches!(files.thumbs.state(f_shared.id), Some(FileImageState::Ready(_))));
+    assert!(!dl_shared.is_cancelled(), "file still readable through another channel keeps downloading");
+}
+
+/// A late `files.list` response after losing access to a channel (even with the All channels
+/// filter) or after a workspace reload is discarded, and an open File browser reloads cleanly.
+#[test]
+fn late_files_list_invalidated_on_lost_channel_and_workspace_reload() {
+    let mut runtime = window("channel");
+    let (priv_ch, keep_ch) = {
+        let home = runtime.state.home.as_ref().unwrap();
+        let open = home.channel().unwrap().id;
+        let other = home.store.channels().map(|e| e.channel.id).find(|&id| id != open).unwrap();
+        (other, open)
+    };
+    let lost_file = sample_file("secret.pdf", "application/pdf", FileKind::Pdf, 50_000, None, false);
+    let kept_file = sample_file("open.pdf", "application/pdf", FileKind::Pdf, 60_000, None, false);
+
+    // Open File browser with "All channels" (`channel == None`).
+    runtime.update(|app, tx| {
+        app.backend.clear_pending();
+        app.open_file_browser(tx);
+    });
+    assert!(runtime.state.file_browser.channel.is_none());
+    let stale_list = runtime.state.backend.take_call(ListFiles::NAME).expect("initial files.list");
+
+    // Lose access to `priv_ch` while `stale_list` is still in flight.
+    runtime.update(|app, _| {
+        app.apply(Update::Event { seq: EventSeq(6_001), event: Event::ChannelLeft { channel: priv_ch } });
+    });
+    // Because the File browser is open, a fresh `files.list` was issued automatically.
+    let fresh_list = runtime.state.backend.take_call(ListFiles::NAME).expect("fresh files.list after channel loss");
+
+    // Delivering the pre-event `stale_list` MUST NOT bring `lost_file` back into the browser.
+    runtime.update(|app, _| {
+        stale_list.deliver(
+            app,
+            Ok(ListOutput {
+                files: vec![lost_file.clone()],
+                shares: vec![FileShare { file: lost_file.id, channel: priv_ch, message: MessageId::new(), thread: None, seq: None }],
+                next: None,
+            }),
+        );
+    });
+    assert!(runtime.state.file_browser.items.is_empty(), "stale files.list after channel loss must be ignored");
+
+    // Delivering the fresh response populates the browser with surviving files.
+    runtime.update(|app, _| {
+        fresh_list.deliver(
+            app,
+            Ok(ListOutput {
+                files: vec![kept_file.clone()],
+                shares: vec![FileShare { file: kept_file.id, channel: keep_ch, message: MessageId::new(), thread: None, seq: None }],
+                next: None,
+            }),
+        );
+    });
+    assert_eq!(runtime.state.file_browser.items.len(), 1);
+    assert_eq!(runtime.state.file_browser.items[0].file.id, kept_file.id);
+
+    // Now test same-workspace reload (`Update::Reload`): outstanding `files.list` is invalidated
+    // and the open browser reloads cleanly.
+    runtime.update(|app, _| {
+        app.submit_file_browser();
+    });
+    let pre_reload_list = runtime.state.backend.take_call(ListFiles::NAME).expect("pre-reload files.list");
+    let ws_id = runtime.state.home.as_ref().unwrap().store.workspace().id;
+    let mut boot = samples::boot();
+    boot.workspace.id = ws_id;
+    runtime.update(|app, _| {
+        app.apply(Update::Reload);
+        let boot_call = app.backend.take_call(Boot::NAME).expect("reload boot call");
+        boot_call.deliver(app, Ok(boot));
+    });
+    let post_reload_list = runtime.state.backend.take_call(ListFiles::NAME).expect("fresh files.list after reload");
+
+    // Late answer from before the reload is rejected.
+    runtime.update(|app, _| {
+        pre_reload_list.deliver(
+            app,
+            Ok(ListOutput {
+                files: vec![lost_file.clone()],
+                shares: vec![FileShare { file: lost_file.id, channel: priv_ch, message: MessageId::new(), thread: None, seq: None }],
+                next: None,
+            }),
+        );
+    });
+    assert!(runtime.state.file_browser.items.is_empty(), "pre-reload files.list must be ignored");
+
+    runtime.update(|app, _| {
+        post_reload_list.deliver(
+            app,
+            Ok(ListOutput {
+                files: vec![kept_file.clone()],
+                shares: vec![FileShare { file: kept_file.id, channel: keep_ch, message: MessageId::new(), thread: None, seq: None }],
+                next: None,
+            }),
+        );
+    });
+    assert_eq!(runtime.state.file_browser.items.len(), 1);
+    assert_eq!(runtime.state.file_browser.items[0].file.id, kept_file.id);
+}
+
+/// Closing only the File browser page preserves its filters and rows within the same workspace,
+/// while switching workspaces or signing out resets the entire File browser so another workspace
+/// never displays stale rows or sends old filters.
+#[test]
+fn file_browser_close_keeps_state_but_workspace_switch_and_sign_out_reset() {
+    let mut runtime = window("channel");
+    let ch_a = runtime.state.home.as_ref().unwrap().channel().unwrap().id;
+    let me_a = runtime.state.home.as_ref().unwrap().store.me().id;
+    let file_a = sample_file("workspace-a.pdf", "application/pdf", FileKind::Pdf, 12_000, None, false);
+
+    runtime.update(|app, tx| {
+        app.open_file_browser(tx);
+        app.file_browser.query = rune::TextEdit::new("budget".to_owned());
+        app.set_file_browser_kind(Some(FileKind::Pdf));
+        app.set_file_browser_channel(Some(ch_a));
+        app.set_file_browser_from(Some(me_a));
+        app.file_browser.items = vec![BrowserFile { file: file_a.clone(), origin: None }];
+    });
+
+    // Closing only the page keeps its query, filters, and items in the same workspace.
+    runtime.update(|app, tx| app.close_file_browser(tx));
+    assert!(!runtime.state.file_browser.open);
+    assert_eq!(runtime.state.file_browser.query.text, "budget");
+    assert_eq!(runtime.state.file_browser.kind, Some(FileKind::Pdf));
+    assert_eq!(runtime.state.file_browser.channel, Some(ch_a));
+    assert_eq!(runtime.state.file_browser.from, Some(me_a));
+    assert_eq!(runtime.state.file_browser.items.len(), 1);
+
+    // Switching to another workspace resets the entire File browser.
+    let mut other_boot = samples::boot();
+    other_boot.workspace.id = WorkspaceId::new();
+    let other_store = Store::new(other_boot).expect("other store");
+    runtime.update(|app, _| {
+        app.show(other_store);
+    });
+    assert!(!runtime.state.file_browser.open);
+    assert!(runtime.state.file_browser.query.text.is_empty());
+    assert!(runtime.state.file_browser.submitted_query.is_empty());
+    assert!(runtime.state.file_browser.kind.is_none());
+    assert!(runtime.state.file_browser.channel.is_none());
+    assert!(runtime.state.file_browser.from.is_none());
+    assert!(runtime.state.file_browser.items.is_empty());
+
+    // Opening the File browser in the new workspace sends clean (unfiltered) `files.list`.
+    runtime.update(|app, tx| {
+        app.backend.clear_pending();
+        app.open_file_browser(tx);
+    });
+    let req_call = runtime.state.backend.take_call(ListFiles::NAME).expect("clean files.list in workspace B");
+    let sent: ListFiles = serde_json::from_value(req_call.request).expect("parse ListFiles");
+    assert_eq!(sent.channel, None);
+    assert_eq!(sent.from, None);
+    assert_eq!(sent.kind, None);
+    assert_eq!(sent.query, None);
+
+    // Populate filters again and sign out / leave workspace: everything resets again.
+    runtime.update(|app, _| {
+        app.file_browser.query = rune::TextEdit::new("notes".to_owned());
+        app.file_browser.kind = Some(FileKind::Image);
+        app.file_browser.items = vec![BrowserFile { file: file_a.clone(), origin: None }];
+        app.leave_workspace();
+    });
+    assert!(!runtime.state.file_browser.open);
+    assert!(runtime.state.file_browser.query.text.is_empty());
+    assert!(runtime.state.file_browser.kind.is_none());
+    assert!(runtime.state.file_browser.items.is_empty());
+}
+
+/// Thumbnail and text prefetching follows the visible rows of the transcript, the thread, and
+/// the File browser page so older scrolled-in items load on demand and an idle app settles to
+/// zero requests.
+#[test]
+fn preview_prefetch_follows_visible_rows_in_transcript_thread_and_browser() {
+    let (mut app, ch_obj, _) = fresh_two_channel_app();
+    let channel = ch_obj.id;
+    app.backend.clear_pending();
+    app.open_channel(channel);
+
+    // Load 24 messages into a clean timeline, each with an image and a text file (more than
+    // MAX_PREFETCH_THUMBS=16 and MAX_PREFETCH_TEXT=12).
+    let mut img_ids = Vec::new();
+    let mut txt_ids = Vec::new();
+    let mut messages = Vec::new();
+    for i in 0..24 {
+        let img = sample_file(&format!("old-pic-{i}.png"), "image/png", FileKind::Image, 100_000, Some((400, 300)), true);
+        let txt = sample_file(&format!("note-{i}.rs"), "text/plain", FileKind::Text, 2_048, None, false);
+        img_ids.push(img.id);
+        txt_ids.push(txt.id);
+        messages.push(sample_message_with_files(channel, 10 + i as i64, vec![img, txt]));
+    }
+    let first_msg_id = messages[0].id;
+    let hist_call = app.backend.take_call(History::NAME).expect("initial channel history");
+    hist_call.deliver(
+        &mut app,
+        Ok(HistoryOutput { messages, expansions: Vec::new(), more_before: false, more_after: false, seq: EventSeq(40) }),
+    );
+
+    // Drain the initial bottom-anchored prefetch wave.
+    while let Some(req) = app.backend.take_file_image() {
+        req.deliver(&mut app, Ok(Pixels::from_rgba(4, 4, vec![40; 64])));
+    }
+    while let Some(req) = app.backend.take_file_text() {
+        req.deliver(&mut app, Ok(b"fn ok() {}\n".to_vec()));
+    }
+    assert!(app.home.as_ref().unwrap().files.thumbs.state(img_ids[0]).is_none(), "oldest image not prefetched while off screen");
+    assert!(app.home.as_ref().unwrap().files.texts.state(txt_ids[0]).is_none(), "oldest text not prefetched while off screen");
+
+    // Scroll the main transcript up so the oldest rows (including `img_ids[0]` and `txt_ids[0]`)
+    // are visible.
+    let changed = app.home.as_mut().unwrap().transcript.set_visible_rows(0..6);
+    assert!(changed);
+    app.changed();
+
+    let mut fetched_old_img = false;
+    let mut fetched_old_txt = false;
+    while let Some(req) = app.backend.take_file_image() {
+        if req.file == img_ids[0] {
+            fetched_old_img = true;
+        }
+        req.deliver(&mut app, Ok(Pixels::from_rgba(4, 4, vec![80; 64])));
+    }
+    while let Some(req) = app.backend.take_file_text() {
+        if req.file == txt_ids[0] {
+            fetched_old_txt = true;
+        }
+        req.deliver(&mut app, Ok(b"fn old() {}\n".to_vec()));
+    }
+    assert!(fetched_old_img, "scrolled-into-view older image thumbnail must load");
+    assert!(fetched_old_txt, "scrolled-into-view older text snippet must load");
+
+    // Open a thread beside the busy channel and verify its visible image loads too.
+    let thread_img = sample_file("thread-reply.png", "image/png", FileKind::Image, 90_000, Some((400, 300)), true);
+    let mut reply = sample_message_with_files(channel, 50, vec![thread_img.clone()]);
+    reply.thread = Some(first_msg_id);
+    app.open_thread(first_msg_id);
+    let thread_call = app.backend.take_call(History::NAME).expect("thread history");
+    thread_call.deliver(
+        &mut app,
+        Ok(HistoryOutput { messages: vec![reply], expansions: Vec::new(), more_before: false, more_after: false, seq: EventSeq(50) }),
+    );
+    let _ = app.home.as_mut().unwrap().thread.as_mut().unwrap().set_visible_rows(0..4);
+    app.changed();
+    let mut fetched_thread_img = false;
+    while let Some(req) = app.backend.take_file_image() {
+        if req.file == thread_img.id {
+            fetched_thread_img = true;
+        }
+        req.deliver(&mut app, Ok(Pixels::from_rgba(4, 4, vec![90; 64])));
+    }
+    assert!(fetched_thread_img, "visible thread image must load even when main channel has many images");
+
+    // Now test the File browser page with 24 image rows scrolled down to the bottom rows.
+    let mut browser_files = Vec::new();
+    for i in 0..24 {
+        let img = sample_file(&format!("browser-{i}.png"), "image/png", FileKind::Image, 80_000, Some((320, 240)), true);
+        browser_files.push(BrowserFile { file: img, origin: None });
+    }
+    let deep_id = browser_files[22].file.id;
+    app.file_browser.open = true;
+    app.file_browser.items = browser_files;
+    app.file_browser.visible_range = None;
+    app.changed();
+    while let Some(req) = app.backend.take_file_image() {
+        req.deliver(&mut app, Ok(Pixels::from_rgba(4, 4, vec![50; 64])));
+    }
+    assert!(app.home.as_ref().unwrap().files.thumbs.state(deep_id).is_none(), "off-screen browser row not fetched yet");
+
+    // Scroll the File browser down to rows 20..24: `deep_id` loads immediately.
+    assert!(app.file_browser.set_visible_range(20..24));
+    app.changed();
+    let mut fetched_deep = false;
+    while let Some(req) = app.backend.take_file_image() {
+        if req.file == deep_id {
+            fetched_deep = true;
+        }
+        req.deliver(&mut app, Ok(Pixels::from_rgba(4, 4, vec![60; 64])));
+    }
+    assert!(fetched_deep, "scrolled-into-view File browser thumbnail must load");
+
+    // Idle app settles to zero requests.
+    for _ in 0..4 {
+        app.changed();
+    }
+    assert_eq!(app.backend.file_image_count(), 0);
+    assert_eq!(app.backend.file_text_count(), 0);
+}
+
+/// When all viewer image or text slots are busy, stepping past intermediate files does not fetch
+/// passed items, and the currently displayed item starts automatically as soon as a slot frees.
+#[test]
+fn viewer_retries_current_item_when_slot_frees_and_skips_passed_items() {
+    let mut runtime = window("channel");
+    let mut boot = samples::boot();
+    boot.workspace.id = WorkspaceId::new();
+    let ch = boot.channels[0].channel.id;
+    let store = Store::new(boot).expect("fresh store");
+    runtime.update(|app, _| {
+        app.show(store);
+        let hist = app.backend.take_call(History::NAME).expect("initial history");
+        hist.deliver(
+            app,
+            Ok(HistoryOutput { messages: Vec::new(), expansions: Vec::new(), more_before: false, more_after: false, seq: EventSeq(1) }),
+        );
+        app.backend.clear_pending();
+    });
+    let dummy_origin = Some(FileOrigin { channel: ch, message: MessageId::new(), thread: None, seq: None });
+
+    // Image viewer with 4 images while MAX_IN_FLIGHT_FULL_IMAGES == 2.
+    assert_eq!(MAX_IN_FLIGHT_FULL_IMAGES, 2);
+    let imgs: Vec<File> =
+        (0..4).map(|i| sample_file(&format!("v-{i}.png"), "image/png", FileKind::Image, 500_000, Some((1200, 900)), true)).collect();
+    let items: Vec<ViewerItem> = imgs.iter().map(|f| ViewerItem { file: f.clone(), origin: dummy_origin, duration_secs: None }).collect();
+
+    runtime.update(|app, tx| {
+        app.backend.clear_pending();
+        app.open_file_viewer_items(items, 0, None, tx);
+        // Step rapidly: 0 (starts) -> 1 (starts, slots full) -> 2 (passed!) -> 3 (current!).
+        app.step_file_viewer(1);
+        app.step_file_viewer(1);
+        app.step_file_viewer(1);
+    });
+    assert_eq!(runtime.state.backend.file_image_count(), 2);
+    let req0 = runtime.state.backend.take_file_image_for(imgs[0].id, false).expect("image 0 started");
+    let req1 = runtime.state.backend.take_file_image_for(imgs[1].id, false).expect("image 1 started");
+    assert!(runtime.state.backend.take_file_image_for(imgs[2].id, false).is_none());
+    assert!(runtime.state.backend.take_file_image_for(imgs[3].id, false).is_none());
+
+    // Finish image 0 -> slot frees -> current item (image 3) starts, while passed image 2 NEVER starts.
+    runtime.update(|app, _| {
+        req0.deliver(app, Ok(Pixels::from_rgba(8, 8, vec![200; 256])));
+    });
+    assert!(runtime.state.backend.take_file_image_for(imgs[2].id, false).is_none(), "passed image 2 must never be fetched");
+    let req3 = runtime.state.backend.take_file_image_for(imgs[3].id, false).expect("current image 3 retried when slot freed");
+
+    // Finish image 1 and fail image 3 -> verify no retry loop after failure.
+    runtime.update(|app, _| {
+        req1.deliver(app, Ok(Pixels::from_rgba(8, 8, vec![180; 256])));
+        req3.deliver(app, Err(rivet_core::ApiError::new(rivet_core::ErrorCode::Unreachable, "offline")));
+        app.changed();
+        app.changed();
+    });
+    assert_eq!(runtime.state.backend.file_image_count(), 0, "failed viewer image must not loop retries");
+
+    // Now test text viewer when all MAX_IN_FLIGHT_TEXT slots are occupied.
+    let bg_texts: Vec<File> =
+        (0..MAX_IN_FLIGHT_TEXT).map(|i| sample_file(&format!("bg-{i}.rs"), "text/plain", FileKind::Text, 1_024, None, false)).collect();
+    let viewer_texts: Vec<File> =
+        (0..2).map(|i| sample_file(&format!("vt-{i}.rs"), "text/plain", FileKind::Text, 64_000, None, false)).collect();
+    let text_items: Vec<ViewerItem> =
+        viewer_texts.iter().map(|f| ViewerItem { file: f.clone(), origin: dummy_origin, duration_secs: None }).collect();
+
+    runtime.update(|app, tx| {
+        app.close_file_viewer(tx);
+        app.backend.clear_pending();
+        for (i, f) in bg_texts.iter().enumerate() {
+            let msg = sample_message_with_files(ch, 8_000 + i as i64, vec![f.clone()]);
+            app.apply(Update::Event {
+                seq: msg.seq,
+                event: Event::MessagePosted { message: msg, mentions: Mentions::default(), nonce: None },
+            });
+        }
+        app.changed();
+        assert_eq!(app.backend.file_text_count(), MAX_IN_FLIGHT_TEXT);
+
+        // Open viewer on `viewer_texts[0]` then step past it to `viewer_texts[1]`.
+        app.open_file_viewer_items(text_items, 0, None, tx);
+        app.step_file_viewer(1);
+    });
+    let bg0 = runtime.state.backend.take_file_text().expect("one busy text slot");
+    assert!(runtime.state.backend.take_file_text_for(viewer_texts[0].id).is_none());
+    assert!(runtime.state.backend.take_file_text_for(viewer_texts[1].id).is_none());
+
+    // Free one text slot -> `viewer_texts[1]` starts immediately and passed `viewer_texts[0]` never starts.
+    runtime.update(|app, _| {
+        bg0.deliver(app, Ok(b"fn bg() {}\n".to_vec()));
+    });
+    assert!(runtime.state.backend.take_file_text_for(viewer_texts[0].id).is_none(), "passed text 0 must never be fetched");
+    let vt1 = runtime.state.backend.take_file_text_for(viewer_texts[1].id).expect("current text 1 retried when slot freed");
+
+    // Failing `viewer_texts[1]` settles calmly without infinite retry loops on `app.changed()`.
+    runtime.update(|app, _| {
+        vt1.deliver(app, Err(rivet_core::ApiError::new(rivet_core::ErrorCode::Unreachable, "offline")));
+        while let Some(bg) = app.backend.take_file_text() {
+            bg.deliver(app, Ok(b"fn done() {}\n".to_vec()));
+        }
+        app.changed();
+        app.changed();
+    });
+    assert_eq!(runtime.state.backend.file_text_count(), 0, "failed viewer text must not loop retries");
+}
+
+/// Multibyte UTF-8 filenames are capped by UTF-8 byte length on a character boundary, keeping the
+/// extension intact and leaving enough room under 255 bytes for collision suffixes like ` (12)`.
+#[test]
+fn multibyte_download_name_respects_utf8_byte_limit_and_collision_suffix() {
+    let raw = format!("{}.png", "写真".repeat(70));
+    let safe = safe_download_name(&raw);
+    assert!(safe.ends_with(".png"));
+    assert!(safe.len() <= MAX_SAFE_NAME_BYTES);
+
+    let dir = std::env::temp_dir().join(format!("rivet-utf8-dl-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(&safe), b"existing").unwrap();
+
+    let part = dir.join(".rivet-download-utf8.part");
+    std::fs::write(&part, b"second").unwrap();
+    let placed = place_without_overwrite(&part, &dir, &safe).expect("collision placement succeeds");
+    let final_name = placed.file_name().unwrap().to_str().unwrap();
+    assert!(final_name.ends_with(" (1).png"));
+    assert!(final_name.len() <= 255);
+    assert!(final_name.len() <= MAX_SAFE_NAME_BYTES + 16);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

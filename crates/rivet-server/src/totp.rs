@@ -7,8 +7,8 @@ use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use jiff::Timestamp;
-use rivet_core::AccountId;
 use rivet_core::account::Secret;
+use rivet_core::{AccountId, OrgId};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use totp_rs::{Algorithm, Builder, Totp};
@@ -29,9 +29,17 @@ const TOTP_SECRET_LEN: usize = 20;
 /// Unambiguous 32-character alphabet (no 0/O or 1/I/L) for human-typed codes: 5 bits per char.
 const CODE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
-/// Key derived from `RIVET_SECRET_KEY` for encrypting two-factor secrets at rest.
+/// Keys derived from `RIVET_SECRET_KEY` for encrypting authentication secrets at rest.
+///
+/// Each feature gets its own HKDF-derived subkey so ciphertexts from one subsystem cannot be
+/// decrypted as another.
 #[derive(Clone)]
-pub struct SecretKey([u8; 32]);
+pub struct SecretKey {
+    /// Subkey used to encrypt two-factor TOTP secrets bound to an [`AccountId`].
+    totp: [u8; 32],
+    /// Subkey used to encrypt OpenID Connect secrets bound to an [`OrgId`] and purpose label.
+    sso: [u8; 32],
+}
 
 impl fmt::Debug for SecretKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -40,7 +48,7 @@ impl fmt::Debug for SecretKey {
 }
 
 impl SecretKey {
-    /// Derives a 256-bit encryption key from `RIVET_SECRET_KEY` using HKDF-SHA256.
+    /// Derives domain-separated 256-bit encryption keys from `RIVET_SECRET_KEY` using HKDF-SHA256.
     ///
     /// # Errors
     ///
@@ -51,9 +59,11 @@ impl SecretKey {
             bail!("RIVET_SECRET_KEY must be at least {MIN_SECRET_KEY_BYTES} bytes long");
         }
         let hkdf = Hkdf::<Sha256>::new(Some(b"rivet:auth:v1"), bytes);
-        let mut key = [0u8; 32];
-        hkdf.expand(b"totp-secret-encryption", &mut key).map_err(|_| anyhow!("couldn't derive encryption key"))?;
-        Ok(Self(key))
+        let mut totp = [0u8; 32];
+        hkdf.expand(b"totp-secret-encryption", &mut totp).map_err(|_| anyhow!("couldn't derive encryption key"))?;
+        let mut sso = [0u8; 32];
+        hkdf.expand(b"sso-secret-encryption", &mut sso).map_err(|_| anyhow!("couldn't derive SSO encryption key"))?;
+        Ok(Self { totp, sso })
     }
 
     /// Encrypts a raw TOTP secret, binding the ciphertext to `account` so it cannot be moved to
@@ -63,17 +73,7 @@ impl SecretKey {
     ///
     /// When encryption fails, which should not happen.
     pub fn encrypt_totp(&self, account: AccountId, secret: &[u8]) -> anyhow::Result<Vec<u8>> {
-        let cipher = XChaCha20Poly1305::new(&self.0.into());
-        let nonce_bytes: [u8; NONCE_LEN] = rand::random();
-        let nonce = XNonce::from(nonce_bytes);
-        let ciphertext = cipher
-            .encrypt(&nonce, Payload { msg: secret, aad: account.0.as_bytes() })
-            .map_err(|_| anyhow!("couldn't encrypt two-factor secret"))?;
-        let mut out = Vec::with_capacity(1 + NONCE_LEN + ciphertext.len());
-        out.push(CIPHERTEXT_VERSION);
-        out.extend_from_slice(&nonce_bytes);
-        out.extend_from_slice(&ciphertext);
-        Ok(out)
+        encrypt_with_aad(&self.totp, account.0.as_bytes(), secret, "two-factor secret")
     }
 
     /// Decrypts a stored TOTP secret and verifies it belongs to `account`.
@@ -83,16 +83,65 @@ impl SecretKey {
     /// When the ciphertext is corrupt, uses an unknown version, or was encrypted with a different
     /// key or account ID.
     pub fn decrypt_totp(&self, account: AccountId, blob: &[u8]) -> anyhow::Result<Vec<u8>> {
-        if blob.len() < 1 + NONCE_LEN + TAG_LEN || blob[0] != CIPHERTEXT_VERSION {
-            bail!("stored two-factor secret is corrupt or uses an unknown version");
-        }
-        let nonce_bytes: [u8; NONCE_LEN] = blob[1..=NONCE_LEN].try_into().context("invalid nonce length")?;
-        let ciphertext = &blob[1 + NONCE_LEN..];
-        let cipher = XChaCha20Poly1305::new(&self.0.into());
-        cipher
-            .decrypt(&XNonce::from(nonce_bytes), Payload { msg: ciphertext, aad: account.0.as_bytes() })
-            .map_err(|_| anyhow!("couldn't decrypt two-factor secret; check RIVET_SECRET_KEY"))
+        decrypt_with_aad(&self.totp, account.0.as_bytes(), blob, "two-factor secret")
     }
+
+    /// Encrypts an OpenID Connect secret, binding the ciphertext to `org` and `purpose` so it
+    /// cannot be moved across organisations or swapped between fields.
+    ///
+    /// # Errors
+    ///
+    /// When encryption fails, which should not happen.
+    pub fn encrypt_sso(&self, org: OrgId, purpose: &[u8], secret: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let aad = sso_aad(org, purpose);
+        encrypt_with_aad(&self.sso, &aad, secret, "SSO secret")
+    }
+
+    /// Decrypts a stored OpenID Connect secret and verifies it belongs to `org` and `purpose`.
+    ///
+    /// # Errors
+    ///
+    /// When the ciphertext is corrupt, uses an unknown version, or was encrypted with a different
+    /// key, organisation ID, or purpose.
+    pub fn decrypt_sso(&self, org: OrgId, purpose: &[u8], blob: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let aad = sso_aad(org, purpose);
+        decrypt_with_aad(&self.sso, &aad, blob, "SSO secret")
+    }
+}
+
+/// Builds associated authenticated data binding an SSO ciphertext to one organisation and purpose.
+fn sso_aad(org: OrgId, purpose: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(16 + 1 + purpose.len());
+    aad.extend_from_slice(org.0.as_bytes());
+    aad.push(b':');
+    aad.extend_from_slice(purpose);
+    aad
+}
+
+/// Encrypts `plaintext` with versioned XChaCha20-Poly1305 and associated data `aad`.
+fn encrypt_with_aad(key: &[u8; 32], aad: &[u8], plaintext: &[u8], label: &str) -> anyhow::Result<Vec<u8>> {
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let nonce_bytes: [u8; NONCE_LEN] = rand::random();
+    let nonce = XNonce::from(nonce_bytes);
+    let ciphertext = cipher.encrypt(&nonce, Payload { msg: plaintext, aad }).map_err(|_| anyhow!("couldn't encrypt {label}"))?;
+    let mut out = Vec::with_capacity(1 + NONCE_LEN + ciphertext.len());
+    out.push(CIPHERTEXT_VERSION);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// Decrypts a versioned XChaCha20-Poly1305 blob and verifies its associated data `aad`.
+fn decrypt_with_aad(key: &[u8; 32], aad: &[u8], blob: &[u8], label: &str) -> anyhow::Result<Vec<u8>> {
+    if blob.len() < 1 + NONCE_LEN + TAG_LEN || blob[0] != CIPHERTEXT_VERSION {
+        bail!("stored {label} is corrupt or uses an unknown version");
+    }
+    let nonce_bytes: [u8; NONCE_LEN] = blob[1..=NONCE_LEN].try_into().context("invalid nonce length")?;
+    let ciphertext = &blob[1 + NONCE_LEN..];
+    let cipher = XChaCha20Poly1305::new(key.into());
+    cipher
+        .decrypt(&XNonce::from(nonce_bytes), Payload { msg: ciphertext, aad })
+        .map_err(|_| anyhow!("couldn't decrypt {label}; check RIVET_SECRET_KEY"))
 }
 
 /// Generates a fresh 160-bit random TOTP secret.

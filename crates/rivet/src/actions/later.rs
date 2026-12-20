@@ -43,11 +43,37 @@ impl Action for ListReminders {
                 return;
             }
         };
-        let (id, completion) = app.actions.register(Some(workspace), done);
-        dispatch_list_reminders(app, self.include_completed, move |app, answer| {
-            app.actions.finish(id);
-            completion.resolve(answer.map_err(ActionError::from));
+        let include_completed = self.include_completed;
+        let request_gen = app.home.as_mut().and_then(|home| {
+            if !include_completed && (home.later.completed_reminders_loaded || home.later.show_completed_reminders) {
+                return None;
+            }
+            home.later.reminders_request_gen = home.later.reminders_request_gen.wrapping_add(1);
+            Some(home.later.reminders_request_gen)
         });
+        let (id, completion) = app.actions.register(Some(workspace), done);
+        dispatch_list_reminders(
+            app,
+            include_completed,
+            move |app| {
+                let Some(expected) = request_gen else { return false };
+                app.home.as_ref().is_some_and(|home| {
+                    home.later.reminders_request_gen == expected
+                        && (include_completed || (!home.later.completed_reminders_loaded && !home.later.show_completed_reminders))
+                })
+            },
+            move |app, answer| {
+                app.actions.finish(id);
+                if include_completed
+                    && matches!(answer, Ok((_, true)))
+                    && let Some(home) = &mut app.home
+                    && home.store.workspace().id == workspace
+                {
+                    home.later.completed_reminders_loaded = true;
+                }
+                completion.resolve(answer.map(|(output, _)| output).map_err(ActionError::from));
+            },
+        );
     }
 }
 
@@ -487,19 +513,23 @@ impl Action for ClearDraft {
 
 // Shared dispatch helpers called by both actions and existing `App` UI methods.
 
-/// Shared path for `reminders.list`.
+/// Shared path for `reminders.list`, checking `should_apply` before mutating
+/// [`rivet_client::store::Store`] so superseded or open-only answers never overwrite newer state.
 pub(crate) fn dispatch_list_reminders(
     app: &mut App,
     include_completed: bool,
-    on_done: impl FnOnce(&mut App, Result<ReminderListOutput, ApiError>) + Send + 'static,
+    should_apply: impl FnOnce(&App) -> bool + Send + 'static,
+    on_done: impl FnOnce(&mut App, Result<(ReminderListOutput, bool), ApiError>) + Send + 'static,
 ) {
+    let workspace = app.home.as_ref().map(|home| home.store.workspace().id);
     app.backend.call(ReminderList { include_completed }, move |app, answer| {
-        if let Ok(output) = &answer
-            && let Some(home) = &mut app.home
-        {
-            let _ = home.store.set_reminders(output.clone());
-        }
-        on_done(app, answer);
+        let same_workspace = app.home.as_ref().is_some_and(|home| Some(home.store.workspace().id) == workspace);
+        let apply = same_workspace && should_apply(app);
+        let mapped = answer.map(|output| {
+            let stored = apply && app.home.as_mut().is_some_and(|home| home.store.set_reminders(output.clone()));
+            (output, stored)
+        });
+        on_done(app, mapped);
     });
 }
 
@@ -582,9 +612,11 @@ pub(crate) fn dispatch_create_scheduled(
     since: EventSeq,
     on_done: impl FnOnce(&mut App, Result<ScheduledMessage, ApiError>) + Send + 'static,
 ) {
+    let workspace = app.home.as_ref().map(|home| home.store.workspace().id);
     app.backend.call(request, move |app, answer| {
         if let Ok(scheduled) = &answer
             && let Some(home) = &mut app.home
+            && Some(home.store.workspace().id) == workspace
         {
             home.store.apply_local_scheduled(scheduled.clone(), since);
         }
