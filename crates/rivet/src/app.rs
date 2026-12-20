@@ -27,6 +27,7 @@ use rune_kit::shell::PaneState;
 use rune_kit::{ImageZoom, SortableState};
 use uuid::Uuid;
 
+use crate::activity::ActivityPageState;
 use crate::attach::{AttachState, UploadState};
 use crate::backend::Backend;
 use crate::cache::{self, CacheStore};
@@ -52,6 +53,7 @@ use crate::pages::writing_help::WritingHelp;
 use crate::preferences::{Appearance, Density, Preferences, Section, ThemeId};
 use crate::saved;
 use crate::sidebar::SidebarOrg;
+use crate::threads_page::ThreadsPageState;
 use crate::ui::dialogs::{Confirm, InviteCode, IssuedInvite};
 use crate::ui::emoji;
 use crate::ui::markup::{MarkupEmoji, Names};
@@ -237,6 +239,10 @@ pub struct Home {
     pub(crate) before_preview: Option<ChannelId>,
     /// Forwarding, reminders, scheduled messages, Later page, and cross-device draft sync state.
     pub later: LaterState,
+    /// Personal Activity feed page state.
+    pub activity: ActivityPageState,
+    /// Followed Threads page state.
+    pub threads_page: ThreadsPageState,
 }
 
 impl Home {
@@ -285,6 +291,8 @@ impl Home {
             previewing: None,
             before_preview: None,
             later: LaterState::default(),
+            activity: ActivityPageState::default(),
+            threads_page: ThreadsPageState::default(),
         }
     }
 
@@ -664,14 +672,14 @@ impl App {
     }
 
     /// Whether the main panel is showing a full-page workspace view (search, channel browser,
-    /// people directory, file browser, or Later) instead of a conversation.
+    /// people directory, file browser, Activity, Threads, or Later) instead of a conversation.
     #[must_use]
     pub fn showing_utility_page(&self) -> bool {
         self.search.is_page()
             || self.browser.is_page()
             || self.directory.open
             || self.file_browser.open
-            || self.home.as_ref().is_some_and(|home| home.later.open)
+            || self.home.as_ref().is_some_and(|home| home.later.open || home.activity.open || home.threads_page.open)
     }
 
     /// Whether the main conversation is currently visible on screen.
@@ -1026,6 +1034,9 @@ impl App {
                     thread.clear_failed();
                 }
                 home.store.set_active(active);
+                let stale_threads = home.store.stale_threads();
+                let activity_open = home.activity.open;
+                let threads_open = home.threads_page.open;
                 self.cache_boot(false);
                 self.load_if_empty();
                 self.on_gateway_online();
@@ -1034,6 +1045,15 @@ impl App {
                     self.refresh_account_silently();
                 }
                 self.flush_all_drafts();
+                for (ch, root) in stale_threads {
+                    self.reload_stale_thread(ch, root);
+                }
+                if activity_open {
+                    self.refresh_activity();
+                }
+                if threads_open {
+                    self.refresh_threads();
+                }
             }
             Update::Offline { .. } => home.connection = Connection::Offline,
             Update::Signal(signal) => home.store.signal(signal, now),
@@ -1123,6 +1143,15 @@ impl App {
         }
         if applied.drafts {
             self.reconcile_remote_drafts();
+        }
+        if let Some((channel, thread)) = applied.reload_thread {
+            self.reload_stale_thread(channel, thread);
+        }
+        if applied.threads {
+            self.on_threads_store_event();
+        }
+        if applied.activity || applied.reload_activity {
+            self.on_activity_store_event(applied.activity, applied.reload_activity);
         }
         let Some(home) = &mut self.home else { return };
         if applied.emoji {
@@ -1417,6 +1446,8 @@ impl App {
         let last_read = entry.membership.last_read;
         home.later.open = false;
         home.later.schedule_menu = None;
+        home.activity.close();
+        home.threads_page.close();
         home.editing = None;
         home.message_menu = None;
         home.emoji_picker = None;
@@ -1515,6 +1546,8 @@ impl App {
         home.emoji_picker = None;
         home.later.open = false;
         home.later.schedule_menu = None;
+        home.activity.close();
+        home.threads_page.close();
         home.thread = None;
         let id = channel.id;
         home.previewing = Some(channel);
@@ -1668,6 +1701,8 @@ impl App {
         if let Some(home) = &mut self.home {
             home.later.open = false;
             home.later.schedule_menu = None;
+            home.activity.close();
+            home.threads_page.close();
         }
         let over_utility = self.showing_utility_page();
         let Some(home) = &mut self.home else { return };
@@ -2565,9 +2600,11 @@ impl App {
     /// 35. Channel browser page (`browser.is_page()`)
     /// 36. People directory page (`directory.open`)
     /// 37. File browser page (`file_browser.open`)
-    /// 38. Later page (`home.later.open`)
-    /// 39. Read-only channel preview (`home.is_previewing()`)
-    /// 40. Docked search results pane (`search.is_docked()`)
+    /// 38. Activity page (`home.activity.open`)
+    /// 39. Threads page (`home.threads_page.open`)
+    /// 40. Later page (`home.later.open`)
+    /// 41. Read-only channel preview (`home.is_previewing()`)
+    /// 42. Docked search results pane (`search.is_docked()`)
     ///
     /// Restores keyboard focus cleanly on close. Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
@@ -2709,6 +2746,14 @@ impl App {
                 self.close_file_browser(tx);
                 return true;
             }
+            if self.home.as_ref().is_some_and(|home| home.activity.open) {
+                self.close_activity(tx);
+                return true;
+            }
+            if self.home.as_ref().is_some_and(|home| home.threads_page.open) {
+                self.close_threads(tx);
+                return true;
+            }
             if self.home.as_ref().is_some_and(|home| home.later.open) {
                 self.close_later(tx);
                 return true;
@@ -2740,6 +2785,14 @@ impl App {
         }
         if self.file_browser.open {
             self.close_file_browser(tx);
+            return true;
+        }
+        if self.home.as_ref().is_some_and(|home| home.activity.open) {
+            self.close_activity(tx);
+            return true;
+        }
+        if self.home.as_ref().is_some_and(|home| home.threads_page.open) {
+            self.close_threads(tx);
             return true;
         }
         if self.home.as_ref().is_some_and(|home| home.later.open) {

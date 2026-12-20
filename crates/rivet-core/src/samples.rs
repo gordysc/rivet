@@ -7,12 +7,13 @@ use uuid::Uuid;
 
 use crate::apps::{BotApp, BotScope, BotTokenInfo, WebhookInfo};
 use crate::channel::{Channel, ChannelEntry, ChannelKind, Membership};
+use crate::compliance::{ExportProgress, ExportStatus, WorkspaceExport};
 use crate::file::{File, FileKind};
 use crate::group::Group;
 use crate::member::Member;
 use crate::message::{Message, MessageKind};
 use crate::workspace::{BootOutput, Role, Workspace, WorkspaceSettings};
-use crate::{BotAppId, BotTokenId, ChannelId, EventSeq, FileId, GroupId, MemberId, MessageId, OrgId, WebhookId, WorkspaceId};
+use crate::{BotAppId, BotTokenId, ChannelId, EventSeq, ExportId, FileId, GroupId, MemberId, MessageId, OrgId, WebhookId, WorkspaceId};
 
 /// The caller in the sample workspace and the author of the sample message.
 const MEMBER: MemberId = MemberId(Uuid::from_u128(1));
@@ -135,6 +136,33 @@ pub fn group() -> Group {
     }
 }
 
+/// A pending public-channel workspace export requested by the sample member.
+#[must_use]
+pub fn workspace_export() -> WorkspaceExport {
+    WorkspaceExport {
+        id: ExportId(Uuid::from_u128(6)),
+        requested_by: MEMBER,
+        status: ExportStatus::Pending,
+        from: None,
+        to: None,
+        channels: Vec::new(),
+        include_private: false,
+        include_files: false,
+        include_held: false,
+        snapshot_at: Timestamp::UNIX_EPOCH,
+        progress: ExportProgress::default(),
+        size_bytes: None,
+        failure_reason: None,
+        created_at: Timestamp::UNIX_EPOCH,
+        updated_at: Timestamp::UNIX_EPOCH,
+        started_at: None,
+        finished_at: None,
+        cancelled_by: None,
+        cancelled_at: None,
+        expires_at: None,
+    }
+}
+
 /// A sample uploaded text file from the sample member.
 #[must_use]
 pub fn file() -> File {
@@ -210,6 +238,8 @@ pub fn boot() -> BootOutput {
         groups: Vec::new(),
         unread_threads: 0,
         followed_threads: Vec::new(),
+        unread_activity: 0,
+        activity_last_read: EventSeq::ZERO,
         sections: Default::default(),
         max_file_bytes: None,
         emoji: Vec::new(),

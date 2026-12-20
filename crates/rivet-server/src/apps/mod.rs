@@ -824,6 +824,7 @@ mod tests {
                 "audit.",
                 "commands.",
                 "drafts.",
+                "exports.",
                 "groups.",
                 "holds.",
                 "interactions.",

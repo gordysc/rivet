@@ -119,11 +119,15 @@ pub enum Worker {
     SsoSweep = 14,
     /// Ingests workspace events for subscribed apps and delivers signed HTTPS callbacks.
     AppEvents = 15,
+    /// Builds queued workspace data exports into Slack-format ZIP archives.
+    WorkspaceExports = 16,
+    /// Expires finished workspace exports and prunes expired download links.
+    ExportsSweep = 17,
 }
 
 impl Worker {
     /// Every background worker in fixed display order.
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 18] = [
         Self::FilesSweep,
         Self::Thumbnails,
         Self::StatusExpiry,
@@ -140,6 +144,8 @@ impl Worker {
         Self::EventLogTrim,
         Self::SsoSweep,
         Self::AppEvents,
+        Self::WorkspaceExports,
+        Self::ExportsSweep,
     ];
 
     /// Stable lowercase Prometheus label value for this worker.
@@ -162,6 +168,8 @@ impl Worker {
             Self::EventLogTrim => "event_log_trim",
             Self::SsoSweep => "sso_sweep",
             Self::AppEvents => "app_events",
+            Self::WorkspaceExports => "workspace_exports",
+            Self::ExportsSweep => "exports_sweep",
         }
     }
 
@@ -179,6 +187,8 @@ impl Worker {
                 | Self::ScheduledStatuses
                 | Self::EventLogTrim
                 | Self::AppEvents
+                | Self::WorkspaceExports
+                | Self::ExportsSweep
         )
     }
 }

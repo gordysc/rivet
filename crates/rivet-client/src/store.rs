@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use jiff::{SignedDuration, Timestamp};
+use rivet_core::activity::{ActivityItem, ActivityItemRef, ListOutput as ActivityListOutput, MarkReadOutput as ActivityMarkReadOutput};
 use rivet_core::bookmarks::{self, Bookmark};
 use rivet_core::channel::{Channel, ChannelEntry, ChannelKind, Membership};
 use rivet_core::drafts::{self, Draft};
@@ -15,7 +16,7 @@ use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::group::Group;
 use rivet_core::links::{LinkPreview, MessageExpansion, message_links};
 use rivet_core::member::{self, DndSchedule, Member, ScheduledStatus, Status};
-use rivet_core::message::{Anchor, Forwarded, History, HistoryOutput, Message, MessageKind, Post, Reaction};
+use rivet_core::message::{Anchor, Forwarded, History, HistoryOutput, Message, Post, Reaction};
 use rivet_core::notify;
 use rivet_core::pins::{self, Pin};
 use rivet_core::reminders::{self, Reminder};
@@ -29,6 +30,7 @@ use rivet_core::{
 };
 use uuid::Uuid;
 
+use crate::activity::ActivityStore;
 use crate::sections::SectionStore;
 use crate::threads::ThreadStore;
 
@@ -118,6 +120,10 @@ pub struct Applied {
     pub notifications: bool,
     /// Followed threads or the unread-threads count changed.
     pub threads: bool,
+    /// Personal activity items or the unread-activity count changed.
+    pub activity: bool,
+    /// Activity feed content changed on the server and an open Activity page should reload.
+    pub reload_activity: bool,
     /// Custom emoji or aliases in the workspace changed.
     pub emoji: bool,
     /// A followed thread whose preview text is stale or missing and should be reloaded with `threads.get`.
@@ -1320,6 +1326,8 @@ pub struct Store {
     guest_downgrade_at: Option<EventSeq>,
     /// Followed threads and the unread-threads badge count.
     followed: ThreadStore,
+    /// Personal activity feed items, read position, and unread-activity badge count.
+    activity: ActivityStore,
     /// Server-confirmed custom emoji and aliases in this workspace, keyed by ID.
     confirmed_emoji: HashMap<EmojiId, CustomEmoji>,
     /// Highest gateway event sequence observed for each custom emoji ID.
@@ -1346,6 +1354,7 @@ impl Store {
             ApiError::new(ErrorCode::Unreachable, "The server's workspace snapshot left out your member record. Reload and try again.")
         })?;
         let followed = ThreadStore::new(boot.unread_threads, &boot.followed_threads, &boot.channels, boot.seq);
+        let activity = ActivityStore::new(boot.activity_last_read, boot.unread_activity, boot.seq);
         let channels: HashMap<ChannelId, ChannelEntry> = boot.channels.into_iter().map(|c| (c.channel.id, c)).collect();
         let joined: HashSet<ChannelId> = channels.keys().copied().collect();
         let sections = SectionStore::from_boot(boot.sections, &joined, boot.seq);
@@ -1444,6 +1453,7 @@ impl Store {
             expansion_access_revoked_at: HashMap::new(),
             guest_downgrade_at: None,
             followed,
+            activity,
             confirmed_emoji,
             emoji_event_seq: HashMap::new(),
             emoji,
@@ -1612,7 +1622,7 @@ impl Store {
     #[must_use]
     pub fn can_edit_message(&self, message: &Message, now: Timestamp) -> bool {
         message.author == self.me.id
-            && message.kind == MessageKind::Text
+            && message.kind.is_user()
             && !message.deleted
             && self.workspace.settings.message_edit_window.allows(message.created_at, now)
     }
@@ -2303,6 +2313,41 @@ impl Store {
         self.followed.add_thread(self.seq, self.me.id, self.me.role == Role::Guest, &self.channels, channel, thread, output)
     }
 
+    /// Total unread activity items across readable channels.
+    #[must_use]
+    pub fn unread_activity(&self) -> i64 {
+        self.activity.unread_activity()
+    }
+
+    /// Position up to which all activity is marked read for the current member.
+    #[must_use]
+    pub fn activity_last_read(&self) -> EventSeq {
+        self.activity.last_read()
+    }
+
+    /// Whether the activity item `(item_ref, item_seq)` is currently unread.
+    #[must_use]
+    pub fn is_activity_unread(&self, item_ref: ActivityItemRef, item_seq: EventSeq) -> bool {
+        self.activity.is_item_unread(item_ref, item_seq)
+    }
+
+    /// Cached activity items ordered newest first.
+    #[must_use]
+    pub fn activity_items(&self) -> Vec<&ActivityItem> {
+        self.activity.items()
+    }
+
+    /// Merges one `activity.list` page into the store without reviving lost channels or rolling
+    /// back newer live unread state.
+    pub fn add_activity_page(&mut self, output: &ActivityListOutput, replace: bool) -> bool {
+        self.activity.add_page(self.me.role == Role::Guest, &self.channels, output, replace)
+    }
+
+    /// Applies an immediate `activity.markRead` answer before its matching gateway event arrives.
+    pub fn apply_activity_mark_read(&mut self, item: Option<ActivityItemRef>, output: ActivityMarkReadOutput) {
+        self.activity.apply_mark_read(item, output);
+    }
+
     /// Whether a `reminders.list` snapshot has been loaded for this store.
     #[must_use]
     pub fn reminders_loaded(&self) -> bool {
@@ -2620,6 +2665,9 @@ impl Store {
                         if self.followed.on_became_guest(seq, &self.channels) {
                             applied.threads = true;
                         }
+                        if self.activity.on_became_guest(seq, &self.channels) {
+                            applied.activity = true;
+                        }
                         self.guest_downgrade_at = Some(self.guest_downgrade_at.map_or(seq, |prev| prev.max(seq)));
                         self.confirmed_expansions.retain(|_, list| {
                             list.retain(|exp| self.channels.contains_key(&exp.channel));
@@ -2672,6 +2720,9 @@ impl Store {
                 if self.followed.on_channel_updated(seq, &channel) {
                     applied.threads = true;
                 }
+                if self.activity.on_channel_updated(&channel) {
+                    applied.activity = true;
+                }
                 let id = channel.id;
                 if self.channels.contains_key(&id) {
                     self.channel_seq.insert(id, seq);
@@ -2692,6 +2743,9 @@ impl Store {
                 let id = entry.channel.id;
                 if self.followed.on_channel_updated(seq, &entry.channel) {
                     applied.threads = true;
+                }
+                if self.activity.on_channel_updated(&entry.channel) {
+                    applied.activity = true;
                 }
                 self.confirmed_channels.remove(&id);
                 self.channels.insert(id, entry);
@@ -2724,11 +2778,17 @@ impl Store {
                 if lost_access && self.followed.on_channel_lost(seq, channel) {
                     applied.threads = true;
                 }
+                if lost_access && self.activity.on_channel_lost(seq, channel) {
+                    applied.activity = true;
+                }
             }
             Event::ChannelDeleted { channel } => {
                 self.remove_channel(channel, seq, true, &mut applied);
                 if self.followed.on_channel_lost(seq, channel) {
                     applied.threads = true;
+                }
+                if self.activity.on_channel_lost(seq, channel) {
+                    applied.activity = true;
                 }
             }
             Event::MembershipUpdated { channel, membership } => {
@@ -2762,8 +2822,16 @@ impl Store {
             }
             Event::MessagePosted { message, mentions, nonce } => {
                 self.record_recent(seq, RecentEvent::Posted { message: message.clone() });
+                let already_following = message.thread.is_some_and(|root| self.followed.thread_state(root).is_some_and(|s| s.following));
                 if self.followed.on_message_posted(seq, self.me.id, &message, &mentions) {
                     applied.threads = true;
+                }
+                let (act_changed, act_reload) = self.activity.on_message_posted(seq, self.me.id, &message, &mentions, already_following);
+                if act_changed {
+                    applied.activity = true;
+                }
+                if act_reload {
+                    applied.reload_activity = true;
                 }
                 self.apply_message_posted(seq, message, &mentions, nonce, &mut applied);
             }
@@ -2771,6 +2839,9 @@ impl Store {
                 self.record_recent(seq, RecentEvent::Updated { message: message.clone() });
                 if self.followed.on_message_updated(seq, self.me.id, &message) {
                     applied.threads = true;
+                }
+                if self.activity.on_message_updated(seq, &message) {
+                    applied.activity = true;
                 }
                 self.apply_message_updated(seq, message, &mut applied);
             }
@@ -2992,10 +3063,22 @@ impl Store {
                 self.reconcile_emoji();
                 applied.emoji = true;
             }
+            Event::ActivityUpdated { last_read, unread_activity, read_item } => {
+                let (changed, reload) = self.activity.on_activity_updated(seq, last_read, unread_activity, read_item);
+                if changed {
+                    applied.activity = true;
+                }
+                if reload {
+                    applied.reload_activity = true;
+                }
+            }
             Event::MessagesPurged { channel, messages, last_seq } => {
                 self.record_recent(seq, RecentEvent::MessagesPurged { channel, messages: messages.clone() });
                 if self.followed.on_messages_purged(seq, channel, &messages) {
                     applied.threads = true;
+                }
+                if self.activity.on_messages_removed(seq, &messages) {
+                    applied.activity = true;
                 }
                 self.apply_messages_purged(seq, channel, &messages, last_seq, &mut applied);
             }
@@ -3405,6 +3488,8 @@ impl Store {
             groups,
             unread_threads: self.followed.unread_threads(),
             followed_threads: self.followed.snapshot(),
+            activity_last_read: self.activity.last_read(),
+            unread_activity: self.activity.unread_activity(),
             sections: self.sections.snapshot(),
             emoji,
             notifications: self.notifications.clone(),
@@ -5415,7 +5500,7 @@ impl Store {
 
         // Only text messages advance `last_seq`, count as mentions, or notify; joins, leaves and
         // notices never make a channel unread.
-        if message.kind == MessageKind::Text
+        if message.kind.is_user()
             && let Some(entry) = self.channels.get_mut(&message.channel)
         {
             let channel = message.channel;
@@ -6162,7 +6247,7 @@ impl Store {
             let found = timeline.confirmed_messages().find(|msg| {
                 !matched_ids.contains(&msg.id)
                     && msg.author == self.me.id
-                    && msg.kind == MessageKind::Text
+                    && msg.kind.is_user()
                     && msg.channel == channel
                     && msg.thread == post_thread
                     && msg.seq > started_seq
@@ -8425,6 +8510,8 @@ mod tests {
             groups: vec![design.clone(), legacy.clone()],
             unread_threads: 0,
             followed_threads: Vec::new(),
+            unread_activity: 0,
+            activity_last_read: EventSeq::ZERO,
             sections: Default::default(),
             max_file_bytes: None,
             emoji: Vec::new(),

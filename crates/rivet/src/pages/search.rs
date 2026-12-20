@@ -56,6 +56,8 @@ impl App {
         if let Some(home) = &mut self.home {
             home.later.open = false;
             home.later.schedule_menu = None;
+            home.activity.close();
+            home.threads_page.close();
         }
         if self.search.return_focus.is_none() {
             self.search.return_focus = self.default_return_focus();
@@ -89,6 +91,8 @@ impl App {
         if let Some(home) = &mut self.home {
             home.later.open = false;
             home.later.schedule_menu = None;
+            home.activity.close();
+            home.threads_page.close();
         }
         if self.search.return_focus.is_none() {
             self.search.return_focus = self.default_return_focus();
@@ -111,6 +115,8 @@ impl App {
             if let Some(home) = &mut self.home {
                 home.later.open = false;
                 home.later.schedule_menu = None;
+                home.activity.close();
+                home.threads_page.close();
             }
             self.search.mode = Some(SearchViewMode::Page);
             self.search.menu = None;

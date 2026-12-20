@@ -8,6 +8,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::activity::ActivityItemRef;
 use crate::bookmarks::Bookmark;
 use crate::channel::{Channel, ChannelEntry, Membership};
 use crate::commands::{EphemeralMessage, ModalView};
@@ -295,6 +296,19 @@ pub enum Event {
         emoji: EmojiId,
         /// The short name that was removed.
         name: String,
+    },
+    /// The member's activity feed or read position changed.
+    ///
+    /// Carries no message text so event replay never leaks deleted or unreadable messages.
+    ActivityUpdated {
+        /// Position up to which all activity is marked read for this member.
+        last_read: EventSeq,
+        /// Total unread activity items across readable channels now, capped at
+        /// [`MAX_UNREAD_COUNT`](crate::activity::MAX_UNREAD_COUNT).
+        unread_activity: i64,
+        /// Single activity item just marked read, when only one item changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_item: Option<ActivityItemRef>,
     },
     /// Expired messages were removed from a channel by its retention policy.
     MessagesPurged {

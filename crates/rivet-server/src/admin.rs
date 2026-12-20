@@ -304,6 +304,7 @@ async fn set_role(app: App, actor: Actor, req: SetRole) -> Result<Member> {
         let visible_to = (before.role == Role::Guest).then_some(actor.member);
         members::announce(&mut change, member.clone()).await?;
         workspaces::sync_guest_channels(&mut change, actor.workspace, req.member, &guest_channels, visible_to, now).await?;
+        crate::activity::on_access_changed(&mut change, actor.workspace, req.member, now).await?;
     } else {
         if before.role == Role::Guest {
             workspaces::join_default_channels(&mut change, actor.workspace, req.member, now).await?;

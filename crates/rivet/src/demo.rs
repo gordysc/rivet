@@ -562,6 +562,8 @@ fn store() -> Option<Store> {
         groups: vec![design_group(), firmware_group(), legacy_group()],
         unread_threads: 0,
         followed_threads: Vec::new(),
+        unread_activity: 0,
+        activity_last_read: EventSeq::ZERO,
         sections: demo_sections(),
         max_file_bytes: Some(rivet_core::file::DEFAULT_MAX_FILE_BYTES),
         emoji: demo_custom_emoji(),
@@ -1894,6 +1896,8 @@ pub fn groups_empty_scene(app: &mut App) {
         groups: Vec::new(),
         unread_threads: 0,
         followed_threads: Vec::new(),
+        unread_activity: 0,
+        activity_last_read: EventSeq::ZERO,
         sections: demo_sections(),
         max_file_bytes: Some(rivet_core::file::DEFAULT_MAX_FILE_BYTES),
         emoji: Vec::new(),
@@ -2986,4 +2990,327 @@ pub fn bot_profile_scene(app: &mut App) {
         home.store.apply(EventSeq(1_002), Event::MessagePosted { message: bot_msg, mentions: Mentions::default(), nonce: None });
     }
     app.open_profile(bot_id);
+}
+
+/// Looks up one built-in demo channel by numeric suffix, returning `None` if absent.
+fn demo_channel(n: u128) -> Option<Channel> {
+    channels().into_iter().find(|e| e.channel.id == channel_id(n)).map(|e| e.channel)
+}
+
+/// Builds representative sample activity items covering mentions (direct, group, `@here`),
+/// followed-thread replies, grouped reactions, and a channel invitation.
+fn demo_activity_items() -> Vec<rivet_core::activity::ActivityItem> {
+    use rivet_core::activity::{ActivityItem, ActivityKind, MentionKind};
+
+    let (Some(launch), Some(general), Some(firmware)) = (demo_channel(LAUNCH), demo_channel(GENERAL), demo_channel(FIRMWARE)) else {
+        return Vec::new();
+    };
+    let design_gid = design_group().id;
+
+    vec![
+        ActivityItem {
+            kind: ActivityKind::Mention,
+            seq: EventSeq(998),
+            channel: launch.clone(),
+            message: MessageId(id(3, 8)),
+            thread: None,
+            actor: member_id(TOMAS),
+            created_at: ago(4),
+            excerpt: format!("<@{}> can you sign off on the Mk II thermal test curve before we lock rev 3?", member_id(MAYA)),
+            unread: true,
+            mention: Some(MentionKind::Direct),
+            reactions: Vec::new(),
+            file_count: 0,
+        },
+        ActivityItem {
+            kind: ActivityKind::Reaction,
+            seq: EventSeq(995),
+            channel: launch.clone(),
+            message: MessageId(id(3, 7)),
+            thread: None,
+            actor: member_id(AMARA),
+            created_at: ago(11),
+            excerpt: "Packaging proofs arrived — copper foil matches the swatch on both matte and gloss stocks.".into(),
+            unread: true,
+            mention: None,
+            reactions: vec![
+                Reaction { emoji: "tada".into(), members: vec![member_id(AMARA), member_id(INGRID)] },
+                Reaction { emoji: "fire".into(), members: vec![member_id(TOMAS)] },
+            ],
+            file_count: 1,
+        },
+        ActivityItem {
+            kind: ActivityKind::ThreadReply,
+            seq: EventSeq(992),
+            channel: launch.clone(),
+            message: MessageId(id(3, 52)),
+            thread: Some(MessageId(id(3, THREAD))),
+            actor: member_id(INGRID),
+            created_at: ago(22),
+            excerpt: "Confirmed with the fab — 1.2 mm pad is in stock and ships tomorrow morning.".into(),
+            unread: true,
+            mention: None,
+            reactions: Vec::new(),
+            file_count: 0,
+        },
+        ActivityItem {
+            kind: ActivityKind::Mention,
+            seq: EventSeq(985),
+            channel: firmware.clone(),
+            message: MessageId(id(3, 61)),
+            thread: None,
+            actor: member_id(DEV),
+            created_at: ago(48),
+            excerpt: format!("<!subteam^{design_gid}|@design> updated OLED contrast tables are ready for a quick eye-check."),
+            unread: false,
+            mention: Some(MentionKind::Group { group: Some(design_gid) }),
+            reactions: Vec::new(),
+            file_count: 0,
+        },
+        ActivityItem {
+            kind: ActivityKind::ChannelInvite,
+            seq: EventSeq(972),
+            channel: firmware,
+            message: MessageId(id(3, 62)),
+            thread: None,
+            actor: member_id(INGRID),
+            created_at: ago(95),
+            excerpt: String::new(),
+            unread: false,
+            mention: None,
+            reactions: Vec::new(),
+            file_count: 0,
+        },
+        ActivityItem {
+            kind: ActivityKind::Mention,
+            seq: EventSeq(960),
+            channel: general,
+            message: MessageId(id(3, 63)),
+            thread: None,
+            actor: member_id(AMARA),
+            created_at: ago(180),
+            excerpt: "<!here> Friday's all-hands moves to 11:00 so Oslo and London can join live.".into(),
+            unread: false,
+            mention: Some(MentionKind::Here),
+            reactions: Vec::new(),
+            file_count: 0,
+        },
+    ]
+}
+
+/// Populates the demo store and Activity page with realistic unread and read activity items.
+fn seed_activity_demo(app: &mut App) {
+    let items = demo_activity_items();
+    let unread = items.iter().filter(|i| i.unread).count() as i64;
+    let output = rivet_core::activity::ListOutput {
+        items: items.clone(),
+        next: Some("960:mention:00000000-0000-0000-0000-000000000000".into()),
+        last_read: EventSeq(990),
+        unread_activity: unread,
+        seq: EventSeq(1_000),
+    };
+    if let Some(home) = &mut app.home {
+        home.store.add_activity_page(&output, true);
+        home.store.apply(EventSeq(1_001), Event::ActivityUpdated { last_read: EventSeq(990), unread_activity: unread, read_item: None });
+        home.activity.open = true;
+        home.activity.loading = false;
+        home.activity.error = None;
+        home.activity.items = items;
+        home.activity.next = output.next;
+    }
+}
+
+/// Activity page showing unread and read mentions, thread replies, grouped reactions, and an invite.
+pub fn activity_scene(app: &mut App) {
+    seed_activity_demo(app);
+}
+
+/// Activity page filtered to unread items only.
+pub fn activity_unread_scene(app: &mut App) {
+    seed_activity_demo(app);
+    if let Some(home) = &mut app.home {
+        home.activity.unread_only = true;
+        home.activity.items.retain(|i| i.unread);
+        home.activity.next = None;
+    }
+}
+
+/// Activity page in its initial loading state.
+pub fn activity_loading_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.activity.open = true;
+        home.activity.loading = true;
+        home.activity.items.clear();
+        home.activity.error = None;
+    }
+}
+
+/// Activity page with no unread activity left ("All caught up").
+pub fn activity_empty_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.activity.open = true;
+        home.activity.loading = false;
+        home.activity.unread_only = true;
+        home.activity.items.clear();
+        home.activity.error = None;
+    }
+}
+
+/// Activity page showing a load failure with a Try again button.
+pub fn activity_error_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.activity.open = true;
+        home.activity.loading = false;
+        home.activity.items.clear();
+        home.activity.error = Some("Can't reach the server right now. Check your connection and try again.".into());
+    }
+}
+
+/// Activity page at 150% text scale.
+pub fn activity_large_text_scene(app: &mut App) {
+    seed_activity_demo(app);
+    app.preferences.text_size = 150;
+}
+
+/// Builds sample followed-thread entries (two unread, one read) for the Threads page demo scenes.
+fn seed_threads_demo(app: &mut App) {
+    use rivet_core::thread::{List as ThreadList, ListOutput as ThreadListOutput, ThreadEntry};
+
+    let (Some(launch), Some(firmware), Some(general)) = (demo_channel(LAUNCH), demo_channel(FIRMWARE), demo_channel(GENERAL)) else {
+        return;
+    };
+
+    let mut root1 = message(
+        THREAD,
+        LAUNCH,
+        TOMAS,
+        64,
+        "Thermal results are in. With the new pad the regulator stays at *61 °C* under full load, down from 78.",
+    );
+    root1.seq = EventSeq(940);
+    root1.replies = Some(ThreadSummary {
+        count: 5,
+        last_seq: EventSeq(996),
+        last_at: ago(6),
+        members: vec![member_id(INGRID), member_id(AMARA), member_id(MAYA)],
+    });
+    let mut r1a = message(71, LAUNCH, MAYA, 32, "That gives us plenty of headroom for the enclosed stand.");
+    r1a.thread = Some(root1.id);
+    r1a.seq = EventSeq(980);
+    let mut r1b = message(72, LAUNCH, INGRID, 14, "Confirmed with the fab — 1.2 mm pad is in stock and ships tomorrow.");
+    r1b.thread = Some(root1.id);
+    r1b.seq = EventSeq(991);
+    let mut r1c = message(73, LAUNCH, AMARA, 6, &format!("<@{}> want me to update the BOM before tonight's freeze?", member_id(MAYA)));
+    r1c.thread = Some(root1.id);
+    r1c.seq = EventSeq(996);
+
+    let mut root2 = message(74, FIRMWARE, DEV, 110, "Bootloader CRC check now finishes in 18 ms on rev 3 boards.");
+    root2.seq = EventSeq(930);
+    root2.replies =
+        Some(ThreadSummary { count: 2, last_seq: EventSeq(994), last_at: ago(19), members: vec![member_id(TOMAS), member_id(DEV)] });
+    let mut r2a = message(75, FIRMWARE, TOMAS, 19, "Nice speedup! Does cold boot still clear the watchdog margin?");
+    r2a.thread = Some(root2.id);
+    r2a.seq = EventSeq(994);
+
+    let mut root3 = message(76, GENERAL, AMARA, 260, "Who is joining the Oslo hardware review next Wednesday?");
+    root3.seq = EventSeq(910);
+    root3.replies =
+        Some(ThreadSummary { count: 2, last_seq: EventSeq(955), last_at: ago(140), members: vec![member_id(MAYA), member_id(INGRID)] });
+    let mut r3a = message(77, GENERAL, INGRID, 140, "Count me in — I'll bring two production-sample enclosures.");
+    r3a.thread = Some(root3.id);
+    r3a.seq = EventSeq(955);
+
+    let entries = vec![
+        ThreadEntry { channel: launch, root: root1, replies: vec![r1a, r1b, r1c], last_read: EventSeq(980), unread: 2, has_mention: true },
+        ThreadEntry { channel: firmware, root: root2, replies: vec![r2a], last_read: EventSeq(930), unread: 1, has_mention: false },
+        ThreadEntry { channel: general, root: root3, replies: vec![r3a], last_read: EventSeq(955), unread: 0, has_mention: false },
+    ];
+    let page = ThreadListOutput { threads: entries, next: None, unread_threads: 2, seq: EventSeq(1_000) };
+    if let Some(home) = &mut app.home {
+        home.store.add_threads_page(ThreadList::default(), page);
+        home.threads_page.open = true;
+        home.threads_page.loading = false;
+        home.threads_page.error = None;
+    }
+}
+
+/// Threads page with unread threads first (including mentions and inline reply boxes) and read
+/// threads below.
+pub fn threads_scene(app: &mut App) {
+    seed_threads_demo(app);
+}
+
+/// Threads page in its initial loading state.
+pub fn threads_loading_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.threads_page.open = true;
+        home.threads_page.loading = true;
+        home.threads_page.error = None;
+    }
+}
+
+/// Threads page with no followed threads yet.
+pub fn threads_empty_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.threads_page.open = true;
+        home.threads_page.loading = false;
+        home.threads_page.error = None;
+    }
+}
+
+/// Threads page showing a load failure with a Try again button.
+pub fn threads_error_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        home.threads_page.open = true;
+        home.threads_page.loading = false;
+        home.threads_page.error = Some("Can't load your threads right now. Try again in a moment.".into());
+    }
+}
+
+/// Threads page at 150% text scale.
+pub fn threads_large_text_scene(app: &mut App) {
+    seed_threads_demo(app);
+    app.preferences.text_size = 150;
+}
+
+/// Later page open on the Sent tab showing recently sent messages across channels and threads.
+pub fn later_sent_scene(app: &mut App) {
+    seed_later_items(app);
+    let (Some(launch), Some(general)) = (demo_channel(LAUNCH), demo_channel(GENERAL)) else {
+        return;
+    };
+    let mut sent1 = message(81, LAUNCH, MAYA, 12, "Signed off on the matte foil proof — ready to release to the print house.");
+    sent1.seq = EventSeq(997);
+    sent1.edited_at = Some(ago(10));
+    let mut sent2 = message(82, LAUNCH, MAYA, 38, "That gives us plenty of headroom for the enclosed stand.");
+    sent2.thread = Some(MessageId(id(3, THREAD)));
+    sent2.seq = EventSeq(980);
+    let mut sent3 = message(83, GENERAL, MAYA, 150, "Shared the updated Q3 hardware milestones deck ahead of Friday's meeting.");
+    sent3.seq = EventSeq(945);
+    sent3.files = vec![demo_file(12, "q3-milestones.pdf", 1_840_000, "application/pdf", FileKind::Pdf, MAYA)];
+
+    let hits = vec![
+        rivet_core::search::MessageHit {
+            excerpt: rivet_core::search::Excerpt { text: sent1.text.clone(), highlights: Vec::new() },
+            message: sent1,
+            channel: launch.clone(),
+        },
+        rivet_core::search::MessageHit {
+            excerpt: rivet_core::search::Excerpt { text: sent2.text.clone(), highlights: Vec::new() },
+            message: sent2,
+            channel: launch,
+        },
+        rivet_core::search::MessageHit {
+            excerpt: rivet_core::search::Excerpt { text: sent3.text.clone(), highlights: Vec::new() },
+            message: sent3,
+            channel: general,
+        },
+    ];
+    if let Some(home) = &mut app.home {
+        home.later.open = true;
+        home.later.tab = LaterTab::Sent;
+        home.later.sent_loading = false;
+        home.later.sent_error = None;
+        home.later.sent_hits = hits;
+    }
 }

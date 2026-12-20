@@ -8,6 +8,7 @@
 //! definition here.
 
 pub mod account;
+pub mod activity;
 pub mod admin;
 pub mod apps;
 pub mod blocks;
@@ -46,8 +47,8 @@ pub use error::{ApiError, ErrorCode};
 pub use event::Event;
 pub use id::{
     AccountId, AppBlockImageId, AppCommandId, AppEventId, AppResponseTokenId, AuditLogId, BookmarkId, BotAppId, BotTokenId, ChannelId,
-    EmojiId, EphemeralMessageId, EventSeq, FileId, GroupId, InviteId, LegalHoldId, MemberId, MessageId, ModalId, OrgId, PreservedFileId,
-    PreservedMessageId, PreviewImageId, ReminderId, ScheduledMessageId, ScheduledStatusId, ScimTokenId, SectionId, SessionId,
-    SsoProviderId, WebhookId, WorkspaceId,
+    EmojiId, EphemeralMessageId, EventSeq, ExportId, FileId, GroupId, InviteId, LegalHoldId, MemberId, MessageId, ModalId, OrgId,
+    PreservedFileId, PreservedMessageId, PreviewImageId, ReminderId, ScheduledMessageId, ScheduledStatusId, ScimTokenId, SectionId,
+    SessionId, SsoProviderId, WebhookId, WorkspaceId,
 };
 pub use method::{Empty, Method};

@@ -61,7 +61,7 @@ use crate::channels::{access, announce};
 use crate::metrics::Worker;
 use crate::reminders::{WorkspaceBackoff, pg_timestamp};
 use crate::rpc::Rpc;
-use crate::{App, Result, channels, files, links, messages, threads};
+use crate::{App, Result, activity, channels, files, links, messages, threads};
 
 /// Default number of days to keep gateway events in Postgres before trimming them.
 pub const DEFAULT_EVENT_LOG_DAYS: u32 = 30;
@@ -2272,6 +2272,7 @@ async fn enforce_retention_in_change(
     .await?;
     purge_sent_scheduled(change.db(), workspace, &all_ids).await?;
 
+    let activity_members = activity::take_purged(change.db(), channel_id, &all_ids).await?;
     sqlx::query("delete from mentions where message_id = any($1)").bind(&all_ids).execute(change.db()).await?;
     sqlx::query("delete from reactions where message_id = any($1)").bind(&all_ids).execute(change.db()).await?;
     for &id in &all_ids {
@@ -2489,6 +2490,7 @@ async fn enforce_retention_in_change(
             threads::log_state_change(change, workspace, channel_id, root, member_id, role, last_read).await?;
         }
     }
+    activity::notify_members(change, workspace, &activity_members, now).await?;
 
     let report = RetentionReport {
         purged_messages: u64::try_from(hard_ids.len()).unwrap_or_default(),
