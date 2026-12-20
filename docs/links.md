@@ -28,9 +28,13 @@ Every copied link opens cleanly when you paste it into Rivet, a browser, or anot
 
 ## How links behave
 
-Rivet keeps one running copy per user and profile. When you open a `rivet://` link while Rivet runs, the second launch passes the link to the open copy, brings Rivet forward, and exits.
+Rivet keeps one running copy per user and profile. A second launch passes the link to the open copy, brings Rivet forward, and exits.
+
+On Linux and Windows, **Start at login** applies to the current profile. On macOS, only the default profile can start at login.
 
 - If Rivet starts cold from a link, it holds the link until sign-in finishes and then navigates directly.
+- Rivet can open a link in the cached workspace before it connects to the server.
+- If you edit a message, Rivet waits until you save or cancel before it takes you elsewhere. It keeps the most recent link.
 - If a dialog is open, Rivet closes the dialog before it opens the target.
 - If you are not signed in to that workspace, Rivet tells you plainly and does not contact any server.
 

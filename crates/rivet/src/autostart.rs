@@ -5,10 +5,12 @@
 //!   (or `$HOME/.config/autostart`), launching Rivet with `--background` and preferring `$APPIMAGE`
 //!   when running as an AppImage.
 //! - **macOS 13+:** `SMAppService.mainAppService` (`ServiceManagement.framework`). Untested on
-//!   live macOS because CI runs on Linux.
+//!   live macOS because CI runs on Linux. This service starts only the default profile.
 //! - **Windows:** Per-user `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` launching Rivet
 //!   with `--background`, also reading `Explorer\StartupApproved\Run` to detect Task Manager
 //!   overrides. Untested on live Windows because CI runs on Linux.
+//!
+//! Named profiles use separate Linux and Windows entries with a `--profile` argument.
 //!
 //! The displayed state is always queried from the OS (never trusted from a cached preference), so
 //! removing Rivet's startup entry outside the app is reflected immediately when opening
@@ -87,8 +89,12 @@ pub trait LoginStart: Send + Sync {
 }
 
 /// Builds the [`LoginItemOptions`] shared by every live [`SystemLoginStart`] call.
-fn options() -> LoginItemOptions {
-    LoginItemOptions::new().app_id(APP_ID).display_name("Rivet").arg(BACKGROUND_ARG)
+fn options(profile: Option<&str>) -> LoginItemOptions {
+    let base = LoginItemOptions::new().arg(BACKGROUND_ARG);
+    match profile {
+        None => base.app_id(APP_ID).display_name("Rivet"),
+        Some(name) => base.app_id(format!("{APP_ID}.profile-{name}")).display_name(format!("Rivet ({name})")).args(["--profile", name]),
+    }
 }
 
 /// Maps [`LoginItemStatus`] to Rivet's [`LoginStartStatus`].
@@ -115,15 +121,37 @@ fn map_error(error: &LoginItemError) -> String {
 
 /// Live OS-backed [`LoginStart`] using [`rune::login_item`].
 #[derive(Debug, Default)]
-pub struct SystemLoginStart;
+pub struct SystemLoginStart {
+    /// The validated launch profile, or the default when absent.
+    profile: Option<String>,
+}
+
+impl SystemLoginStart {
+    /// Selects the login entry for the profile resolved at startup.
+    #[must_use]
+    pub fn new(profile: Option<&str>) -> Self {
+        Self { profile: profile.map(str::to_owned) }
+    }
+
+    /// macOS ignores launch arguments for the main app login item.
+    fn options(&self) -> Result<LoginItemOptions, String> {
+        if cfg!(target_os = "macos") && self.profile.is_some() {
+            return Err("On macOS, only the default profile can start at login.".into());
+        }
+        Ok(options(self.profile.as_deref()))
+    }
+}
 
 impl LoginStart for SystemLoginStart {
     fn status(&self) -> LoginStartStatus {
-        map_status(rune::login_item::status_with(&options()))
+        match self.options() {
+            Ok(options) => map_status(rune::login_item::status_with(&options)),
+            Err(reason) => LoginStartStatus::Unavailable(reason),
+        }
     }
 
     fn set_enabled(&self, enabled: bool) -> Result<LoginStartStatus, String> {
-        rune::login_item::set_enabled_with(enabled, &options()).map(map_status).map_err(|err| map_error(&err))
+        rune::login_item::set_enabled_with(enabled, &self.options()?).map(map_status).map_err(|err| map_error(&err))
     }
 
     fn open_system_settings(&self) -> Result<(), String> {
@@ -380,5 +408,23 @@ impl App {
                 }
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Login entries without OS access.
+
+    use super::*;
+
+    /// Named profiles have independent entries and pass the name to the background process.
+    #[test]
+    fn login_arguments_and_identity_follow_the_profile() {
+        let default = options(None);
+        let work = options(Some("work"));
+        assert_eq!(default.launch_args(), [BACKGROUND_ARG]);
+        assert_eq!(work.launch_args(), [BACKGROUND_ARG, "--profile", "work"]);
+        assert_ne!(default.app_id_override(), work.app_id_override());
+        assert_ne!(work.app_id_override(), options(Some("home")).app_id_override());
     }
 }
