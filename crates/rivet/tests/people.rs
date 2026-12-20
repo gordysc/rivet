@@ -43,9 +43,11 @@ fn enter(runtime: &mut Runtime<rivet::app::App>) {
     settle(runtime);
 }
 
-/// Returns the key of the focused element, if any.
-fn focused_key(runtime: &Runtime<rivet::app::App>) -> Option<String> {
-    runtime.elements().into_iter().find(|element| element.focused).and_then(|element| element.key)
+/// Returns whether the focus is in the field keyed by `key`.
+///
+/// The field's key is on its frame and the focus is on the input inside, so this looks at the path.
+fn has_focus(runtime: &Runtime<rivet::app::App>, key: &str) -> bool {
+    runtime.elements().into_iter().any(|element| element.focused && element.path.contains(key))
 }
 
 /// Returns the ID of the colleague called `name`.
@@ -86,7 +88,7 @@ fn a_chip_removes_its_person() {
     press(&mut runtime, &format!("chosen-remove-{dev}"));
     assert_eq!(runtime.state.browser.chosen(), [luca]);
     assert!(runtime.find(&format!("chosen-person-{dev}")).is_none());
-    assert_eq!(focused_key(&runtime).as_deref(), Some(DIALOG_FIELD));
+    assert!(has_focus(&runtime, DIALOG_FIELD));
 
     press(&mut runtime, &format!("chosen-remove-{luca}"));
     assert!(runtime.find("chosen-people").is_none(), "nobody is chosen, so there is no list of them");
@@ -102,7 +104,7 @@ fn choosing_someone_empties_the_search() {
     press(&mut runtime, &format!("person-{yuki}"));
     assert!(runtime.state.browser.chosen().contains(&yuki));
     assert_eq!(runtime.state.browser.query_mut().text, "");
-    assert_eq!(focused_key(&runtime).as_deref(), Some(DIALOG_FIELD));
+    assert!(has_focus(&runtime, DIALOG_FIELD));
 
     search_dialog(&mut runtime, "yuki");
     press(&mut runtime, &format!("person-{yuki}"));
@@ -131,6 +133,7 @@ fn return_chooses_the_first_match_and_then_writes() {
     enter(&mut runtime);
     assert_eq!(runtime.state.browser.chosen(), [dev, luca, yuki]);
     assert_eq!(runtime.state.backend.pending_count(OpenDirect::NAME), 0);
+    assert!(runtime.state.browser.query_mut().focused, "the next name can be typed at once");
 
     enter(&mut runtime);
     let call = runtime.state.backend.take_call(OpenDirect::NAME).expect("the conversation opens");
@@ -162,9 +165,12 @@ fn adding_people_in_channel_details_shows_who_is_chosen() {
     assert!(runtime.find(&format!("chosen-person-{dev}")).is_some());
 
     press(&mut runtime, &format!("chosen-remove-{dev}"));
-    assert_eq!(focused_key(&runtime).as_deref(), Some(DETAILS_FIELD));
+    assert!(has_focus(&runtime, DETAILS_FIELD));
 
-    runtime.update(|s, _| s.details.adding_members.as_mut().expect("the picker is open").query = TextEdit::new("sam"));
+    runtime.update(|s, tx| {
+        s.details.adding_members.as_mut().expect("the picker is open").query = TextEdit::new("sam");
+        tx.focus(DETAILS_FIELD, false);
+    });
     settle(&mut runtime);
     enter(&mut runtime);
     let adding = runtime.state.details.adding_members.as_ref().expect("the picker stays open");

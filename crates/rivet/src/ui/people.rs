@@ -42,7 +42,11 @@ pub fn choose(chosen: &mut Vec<MemberId>, query: &mut TextEdit, id: MemberId) {
     if !chosen.contains(&id) {
         chosen.push(id);
     }
+    // The field keeps its focus in the `TextEdit` itself. A new one starts without it, and then the
+    // next key would go nowhere, so the flag moves over.
+    let focused = query.focused;
     *query = TextEdit::default();
+    query.focused = focused;
 }
 
 /// Adds `id` to `chosen`, or takes it out if it's there.
