@@ -235,6 +235,30 @@ fn public_preview_uses_the_current_role_and_drops_links_on_loss_of_access() {
     assert!(rt.find("bookmark-bar").is_none());
 }
 
+/// A preview gets no bookmark events, so a reply refreshes the list even after the form closes.
+#[test]
+fn a_preview_refreshes_after_its_form_closes_early() {
+    let mut rt = window(demo::bookmarks_preview_scene, DEFAULT_SIZE);
+    let mut member = rt.state.home.as_ref().unwrap().store.me().clone();
+    member.role = Role::Admin;
+    deliver(&mut rt, Event::MemberUpdated { member });
+    press(&mut rt, "bookmark-add");
+    press(&mut rt, "bookmark-title");
+    rt.paste("Guide");
+    settle(&mut rt);
+    press(&mut rt, "bookmark-url");
+    rt.paste("https://example.org");
+    settle(&mut rt);
+    press(&mut rt, "bookmark-submit");
+    let call = rt.state.backend.take_call(bookmarks::Add::NAME).unwrap();
+    escape(&mut rt);
+    assert!(rt.find("bookmark-title").is_none());
+    let before = rt.state.backend.pending_count(bookmarks::List::NAME);
+    let bookmark = Bookmark { id: rivet_core::BookmarkId::new(), position: 9, ..links(&rt.state)[0].clone() };
+    rt.update(|s, _| call.deliver(s, Ok(bookmark)));
+    assert_eq!(rt.state.backend.pending_count(bookmarks::List::NAME), before + 1);
+}
+
 /// A normal move reply changes the order even before the gateway event.
 #[test]
 fn move_answer_updates_the_bar() {

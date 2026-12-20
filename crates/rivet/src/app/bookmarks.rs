@@ -244,7 +244,7 @@ impl App {
             let bookmark = item.id;
             form.pending = Some(token);
             self.backend.call(bookmarks::Remove { bookmark }, move |app, result| {
-                app.bookmark_saved(token, result.is_ok(), None);
+                app.bookmark_saved(token, channel, result.is_ok(), None);
             });
             return;
         }
@@ -254,7 +254,7 @@ impl App {
         };
         form.pending = Some(token);
         let done = move |app: &mut App, result: Result<Bookmark, rivet_core::ApiError>| {
-            app.bookmark_saved(token, result.is_ok(), result.ok());
+            app.bookmark_saved(token, channel, result.is_ok(), result.ok());
         };
         if let Some(old) = &form.original {
             let request = bookmarks::Update {
@@ -269,17 +269,28 @@ impl App {
         }
     }
 
-    /// A write reply has no event position. A list can safely reconcile edits that race with the reply.
-    fn bookmark_saved(&mut self, token: Uuid, success: bool, saved: Option<Bookmark>) {
+    /// Finishes one write to the bookmarks of `channel`.
+    ///
+    /// The reader can close the form before the reply arrives. The list is still refreshed, because a
+    /// public preview gets no bookmark events. A write reply has no event position, but a list can
+    /// safely reconcile edits that race with the reply.
+    fn bookmark_saved(&mut self, token: Uuid, channel: ChannelId, success: bool, saved: Option<Bookmark>) {
         let Some(home) = &mut self.home else { return };
-        let Some(form) = home.bookmarks.form.as_mut().filter(|f| f.pending == Some(token)) else { return };
+        // A different token means that the reader closed this form, and perhaps opened another one.
+        let form = home.bookmarks.form.as_mut().filter(|f| f.pending == Some(token));
         if !success {
-            form.pending = None;
-            form.error = Some("Could not change the bookmark. Try again.");
+            if let Some(form) = form {
+                form.pending = None;
+                form.error = Some("Could not change the bookmark. Try again.");
+            } else {
+                self.toast_error("Could not change the bookmark. Try again.");
+            }
             return;
         }
-        home.close_bookmark_form();
-        if saved.as_ref().is_none_or(|b| home.bookmark(b.id) != Some(b)) {
+        if form.is_some() {
+            home.close_bookmark_form();
+        }
+        if home.channel().map(|ch| ch.id) == Some(channel) && saved.as_ref().is_none_or(|b| home.bookmark(b.id) != Some(b)) {
             home.bookmarks.load = None;
             home.bookmarks.refresh = true;
             self.sync_bookmarks();
