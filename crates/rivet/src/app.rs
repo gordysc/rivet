@@ -28,6 +28,7 @@ use rune_kit::shell::PaneState;
 use uuid::Uuid;
 
 use crate::attach::{AttachState, UploadState};
+use crate::autostart::AutostartState;
 use crate::backend::Backend;
 use crate::cache::{self, CacheStore};
 use crate::compose::{self, ComposerState, Editing};
@@ -54,6 +55,7 @@ use crate::sidebar::SidebarOrg;
 use crate::ui::dialogs::{Confirm, InviteCode, IssuedInvite};
 use crate::ui::emoji;
 use crate::ui::markup::{MarkupEmoji, Names};
+use crate::updater::UpdateState;
 
 /// Messages asked for at a time: about three screens.
 const PAGE: u16 = 60;
@@ -540,6 +542,12 @@ pub struct App {
     pub writing: WritingHelp,
     /// Desktop notifications, tray/badge bridge, and Preferences > Notifications state.
     pub notifications: NotificationsState,
+    /// Native start-at-login state backed by a testable OS trait.
+    pub autostart: AutostartState,
+    /// Signed desktop updater state, schedule, and UI status.
+    pub updates: UpdateState,
+    /// Validated `rivet://` link waiting for cold-start loading or a workspace switch to settle.
+    pub(crate) pending_link: Option<rivet_core::links::RivetLink>,
     /// What a field edits when what it belonged to went away with its last key on the way.
     pub(crate) stray: TextEdit,
     /// Fallback sortable state if a sidebar drag handler ever fires after a workspace closes.
@@ -549,7 +557,7 @@ pub struct App {
     /// Monotonic counter identifying the newest in-flight workspace switch.
     switch_id: u64,
     /// Active workspace-switch attempt ID while `open_workspace` is booting a target workspace.
-    switching: Option<u64>,
+    pub(crate) switching: Option<u64>,
     /// Monotonic counter assigning a unique session ID to each inline message edit.
     next_edit_session: u64,
     /// Monotonic counter assigning a unique ID to each request to refine a draft.
@@ -596,6 +604,9 @@ impl App {
             preferences_open: None,
             writing: WritingHelp::default(),
             notifications: NotificationsState::default(),
+            autostart: AutostartState::default(),
+            updates: UpdateState::default(),
+            pending_link: None,
             stray: TextEdit::default(),
             stray_sort: SortableState::default(),
             next_id: 0,
@@ -795,6 +806,7 @@ impl App {
             self.save();
         }
         self.tick_notifications(now);
+        self.tick_updates(now);
     }
 
     // The workspace
@@ -972,6 +984,7 @@ impl App {
         }
         self.on_workspace_shown_notifications();
         self.changed();
+        self.resolve_pending_link(None);
     }
 
     /// Takes in news from the gateway.
@@ -2278,6 +2291,10 @@ impl App {
         if section == Section::Writing {
             // The person may have installed a tool or signed in to it since the last time.
             self.check_provider();
+        }
+        if section == Section::General {
+            // Query real OS autostart state in case the person changed it outside Rivet.
+            self.refresh_autostart();
         }
     }
 

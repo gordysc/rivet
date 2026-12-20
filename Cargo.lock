@@ -2543,8 +2543,13 @@ name = "rivet"
 version = "0.1.0"
 dependencies = [
  "anthropic",
+ "aws-lc-rs",
+ "base64 0.23.1",
  "emojis",
+ "futures-util",
  "jiff",
+ "rand 0.10.5",
+ "reqwest",
  "rivet-cache",
  "rivet-client",
  "rivet-core",
@@ -2554,6 +2559,7 @@ dependencies = [
  "rune-update",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tracing",

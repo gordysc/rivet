@@ -21,4 +21,5 @@ pub mod search;
 pub mod sidebar;
 pub mod sign_in;
 pub mod transcript;
+pub mod updates;
 pub mod writing_help;

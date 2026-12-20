@@ -117,10 +117,19 @@ impl App {
     /// Signs back in as whoever was last in [`App::saved`], reading their token and last cached
     /// workspace off the UI thread so the app can draw at once even offline.
     fn resume_with_loaded(&mut self) {
-        let Some(server) = self.saved.last_server.clone() else { return };
-        let Some(known) = self.saved.servers.iter().find(|known| known.url == server) else { return };
+        let Some(server) = self.saved.last_server.clone() else {
+            self.resolve_pending_link(None);
+            return;
+        };
+        let Some(known) = self.saved.servers.iter().find(|known| known.url == server) else {
+            self.resolve_pending_link(None);
+            return;
+        };
         self.sign_in.server = TextEdit::new(shown_address(&server));
-        let Some(account_id) = known.last_account else { return };
+        let Some(account_id) = known.last_account else {
+            self.resolve_pending_link(None);
+            return;
+        };
         let saved_account = known.accounts.iter().find(|known| known.id == account_id).cloned();
         if let Some(account) = &saved_account {
             self.sign_in.email = TextEdit::new(account.email.clone());
@@ -164,11 +173,15 @@ impl App {
                             app.arrive(server, token);
                         }
                     }
-                    Ok(None) => app.sign_in.busy = false,
+                    Ok(None) => {
+                        app.sign_in.busy = false;
+                        app.resolve_pending_link(None);
+                    }
                     Err(error) => {
                         tracing::warn!(%error, "couldn't read the keychain");
                         app.sign_in.busy = false;
                         app.sign_in.error = Some("Your keychain couldn't be opened, so please sign in again.".into());
+                        app.pending_link = None;
                     }
                 }
             },
@@ -187,20 +200,32 @@ impl App {
             match answer {
                 Ok(me) => app.signed_in(me),
                 // An ended session is nothing to be alarmed about: signing in again is what's asked.
-                Err(error) if error.code == ErrorCode::Unauthenticated => app.backend.set_api(None),
-                Err(error) => app.sign_in.error = Some(error.message),
+                Err(error) if error.code == ErrorCode::Unauthenticated => {
+                    app.backend.set_api(None);
+                    app.resolve_pending_link(None);
+                }
+                Err(error) => {
+                    app.sign_in.error = Some(error.message);
+                    app.pending_link = None;
+                }
             }
         });
     }
 
     /// Stores the account and workspaces returned by `Me`, prunes any removed workspace caches,
-    /// then opens the last or first workspace.
+    /// then opens the workspace targeted by a queued cold-start link (if signed in to it) or the
+    /// last/first workspace.
     fn signed_in(&mut self, me: MeOutput) {
         self.reconcile_account(me);
+        let preferred = self.pending_link_workspace();
         let last = self.saved_account().and_then(|account| account.last_workspace);
-        let open = self.workspaces.iter().find(|entry| Some(entry.workspace.id) == last).or_else(|| self.workspaces.first());
-        if let Some(id) = open.map(|entry| entry.workspace.id) {
+        let open = preferred
+            .or_else(|| self.workspaces.iter().find(|entry| Some(entry.workspace.id) == last).map(|entry| entry.workspace.id))
+            .or_else(|| self.workspaces.first().map(|entry| entry.workspace.id));
+        if let Some(id) = open {
             self.open_workspace(id);
+        } else {
+            self.resolve_pending_link(None);
         }
     }
 
