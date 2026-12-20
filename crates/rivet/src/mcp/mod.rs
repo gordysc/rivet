@@ -657,6 +657,8 @@ pub(crate) fn example(app: &mut App, question: bool) {
 }
 
 #[cfg(test)]
+mod end_to_end;
+#[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod write_tests;

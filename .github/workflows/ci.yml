@@ -169,6 +169,39 @@ jobs:
           save-if: false
       - run: scripts/test-server-api-shard.sh ${{ matrix.shard }} 3
 
+  # One agent task through the real app and server. Its own job, so that it makes no other job slower.
+  test-agent:
+    name: Test agent task (Linux)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DATABASE_URL: postgres://rivet:rivet@127.0.0.1:54329/rivet
+    services:
+      postgres:
+        image: postgres:18.7-alpine
+        env:
+          POSTGRES_USER: rivet
+          POSTGRES_PASSWORD: rivet
+          POSTGRES_DB: rivet
+        ports: ["54329:5432"]
+        options: >-
+          --tmpfs /var/lib/postgresql:rw,size=1g
+          --health-cmd "pg_isready -U rivet"
+          --health-interval 1s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev
+      - run: rustup toolchain install
+      # Only main saves, and every branch reads what it saved. Copies for each PR would push it out.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: test-agent
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: scripts/test-agent-end-to-end.sh
+
   server-image:
     name: Server image (Linux)
     needs: changes
@@ -210,13 +243,13 @@ jobs:
   # Let GitHub cancel this check so a superseded run doesn't report a failure.
   ci:
     name: CI
-    needs: [changes, lint, test-app, test-server, test-server-api, server-image, desktop-packages]
+    needs: [changes, lint, test-app, test-agent, test-server, test-server-api, server-image, desktop-packages]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - env:
           PASSED: >-
             ${{ needs.changes.result == 'success'
-            && (needs.changes.outputs.rust == 'false' || (needs.lint.result == 'success' && needs.test-app.result == 'success' && needs.test-server.result == 'success' && needs.test-server-api.result == 'success'))
+            && (needs.changes.outputs.rust == 'false' || (needs.lint.result == 'success' && needs.test-app.result == 'success' && needs.test-agent.result == 'success' && needs.test-server.result == 'success' && needs.test-server-api.result == 'success'))
             && (needs.changes.outputs.packaging == 'false' || (needs.server-image.result == 'success' && needs.desktop-packages.result == 'success')) }}
         run: test "$PASSED" = true

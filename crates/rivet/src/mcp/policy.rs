@@ -426,7 +426,11 @@ impl Book {
             return Some(entry.workspace.name.clone());
         }
         let home = app.home.as_ref()?;
-        let shown = home.store.member(rivet_core::MemberId(id)).map(|member| member.display_name.clone());
+        // A display name is often a first name, which two people can share, so show the full name too.
+        let shown = home.store.member(rivet_core::MemberId(id)).map(|member| match member.full_name.trim() {
+            full if full.is_empty() || full == member.display_name => member.display_name.clone(),
+            full => format!("{full} ({})", member.display_name),
+        });
         let shown = shown.or_else(|| home.store.channel(ChannelId(id)).map(|entry| home.channel_title(&entry.channel)));
         let shown = shown.or_else(|| home.store.group(rivet_core::GroupId(id)).map(|group| group.name.clone()));
         let shown = shown.or_else(|| home.store.list(ListId(id)).map(|list| list.name.clone()));
