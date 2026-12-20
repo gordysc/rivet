@@ -178,14 +178,18 @@ fn deleting_a_message_shows_its_text() {
     assert!(deleted.try_recv().unwrap().is_ok());
 }
 
-/// A question names the people. An ID alone tells the person nothing.
+/// A question names the people. An ID alone tells the person nothing, and two people can share a first
+/// name.
 #[test]
 fn a_question_names_people() {
     let (mut app, wait, channel) = window(Level::Act);
-    let home = app.home.as_ref().unwrap();
-    let member = home.store.members().find(|member| member.id != home.store.me().id).unwrap().clone();
+    let store = &mut app.home.as_mut().unwrap().store;
+    let mut member = store.members().find(|member| member.id != store.me().id).unwrap().clone();
+    member.display_name = "Grace".into();
+    member.full_name = "Grace Hopper".into();
+    store.apply(rivet_core::EventSeq(store.seq().0 + 1), rivet_core::Event::MemberUpdated { member: member.clone() });
     let _invite = call(&mut app, &wait, "channels.invite", json!({"channel":channel,"members":[member.id]}));
-    assert!(app.agents.question.as_ref().unwrap().detail.contains(&member.display_name));
+    assert!(app.agents.question.as_ref().unwrap().detail.contains("Grace Hopper (Grace)"));
 }
 
 /// The cells of a list item are a map, and a person cell holds members.
