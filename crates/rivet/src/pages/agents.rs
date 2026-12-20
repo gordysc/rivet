@@ -1,6 +1,10 @@
 //! Connection notice, permission question, local settings and recent agent activity.
 
-use crate::actions::{self, preferences::SetMcp};
+use crate::actions::{
+    self,
+    agents::{ClearDownloadFolder, SetChannelHidden, SetPermission, SetWorkspaceHidden},
+    preferences::SetMcp,
+};
 use crate::app::App;
 use crate::icons;
 use crate::mcp::{self, Level, Target};
@@ -116,15 +120,7 @@ fn edited(app: &mut App) {
 
 /// One keyboard-operable switch for each workspace or conversation.
 fn hide(k: &Kit, key: String, label: String, hidden: bool, toggle: impl Fn(&mut App) + 'static) -> El {
-    let switch = Switch::new(hidden)
-        .key(key.clone())
-        .label(format!("Hide {label}"))
-        .hide_label()
-        .on_toggle(move |app: &mut App| {
-            toggle(app);
-            edited(app);
-        })
-        .build(k);
+    let switch = Switch::new(hidden).key(key.clone()).label(format!("Hide {label}")).hide_label().on_toggle(toggle).build(k);
     row()
         .key(format!("row-{key}"))
         .w_full()
@@ -156,10 +152,7 @@ fn download_folder(app: &App, k: &Kit) -> El {
     if folder.is_some() {
         controls = controls.child(
             Button::new("Clear")
-                .on_press(|app: &mut App| {
-                    app.agents.book.download_folder = None;
-                    edited(app);
-                })
+                .on_press(|app: &mut App| actions::run(app, ClearDownloadFolder {}, |_| {}))
                 .build(k)
                 .key("agents-clear-folder"),
         );
@@ -225,12 +218,13 @@ pub(crate) fn settings(app: &App, k: &Kit) -> El {
             [(Level::Blocked, "Block"), (Level::Read, "Read only"), (Level::Ask, "Ask first"), (Level::Act, "Act without asking")]
         {
             let selected = choice == *level;
+            // Capture the agent's grant identity, never its list index.
+            let identity = agent.clone();
             controls = controls.child(
                 Button::new(label)
                     .variant(if selected { ButtonVariant::Contrast } else { ButtonVariant::Outline })
                     .on_press(move |s: &mut App| {
-                        s.agents.book.grants[i].1 = choice;
-                        edited(s);
+                        actions::run(s, SetPermission { agent: identity.clone(), level: choice }, |_| {});
                     })
                     .build(k)
                     .key(format!("agent-{i}-{label}"))
@@ -243,10 +237,8 @@ pub(crate) fn settings(app: &App, k: &Kit) -> El {
     for entry in &app.workspaces {
         let id = entry.workspace.id;
         body = body.child(hide(k, format!("hide-{id}"), entry.workspace.name.clone(), book.workspaces.contains(&id), move |s| {
-            let ids = &mut s.agents.book.workspaces;
-            if !ids.remove(&id) {
-                ids.insert(id);
-            }
+            let hidden = !s.agents.book.workspaces.contains(&id);
+            actions::run(s, SetWorkspaceHidden { workspace: id, hidden }, |_| {});
         }));
     }
     if let Some(home) = &app.home {
@@ -263,10 +255,8 @@ pub(crate) fn settings(app: &App, k: &Kit) -> El {
         channels.sort_by_key(|(title, id)| (!book.channels.contains(id), title.to_lowercase()));
         for (label, id) in channels {
             body = body.child(hide(k, format!("hide-{id}"), label, book.channels.contains(&id), move |s| {
-                let ids = &mut s.agents.book.channels;
-                if !ids.remove(&id) {
-                    ids.insert(id);
-                }
+                let hidden = !s.agents.book.channels.contains(&id);
+                actions::run(s, SetChannelHidden { channel: id, hidden }, |_| {});
             }));
         }
     }

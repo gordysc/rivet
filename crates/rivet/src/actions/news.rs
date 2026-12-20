@@ -16,6 +16,16 @@ use crate::mcp::visible;
 pub struct Location {}
 impl_no_secret!(Location {});
 
+/// Which transcript pane holds the selected message in [`Position`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionPane {
+    /// The main conversation transcript.
+    Main,
+    /// The right-hand thread pane.
+    Thread,
+}
+
 /// Identity and position without credentials or composer contents.
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Position {
@@ -29,14 +39,29 @@ pub struct Position {
     pub workspace_name: Option<String>,
     /// Conversation in the main pane.
     pub channel: Option<ChannelId>,
-    /// Root of the open thread.
+    /// Conversation that holds the open thread pane, absent when no visible thread is open.
+    pub thread_channel: Option<ChannelId>,
+    /// Root of the open thread in `thread_channel`.
     pub thread: Option<MessageId>,
-    /// Keyboard selection in the thread or main transcript.
+    /// Keyboard selection in the pane named by `selected_pane`.
     pub selected: Option<MessageId>,
+    /// Which pane holds `selected`, absent when no message is selected.
+    pub selected_pane: Option<SelectionPane>,
     /// One of online, connecting, offline or closed.
     pub connection: String,
 }
-impl_no_secret!(Position { account, name, workspace, workspace_name, channel, thread, selected, connection });
+impl_no_secret!(Position {
+    account,
+    name,
+    workspace,
+    workspace_name,
+    channel,
+    thread_channel,
+    thread,
+    selected,
+    selected_pane,
+    connection
+});
 
 impl Action for Location {
     const NAME: &'static str = "window.location";
@@ -47,11 +72,24 @@ impl Action for Location {
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Position, ActionError>) + Send + 'static) {
         let Some(account) = &app.account else { return done(Err(ActionError::signed_out())) };
         let home = app.home.as_ref();
-        // A thread can stay open alongside another conversation. Check its own destination.
+        // A thread can stay open alongside another conversation. Check its own destination so a
+        // hidden conversation never appears in thread fields or selection.
         let pane = home.and_then(|h| {
             let thread = h.thread.as_ref()?;
-            visible(app, Some(h.store.workspace().id), Some(thread.place()?.channel)).then_some(thread)
+            let place = thread.place()?;
+            let root = place.thread?;
+            visible(app, Some(h.store.workspace().id), Some(place.channel)).then_some((thread, place.channel, root))
         });
+        let channel = home.and_then(|h| h.channel()).map(|c| c.id);
+        let (selected, selected_pane) = if let Some(id) = pane.and_then(|(p, _, _)| p.selected()) {
+            (Some(id), Some(SelectionPane::Thread))
+        } else if channel.is_some()
+            && let Some(id) = home.and_then(|h| h.transcript.selected())
+        {
+            (Some(id), Some(SelectionPane::Main))
+        } else {
+            (None, None)
+        };
         let connection = match home.map(|h| h.connection) {
             None => "closed",
             Some(Connection::Connecting) => "connecting",
@@ -63,9 +101,11 @@ impl Action for Location {
             name: account.name.clone(),
             workspace_name: home.map(|h| h.store.workspace().name.clone()),
             workspace: home.map(|h| h.store.workspace().id),
-            channel: home.and_then(|h| h.channel()).map(|c| c.id),
-            thread: pane.and_then(|p| p.place()?.thread),
-            selected: pane.and_then(|p| p.selected()).or_else(|| home?.transcript.selected()),
+            channel,
+            thread_channel: pane.map(|(_, ch, _)| ch),
+            thread: pane.map(|(_, _, root)| root),
+            selected,
+            selected_pane,
             connection: connection.into(),
         }));
     }
