@@ -32,12 +32,13 @@ use crate::theme;
 
 /// What a page needs to draw itself.
 ///
-/// The lifetime `'a` ties this context to the [`Kit`] created for the current frame.
+/// The lifetime `'a` ties this context to the [`Kit`] created for the current frame, and to the [`App`]
+/// that owns the preferences.
 pub struct Ui<'a> {
     /// Colours, type and spacing.
     pub k: &'a Kit,
     /// Active user preferences for this frame.
-    pub prefs: Preferences,
+    pub prefs: &'a Preferences,
     /// Drawn above the page: menus and dialogs push theirs here.
     pub layer: Vec<El>,
     /// The window's width, in points.
@@ -51,7 +52,7 @@ pub(crate) const MIN_CONVERSATION: f32 = 360.0;
 
 /// Draws the window.
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
-    let prefs = app.preferences;
+    let prefs = &app.preferences;
     if let Some(reduced) = prefs.reduced_motion {
         cx.reduced_motion(reduced);
     }

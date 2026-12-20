@@ -72,6 +72,10 @@ computer and the provider. The server takes no part and doesn't know.
 
 - It's off until the person chooses a provider in Preferences. They use their own account, so Rivet has
   no key of its own and pools nothing.
+- A person can set up every provider, and chooses a model and an effort for each. Rivet asks the provider
+  for its models when Preferences opens, and has no list of its own. Until the person chooses, Claude
+  uses the model in `providers.rs`, and the command-line tools use their own defaults. When the
+  window gets the focus back, Rivet looks again for the tools that weren't ready.
 - **Claude** needs an API key. Anthropic doesn't let other apps use a Claude subscription, so Rivet never
   starts Claude Code and never offers to sign in to claude.ai. The key is kept in the system's keychain.
 - **Codex** and **Antigravity** run as the command-line tools that the person installed and signed in
