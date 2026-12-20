@@ -369,5 +369,6 @@ impl_no_secret!(Preferences {
     refine_with,
     show_link_previews,
     show_link_preview_images,
-    emoji_skin_tone
+    emoji_skin_tone,
+    composer_height
 });

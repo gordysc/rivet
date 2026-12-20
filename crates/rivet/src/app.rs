@@ -29,7 +29,7 @@ use uuid::Uuid;
 use crate::actions::{ActionError, ActionTracker};
 use crate::attach::{AttachState, UploadState};
 use crate::backend::Backend;
-use crate::cache::{self, CacheStore};
+use crate::cache::CacheStore;
 use crate::compose::{self, ComposerLayouts, ComposerState, Editing, Resizing};
 use crate::emoji_images::EmojiImages;
 use crate::emoji_manager::EmojiManager;
