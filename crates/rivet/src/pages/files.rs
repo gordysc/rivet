@@ -1,6 +1,12 @@
 //! Workspace File browser page (`Ctrl+Shift+F` / `Cmd+Shift+F`): browse shared files across
-//! readable channels, filter by file type, channel, and uploader, search by filename, load more
-//! pages while scrolling, and open any file in the viewer.
+//! readable channels as a list or a grid, filter by file type, channel, and uploader, search by
+//! filename, load more pages while scrolling, and open any file in the viewer.
+//!
+//! Files sit under headings by date. A file's actions show while the pointer is over it or while
+//! it's selected, and in its right-click menu, so a still page shows only files.
+
+use std::ops::Range;
+use std::rc::Rc;
 
 use rivet_core::FileId;
 use rivet_core::file::FileKind;
@@ -10,11 +16,12 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, ScrollBa
 
 use crate::app::{App, Home};
 use crate::attach::format_bytes;
-use crate::files::{BrowserFile, FileBrowserMenu, FileImageState, ViewerItem, can_open_externally, file_type_label};
+use crate::files::{BrowserFile, FileBrowserLayout, FileBrowserMenu, FileImageState, ViewerItem, can_open_externally, file_type_label};
+use crate::pages::later::later_tabs_look;
 use crate::preferences::Density;
-use crate::ui::files::{download_progress_bar, icon_for_file};
-use crate::ui::{Ui, time, widgets};
-use crate::{icons, theme};
+use crate::ui::files::{download_progress_bar, icon_for_file, ink_for_file};
+use crate::ui::{Ui, avatar, time, widgets};
+use crate::{icons, shortcuts, theme};
 
 /// Element key for the File browser search input.
 pub const INPUT_KEY: &str = "files-browser-query";
@@ -22,6 +29,21 @@ pub const INPUT_KEY: &str = "files-browser-query";
 pub const SCROLL_KEY: &str = "files-browser-scroll";
 /// Element key for the keyboard-focusable File browser list container.
 pub const LIST_KEY: &str = "files-browser-list";
+
+/// Key of the menu of actions for one file. The menu opens beside the element with this key and
+/// `-trigger` at the end.
+const ITEM_MENU_KEY: &str = "files-item-menu";
+
+/// Space on each side of the page's content, in points.
+const GUTTER: f32 = 20.0;
+/// Space above the first heading and below the last file, in points.
+const LIST_PAD: f32 = 8.0;
+/// Space between tiles in the grid, in points.
+const TILE_GAP: f32 = 14.0;
+/// The narrowest a tile gets before the grid drops a column, in points.
+const MIN_TILE: f32 = 184.0;
+/// The most tiles side by side. Tiles grow past this, which bounds how many pictures are on screen.
+const MAX_COLUMNS: usize = 6;
 
 /// Ordered file-type filter segments shown in the File browser header.
 const KIND_FILTERS: &[(&str, &str, Option<FileKind>)] = &[
@@ -53,7 +75,23 @@ pub fn toolbar(app: &App, _home: &Home, ui: &Ui<'_>) -> Toolbar {
         .child(icon(&icons::FILE, k.text_size(17.0).min(24.0)).color(k.c.icon_base).a11y_hidden())
         .child(text("Files").key("page-title").font(k.text(TextStyle::new(16.0, 650.0))).color(k.c.text_base).role("heading"))
         .child(text(count_text).font(k.ty.ui).color(k.c.text_muted));
-    Toolbar::new().leading(title).trailing(
+    let grid = app.file_browser.layout == FileBrowserLayout::Grid;
+    let layout = SegmentedControl::new(&["List", "Grid"], Some(usize::from(grid)))
+        .key("files-browser-layout")
+        .label("Layout")
+        .icon(0, &icons::LIST_BULLETED)
+        .icon(1, &icons::GRID)
+        .icon_only(true)
+        .help(0, "List")
+        .help(1, "Grid")
+        .segment_key(0, "files-layout-list")
+        .segment_key(1, "files-layout-grid")
+        .look(later_tabs_look(k))
+        .on_pick(|s: &mut App, index, _| {
+            s.set_file_browser_layout(if index == 1 { FileBrowserLayout::Grid } else { FileBrowserLayout::List });
+        })
+        .build(k);
+    Toolbar::new().leading(title).trailing(layout).trailing(
         widgets::icon_button(k, &icons::CLOSE, "Close file browser", |s: &mut App, tx: &mut Tx| s.close_file_browser(tx))
             .key("files-browser-close"),
     )
@@ -65,47 +103,135 @@ pub fn file_row_key(id: FileId) -> String {
     format!("files-browser-row-{id}")
 }
 
+/// Sizes that decide what fits on the page, worked out once for each frame.
+struct Metrics {
+    /// Width for files between the gutters, in points.
+    inner: f32,
+    /// Whether the channel and the person get columns of their own.
+    columns: bool,
+    /// Height of a date heading, in points.
+    heading: f32,
+    /// Height of one file in the list, in points.
+    row: f32,
+    /// Width at the end of a list row, which holds its time or its actions, in points.
+    trailing: f32,
+    /// Tiles side by side in the grid.
+    tiles: usize,
+    /// Width of one tile, in points.
+    tile: f32,
+    /// Height of the preview at the top of a tile, in points.
+    preview: f32,
+    /// Height of the name and details under a preview, in points.
+    caption: f32,
+    /// Extra height while a file downloads, in points.
+    progress: f32,
+}
+
+impl Metrics {
+    /// Measures the page in a window `width` points wide, beside the sidebar and any open pane.
+    fn new(app: &App, width: f32, compact: bool, k: &Kit) -> Self {
+        let pane = if app.inspector_visible() { app.pane.width() } else { 0.0 };
+        // The main panel stands 8 points in from the window's edge.
+        let inner = (width - app.sidebar.shown_width() - pane - 8.0 - GUTTER * 2.0).max(200.0);
+        // Larger text needs larger tiles. The cast only drops a fraction: both sides are positive.
+        let fits = ((inner + TILE_GAP) / (k.text_size(MIN_TILE) + TILE_GAP)).floor() as usize;
+        let tiles = fits.clamp(1, MAX_COLUMNS);
+        let tile = ((inner - TILE_GAP * (tiles - 1) as f32) / tiles as f32).floor();
+        Self {
+            inner,
+            columns: inner >= k.text_size(700.0),
+            heading: k.text_size(36.0),
+            row: k.text_size(if compact { 44.0 } else { 54.0 }),
+            trailing: k.text_size(108.0),
+            tiles,
+            tile,
+            preview: (tile * 0.62).round(),
+            caption: k.text_size(46.0),
+            progress: k.text_size(46.0),
+        }
+    }
+}
+
+/// Files that share one line of the page, and where that line is.
+///
+/// The list has one file on each line. Scrolling uses the position to load only the pictures in
+/// view, and the arrow keys use the files to move up and down.
+#[derive(Clone, Debug, PartialEq)]
+struct Line {
+    /// Indices into [`crate::files::FileBrowserState::items`].
+    items: Range<usize>,
+    /// Top edge from the start of the scrolled content, in points.
+    top: f32,
+    /// Bottom edge from the start of the scrolled content, in points.
+    bottom: f32,
+}
+
+/// The files on lines that show at least partly between `top` and `bottom`, or an empty range when
+/// none do.
+fn visible_items(lines: &[Line], top: f32, bottom: f32) -> Range<usize> {
+    let mut shown = lines.iter().filter(|line| line.bottom > top && line.top < bottom);
+    let Some(first) = shown.next() else { return 0..0 };
+    let last = shown.next_back().unwrap_or(first);
+    first.items.start..last.items.end
+}
+
+/// Where an arrow key moves from the file at `from`, or `None` when `delta` lines away is past the
+/// first or last line. Keeps the column, or takes the last file of a shorter line.
+fn step_line(lines: &[Line], from: usize, delta: isize) -> Option<usize> {
+    let at = lines.iter().position(|line| line.items.contains(&from))?;
+    let target = lines.get(at.checked_add_signed(delta)?)?;
+    let column = from - lines[at].items.start;
+    Some((target.items.start + column).min(target.items.end.saturating_sub(1)))
+}
+
+/// Splits `items` into runs of neighbours under the same date heading, in order.
+fn date_groups(app: &App, items: &[BrowserFile]) -> Vec<(String, Range<usize>)> {
+    let mut groups: Vec<(String, Range<usize>)> = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let heading = time::period(item.file.created_at, app.now, &app.zone);
+        match groups.last_mut() {
+            Some((last, range)) if *last == heading => range.end = index + 1,
+            _ => groups.push((heading, index..index + 1)),
+        }
+    }
+    groups
+}
+
 /// Draws the full-page File browser inside the main workspace panel.
 pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
     let k = ui.k;
     let state = &app.file_browser;
     let compact = ui.prefs.density == Density::Compact;
+    let m = Metrics::new(app, ui.width, compact, k);
 
-    let input = TextInput::new(&state.query)
+    let mut input = TextInput::new(&state.query)
         .label("Search files")
         .placeholder("Search files by name…")
         .width(None)
+        .leading_icon(&icons::SEARCH)
         .on_edit(|s: &mut App| &mut s.file_browser.query)
         .on_change(|s: &mut App, _| s.file_browser_query_changed())
-        .on_submit(|s: &mut App, _| s.submit_file_browser())
-        .build(k)
-        .key(INPUT_KEY)
-        .landmark_entry()
-        .on_key_preview(|s: &mut App, event, tx| {
-            // A focused Rune text field consumes the first Escape to drop focus; handle Escape
-            // here so pressing Escape closes the active menu or File browser immediately.
-            if event.key == Key::Escape && event.mods == Mods::NONE {
-                return s.close_top(tx);
-            }
-            if event.key == Key::Down && event.mods == Mods::NONE && !s.file_browser.items.is_empty() {
-                s.file_browser.selected = s.file_browser.items.first().map(|item| item.file.id);
-                tx.focus(LIST_KEY, true);
-                return true;
-            }
-            false
-        });
-
-    let slot_w = k.text_size(28.0);
-    let clear_query = if !state.query.text.is_empty() {
-        widgets::icon_button(k, &icons::CLOSE, "Clear search", |s: &mut App, tx: &mut Tx| {
+        .on_submit(|s: &mut App, _| s.submit_file_browser());
+    if !state.query.text.is_empty() {
+        input = input.clear_button().clear_button_label("Clear search").on_action(|s: &mut App, tx: &mut Tx| {
             s.file_browser.query = TextEdit::default();
             s.submit_file_browser();
             tx.focus(INPUT_KEY, false);
-        })
-        .key("files-browser-clear")
-    } else {
-        el().size(slot_w, slot_w)
-    };
+        });
+    }
+    let input = input.build(k).key(INPUT_KEY).landmark_entry().on_key_preview(|s: &mut App, event, tx| {
+        // A focused Rune text field consumes the first Escape to drop focus; handle Escape
+        // here so pressing Escape closes the active menu or File browser immediately.
+        if event.key == Key::Escape && event.mods == Mods::NONE {
+            return s.close_top(tx);
+        }
+        if event.key == Key::Down && event.mods == Mods::NONE && !s.file_browser.items.is_empty() {
+            s.file_browser.selected = s.file_browser.items.first().map(|item| item.file.id);
+            tx.focus(LIST_KEY, true);
+            return true;
+        }
+        false
+    });
 
     let kind_labels: Vec<&str> = KIND_FILTERS.iter().map(|(label, _, _)| *label).collect();
     let kind_idx = KIND_FILTERS.iter().position(|(_, _, kind)| *kind == state.kind).unwrap_or(0);
@@ -115,6 +241,7 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         .as_tabs()
         .fit()
         .scrolls(true)
+        .look(later_tabs_look(k))
         .on_pick(|s: &mut App, idx: usize, _| {
             if let Some((_, _, kind)) = KIND_FILTERS.get(idx) {
                 s.set_file_browser_kind(*kind);
@@ -127,9 +254,9 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
     let channel_menu = channel_filter_menu(app, home, ui);
     let person_menu = person_filter_menu(app, home, ui);
 
-    let mut filter_row = row().w_full().gap(8.0).center_y().flex_wrap().child(channel_menu).child(person_menu);
+    let mut kind_row = row().w_full().min_w(0.0).gap(8.0).center_y().child(el().min_w(0.0).shrink().child(kind_tabs.build(k)));
     if state.has_filters() {
-        filter_row = filter_row.child(
+        kind_row = kind_row.child(el().grow(1.0)).child(
             Button::new("Clear filters")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
@@ -138,16 +265,15 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
                 .key("files-browser-reset-filters"),
         );
     }
+    let pickers = row().gap(8.0).center_y().child(channel_menu).child(person_menu);
 
-    let controls = col()
-        .w_full()
-        .px(20.0)
-        .py(14.0)
-        .gap(10.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
-        .child(row().w_full().gap(8.0).center_y().child(input.grow(1.0).min_w(0.0)).child(clear_query))
-        .child(row().w_full().child(kind_tabs.build(k)))
-        .child(filter_row);
+    let mut controls = col().w_full().px(GUTTER).pt(4.0).pb(12.0).gap(10.0).border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak);
+    controls = if m.inner >= k.text_size(560.0) {
+        controls.child(row().w_full().gap(8.0).center_y().child(input.grow(1.0).min_w(0.0)).child(pickers))
+    } else {
+        controls.child(input).child(pickers)
+    };
+    let controls = controls.child(kind_row);
 
     let body = if let Some(error) = &state.error
         && state.items.is_empty()
@@ -168,21 +294,23 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         };
         widgets::empty(k, &icons::FILE, heading, body_text, action)
     } else {
+        let (files, lines) = file_lines(app, home, &m, compact, k);
+        // Shared by two closures that outlive this frame, so each holds its own count on one slice.
+        let lines: Rc<[Line]> = lines.into();
+        let key_lines = Rc::clone(&lines);
         let mut rows = col()
             .key(LIST_KEY)
             .role("list")
             .label("Workspace files")
             .focusable(true)
-            .no_focus_ring()
             .w_full()
-            .px(20.0)
-            .py(12.0)
-            .gap(if compact { 6.0 } else { 8.0 })
-            .on_key(handle_list_key);
-
-        for (index, item) in state.items.iter().enumerate() {
-            let selected = state.selected == Some(item.file.id);
-            rows = rows.child(browser_row(app, home, item, index, selected, compact, k));
+            .px(GUTTER)
+            .py(LIST_PAD)
+            .on_key(move |s: &mut App, event, tx| handle_list_key(s, event, &key_lines, tx))
+            .children(files);
+        // A selected file shows where the keyboard is. Without one, the ring has to.
+        if state.selected.is_some() {
+            rows = rows.no_focus_ring();
         }
 
         if state.loading_more {
@@ -215,21 +343,12 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
             .h_full()
             .min_h(0.0)
             .scroll(ScrollSpec { stick_bottom: false })
-            .on_scroll_offset_state(|s: &mut App, pos, tx| {
-                let count = s.file_browser.items.len();
-                if count == 0 || pos.drawn[1] <= 0.0 || pos.viewport[1] <= 0.0 {
+            .on_scroll_offset_state(move |s: &mut App, pos, tx| {
+                if pos.viewport[1] <= 0.0 {
                     tx.live_only();
                     return;
                 }
-                // Estimate the visible item slice from the scroll viewport and list height so
-                // thumbnails around scrolled rows load on demand.
-                let pad = 12.0;
-                let list_h = (pos.drawn[1] - pad * 2.0).max(1.0);
-                let top = (pos.offset[1] - pad).max(0.0);
-                let bottom = (pos.offset[1] + pos.viewport[1] - pad).max(top);
-                let start = ((top / list_h) * count as f32).floor().max(0.0) as usize;
-                let end = (((bottom / list_h) * count as f32).ceil().max(0.0) as usize).max(start.saturating_add(1));
-                let range = start.min(count)..end.min(count);
+                let range = visible_items(&lines, pos.offset[1], pos.offset[1] + pos.viewport[1]);
                 if !s.file_browser.set_visible_range(range) {
                     tx.live_only();
                     return;
@@ -249,6 +368,8 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
             .child(rows);
         ScrollBar::scroll_bar(scroller, k)
     };
+
+    item_menu(app, home, ui);
 
     col()
         .key("files-browser")
@@ -412,138 +533,353 @@ fn filter_trigger(k: &Kit, spec: FilterButton<'_>, on_press: fn(&mut App)) -> El
         .child(icon(&icons::CHEVRON_DOWN, k.text_size(12.0)).color(k.c.icon_muted).a11y_hidden())
 }
 
-/// Draws one file row in the File browser with thumbnail/icon, metadata, and actions.
-fn browser_row(app: &App, home: &Home, item: &BrowserFile, index: usize, selected: bool, compact: bool, k: &Kit) -> El {
+/// Draws every loaded file under its date heading, and says where each line of files is.
+fn file_lines(app: &App, home: &Home, m: &Metrics, compact: bool, k: &Kit) -> (Vec<El>, Vec<Line>) {
+    let items = &app.file_browser.items;
+    let grid = app.file_browser.layout == FileBrowserLayout::Grid;
+    let (across, height) = if grid { (m.tiles, m.preview + m.caption) } else { (1, m.row) };
+    let gap = if grid { TILE_GAP } else { 0.0 };
+
+    let mut drawn = Vec::new();
+    let mut lines = Vec::new();
+    let mut y = LIST_PAD;
+    for (heading, group) in date_groups(app, items) {
+        drawn.push(
+            row()
+                // The first file names the heading, because two runs can share a month's name.
+                .key(format!("files-heading-{}", items[group.start].file.id))
+                .w_full()
+                .h(m.heading)
+                .px(if grid { 0.0 } else { 8.0 })
+                .center_y()
+                .child(text(heading).font(k.ty.text_small_medium).color(k.c.text_muted).role("heading")),
+        );
+        y += m.heading;
+
+        for start in group.clone().step_by(across) {
+            let line = start..(start + across).min(group.end);
+            let busy = line.clone().any(|i| home.files.active_download(items[i].file.id).is_some());
+            // A tile shows progress in place of its caption, so only a list row grows.
+            let tall = height + if busy && !grid { m.progress } else { 0.0 };
+            if grid {
+                let mut tiles = row().w_full().items_start().gap(TILE_GAP).pb(gap);
+                for index in line.clone() {
+                    tiles = tiles.child(tile(app, home, index, m, k));
+                }
+                drawn.push(tiles);
+            } else {
+                drawn.push(list_row(app, home, start, m, compact, k));
+            }
+            lines.push(Line { items: line, top: y, bottom: y + tall });
+            y += tall + gap;
+        }
+    }
+    (drawn, lines)
+}
+
+/// What the page says about one file, in words.
+struct Details {
+    /// Who shared it.
+    who: String,
+    /// Its kind, such as `Spreadsheet`.
+    kind: String,
+    /// Its size, such as `10.1 KB`.
+    size: String,
+    /// The channel with its `#`, or the names in a direct message. `None` when that isn't known.
+    place: Option<String>,
+    /// A short time for the end of a row.
+    when: String,
+    /// The whole date and time, for a tooltip.
+    when_long: String,
+    /// Everything above in one line, for a screen reader.
+    spoken: String,
+}
+
+impl Details {
+    /// Describes `item` as it is now.
+    fn new(app: &App, home: &Home, item: &BrowserFile) -> Self {
+        let file = &item.file;
+        let who = home.member_name(file.uploaded_by).to_owned();
+        let kind = file_type_label(file);
+        let size = format_bytes(u64::try_from(file.size).unwrap_or(0));
+        let place = item.origin.and_then(|origin| home.store.channel(origin.channel)).map(|entry| {
+            if entry.channel.kind.is_direct() { home.channel_title(&entry.channel) } else { format!("#{}", entry.channel.name) }
+        });
+        let ago = time::ago(file.created_at, app.now, &app.zone);
+        let spoken = match &place {
+            Some(place) => format!("{kind}, {size}, shared in {place} by {who} {ago}"),
+            None => format!("{kind}, {size}, shared by {who} {ago}"),
+        };
+        Self {
+            who,
+            kind,
+            size,
+            place,
+            when: time::short(file.created_at, app.now, &app.zone),
+            when_long: format!("{}, {}", time::date_long(file.created_at, &app.zone), time::clock(file.created_at, &app.zone)),
+            spoken,
+        }
+    }
+}
+
+/// Draws a picture of the file, or its icon on a faint tint of its colour, in a box of the given
+/// size. `label` goes under the icon where there's room for one.
+fn preview(home: &Home, item: &BrowserFile, size: [f32; 2], icon_side: f32, label: Option<String>, k: &Kit) -> El {
     let file = &item.file;
-    let id = file.id;
-    let row_key = file_row_key(id);
-    let who = home.member_name(file.uploaded_by);
-    let when = time::ago(file.created_at, app.now, &app.zone);
-    let type_label = file_type_label(file);
-    let size_text = format_bytes(u64::try_from(file.size).unwrap_or(0));
-    let channel_part = item
-        .origin
-        .and_then(|o| home.store.channel(o.channel))
-        .map(|entry| if entry.channel.kind.is_direct() { home.channel_title(&entry.channel) } else { format!("#{}", entry.channel.name) });
-    let meta = match channel_part {
-        Some(ch) => format!("{type_label} · {size_text} · {ch} · {who} · {when}"),
-        None => format!("{type_label} · {size_text} · {who} · {when}"),
-    };
-    let active_dl = home.files.active_download(id);
-    let can_open = can_open_externally(file);
-    let thumb_side = k.text_size(if compact { 36.0 } else { 44.0 }).min(56.0);
-
-    let thumb = if file.kind == FileKind::Image
-        && let Some(FileImageState::Ready(pixels)) = home.files.thumbs.state(id)
+    let frame = col().size(size[0], size[1]).radius(k.radius.sm).a11y_hidden();
+    if file.kind == FileKind::Image
+        && let Some(FileImageState::Ready(pixels)) = home.files.thumbs.state(file.id)
     {
-        el().size(thumb_side, thumb_side)
-            .radius(k.radius.sm)
-            .pixels_fit(pixels, SurfaceFit::Fill)
-            .border(1.0, k.c.border_weak)
-            .a11y_hidden()
-    } else {
-        row()
-            .size(thumb_side, thumb_side)
-            .radius(k.radius.sm)
-            .center()
-            .fill(k.c.layer_02)
-            .border(1.0, k.c.border_weak)
-            .a11y_hidden()
-            .child(icon(icon_for_file(file), k.text_size(18.0)).color(k.c.icon_muted))
-    };
+        return frame.pixels_fit(pixels, SurfaceFit::Fill).border(1.0, k.c.border_weak);
+    }
+    let ink = ink_for_file(k, file);
+    let mut frame = frame.center().gap(8.0).fill(ink.alpha(0.12)).child(icon(icon_for_file(file), icon_side).color(ink));
+    if let Some(label) = label {
+        frame = frame.child(text(label).font(k.ty.small).color(k.c.text_muted).truncate());
+    }
+    frame
+}
 
-    let open_return = row_key.clone();
-    let open_trigger = row()
+/// Draws one file as a line: what it is, where and by whom it was shared, and when.
+fn list_row(app: &App, home: &Home, index: usize, m: &Metrics, compact: bool, k: &Kit) -> El {
+    let item = &app.file_browser.items[index];
+    let id = item.file.id;
+    let about = Details::new(app, home, item);
+    let active = is_active(app, id);
+    let side = k.text_size(if compact { 30.0 } else { 38.0 });
+
+    let mut sub = format!("{} · {}", about.kind, about.size);
+    if !m.columns {
+        if let Some(place) = &about.place {
+            sub = format!("{sub} · {place}");
+        }
+        sub = format!("{sub} · {}", about.who);
+    }
+    let name = col()
         .grow(1.0)
         .min_w(0.0)
+        .gap(1.0)
+        .child(text(item.file.name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+        .child(text(sub).font(k.ty.text_small).color(k.c.text_muted).truncate());
+    let mut open = open_button(item, index, &about)
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
         .gap(12.0)
         .center_y()
-        .radius(k.radius.sm)
-        .hover_fill(k.c.hover)
-        .px(4.0)
-        .py(2.0)
-        .role("button")
-        .label(format!("Open {}, {meta}", file.name))
-        .focusable(true)
-        .press_on_return()
-        .on_press(move |s: &mut App, tx: &mut Tx| {
-            open_browser_item_in_viewer(s, index, Some(open_return.clone()), tx);
-        })
-        .child(thumb)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text(file.name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
-                .child(text(meta.clone()).font(k.ty.text_small).color(k.c.text_muted).truncate()),
-        );
+        .child(preview(home, item, [side, side], side * 0.48, None, k))
+        .child(name);
+    if m.columns {
+        let column = || row().w((m.inner * 0.17).round()).min_w(0.0).gap(7.0).center_y();
+        let mut place = column();
+        if let Some(label) = &about.place {
+            place = place.child(text(label.clone()).font(k.ty.text_small).color(k.c.text_muted).truncate());
+        }
+        let face = avatar::tile(k, item.file.uploaded_by.0, &about.who, k.text_size(18.0));
+        let person = column().child(face).child(text(about.who.clone()).font(k.ty.text_small).color(k.c.text_muted).truncate());
+        open = open.child(place).child(person);
+    }
 
-    let mut actions = row().gap(4.0).center_y();
-    if let Some(origin) = item.origin {
-        actions = actions.child(
-            Button::new("Show in channel")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut App, tx: &mut Tx| s.show_file_in_channel(origin, tx))
-                .build(k)
-                .key(format!("files-browser-show-{id}")),
+    // The time gives way to the actions in the same place, so nothing moves under the pointer.
+    let when = text(about.when.clone()).font(k.ty.text_small).color(k.c.text_muted).help(about.when_long.clone());
+    let actions = actions(home, item, active, k);
+    let trailing = row()
+        .w(m.trailing)
+        .h_full()
+        .center_y()
+        .justify_end()
+        .child(if active { when.opacity(0.0) } else { when.group_opacity(1.0, 0.0) })
+        .child(el().pin(None, Some(0.0), Some(0.0), Some(0.0)).child(row().h_full().center_y().child(actions)));
+
+    let line = row().w_full().h(m.row).min_w(0.0).px(8.0).gap(12.0).center_y().child(open).child(trailing);
+    let mut shell = item_shell(app, item, &about, k).w_full().radius(k.radius.md).hover_fill(k.c.hover).child(line);
+    let download = home.files.active_download(id);
+    if active || download.is_some() {
+        shell = shell.fill(k.c.layer_02);
+    }
+    if let Some(download) = download {
+        // The row and its progress share one background, so they read as one thing.
+        let progress = download_progress_bar(k, download, &item.file.name, "files-browser")
+            .border_sides([0.0; 4], k.c.border_weak)
+            .radius(k.radius.md);
+        shell = shell.child(el().w_full().h(m.progress).child(progress));
+    }
+    shell
+}
+
+/// Draws one file as a tile: a large preview with its name under it.
+fn tile(app: &App, home: &Home, index: usize, m: &Metrics, k: &Kit) -> El {
+    let item = &app.file_browser.items[index];
+    let id = item.file.id;
+    let about = Details::new(app, home, item);
+    let active = is_active(app, id);
+
+    let picture = preview(home, item, [m.tile, m.preview], k.text_size(30.0), Some(about.kind.clone()), k).radius(k.radius.md);
+    let caption = match home.files.active_download(id) {
+        Some(download) => {
+            let progress = download_progress_bar(k, download, &item.file.name, "files-browser")
+                .border_sides([0.0; 4], k.c.border_weak)
+                .radius(k.radius.md);
+            el().w_full().h(m.caption).pt(4.0).child(progress)
+        }
+        None => col()
+            .w_full()
+            .min_w(0.0)
+            .h(m.caption)
+            .px(2.0)
+            .pt(7.0)
+            .gap(1.0)
+            .child(text(item.file.name.clone()).font(k.ty.text_small_medium).color(k.c.text_base).truncate())
+            .child(text(format!("{} · {}", about.who, about.when)).font(k.ty.small).color(k.c.text_muted).truncate()),
+    };
+    let open = open_button(item, index, &about).child(picture);
+    let bar = row()
+        .padding(2.0)
+        .radius(k.radius.md)
+        .fill(theme::tokens(k).raised)
+        .border(1.0, k.c.border_base)
+        .child(actions(home, item, true, k));
+    let bar = if active { bar } else { bar.group_opacity(0.0, 1.0) };
+
+    let mut shell =
+        item_shell(app, item, &about, k).w(m.tile).child(open).child(caption).child(el().pin(None, Some(6.0), Some(6.0), None).child(bar));
+    if active {
+        // The ring stands around the picture, which can be any colour itself.
+        shell = shell.child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), None).h(m.preview).radius(k.radius.md).border(2.0, k.c.border_focus).a11y_hidden(),
         );
     }
-    if active_dl.is_none() {
-        let origin = item.origin;
-        if can_open {
-            let open_file = file.clone();
-            actions = actions.child(
-                Button::new("Open")
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut App| s.download_workspace_file_from(open_file.clone(), origin, true))
-                    .build(k)
-                    .key(format!("files-browser-open-{id}")),
+    shell
+}
+
+/// Whether `file` is selected or its menu is open, which keeps its actions in view.
+fn is_active(app: &App, file: FileId) -> bool {
+    app.file_browser.selected == Some(file)
+        || matches!(app.file_browser.menu, Some(FileBrowserMenu::File { file: shown, .. }) if shown == file)
+}
+
+/// The outside of a row or a tile: its place in the list, and its right-click menu.
+fn item_shell(app: &App, item: &BrowserFile, about: &Details, k: &Kit) -> El {
+    let id = item.file.id;
+    let mut shell = col()
+        .key(file_row_key(id))
+        .role("listitem")
+        .label(format!("{}, {}", item.file.name, about.spoken))
+        .min_w(0.0)
+        .hover_group()
+        .on_secondary_press(move |s: &mut App, press, _| s.open_file_browser_item_menu(id, Some([press.x, press.y])));
+    if app.file_browser.menu == Some(FileBrowserMenu::File { file: id, at: None }) {
+        let anchor = el().key(format!("{ITEM_MENU_KEY}-trigger")).size(1.0, 1.0).a11y_hidden();
+        shell = shell.child(el().pin(None, Some(k.text_size(34.0)), Some(8.0), None).child(anchor));
+    }
+    shell
+}
+
+/// The part of a file that opens it in the viewer.
+///
+/// The list itself takes the keyboard, and its arrow keys choose a file. Each file would otherwise
+/// be a stop for Tab, with hundreds of them before the end of the page.
+fn open_button(item: &BrowserFile, index: usize, about: &Details) -> El {
+    row()
+        .role("button")
+        .label(format!("Open {}, {}", item.file.name, about.spoken))
+        .on_press(move |s: &mut App, tx: &mut Tx| open_browser_item_in_viewer(s, index, tx))
+}
+
+/// Draws one file's actions as icons. They fade in with the pointer unless `shown`, and Tab reaches
+/// them only then.
+fn actions(home: &Home, item: &BrowserFile, shown: bool, k: &Kit) -> El {
+    let file = &item.file;
+    let id = file.id;
+    let origin = item.origin;
+    let mut bar = row().gap(2.0).center_y().role("toolbar").label(format!("Actions for {}", file.name));
+    if let Some(origin) = origin {
+        bar = bar.child(
+            widgets::icon_button(k, &icons::MESSAGES, "Show in channel", move |s: &mut App, tx: &mut Tx| {
+                s.show_file_in_channel(origin, tx);
+            })
+            .key(format!("files-browser-show-{id}"))
+            .focusable(shown),
+        );
+    }
+    // The progress bar has its own way to stop, so a second download can't start beside it.
+    if home.files.active_download(id).is_none() {
+        if can_open_externally(file) {
+            let target = file.clone();
+            bar = bar.child(
+                widgets::icon_button(k, &icons::EXTERNAL, "Open in default app", move |s: &mut App| {
+                    s.download_workspace_file_from(target.clone(), origin, true);
+                })
+                .key(format!("files-browser-open-{id}"))
+                .focusable(shown),
             );
         }
-        let dl_file = file.clone();
-        actions = actions.child(
-            Button::new("Download")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut App| s.download_workspace_file_from(dl_file.clone(), origin, false))
-                .build(k)
-                .key(format!("files-browser-dl-{id}")),
+        let target = file.clone();
+        bar = bar.child(
+            widgets::icon_button(k, &icons::DOWNLOAD, "Download", move |s: &mut App| {
+                s.download_workspace_file_from(target.clone(), origin, false);
+            })
+            .key(format!("files-browser-dl-{id}"))
+            .focusable(shown),
         );
     }
+    if shown { bar } else { bar.group_opacity(0.0, 1.0) }
+}
 
-    let mut card = col()
-        .key(row_key)
-        .role("listitem")
-        .label(format!("{}, {meta}", file.name))
-        .w_full()
-        .min_w(0.0)
-        .radius(k.radius.md)
-        .fill(if selected { k.c.layer_02 } else { k.c.layer_01 })
-        .border(1.0, if selected { k.c.border_focus } else { k.c.border_weak })
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .px(if compact { 10.0 } else { 12.0 })
-                .py(if compact { 6.0 } else { 9.0 })
-                .gap(8.0)
-                .center_y()
-                .child(open_trigger)
-                .child(actions),
-        );
-
-    if let Some(dl) = active_dl {
-        card = card.child(download_progress_bar(k, dl, file.name.as_str(), "files-browser"));
+/// Mounts the open menu of actions for one file, with the same actions as its icons and words for
+/// each.
+fn item_menu(app: &App, home: &Home, ui: &mut Ui<'_>) {
+    let Some(FileBrowserMenu::File { file: id, at }) = app.file_browser.menu else { return };
+    let Some(index) = app.file_browser.items.iter().position(|item| item.file.id == id) else { return };
+    let item = &app.file_browser.items[index];
+    let origin = item.origin;
+    let mut menu = Menu::new(ITEM_MENU_KEY)
+        .label(format!("Actions for {}", item.file.name))
+        .open(true)
+        .min_width(ui.k.text_size(210.0))
+        .focus_return(LIST_KEY)
+        .modal_secondary_repost(true)
+        .on_close(|s: &mut App| s.file_browser.menu = None);
+    if let Some([x, y]) = at {
+        menu = menu.at(x, y);
     }
-    card
+    menu = menu.item(MenuItem::new("Preview").key("files-item-preview").icon(&icons::EYE).on_select_tx(move |s: &mut App, tx: &mut Tx| {
+        s.file_browser.menu = None;
+        open_browser_item_in_viewer(s, index, tx);
+    }));
+    if home.files.active_download(id).is_none() {
+        if can_open_externally(&item.file) {
+            let target = item.file.clone();
+            menu = menu.item(MenuItem::new("Open in default app").key("files-item-open").icon(&icons::EXTERNAL).on_select(
+                move |s: &mut App| {
+                    s.file_browser.menu = None;
+                    s.download_workspace_file_from(target.clone(), origin, true);
+                },
+            ));
+        }
+        let target = item.file.clone();
+        menu = menu.item(MenuItem::new("Download").key("files-item-download").icon(&icons::DOWNLOAD).on_select(move |s: &mut App| {
+            s.file_browser.menu = None;
+            s.download_workspace_file_from(target.clone(), origin, false);
+        }));
+    }
+    if let Some(origin) = origin {
+        menu = menu.separator().item(MenuItem::new("Show in channel").key("files-item-show").icon(&icons::MESSAGES).on_select_tx(
+            move |s: &mut App, tx: &mut Tx| {
+                s.file_browser.menu = None;
+                s.show_file_in_channel(origin, tx);
+            },
+        ));
+    }
+    menu.build_overlay(ui.k, &mut ui.layer);
 }
 
 /// Opens item `index` of the File browser in the full-window viewer so Previous / Next steps
-/// through the current filtered results.
-fn open_browser_item_in_viewer(app: &mut App, index: usize, return_focus: Option<String>, tx: &mut Tx) {
+/// through the current filtered results. Closing the viewer returns to the list, with that file
+/// selected.
+fn open_browser_item_in_viewer(app: &mut App, index: usize, tx: &mut Tx) {
+    let Some(item) = app.file_browser.items.get(index) else { return };
+    app.file_browser.selected = Some(item.file.id);
     let items: Vec<ViewerItem> = app
         .file_browser
         .items
@@ -554,57 +890,84 @@ fn open_browser_item_in_viewer(app: &mut App, index: usize, return_focus: Option
             duration_secs: app.home.as_ref().and_then(|h| h.files.durations.get(&item.file.id).copied()),
         })
         .collect();
-    app.open_file_viewer_items(items, index, return_focus, tx);
+    app.open_file_viewer_items(items, index, Some(LIST_KEY.to_owned()), tx);
 }
 
-/// Keyboard navigation inside the File browser list (`Up`, `Down`, `Home`, `End`, `Enter`).
-fn handle_list_key(app: &mut App, event: &KeyEvent, tx: &mut Tx) -> bool {
+/// Keyboard navigation inside the File browser list: the arrow keys, `Home` and `End` select a
+/// file, `Enter` opens it, and `Menu` or `Shift+F10` opens its menu. Returns whether it used the key.
+fn handle_list_key(app: &mut App, event: &KeyEvent, lines: &[Line], tx: &mut Tx) -> bool {
+    let items = &app.file_browser.items;
+    let Some(last) = items.len().checked_sub(1) else { return false };
+    let current = app.file_browser.selected.and_then(|id| items.iter().position(|item| item.file.id == id));
+    if shortcuts::is_message_menu_key(event) {
+        let Some(index) = current else { return false };
+        let id = items[index].file.id;
+        app.open_file_browser_item_menu(id, None);
+        return true;
+    }
     if event.mods != Mods::NONE {
         return false;
     }
-    let items = &app.file_browser.items;
-    if items.is_empty() {
-        return false;
-    }
-    let current = app.file_browser.selected.and_then(|id| items.iter().position(|item| item.file.id == id));
-    match event.key {
-        Key::Down => {
-            let next = current.map_or(0, |i| (i + 1).min(items.len() - 1));
-            let id = items[next].file.id;
-            app.file_browser.selected = Some(id);
-            tx.scroll_into_view_in(SCROLL_KEY, file_row_key(id));
-            true
+    let grid = app.file_browser.layout == FileBrowserLayout::Grid;
+    let next = match (&event.key, current) {
+        (Key::Enter, _) => {
+            open_browser_item_in_viewer(app, current.unwrap_or(0), tx);
+            return true;
         }
-        Key::Up => {
-            if current == Some(0) {
+        (Key::Home, _) | (Key::Down, None) => 0,
+        (Key::End, _) | (Key::Up, None) => last,
+        (Key::Down, Some(from)) => step_line(lines, from, 1).unwrap_or(from),
+        (Key::Up, Some(from)) => {
+            let Some(up) = step_line(lines, from, -1) else {
                 app.file_browser.selected = None;
                 tx.focus(INPUT_KEY, false);
                 return true;
-            }
-            let prev = current.map_or(items.len() - 1, |i| i.saturating_sub(1));
-            let id = items[prev].file.id;
-            app.file_browser.selected = Some(id);
-            tx.scroll_into_view_in(SCROLL_KEY, file_row_key(id));
-            true
+            };
+            up
         }
-        Key::Home => {
-            let id = items[0].file.id;
-            app.file_browser.selected = Some(id);
-            tx.scroll_into_view_in(SCROLL_KEY, file_row_key(id));
-            true
-        }
-        Key::End => {
-            let id = items[items.len() - 1].file.id;
-            app.file_browser.selected = Some(id);
-            tx.scroll_into_view_in(SCROLL_KEY, file_row_key(id));
-            true
-        }
-        Key::Enter => {
-            let idx = current.unwrap_or(0);
-            let key = file_row_key(items[idx].file.id);
-            open_browser_item_in_viewer(app, idx, Some(key), tx);
-            true
-        }
-        _ => false,
+        (Key::Left, Some(from)) if grid => from.saturating_sub(1),
+        (Key::Right, Some(from)) if grid => (from + 1).min(last),
+        _ => return false,
+    };
+    let id = items[next].file.id;
+    app.file_browser.selected = Some(id);
+    tx.scroll_into_view_in(SCROLL_KEY, file_row_key(id));
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit tests for which files are in view and where the arrow keys go.
+
+    use super::*;
+
+    /// Two dates in a grid three tiles wide: four files, then two.
+    fn lines() -> Vec<Line> {
+        [(0..3, 40.0, 140.0), (3..4, 150.0, 250.0), (4..6, 290.0, 390.0)].map(|(items, top, bottom)| Line { items, top, bottom }).to_vec()
+    }
+
+    /// Only files on lines in view count, including lines that are cut off at an edge.
+    #[test]
+    fn visible_items_follow_the_scrolled_lines() {
+        let lines = lines();
+        assert_eq!(visible_items(&lines, 0.0, 100.0), 0..3);
+        assert_eq!(visible_items(&lines, 100.0, 200.0), 0..4);
+        assert_eq!(visible_items(&lines, 140.0, 260.0), 3..4);
+        assert_eq!(visible_items(&lines, 200.0, 1_000.0), 3..6);
+        assert_eq!(visible_items(&lines, 141.0, 149.0), 0..0);
+        assert_eq!(visible_items(&[], 0.0, 100.0), 0..0);
+    }
+
+    /// Up and Down keep the column, fall back to the end of a shorter line, and stop at the edges.
+    #[test]
+    fn arrow_keys_move_between_lines() {
+        let lines = lines();
+        assert_eq!(step_line(&lines, 0, 1), Some(3));
+        assert_eq!(step_line(&lines, 2, 1), Some(3));
+        assert_eq!(step_line(&lines, 3, 1), Some(4));
+        assert_eq!(step_line(&lines, 5, -1), Some(3));
+        assert_eq!(step_line(&lines, 1, -1), None);
+        assert_eq!(step_line(&lines, 5, 1), None);
+        assert_eq!(step_line(&lines, 9, 1), None);
     }
 }
