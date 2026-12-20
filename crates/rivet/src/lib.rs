@@ -5,6 +5,7 @@
 //! snapshots, tests and trying the app without a server.
 
 pub mod actions;
+pub mod activity;
 pub mod app;
 pub mod attach;
 pub mod backend;
@@ -37,6 +38,7 @@ pub mod sidebar;
 pub mod sound;
 pub mod status;
 pub mod theme;
+pub mod threads_page;
 pub mod ui;
 
 pub use app::App;

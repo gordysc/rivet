@@ -24,6 +24,7 @@ macro_rules! register_test_modules {
 
 register_test_modules!(
     actions,
+    activity_threads,
     apps,
     attach,
     cache,

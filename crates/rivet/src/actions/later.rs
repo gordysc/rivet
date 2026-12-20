@@ -1,4 +1,4 @@
-//! Actions for reminders, scheduled messages, and synced drafts.
+//! Actions for reminders, scheduled messages, synced drafts, and sent messages.
 
 use jiff::Timestamp;
 use rivet_core::drafts::{self, Clear, ClearOutput, List as DraftList, ListOutput as DraftListOutput, Set as DraftSet, SetOutput};
@@ -11,12 +11,13 @@ use rivet_core::scheduled::{
     Cancel, Create as CreateScheduledReq, Edit as EditScheduledReq, List as ScheduledList, ListOutput as ScheduledListOutput,
     ScheduledMessage, SendNow,
 };
+use rivet_core::search::{DEFAULT_PAGE, Messages, MessagesOutput, Sort};
 use rivet_core::{ApiError, ChannelId, Empty, EventSeq, FileId, MessageId, ReminderId, ScheduledMessageId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::actions::no_secret::impl_no_secret;
-use crate::actions::{Action, ActionError, Effect, require_workspace};
+use crate::actions::{Action, ActionError, Effect, ReadTarget, require_workspace, workspace_callback};
 use crate::app::App;
 use crate::later;
 
@@ -509,6 +510,56 @@ impl Action for ClearDraft {
             completion.resolve(answer.map_err(ActionError::from));
         });
     }
+}
+
+/// Lists messages the current member sent in this workspace, newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSentMessages {
+    /// Use the previous page's [`MessagesOutput::next`] to fetch older messages.
+    #[serde(default)]
+    pub after: Option<String>,
+    /// Maximum number of hits. The default matches the Sent tab.
+    #[serde(default)]
+    pub limit: Option<u16>,
+}
+impl_no_secret!(ListSentMessages { after, limit });
+
+impl Action for ListSentMessages {
+    const NAME: &'static str = "messages.sent";
+    const DESCRIPTION: &'static str = "List messages and replies you sent in readable channels, newest first.";
+    const EFFECT: Effect = Effect::Read;
+    type Output = MessagesOutput;
+
+    fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        if let Some(reply) = workspace_callback(app, done) {
+            dispatch_list_sent(app, self, None, reply);
+        }
+    }
+}
+
+/// Searches for the current member's messages. Only a window request has a Sent tab generation.
+pub(crate) fn dispatch_list_sent(
+    app: &mut App,
+    input: ListSentMessages,
+    generation: Option<u64>,
+    done: impl FnOnce(&mut App, Result<MessagesOutput, ApiError>) + Send + 'static,
+) {
+    let request = Messages {
+        query: "from:me".into(),
+        zone: app.zone.iana_name().map(str::to_owned),
+        sort: Sort::Newest,
+        after: input.after,
+        limit: input.limit.or(Some(DEFAULT_PAGE)),
+    };
+    let target = if generation.is_some() { ReadTarget::Window } else { ReadTarget::Action };
+    // Check the generation before the search helper records any file origins.
+    crate::actions::search::dispatch_messages(
+        app,
+        request,
+        target,
+        move |app| generation.is_none_or(|expected| app.home.as_ref().is_some_and(|home| home.later.sent_gen == expected)),
+        done,
+    );
 }
 
 // Shared dispatch helpers called by both actions and existing `App` UI methods.

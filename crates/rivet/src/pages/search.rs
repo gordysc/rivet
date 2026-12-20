@@ -15,6 +15,7 @@ use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, ScrollBar, SegmentedControl, Spinner, TextInput,
 };
 
+use crate::actions::ReadTarget;
 use crate::app::{App, Home};
 use crate::attach::format_bytes;
 use crate::find::{
@@ -56,6 +57,8 @@ impl App {
         if let Some(home) = &mut self.home {
             home.later.open = false;
             home.later.schedule_menu = None;
+            home.activity.close();
+            home.threads_page.close();
         }
         if self.search.return_focus.is_none() {
             self.search.return_focus = self.default_return_focus();
@@ -89,6 +92,8 @@ impl App {
         if let Some(home) = &mut self.home {
             home.later.open = false;
             home.later.schedule_menu = None;
+            home.activity.close();
+            home.threads_page.close();
         }
         if self.search.return_focus.is_none() {
             self.search.return_focus = self.default_return_focus();
@@ -111,6 +116,8 @@ impl App {
             if let Some(home) = &mut self.home {
                 home.later.open = false;
                 home.later.schedule_menu = None;
+                home.activity.close();
+                home.threads_page.close();
             }
             self.search.mode = Some(SearchViewMode::Page);
             self.search.menu = None;
@@ -184,6 +191,7 @@ impl App {
         crate::actions::search::dispatch_messages(
             self,
             Messages { query: raw.clone(), zone: zone.clone(), sort, after: None, limit: Some(SEARCH_PAGE) },
+            ReadTarget::Window,
             move |app| app.search.is_open() && app.search.request_gen == generation,
             move |app, answer| {
                 if !app.search.is_open() || app.search.request_gen != generation {
@@ -277,6 +285,7 @@ impl App {
                 crate::actions::search::dispatch_messages(
                     self,
                     Messages { query, zone, sort, after: Some(after), limit: Some(SEARCH_PAGE) },
+                    ReadTarget::Window,
                     move |app| app.search.is_open() && app.search.request_gen == generation,
                     move |app, answer| {
                         if !app.search.is_open() || app.search.request_gen != generation {

@@ -32,8 +32,8 @@ use crate::sso::{SsoOptions, SsoRuntime};
 use crate::storage::Storage;
 use crate::totp::SecretKey;
 use crate::{
-    accounts, admin, apps, bookmarks, channels, compliance, drafts, emoji, exports, files, groups, invites, links, members, messages,
-    metrics, notify, ops, pins, presence, reminders, saved, scheduled, scim, search, sections, sso, threads, workspaces,
+    accounts, activity, admin, apps, bookmarks, channels, compliance, drafts, emoji, exports, files, groups, invites, links, members,
+    messages, metrics, notify, ops, pins, presence, reminders, saved, scheduled, scim, search, sections, sso, threads, workspaces,
 };
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
@@ -415,6 +415,7 @@ impl App {
         let rpc = sso::routes(rpc);
         let rpc = scim::routes(rpc);
         let rpc = threads::routes(rpc);
+        let rpc = activity::routes(rpc);
         let rpc = search::routes(rpc);
         let rpc = compliance::routes(rpc);
         exports::routes(rpc)

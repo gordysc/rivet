@@ -154,6 +154,8 @@ pub enum LaterPageTab {
     Scheduled,
     /// Unsent drafts.
     Drafts,
+    /// Messages from the current member, newest first.
+    Sent,
 }
 
 impl NoSecret for LaterPageTab {}
@@ -165,6 +167,7 @@ impl From<LaterPageTab> for LaterTab {
             LaterPageTab::Reminders => Self::Reminders,
             LaterPageTab::Scheduled => Self::Scheduled,
             LaterPageTab::Drafts => Self::Drafts,
+            LaterPageTab::Sent => Self::Sent,
         }
     }
 }
@@ -185,7 +188,11 @@ pub enum WorkspacePage {
         #[serde(default)]
         query: Option<String>,
     },
-    /// Later page (Saved, Reminders, Scheduled, or Drafts).
+    /// Personal activity with the current filters.
+    Activity,
+    /// Threads the current member follows.
+    Threads,
+    /// Later page with saved items, reminders, scheduled messages, drafts, or sent messages.
     Later {
         /// Optional tab to select on the Later page.
         #[serde(default)]
@@ -195,7 +202,7 @@ pub enum WorkspacePage {
 
 impl NoSecret for WorkspacePage {}
 
-/// Opens a full-page workspace view (Channel browser, People directory, Files, Search, or Later).
+/// Opens one workspace page in the main panel.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenPage {
     /// Workspace page to show in the main panel.
@@ -205,7 +212,7 @@ impl_no_secret!(OpenPage { page });
 
 impl Action for OpenPage {
     const NAME: &'static str = "window.open_page";
-    const DESCRIPTION: &'static str = "Open a workspace page such as Search, Channel browser, People, Files, or Later.";
+    const DESCRIPTION: &'static str = "Open Activity, Threads, Search, Channel browser, People, Files, or a Later tab such as Sent.";
     const EFFECT: Effect = Effect::Window;
     type Output = Empty;
 
@@ -214,7 +221,13 @@ impl Action for OpenPage {
             done(Err(error));
             return;
         }
+        if let Some(home) = &mut app.home {
+            home.activity.close();
+            home.threads_page.close();
+        }
         match self.page {
+            WorkspacePage::Activity => app.open_activity_page(),
+            WorkspacePage::Threads => app.open_threads_page(),
             WorkspacePage::ChannelBrowser => {
                 app.workspace_menu = false;
                 app.inspector_over_utility = false;

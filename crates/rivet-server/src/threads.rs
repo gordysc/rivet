@@ -204,7 +204,9 @@ pub async fn unread_count(db: &mut PgConnection, workspace: WorkspaceId, member:
     Ok(count)
 }
 
-/// Updates thread-follow rows for people whose state changes on a new reply.
+/// Updates thread-follow rows for people whose state changes on a new reply and returns the
+/// members whose client store did not yet know they follow this thread (newly auto-followed root
+/// authors, root-mentioned members, and first-reply manual followers).
 ///
 /// Joined followers already receive `Event::MessagePosted`, so no extra event is logged for them
 /// once the thread has replies. Unjoined followers of a public channel do not receive channel
@@ -222,7 +224,7 @@ pub async fn on_reply(
     reply_seq: EventSeq,
     mentioned: &[MemberId],
     now: Timestamp,
-) -> Result<()> {
+) -> Result<Vec<MemberId>> {
     let (root_author, root_seq, reply_count, is_public): (MemberId, EventSeq, i64, bool) = sqlx::query_as(
         "select m.author_id, m.seq, m.reply_count, c.kind = 'public'
            from messages m
@@ -234,6 +236,7 @@ pub async fn on_reply(
     .await?;
 
     let mut notified: HashSet<MemberId> = HashSet::new();
+    let mut newly_followed: Vec<MemberId> = Vec::new();
     // The replier never needs an extra follower notification below.
     notified.insert(actor.member);
 
@@ -310,6 +313,7 @@ pub async fn on_reply(
             if let Some(role) = readable_role {
                 log_state_change(change, actor.workspace, channel, root, root_author, role, root_seq).await?;
                 notified.insert(root_author);
+                newly_followed.push(root_author);
             }
         }
     }
@@ -351,6 +355,7 @@ pub async fn on_reply(
     for row in root_mentioned {
         log_state_change(change, actor.workspace, channel, root, row.member_id, row.role, row.last_read).await?;
         notified.insert(row.member_id);
+        newly_followed.push(row.member_id);
     }
 
     // 5. On the first reply ever, notify any manual pre-reply followers (they were not in boot's
@@ -358,12 +363,13 @@ pub async fn on_reply(
     // `Audience::Channel` events.
     let skip: Vec<MemberId> = notified.into_iter().collect();
     if reply_count == 1 {
-        notify_readable_followers(change, actor.workspace, channel, root, &skip, now).await?;
+        let manual = notify_readable_followers(change, actor.workspace, channel, root, &skip, now).await?;
+        newly_followed.extend(manual);
     } else if is_public {
         notify_unjoined_public_followers(change, actor.workspace, channel, root, &skip).await?;
     }
 
-    Ok(())
+    Ok(newly_followed)
 }
 
 /// Parameters describing an edit to a reply or an active thread's root message.
@@ -708,7 +714,8 @@ async fn notify_unjoined_public_followers(
     Ok(())
 }
 
-/// Logs `ThreadUpdated` to every readable follower of `root` not in `skip` (used on the first reply).
+/// Logs `ThreadUpdated` to every readable follower of `root` not in `skip` (used on the first
+/// reply) and returns the notified member IDs.
 async fn notify_readable_followers(
     change: &mut Change,
     workspace: WorkspaceId,
@@ -716,7 +723,7 @@ async fn notify_readable_followers(
     root: MessageId,
     skip: &[MemberId],
     now: Timestamp,
-) -> Result<()> {
+) -> Result<Vec<MemberId>> {
     let rows: Vec<FollowerNotifyRow> = sqlx::query_as(
         "select tf.member_id, tf.last_read, m.role
            from thread_follows tf
@@ -741,10 +748,12 @@ async fn notify_readable_followers(
     .fetch_all(change.db())
     .await?;
 
+    let mut notified = Vec::with_capacity(rows.len());
     for row in rows {
         log_state_change(change, workspace, channel, root, row.member_id, row.role, row.last_read).await?;
+        notified.push(row.member_id);
     }
-    Ok(())
+    Ok(notified)
 }
 
 /// Logs `ThreadUpdated` to existing readable followers whose `last_read < msg_seq` and whose
@@ -1026,6 +1035,7 @@ async fn follow(app: App, actor: Actor, req: Follow) -> Result<ThreadState> {
     let unread_threads = unread_count(change.db(), actor.workspace, actor.member, actor.role > Role::Guest).await?;
     let event = Event::ThreadUpdated { channel: req.channel, thread: req.thread, state, unread_threads };
     change.log(Audience::Member(actor.member), &event).await?;
+    crate::activity::on_access_changed(&mut change, actor.workspace, actor.member, app.now()).await?;
     change.commit().await?;
     Ok(state)
 }
@@ -1064,6 +1074,7 @@ async fn unfollow(app: App, actor: Actor, req: Unfollow) -> Result<ThreadState> 
     let unread_threads = unread_count(change.db(), actor.workspace, actor.member, actor.role > Role::Guest).await?;
     let event = Event::ThreadUpdated { channel: req.channel, thread: req.thread, state, unread_threads };
     change.log(Audience::Member(actor.member), &event).await?;
+    crate::activity::on_access_changed(&mut change, actor.workspace, actor.member, app.now()).await?;
     change.commit().await?;
     Ok(state)
 }

@@ -69,6 +69,7 @@ stored_events!(
     EmojiAdded,
     EmojiUpdated,
     EmojiRemoved,
+    ActivityUpdated,
     MessagesPurged,
     Redacted,
 );

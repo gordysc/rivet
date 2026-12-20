@@ -1,5 +1,6 @@
 //! What can fill the window, one module each.
 
+pub mod activity;
 pub mod apps;
 pub mod browse;
 pub mod channel;
@@ -24,5 +25,6 @@ pub mod search;
 pub mod sidebar;
 pub mod sign_in;
 pub mod status;
+pub mod threads;
 pub mod transcript;
 pub mod writing_help;

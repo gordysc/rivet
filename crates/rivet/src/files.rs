@@ -2008,10 +2008,8 @@ impl App {
         self.start_text_fetch(file_id, file_size, limit);
     }
 
-    /// Records every known [`FileOrigin`] for `file_id` from loaded timelines, threads, pins,
-    /// Later saved items, the viewer, the file browser, channel details, and search results.
-    /// Scans already-loaded workspace state (store timelines, pins, saved items, details, file
-    /// browser, search) and records any origins for `file_id` into [`FilesState`].
+    /// Records each [`FileOrigin`] for `file_id` from timelines, threads, pins, saved and sent messages,
+    /// the viewer, the file browser, channel details, and search results.
     pub(crate) fn sync_known_origins_for(&mut self, file_id: FileId) {
         let mut found: Vec<FileOrigin> = Vec::new();
         for item in &self.file_browser.items {
@@ -2032,6 +2030,11 @@ impl App {
             }
         }
         let Some(home) = &mut self.home else { return };
+        for hit in &home.later.sent_hits {
+            if !hit.message.deleted && message_has_file(&hit.message, file_id) {
+                found.push(FileOrigin::from_message(&hit.message));
+            }
+        }
         if let Some(viewer) = &home.files.viewer {
             for item in &viewer.items {
                 if item.file.id == file_id
@@ -2563,6 +2566,15 @@ impl App {
                     }
                 }
             }
+            for hit in &home.later.sent_hits {
+                if hit.channel.id == channel {
+                    for id in message_file_ids(&hit.message) {
+                        add_candidate(id);
+                    }
+                }
+            }
+            home.later.invalidate_sent_requests();
+            home.later.sent_hits.retain(|hit| hit.channel.id != channel);
         }
         for item in &self.file_browser.items {
             if item.origin.is_some_and(|o| o.channel == channel) {
@@ -2694,6 +2706,8 @@ impl App {
         if let Some(home) = &mut self.home {
             home.later.open = false;
             home.later.schedule_menu = None;
+            home.activity.close();
+            home.threads_page.close();
         }
         if self.file_browser.return_focus.is_none() {
             self.file_browser.return_focus = self.default_return_focus();

@@ -10,6 +10,9 @@ use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use jiff::civil::Time;
+use rivet_core::activity::{
+    ActivityFilter, ActivityItem, ActivityItemRef, ActivityKind, ListOutput as ActivityListOutput, MarkReadOutput, MentionKind,
+};
 use rivet_core::apps::{BotApp, BotScope, BotTokenInfo, ListOutput as AppsListOutput, TokenList, WebhookInfo, WebhookList};
 use rivet_core::channel::{
     BrowseEntry, BrowseFilter, BrowseOutput, Channel, ChannelEntry, ChannelKind, MembersOutput as ChannelMembersOutput, Membership,
@@ -250,6 +253,28 @@ check_enum!(SavedState { InProgress, Archived, Completed });
 check_enum!(DueChange { Keep, Set(value), Clear });
 impl_no_secret!(SavedItem { message, state, due_at, saved_at, updated_at });
 impl_no_secret!(SavedListOutput { items, next, seq });
+
+check_enum!(ActivityKind { Mention, ThreadReply, Reaction, ChannelInvite });
+check_enum!(ActivityFilter { All, Mentions, Threads, Reactions });
+check_enum!(MentionKind { Direct, Group { group }, Here, Channel, Everyone });
+impl_no_secret!(ActivityItemRef { kind, message });
+impl_no_secret!(ActivityItem {
+    kind,
+    seq,
+    message_seq,
+    channel,
+    message,
+    thread,
+    actor,
+    created_at,
+    excerpt,
+    unread,
+    mention,
+    reactions,
+    file_count
+});
+impl_no_secret!(ActivityListOutput { items, next, last_read, unread_activity, seq });
+impl_no_secret!(MarkReadOutput { last_read, unread_activity, seq });
 
 impl_no_secret!(ThreadState { following, last_read, unread, has_mention });
 impl_no_secret!(FollowedThread { channel, thread, last_read, unread, has_mention });

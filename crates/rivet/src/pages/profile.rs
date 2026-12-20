@@ -218,6 +218,10 @@ impl App {
             tx.focus_when_shown(crate::pages::directory::INPUT_KEY, false);
         } else if self.browser.is_page() {
             tx.focus_when_shown(crate::pages::browse::FIRST_FIELD, false);
+        } else if self.home.as_ref().is_some_and(|home| home.activity.open) {
+            tx.focus_when_shown(crate::pages::activity::LIST_KEY, false);
+        } else if self.home.as_ref().is_some_and(|home| home.threads_page.open) {
+            tx.focus_when_shown(crate::pages::threads::LIST_KEY, false);
         } else if let Some(place) = place {
             tx.focus(transcript::focus_key(place), false);
         }

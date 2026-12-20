@@ -611,6 +611,8 @@ impl App {
         let link = MessageLink { workspace, channel, message, thread: found.and_then(|m| m.thread), seq: found.map(|m| m.seq) };
         if let Some(home) = &mut self.home {
             home.later.open = false;
+            home.activity.close();
+            home.threads_page.close();
         }
         self.open_message_link(link, tx);
     }

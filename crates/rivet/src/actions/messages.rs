@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::actions::no_secret::impl_no_secret;
-use crate::actions::{Action, ActionError, Effect, require_workspace};
+use crate::actions::{Action, ActionError, Effect, ReadTarget, require_workspace};
 use crate::app::{App, Connection, Home};
 
 /// Default page size when [`GetMessageHistory::limit`] is omitted.
@@ -56,7 +56,7 @@ impl Action for GetMessageHistory {
         let limit = self.limit.unwrap_or(DEFAULT_HISTORY_PAGE).clamp(1, MAX_PAGE);
         let request = History { channel: self.channel, thread: self.thread, from: self.from, limit };
         let (id, completion) = app.actions.register(Some(workspace), done);
-        dispatch_history(app, request, move |app, answer| {
+        dispatch_history(app, request, ReadTarget::Action, move |app, answer| {
             app.actions.finish(id);
             completion.resolve(answer.map(|(page, _)| page).map_err(ActionError::from));
         });
@@ -695,25 +695,22 @@ fn find_message_anywhere(home: &Home, message: MessageId) -> Option<&Message> {
     None
 }
 
-/// Shared path for `messages.history`: fetches a page, folds it into [`rivet_client::store::Store`],
-/// records file origins when accepted, and reports `(page, stored)` where `stored` is `false` when
-/// the store refused a stale page.
+/// Fetches history and records file origins. Only the window adds the page to its timeline.
+/// The second result reports whether the store accepted the page.
 pub(crate) fn dispatch_history(
     app: &mut App,
     request: History,
+    target: ReadTarget,
     on_done: impl FnOnce(&mut App, Result<(HistoryOutput, bool), ApiError>) + Send + 'static,
 ) {
-    let workspace = app.home.as_ref().map(|home| home.store.workspace().id);
     let req_for_store = request.clone();
-    app.backend.call(request, move |app, answer| {
+    target.dispatch(app, request, move |app, answer| {
         let mapped = answer.map(|page| {
             let stored = app.home.as_mut().is_some_and(|home| {
-                if Some(home.store.workspace().id) != workspace {
-                    return false;
-                }
                 let origins = crate::files::collect_message_origins(&page.messages);
-                let ok = home.store.add_page(req_for_store, page.clone());
-                if ok {
+                // An action can request an arbitrary range. Keep the person's timeline in place.
+                let ok = target == ReadTarget::Window && home.store.add_page(req_for_store, page.clone());
+                if ok || target == ReadTarget::Action {
                     for (file_id, origin) in origins {
                         home.files.record_origin(file_id, origin);
                     }

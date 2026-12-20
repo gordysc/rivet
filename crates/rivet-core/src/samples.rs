@@ -237,6 +237,8 @@ pub fn boot() -> BootOutput {
         groups: Vec::new(),
         unread_threads: 0,
         followed_threads: Vec::new(),
+        unread_activity: 0,
+        activity_last_read: EventSeq::ZERO,
         sections: Default::default(),
         max_file_bytes: None,
         emoji: Vec::new(),

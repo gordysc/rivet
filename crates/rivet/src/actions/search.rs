@@ -5,7 +5,7 @@ use rivet_core::search::{Files, FilesOutput, Messages, MessagesOutput, Query, Qu
 use serde::{Deserialize, Serialize};
 
 use crate::actions::no_secret::impl_no_secret;
-use crate::actions::{Action, ActionError, Effect, call_workspace_api, require_workspace};
+use crate::actions::{Action, ActionError, Effect, ReadTarget, call_workspace_api, require_workspace};
 use crate::app::App;
 use crate::files::FileOrigin;
 
@@ -54,6 +54,7 @@ impl Action for SearchMessages {
         dispatch_messages(
             app,
             req,
+            ReadTarget::Action,
             |_| true,
             move |app, answer| {
                 app.actions.finish(id);
@@ -151,13 +152,12 @@ impl Action for QuickSearch {
 pub(crate) fn dispatch_messages(
     app: &mut App,
     request: Messages,
+    target: ReadTarget,
     should_apply: impl FnOnce(&App) -> bool + Send + 'static,
     on_done: impl FnOnce(&mut App, Result<MessagesOutput, ApiError>) + Send + 'static,
 ) {
-    let workspace = app.home.as_ref().map(|home| home.store.workspace().id);
-    app.backend.call(request, move |app, answer| {
+    target.dispatch(app, request, move |app, answer| {
         if let Ok(page) = &answer
-            && app.home.as_ref().is_some_and(|home| Some(home.store.workspace().id) == workspace)
             && should_apply(app)
             && let Some(home) = &mut app.home
         {
