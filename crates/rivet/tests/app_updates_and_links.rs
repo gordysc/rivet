@@ -27,6 +27,7 @@ use rivet::updater::{
     download_artifact, verify_manifest,
 };
 use rivet_client::session::SavedState;
+use rivet_client::store::Item;
 use rivet_core::channel::Join;
 use rivet_core::workspace::{Boot, BootOutput};
 use rivet_core::{ChannelId, EventSeq, MessageId, Method, WorkspaceId, samples};
@@ -193,6 +194,20 @@ fn links_close_open_dialogs_and_reject_hostile_urls() {
     app.open_external_url_opt(&RivetLink::Member { workspace: ws, member }.to_url_string(), None);
     assert!(app.confirm.is_none());
     assert_eq!(app.profile.open, Some(member));
+
+    // A link leaves the Activity page for its target, and keeps a message edit that is in progress.
+    let home = app.home.as_ref().unwrap();
+    let place = home.transcript.place().expect("a channel is open");
+    let newest = home.store.timeline(place.channel).and_then(|timeline| {
+        timeline.items().iter().rev().find_map(|item| if let Item::Message(message) = item { Some(message.clone()) } else { None })
+    });
+    let message = newest.expect("the channel has messages");
+    app.start_editing(place, &message);
+    app.home.as_mut().unwrap().activity.open = true;
+    app.open_external_url_opt(&RivetLink::Channel { workspace: ws, channel: firmware }.to_url_string(), None);
+    let home = app.home.as_ref().unwrap();
+    assert!(!home.activity.open, "the link's target must be visible");
+    assert!(home.editing.is_some(), "a link from outside must not throw away an edit");
 
     // Hostile URLs show a plain error and do not navigate or sign out.
     let before_channel = app.home.as_ref().unwrap().transcript.place().map(|p| p.channel);

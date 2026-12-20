@@ -1428,6 +1428,13 @@ impl App {
                     return;
                 }
                 app.updates.download_tracker = None;
+                if app.preferences.update_channel != channel {
+                    // The person picked another channel while this check ran. Its answer is for the
+                    // old channel, so drop it and ask again.
+                    app.updates.status = UpdateStatus::Idle;
+                    app.check_for_updates(manual);
+                    return;
+                }
                 app.updates.last_checked = Some(app.now);
                 app.updates.status = match outcome {
                     CheckOutcome::UpToDate => UpdateStatus::UpToDate,

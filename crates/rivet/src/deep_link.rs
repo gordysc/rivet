@@ -71,21 +71,20 @@ impl App {
         self.workspaces.iter().any(|entry| entry.workspace.id == target).then_some(target)
     }
 
-    /// Closes open modals, dialogs, and transient popovers so a navigated link is immediately
-    /// visible on screen instead of hidden behind a dialog.
+    /// Closes open pages, dialogs, and transient popovers so a navigated link is immediately
+    /// visible on screen instead of hidden behind them.
+    ///
+    /// Keeps a message edit that is in progress: a link can arrive from outside Rivet at any time,
+    /// so it must never throw away what the person is writing.
     fn close_overlays_for_link(&mut self, tx: Option<&mut Tx>) {
         self.confirm = None;
         self.close_invite();
         self.close_preferences();
         self.workspace_menu = false;
-        self.quick_switcher.close();
-        self.browser.close();
-        self.details.close();
-        self.profile.reset();
-        self.search.close();
-        self.directory.close();
-        self.inspector_over_utility = false;
+        self.close_workspace_pages();
         if let Some(home) = &mut self.home {
+            home.activity.close();
+            home.threads_page.close();
             home.later.open = false;
             home.later.close_top_dialog();
             home.later.close_schedule_menu();
@@ -100,7 +99,6 @@ impl App {
             home.emoji_manager.renaming = None;
             home.emoji_picker = None;
             home.message_menu = None;
-            home.editing = None;
         }
         if let Some(tx) = tx {
             let _ = tx;
