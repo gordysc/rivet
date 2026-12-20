@@ -2,7 +2,7 @@
 
 use super::{
     Choice, Control, Owner, choose,
-    controls::{button, variant},
+    controls::{button, definition, variant},
     escape,
     layout::{self, label, note},
     submit,
@@ -57,6 +57,8 @@ pub(super) struct Picker {
     query: TextEdit,
     /// Current value for highlighting.
     selected: Option<V>,
+    /// [`super::controls::definition`] of the element that opened the picker.
+    definition: u64,
 }
 
 impl Picker {
@@ -103,7 +105,7 @@ impl Picker {
             _ => return None,
         };
         let title = name.or_else(|| placeholder.as_ref().and_then(TextObject::as_str)).unwrap_or(default).to_owned();
-        Some(Self { key, confirm: confirm.clone(), dispatch, kind, title, query: TextEdit::default(), selected })
+        Some(Self { key, confirm: confirm.clone(), dispatch, kind, title, query: TextEdit::default(), selected, definition: definition(e) })
     }
 
     /// Resolves names only when the list opens, even in a large workspace.
@@ -199,7 +201,7 @@ pub(super) fn trigger(home: &Home, k: &Kit, key: Control, e: E<'_>, selected: Op
 /// Completes the picker using the live target and the original confirmation prompt.
 fn pick(app: &mut App, tx: &mut Tx, value: V, url: Option<String>) {
     let Some(picker) = app.home.as_mut().and_then(|h| h.blocks.picker.take()) else { return };
-    let choice = Choice { key: picker.key, dispatch: picker.dispatch, value, url };
+    let choice = Choice { key: picker.key, dispatch: picker.dispatch, value, url, definition: picker.definition };
     choose(app, Some(tx), choice, picker.confirm);
 }
 
@@ -421,7 +423,13 @@ pub(crate) fn dialogs(app: &App, ui: &mut Ui<'_>) {
 pub(crate) fn preview_control(app: &mut App, message: rivet_core::MessageId, block: &str, id: &str, e: E<'_>) {
     let key = Control::new(Owner::Message(message), block, id);
     if let E::Button(button) = e {
-        let choice = Choice { key, dispatch: true, value: V::Button { value: button.value.clone() }, url: button.url.clone() };
+        let choice = Choice {
+            key,
+            dispatch: true,
+            value: V::Button { value: button.value.clone() },
+            url: button.url.clone(),
+            definition: definition(e),
+        };
         choose(app, None, choice, button.confirm.clone());
     } else if let Some(picker) = Picker::new(key, e, super::controls::initial(e), None, true) {
         picker.show(app);
