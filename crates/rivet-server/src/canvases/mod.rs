@@ -324,6 +324,23 @@ pub(crate) fn push_readable_canvas(qb: &mut QueryBuilder<Postgres>, actor: &Acto
         .push("))))))");
 }
 
+/// Returns the canvases among `ids` that `actor` may read now. The gateway uses it on replay,
+/// because an event can name a canvas whose share has ended since.
+///
+/// # Errors
+///
+/// When the database query fails.
+pub(crate) async fn readable_ids(db: &mut PgConnection, actor: &Actor, ids: &[CanvasId]) -> Result<HashSet<CanvasId>> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut query = QueryBuilder::new("select cv.id from canvases cv where cv.id = any(");
+    query.push_bind(ids).push(") and ");
+    push_readable_canvas(&mut query, actor, "cv");
+    let readable: Vec<CanvasId> = query.build_query_scalar().fetch_all(db).await?;
+    Ok(readable.into_iter().collect())
+}
+
 /// Loads a non-deleted canvas in `actor.workspace`, optionally acquiring `for no key update`, and
 /// resolves `actor`'s effective [`CanvasAccess`].
 ///

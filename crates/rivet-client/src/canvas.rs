@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use rivet_core::canvas::{BlockKind, CanvasCursor, EmbedTarget, MAX_DELETE_RANGES};
+use rivet_core::canvas::{BlockKind, CanvasCursor, EmbedTarget, MAX_DELETE_RANGES, MAX_OPS_PER_BATCH};
 use rivet_core::canvas_crdt::{CanvasLogEntry, CanvasOp, CanvasSnapshot, CanvasState, CharId, CharRange, PositionKey, Stamp};
 use rivet_core::markup::{self, Inline, Reach, Style};
 use rivet_core::{CanvasBlockId, CanvasSeq, ChannelId, GroupId, MemberId};
@@ -123,6 +123,8 @@ impl CanvasDocument {
     }
 
     /// Unconfirmed local batches queued for sending or retry after offline editing.
+    ///
+    /// Send these in order, not only the batch that an edit returns. One edit can queue several.
     #[must_use]
     pub fn pending_batches(&self) -> &[CanvasBatch] {
         &self.pending
@@ -164,7 +166,10 @@ impl CanvasDocument {
 
     /// Computes a fresh [`PositionKey`] placing a block at `target_index` among `ordered` blocks,
     /// ignoring `skip_block` when moving an existing block.
-    fn key_for_index(&mut self, target_index: usize, skip_block: Option<CanvasBlockId>) -> (PositionKey, Stamp, Vec<CanvasOp>) {
+    ///
+    /// When the gap is too small, this first gives every block a new key. Those moves go into the
+    /// pending queue as batches of their own, because the server limits the size of a batch.
+    fn key_for_index(&mut self, target_index: usize, skip_block: Option<CanvasBlockId>) -> (PositionKey, Stamp) {
         let existing: Vec<(CanvasBlockId, PositionKey)> =
             self.state.ordered_blocks().into_iter().filter(|b| Some(b.id) != skip_block).map(|b| (b.id, b.position.clone())).collect();
         let clamped = target_index.min(existing.len());
@@ -173,11 +178,11 @@ impl CanvasDocument {
         let stamp = self.next_stamp();
 
         if let Some(key) = PositionKey::between(left, right, stamp) {
-            return (key, stamp, Vec::new());
+            return (key, stamp);
         }
 
         // Rare fallback if two neighboring blocks share an identical key or hit key-length cap:
-        // rebalance surrounding keys in the same batch so strict ordering is restored.
+        // rebalance every key so strict ordering is restored.
         let mut extra_ops = Vec::new();
         let mut prev: Option<PositionKey> = None;
         let mut chosen: Option<(PositionKey, Stamp)> = None;
@@ -198,23 +203,33 @@ impl CanvasDocument {
             }
         }
         let (key, final_stamp) = chosen.expect("clamped <= existing.len() always picks a slot");
-        (key, final_stamp, extra_ops)
+        for moves in extra_ops.chunks(MAX_OPS_PER_BATCH) {
+            self.record_local(moves.to_vec());
+        }
+        (key, final_stamp)
     }
 
     /// Inserts a new block at `index` (clamped to the end) and returns its ID and outbound batch.
     pub fn insert_block(&mut self, index: usize, kind: BlockKind) -> (CanvasBlockId, CanvasBatch) {
         let id = CanvasBlockId::new();
-        let (position, stamp, mut ops) = self.key_for_index(index, None);
-        ops.push(CanvasOp::CreateBlock { block: id, kind, position, stamp, checked: false, language: None, embed: None });
-        let batch = self.record_local(ops);
+        let (position, stamp) = self.key_for_index(index, None);
+        let batch = self.record_local(vec![CanvasOp::CreateBlock {
+            block: id,
+            kind,
+            position,
+            stamp,
+            checked: false,
+            language: None,
+            embed: None,
+        }]);
         (id, batch)
     }
 
     /// Inserts a new embed block at `index` pointing to `embed`.
     pub fn insert_embed_block(&mut self, index: usize, embed: EmbedTarget) -> (CanvasBlockId, CanvasBatch) {
         let id = CanvasBlockId::new();
-        let (position, stamp, mut ops) = self.key_for_index(index, None);
-        ops.push(CanvasOp::CreateBlock {
+        let (position, stamp) = self.key_for_index(index, None);
+        let batch = self.record_local(vec![CanvasOp::CreateBlock {
             block: id,
             kind: BlockKind::Embed,
             position,
@@ -222,8 +237,7 @@ impl CanvasDocument {
             checked: false,
             language: None,
             embed: Some(embed),
-        });
-        let batch = self.record_local(ops);
+        }]);
         (id, batch)
     }
 
@@ -241,9 +255,8 @@ impl CanvasDocument {
         if !self.state.block(block).is_some_and(|b| b.alive) {
             return None;
         }
-        let (position, stamp, mut ops) = self.key_for_index(new_index, Some(block));
-        ops.push(CanvasOp::MoveBlock { block, position, stamp });
-        Some(self.record_local(ops))
+        let (position, stamp) = self.key_for_index(new_index, Some(block));
+        Some(self.record_local(vec![CanvasOp::MoveBlock { block, position, stamp }]))
     }
 
     /// Changes a live block's structural [`BlockKind`].
@@ -436,9 +449,9 @@ impl CanvasDocument {
     #[must_use]
     pub fn cursor_at(&self, block: CanvasBlockId, anchor_char: usize, head_char: usize) -> Option<CanvasCursor> {
         let visible = self.state.block(block).filter(|b| b.alive)?.text.visible_chars();
-        let anchor = anchor_char.min(visible.len()).checked_sub(1).map(|idx| visible[idx].0);
-        let head = if head_char == anchor_char { None } else { head_char.min(visible.len()).checked_sub(1).map(|idx| visible[idx].0) };
-        Some(CanvasCursor { block, anchor, head })
+        // An offset names the character before it. No character precedes the start of the block.
+        let char_before = |offset: usize| offset.min(visible.len()).checked_sub(1).map(|idx| visible[idx].0);
+        Some(CanvasCursor { block, anchor: char_before(anchor_char), head: char_before(head_char) })
     }
 
     /// Maps a remote [`CanvasCursor`] back to `(block, anchor_char_offset, head_char_offset)` in
@@ -450,12 +463,7 @@ impl CanvasDocument {
             let Some(target) = target else { return 0 };
             visible.iter().position(|(id, _)| *id == target).map_or(visible.len(), |idx| idx + 1)
         };
-        let anchor = offset_for(cursor.anchor);
-        let head = match cursor.head {
-            Some(h) => offset_for(Some(h)),
-            None => anchor,
-        };
-        Some((cursor.block, anchor, head))
+        Some((cursor.block, offset_for(cursor.anchor), offset_for(cursor.head)))
     }
 
     /// Renders all live blocks in display order with styled [`TextRange`] spans ready to draw.
@@ -727,6 +735,50 @@ mod tests {
         };
         doc.apply_remote(CanvasSeq(2), Uuid::now_v7(), &[peer_op]);
         assert_eq!(doc.resolve_cursor(cur), Some((p, 7, 7)));
+    }
+
+    /// A selection made backwards to the start of a block keeps its length.
+    #[test]
+    fn selections_reach_the_start_of_a_block() {
+        let mut doc = CanvasDocument::new(Uuid::from_u128(42));
+        let (block, _) = doc.insert_block(0, BlockKind::Paragraph);
+        doc.insert_text(block, 0, "Rivet").unwrap();
+        for (anchor, head) in [(3, 0), (0, 3), (0, 0), (5, 5), (2, 4)] {
+            let cursor = doc.cursor_at(block, anchor, head).unwrap();
+            assert_eq!(doc.resolve_cursor(cursor), Some((block, anchor, head)));
+        }
+    }
+
+    /// Inserting into a full gap in a long document queues batches that the server accepts.
+    #[test]
+    fn rebalancing_a_long_document_stays_within_the_batch_limit() {
+        let mut server = CanvasDocument::new(Uuid::from_u128(1));
+        let count = MAX_OPS_PER_BATCH + 10;
+        // Every block has the same key, so no key fits between two of them.
+        for _ in 0..count {
+            let stamp = server.next_stamp();
+            server.record_local(vec![CanvasOp::CreateBlock {
+                block: CanvasBlockId::new(),
+                kind: BlockKind::Paragraph,
+                position: PositionKey::default(),
+                stamp,
+                checked: false,
+                language: None,
+                embed: None,
+            }]);
+        }
+        let before: Vec<CanvasBlockId> = server.blocks().iter().map(|b| b.id).collect();
+        let mut client = CanvasDocument::from_snapshot(Uuid::from_u128(2), &server.to_snapshot(), CanvasSeq(1));
+        let (added, _) = client.insert_block(5, BlockKind::Quote);
+
+        for batch in client.pending_batches() {
+            assert!(batch.ops.len() <= MAX_OPS_PER_BATCH, "a batch has {} operations", batch.ops.len());
+            server.state.apply_validated_batch(&batch.ops).unwrap();
+        }
+        let mut expected = before;
+        expected.insert(5, added);
+        assert_eq!(client.blocks().iter().map(|b| b.id).collect::<Vec<_>>(), expected);
+        assert_eq!(server.blocks(), client.blocks());
     }
 
     /// Confirms offline local edits survive a server snapshot reload (`replace_snapshot`).
