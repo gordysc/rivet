@@ -327,6 +327,35 @@ pub(super) async fn set_preferences(app: App, actor: Actor, req: SetPreferences)
     Ok(membership)
 }
 
+/// Reads only the caller's memberships. An absent ID never reveals whether the channel exists.
+pub(super) async fn unread_counts(
+    app: App,
+    actor: Actor,
+    req: rivet_core::channel::UnreadCounts,
+) -> Result<Vec<rivet_core::channel::UnreadCount>> {
+    if req.channels.len() > 25 {
+        return Err(ApiError::invalid("Request up to 25 conversations at a time.").into());
+    }
+    let mut tx = app.snapshot().await?;
+    let actor = actor.refresh(&mut tx, app.now()).await?;
+    // Event positions include unrelated workspace changes. Subtracting them cannot count messages.
+    let rows = sqlx::query_as(
+        "select c.id as channel, cm.last_read, unread_mentions(c.id,cm.member_id,cm.last_read) as mentions,
+                (select count(*) from messages m
+                  where m.channel_id = c.id and m.seq > cm.last_read and m.author_id <> cm.member_id
+                    and m.kind = 'text' and m.deleted_at is null and (m.thread_id is null or m.broadcast)) as unread
+           from channel_members cm join channels c on cm.channel_id = c.id
+          where c.workspace_id = $1 and cm.member_id = $2 and c.id = any($3)",
+    )
+    .bind(actor.workspace)
+    .bind(actor.member)
+    .bind(req.channels)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

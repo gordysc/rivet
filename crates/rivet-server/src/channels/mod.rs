@@ -43,6 +43,7 @@ pub fn routes(rpc: Rpc) -> Rpc {
         .on(membership::invite)
         .on(membership::remove_member)
         .on(membership::members)
+        .on(membership::unread_counts)
         .on(membership::mark_read)
         .on(membership::mark_unread)
         .on(membership::set_preferences)

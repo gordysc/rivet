@@ -46,20 +46,16 @@ impl Action for GetMessageHistory {
     type Output = HistoryOutput;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        let workspace = match require_workspace(app) {
-            Ok(id) => id,
-            Err(error) => {
-                done(Err(error));
-                return;
-            }
-        };
-        let limit = self.limit.unwrap_or(DEFAULT_HISTORY_PAGE).clamp(1, MAX_PAGE);
-        let request = History { channel: self.channel, thread: self.thread, from: self.from, limit };
-        let (id, completion) = app.actions.register(Some(workspace), done);
-        dispatch_history(app, request, move |app, answer| {
-            app.actions.finish(id);
-            completion.resolve(answer.map(|(page, _)| page).map_err(ActionError::from));
-        });
+        super::read_workspace(
+            app,
+            History {
+                channel: self.channel,
+                thread: self.thread,
+                from: self.from,
+                limit: self.limit.unwrap_or(DEFAULT_HISTORY_PAGE).clamp(1, MAX_PAGE),
+            },
+            done,
+        );
     }
 }
 
@@ -405,18 +401,7 @@ impl Action for ListPins {
     type Output = pins::ListOutput;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        let workspace = match require_workspace(app) {
-            Ok(id) => id,
-            Err(error) => {
-                done(Err(error));
-                return;
-            }
-        };
-        let (id, completion) = app.actions.register(Some(workspace), done);
-        dispatch_pins_list(app, self.channel, move |app, answer| {
-            app.actions.finish(id);
-            completion.resolve(answer.map(|(output, _)| output).map_err(ActionError::from));
-        });
+        super::read_workspace(app, pins::List { channel: self.channel }, done);
     }
 }
 
@@ -507,19 +492,11 @@ impl Action for ListSaved {
     type Output = saved::ListOutput;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        let workspace = match require_workspace(app) {
-            Ok(id) => id,
-            Err(error) => {
-                done(Err(error));
-                return;
-            }
-        };
-        let limit = self.limit.unwrap_or(saved::MAX_PAGE).clamp(1, saved::MAX_PAGE);
-        let (id, completion) = app.actions.register(Some(workspace), done);
-        dispatch_saved_list(app, saved::List { state: self.state, after: self.after, limit }, move |app, answer| {
-            app.actions.finish(id);
-            completion.resolve(answer.map(|(output, _)| output).map_err(ActionError::from));
-        });
+        super::read_workspace(
+            app,
+            saved::List { state: self.state, after: self.after, limit: self.limit.unwrap_or(saved::MAX_PAGE).clamp(1, saved::MAX_PAGE) },
+            done,
+        );
     }
 }
 

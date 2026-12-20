@@ -22,8 +22,13 @@ pub struct ListChannels {
     /// Return only conversations with unread non-muted messages when `true`.
     #[serde(default)]
     pub unread_only: bool,
+    /// Continue from next_offset with the same filters.
+    #[serde(default)]
+    pub offset: usize,
+    /// Maximum rows. External requests default to ten and accept up to 25.
+    pub limit: Option<usize>,
 }
-impl_no_secret!(ListChannels { include_archived, unread_only });
+impl_no_secret!(ListChannels { include_archived, unread_only, offset, limit });
 
 /// One conversation row matching what the sidebar shows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -36,21 +41,26 @@ pub struct ConversationView {
     pub membership: Membership,
     /// Whether the conversation has unread messages after `membership.last_read`.
     pub has_unread: bool,
+    /// Exact count for an external read. The local sidebar only tracks a flag.
+    pub unread: Option<i64>,
     /// Unread mention count (or unread messages in direct messages).
     pub mentions: i64,
     /// Custom sidebar section holding this conversation, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section: Option<SectionId>,
 }
-impl_no_secret!(ConversationView { channel, title, membership, has_unread, mentions, section });
+impl_no_secret!(ConversationView { channel, title, membership, has_unread, unread, mentions, section });
 
 /// Joined conversations returned by [`ListChannels`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListChannelsOutput {
     /// Joined channels and direct messages in stable name order.
     pub channels: Vec<ConversationView>,
+    /// Position of the next page in this ordering, absent at the end.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub next_offset: Option<usize>,
 }
-impl_no_secret!(ListChannelsOutput { channels });
+impl_no_secret!(ListChannelsOutput { channels, next_offset });
 
 impl Action for ListChannels {
     const NAME: &'static str = "channels.list";
@@ -58,15 +68,46 @@ impl Action for ListChannels {
     const EFFECT: Effect = Effect::Read;
     type Output = ListChannelsOutput;
 
-    fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        if let Err(error) = require_workspace(app) {
-            done(Err(error));
-            return;
+    fn execute_external(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        let limit = self.limit.unwrap_or(10);
+        if !(1..=25).contains(&limit) {
+            return done(Err(ActionError::invalid("Request between one and 25 channels.")));
         }
-        let Some(home) = &app.home else {
-            done(Err(ActionError::no_workspace()));
-            return;
+        let mut page = match self.page(app, limit) {
+            Ok(page) => page,
+            Err(error) => return done(Err(error)),
         };
+        let channels = page.channels.iter().map(|row| row.channel.id).collect();
+        call_workspace_api(
+            app,
+            rivet_core::channel::UnreadCounts { channels },
+            move |_, answer| {
+                let counts = answer?;
+                page.channels.retain_mut(|row| {
+                    let Some(count) = counts.iter().find(|count| count.channel == row.channel.id) else { return false };
+                    row.membership.last_read = count.last_read;
+                    row.membership.mentions = count.mentions;
+                    row.unread = Some(count.unread);
+                    row.has_unread = count.unread > 0;
+                    row.mentions = count.mentions;
+                    true
+                });
+                Ok(page)
+            },
+            done,
+        );
+    }
+
+    fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        done(self.page(app, self.limit.unwrap_or(usize::MAX)));
+    }
+}
+
+impl ListChannels {
+    /// Uses the same order for the local sidebar and for each agent page.
+    fn page(&self, app: &App, limit: usize) -> Result<ListChannelsOutput, ActionError> {
+        require_workspace(app)?;
+        let home = app.home.as_ref().ok_or_else(ActionError::no_workspace)?;
         let mut channels: Vec<ConversationView> = home
             .store
             .channels()
@@ -81,13 +122,17 @@ impl Action for ListChannels {
                     channel: entry.channel.clone(),
                     membership: entry.membership.clone(),
                     has_unread: unread.has_unread,
+                    unread: None,
                     mentions: unread.mentions,
                     section: home.store.sections().section_for(entry.channel.id),
                 })
             })
             .collect();
         channels.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then_with(|| a.channel.id.cmp(&b.channel.id)));
-        done(Ok(ListChannelsOutput { channels }));
+        let end = self.offset.saturating_add(limit);
+        let next_offset = (end < channels.len()).then_some(end);
+        let channels = channels.into_iter().skip(self.offset).take(limit).collect();
+        Ok(ListChannelsOutput { channels, next_offset })
     }
 }
 

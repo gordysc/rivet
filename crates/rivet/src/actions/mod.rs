@@ -16,6 +16,7 @@ pub mod files;
 pub mod groups;
 pub mod later;
 pub mod messages;
+pub mod news;
 pub mod no_secret;
 pub mod preferences;
 pub mod profile;
@@ -72,6 +73,9 @@ impl Effect {
     }
 }
 
+/// Fixed advice never includes a path supplied by the agent.
+pub(crate) const DOWNLOAD_FOLDER: &str = "Set RIVET_MCP_DOWNLOAD_DIR to an existing absolute folder before starting Rivet.";
+
 /// Machine-readable reason an action did not succeed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -92,6 +96,8 @@ pub enum ActionErrorCode {
     WindowClosed,
     /// The requested item does not exist in the current workspace state.
     NotFound,
+    /// The person has not chosen a folder for agent downloads.
+    DownloadFolder,
     /// A local file could not be inspected or read.
     Io,
 }
@@ -190,6 +196,11 @@ pub trait Action: Serialize + DeserializeOwned + schemars::JsonSchema + NoSecret
     /// Typed answer delivered to the caller when the action succeeds.
     type Output: Serialize + DeserializeOwned + schemars::JsonSchema + NoSecret + Send + 'static;
 
+    /// Runs a dynamic call without the cache updates that a window request can require.
+    fn execute_external(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        self.execute(app, done);
+    }
+
     /// Runs this action against `app` and passes its result or error to `done`.
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static);
 }
@@ -263,7 +274,7 @@ fn run_typed_json<A: Action>(app: &mut App, input: serde_json::Value, done: Json
             return;
         }
     };
-    run(app, parsed, move |answer| {
+    parsed.execute_external(app, move |answer| {
         let encoded = answer
             .and_then(|out| serde_json::to_value(out).map_err(|_| ActionError::invalid("The action output couldn't be encoded as JSON.")));
         done(encoded);
@@ -476,6 +487,8 @@ impl<T: Send + 'static> Drop for Completion<T> {
 
 /// Single canonical list of every action the desktop app can run.
 pub const ACTIONS: &[ActionSpec] = &[
+    spec::<news::Location>(),
+    spec::<news::WaitForNews>(),
     // Workspaces and members
     spec::<workspaces::ListWorkspaces>(),
     spec::<workspaces::CurrentWorkspace>(),
@@ -631,7 +644,7 @@ pub fn run<A: Action>(app: &mut App, input: A, done: impl FnOnce(Result<A::Outpu
 /// Runs the action named `name` with JSON `input` on `app`, delivering the JSON output or error to
 /// `done`.
 ///
-/// Uses the same [`ACTIONS`] table and execution paths as [`run`].
+/// Uses [`Action::execute_external`] to keep background reads separate from page updates.
 pub fn run_json(
     app: &mut App,
     name: &str,
@@ -658,8 +671,12 @@ pub(crate) fn require_workspace(app: &App) -> Result<WorkspaceId, ActionError> {
     if app.account.is_none() { Err(ActionError::signed_out()) } else { Err(ActionError::no_workspace()) }
 }
 
-/// Helper for workspace-scoped API calls that need a single `Backend::call` and workspace-guarded
-/// completion delivery.
+/// Shares the desktop session and access checks without applying an answer to any page.
+fn read_workspace<M: Method>(app: &mut App, request: M, done: impl FnOnce(Result<M::Output, ActionError>) + Send + 'static) {
+    call_workspace_api(app, request, |_, answer| answer.map_err(ActionError::from), done);
+}
+
+/// Checks the workspace again on delivery without calling `App::changed`.
 pub(crate) fn call_workspace_api<M, T>(
     app: &mut App,
     request: M,
@@ -677,7 +694,7 @@ pub(crate) fn call_workspace_api<M, T>(
         }
     };
     let (id, completion) = app.actions.register(Some(workspace), done);
-    app.backend.call(request, move |app, answer| {
+    app.backend.read(request, move |app, answer| {
         if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
             app.actions.finish(id);
             completion.resolve(Err(ActionError::workspace_changed()));

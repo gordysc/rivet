@@ -91,6 +91,8 @@ fn take_result<T>(slot: &Slot<T>) -> Result<T, ActionError> {
 /// Any rename, removal, addition, or effect change fails [`saved_action_list_and_unique_names`].
 const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     // Workspaces and members
+    ("window.location", Effect::Read),
+    ("news.wait", Effect::Read),
     ("workspaces.list", Effect::Read),
     ("workspaces.current", Effect::Read),
     ("workspaces.create", Effect::Write),

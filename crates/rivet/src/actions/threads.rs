@@ -5,9 +5,8 @@ use rivet_core::thread::{Follow, Get, GetOutput, List, ListOutput, MarkRead, Thr
 use rivet_core::{ChannelId, EventSeq, MessageId};
 use serde::{Deserialize, Serialize};
 
-use crate::actions::messages::dispatch_history;
 use crate::actions::no_secret::impl_no_secret;
-use crate::actions::{Action, ActionError, Effect, call_workspace_api, require_workspace};
+use crate::actions::{Action, ActionError, Effect, call_workspace_api};
 use crate::app::App;
 
 /// Default page size when [`GetThreadMessages::limit`] is omitted.
@@ -32,20 +31,7 @@ impl Action for ListThreads {
     type Output = ListOutput;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        let req = List { cursor: self.cursor, limit: self.limit };
-        let req_for_store = req.clone();
-        call_workspace_api(
-            app,
-            req,
-            move |app, answer| {
-                let output = answer.map_err(ActionError::from)?;
-                if let Some(home) = &mut app.home {
-                    let _ = home.store.add_threads_page(req_for_store, output.clone());
-                }
-                Ok(output)
-            },
-            done,
-        );
+        super::read_workspace(app, List { cursor: self.cursor, limit: self.limit }, done);
     }
 }
 
@@ -66,19 +52,7 @@ impl Action for GetThread {
     type Output = GetOutput;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        let (channel, thread) = (self.channel, self.thread);
-        call_workspace_api(
-            app,
-            Get { channel, thread },
-            move |app, answer| {
-                let output = answer.map_err(ActionError::from)?;
-                if let Some(home) = &mut app.home {
-                    let _ = home.store.add_thread(channel, thread, output.clone());
-                }
-                Ok(output)
-            },
-            done,
-        );
+        super::read_workspace(app, Get { channel: self.channel, thread: self.thread }, done);
     }
 }
 
@@ -110,20 +84,16 @@ impl Action for GetThreadMessages {
     type Output = HistoryOutput;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        let workspace = match require_workspace(app) {
-            Ok(id) => id,
-            Err(error) => {
-                done(Err(error));
-                return;
-            }
-        };
-        let limit = self.limit.unwrap_or(DEFAULT_THREAD_PAGE).clamp(1, MAX_PAGE);
-        let req = History { channel: self.channel, thread: Some(self.thread), from: self.from, limit };
-        let (id, completion) = app.actions.register(Some(workspace), done);
-        dispatch_history(app, req, move |app, answer| {
-            app.actions.finish(id);
-            completion.resolve(answer.map(|(page, _)| page).map_err(ActionError::from));
-        });
+        super::read_workspace(
+            app,
+            History {
+                channel: self.channel,
+                thread: Some(self.thread),
+                from: self.from,
+                limit: self.limit.unwrap_or(DEFAULT_THREAD_PAGE).clamp(1, MAX_PAGE),
+            },
+            done,
+        );
     }
 }
 

@@ -7,6 +7,8 @@ mod local;
 #[path = "windows.rs"]
 mod local;
 mod protocol;
+mod read;
+pub(crate) use read::visible;
 
 use std::io;
 use std::sync::{Arc, Weak};
@@ -35,7 +37,10 @@ struct Output<T> {
 /// Derives the input from what serde accepts and the answer from what it emits.
 pub(crate) fn schemas<A: Action>() -> (Schema, Schema) {
     let mut output = SchemaSettings::default().for_serialize().into_generator();
-    (schemars::schema_for!(A), output.root_schema_for::<Output<A::Output>>())
+    let mut input = schemars::schema_for!(A);
+    let mut result = output.root_schema_for::<Output<A::Output>>();
+    read::schemas(A::NAME, &mut input, &mut result);
+    (input, result)
 }
 
 /// The single authorization rule for discovery, protocol dispatch and the final window check.
@@ -77,6 +82,8 @@ struct Dispatch {
 
 /// Wakes the window on cancellation even if the agent sends nothing else.
 struct Wait {
+    /// Only subscription setup carries a stream. The client cannot supply a sender.
+    stream: Option<actions::news::Subscription>,
     /// The same handle as the dispatcher.
     window: Window,
 }
@@ -95,7 +102,17 @@ impl Dispatch {
     /// # Errors
     /// Returns the action error or reports a full queue or closed window.
     async fn call(&self, spec: &'static ActionSpec, arguments: Value) -> Result<Value, ActionError> {
-        let wait = Arc::new(Wait { window: self.window.clone() });
+        self.submit(spec, arguments, None).await
+    }
+
+    /// Shares the queue and the window permission check with subscriptions.
+    async fn submit(
+        &self,
+        spec: &'static ActionSpec,
+        arguments: Value,
+        stream: Option<actions::news::Subscription>,
+    ) -> Result<Value, ActionError> {
+        let wait = Arc::new(Wait { stream, window: self.window.clone() });
         let (reply, answer) = oneshot::channel();
         let job = Job { spec, arguments, reply, waiting: Arc::downgrade(&wait) };
         self.jobs.try_send(job).map_err(|_| ActionError::io("Rivet is busy. Try again later."))?;
@@ -113,7 +130,7 @@ pub(crate) struct Service {
     /// The queue disappears synchronously when the person turns off access.
     jobs: Option<mpsc::Receiver<Job>>,
     /// The action tracker ID and caller lifetime for each deferred answer.
-    pending: Vec<(u64, Weak<Wait>)>,
+    pending: Vec<read::Pending>,
     /// Bounds aggregate calls even if a client opens a new socket for every call.
     rate: protocol::Rate,
 }
@@ -194,16 +211,7 @@ async fn serve_agents(listener: local::Listener, dispatch: Dispatch) -> io::Resu
 
 /// Runs up to two actions per frame. The window owns the receiver and takes no shared lock.
 pub(crate) fn poll(app: &mut App, tx: &mut rune::Tx) {
-    let Some(service) = &mut app.mcp else { return };
-    service.pending.retain(|(id, waiting)| {
-        if waiting.upgrade().is_some() && app.preferences.mcp {
-            return true;
-        }
-        if let Some(transfer) = app.actions.cancel(*id) {
-            app.backend.cancel_download(transfer);
-        }
-        false
-    });
+    read::finish(app);
     for _ in 0..2 {
         let Some(service) = &mut app.mcp else { return };
         let Some(job) = service.jobs.as_mut().and_then(|jobs| jobs.try_recv().ok()) else { return };
@@ -223,17 +231,7 @@ fn run(app: &mut App, job: Job) {
     if !app.preferences.mcp || !allowed(job.spec) || job.reply.is_closed() || job.waiting.upgrade().is_none() {
         return;
     }
-    // The window runs one action at a time. Only deferred actions register a completion.
-    let before = app.actions.last_id();
-    actions::run_json(app, job.spec.name, job.arguments, move |answer| {
-        let _ = job.reply.send(answer);
-    });
-    let id = app.actions.last_id();
-    if id != before
-        && let Some(service) = &mut app.mcp
-    {
-        service.pending.push((id, job.waiting));
-    }
+    read::start(app, job);
 }
 
 #[cfg(test)]
@@ -248,7 +246,7 @@ mod tests {
     #[test]
     fn refuse_at_window() {
         let mut app = demo::app(Backend::null());
-        let wait = Arc::new(Wait { window: Default::default() });
+        let wait = Arc::new(Wait { stream: None, window: Default::default() });
         for (enabled, name) in [(false, "preferences.get"), (true, "preferences.set_mcp"), (true, "messages.send")] {
             app.preferences.mcp = enabled;
             let (reply, mut rx) = oneshot::channel();
@@ -271,7 +269,7 @@ mod tests {
         let jobs = changes.borrow().clone().unwrap();
         app.mcp = Some(service);
         app.preferences.mcp = true;
-        let wait = Arc::new(Wait { window: Default::default() });
+        let wait = Arc::new(Wait { stream: None, window: Default::default() });
         let mut answers = Vec::new();
         for _ in 0..3 {
             let (reply, rx) = oneshot::channel();
@@ -298,7 +296,10 @@ mod tests {
         let action = actions::files::DownloadFile { file, name: None, dest_dir: Some(".".into()), expected_size: None };
         actions::run(&mut app, action, |_| {});
         let pending = app.backend.take_download_for(file).unwrap();
-        app.mcp.as_mut().unwrap().pending.push((app.actions.last_id(), Weak::new()));
+        let (reply, _answer) = oneshot::channel();
+        let job = Job { spec: actions::find("files.download").unwrap(), arguments: json!({}), reply, waiting: Weak::new() };
+        let cancelled = read::Pending::new(&app, job, oneshot::channel().1);
+        app.mcp.as_mut().unwrap().pending.push(cancelled);
         poll(&mut app, &mut rune::Tx::default());
         assert!(pending.is_cancelled());
     }

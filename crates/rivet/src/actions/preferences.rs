@@ -410,6 +410,9 @@ impl Action for SetMcp {
     type Output = Preferences;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Preferences, ActionError>) + Send + 'static) {
+        if !self.enabled {
+            super::news::close(app);
+        }
         app.preferences.mcp = self.enabled;
         if let Some(service) = &mut app.mcp {
             service.set_enabled(self.enabled);

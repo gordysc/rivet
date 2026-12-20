@@ -15,6 +15,9 @@ workspace = true
 # Crates required to build the library. Each `.workspace = true` entry inherits
 # its version and feature flags from the root `Cargo.toml`.
 [dependencies]
+# Directory handles keep agent downloads in the chosen folder. The extension rejects symbolic links.
+cap-std = "4"
+cap-fs-ext = "4"
 # Shared API methods, IDs, events, and errors agreed between client and server.
 rivet-core.workspace = true
 # `SinkExt` and `StreamExt` traits for reading and writing WebSocket frames.

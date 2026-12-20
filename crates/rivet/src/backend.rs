@@ -39,6 +39,8 @@ pub struct PendingCall {
     pub workspace: Option<WorkspaceId>,
     /// Session generation captured when the call started.
     session: u64,
+    /// Only calls that update the window can advance its read position.
+    refresh: bool,
     /// Callback that decodes the JSON response and applies it to [`App`].
     deliver: Deliver,
 }
@@ -68,7 +70,9 @@ impl PendingCall {
         }
         let json = answer.map(|value| serde_json::to_value(value).expect("API outputs always serialize to JSON"));
         (self.deliver)(app, json);
-        app.changed();
+        if self.refresh {
+            app.changed();
+        }
     }
 
     /// Delivers `error` to `app` when the session that started this call is still current.
@@ -149,6 +153,8 @@ impl PendingUpload {
 /// One delayed callback queued by [`Backend::delay`] on [`Backend::Null`] so tests can fire
 /// timer callbacks alongside [`App::tick`] without wall-clock sleeps.
 pub struct DelayedTask {
+    /// Whether the callback can change what the window shows.
+    refresh: bool,
     /// Session generation captured when the timer was scheduled.
     session: u64,
     /// Callback to run on the UI thread when the timer fires.
@@ -160,7 +166,9 @@ impl DelayedTask {
     pub fn run(self, app: &mut App) {
         if app.backend.is_session(self.session) {
             (self.run)(app);
-            app.changed();
+            if self.refresh {
+                app.changed();
+            }
         }
     }
 }
@@ -564,7 +572,12 @@ impl Backend {
     /// `done` is `FnOnce` because it runs once per response, and `Send + 'static` because it
     /// moves into a spawned background task before returning to the UI thread.
     pub fn call<M: Method>(&mut self, request: M, done: impl FnOnce(&mut App, Result<M::Output, ApiError>) + Send + 'static) {
-        self.call_with(None, request, done);
+        self.call_with(None, true, request, done);
+    }
+
+    /// Delivers a background read without refreshing the window or marking visible messages read.
+    pub(crate) fn read<M: Method>(&mut self, request: M, done: impl FnOnce(&mut App, Result<M::Output, ApiError>) + Send + 'static) {
+        self.call_with(None, false, request, done);
     }
 
     /// Calls a method targeting `workspace` without switching the active workspace or gateway.
@@ -578,13 +591,14 @@ impl Backend {
         request: M,
         done: impl FnOnce(&mut App, Result<M::Output, ApiError>) + Send + 'static,
     ) {
-        self.call_with(Some(workspace), request, done);
+        self.call_with(Some(workspace), true, request, done);
     }
 
     /// Shared implementation for [`Self::call`] and [`Self::call_in`].
     fn call_with<M: Method>(
         &mut self,
         workspace_override: Option<WorkspaceId>,
+        refresh: bool,
         request: M,
         done: impl FnOnce(&mut App, Result<M::Output, ApiError>) + Send + 'static,
     ) {
@@ -596,6 +610,7 @@ impl Backend {
                 null.called.push(M::NAME);
                 null.pending.push(PendingCall {
                     method: M::NAME,
+                    refresh,
                     request: request_json,
                     workspace,
                     session,
@@ -620,8 +635,10 @@ impl Backend {
                         window.update(move |app, tx| {
                             if app.backend.is_session(session) {
                                 done(app, answer);
-                                app.changed();
-                                app.sync_title(tx);
+                                if refresh {
+                                    app.changed();
+                                    app.sync_title(tx);
+                                }
                             }
                         });
                     }
@@ -1066,12 +1083,13 @@ impl Backend {
         &mut self,
         id: u64,
         file: FileId,
-        dest_dir: PathBuf,
+        dest_dir: impl Into<download::Destination>,
         name: String,
         expected_size: Option<u64>,
         on_progress: impl Fn(&mut App, DownloadProgress) + Send + Sync + 'static,
         on_done: impl FnOnce(&mut App, Result<PathBuf, ApiError>, Option<&mut Tx>) + Send + 'static,
     ) {
+        let dest_dir = dest_dir.into();
         self.cancel_download(id);
         let cancelled = Arc::new(AtomicBool::new(false));
         match self {
@@ -1080,7 +1098,7 @@ impl Backend {
                 null.downloads.push(PendingDownload {
                     id,
                     file,
-                    dest_dir,
+                    dest_dir: dest_dir.path().to_owned(),
                     name,
                     expected_size,
                     workspace: null.workspace,
@@ -1267,24 +1285,38 @@ impl Backend {
     /// [`Backend::Null`] holds the callback for deterministic test execution via
     /// [`Backend::take_delayed`].
     pub fn delay(&mut self, delay: std::time::Duration, done: impl FnOnce(&mut App) + Send + 'static) {
+        let _ = self.timer(delay, true, done);
+    }
+
+    /// A read deadline must leave the read position and the window alone.
+    pub(crate) fn timer(
+        &mut self,
+        delay: std::time::Duration,
+        refresh: bool,
+        done: impl FnOnce(&mut App) + Send + 'static,
+    ) -> Option<tokio::task::AbortHandle> {
         match self {
             Self::Null(null) => {
-                null.delayed.push(DelayedTask { session: null.session, run: Box::new(done) });
+                null.delayed.push(DelayedTask { refresh, session: null.session, run: Box::new(done) });
+                None
             }
             Self::Live(live) => {
                 let session = live.session;
                 let window = Arc::clone(&live.window);
-                live.runtime.spawn(async move {
+                let task = live.runtime.spawn(async move {
                     tokio::time::sleep(delay).await;
                     if let Some(window) = window.get() {
                         window.update(move |app, _| {
                             if app.backend.is_session(session) {
                                 done(app);
-                                app.changed();
+                                if refresh {
+                                    app.changed();
+                                }
                             }
                         });
                     }
                 });
+                Some(task.abort_handle())
             }
         }
     }
