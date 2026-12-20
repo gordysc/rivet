@@ -69,16 +69,22 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     profile::hover_card(app, &mut ui);
     groups::standalone_card_view(app, &mut ui);
     details::view(app, &mut ui);
+    if let Some(home) = &app.home {
+        crate::pages::bookmarks::dialog(home, &mut ui);
+        emoji_picker::overlay(app, home, &mut ui);
+    }
     quick_switcher::view(app, &mut ui);
     browse::view(app, &mut ui);
     groups::manager_view(app, &mut ui);
     emoji_manager::view(app, &mut ui);
     apps::view(app, &mut ui);
+    crate::pages::workspace_settings::dialog(app, &mut ui);
     preferences::view(app, &mut ui, cx);
     profile::dialogs(app, &mut ui);
     dialogs::invite(app, &mut ui);
     file_viewer::view(app, &mut ui);
     dialogs::confirm(app, &mut ui);
+    sign_in::join_dialog(app, &mut ui);
     toasts::view(app, &mut ui);
     rune_kit::root(body, ui.layer).chain_on_layout_tx(|s: &mut App, [_, _, width, _], tx| {
         if !s.set_window_width(width) {
@@ -96,6 +102,8 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
         (browse::toolbar(app, home, ui), browse::page(app, home, ui))
     } else if app.directory.open {
         (directory::toolbar(app, home, ui), directory::view(app, home, ui))
+    } else if let Some(settings) = &app.workspace_settings {
+        crate::pages::workspace_settings::page(app, home, settings, ui)
     } else if app.file_browser.open {
         (files_page::toolbar(app, home, ui), files_page::view(app, home, ui))
     } else if home.activity.open {
@@ -109,7 +117,7 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
         // `fold` threads each trailing action through `Toolbar::trailing` without a mutable binding.
         let toolbar =
             channel::actions(app, home, ui).into_iter().fold(Toolbar::new().leading(channel::title(app, home, ui)), Toolbar::trailing);
-        (toolbar, channel::view(app, home, ui))
+        (toolbar, channel::view(app, home, ui, cx))
     };
 
     // Beside a thread or profile, the main view may be left too narrow to read. The pane then takes
@@ -153,7 +161,6 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
     schedule::overlay(app, home, ui);
     forward::overlay(app, home, ui);
     remind::overlay(app, home, ui);
-    emoji_picker::overlay(app, home, ui);
     // `on_key_preview` runs before focused text fields consume Alt+Arrow or global chords, while
     // leaving Escape, plain arrows, Enter, Tab, and formatting chords to open composer popups,
     // link editors, and inline editors. Stops at modal boundaries so dialogs still own their keys.

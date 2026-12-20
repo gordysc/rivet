@@ -44,6 +44,9 @@ struct StoredBoot {
 /// Encrypted metadata stored for one channel or thread timeline.
 #[derive(Serialize, Deserialize)]
 struct StoredTimelineMeta {
+    /// Threads and older cache files omit the channel bookmark list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bookmarks: Option<rivet_core::bookmarks::ListOutput>,
     /// Whether older messages exist on the server before the oldest cached message.
     more_before: bool,
     /// Highest event sequence covered by the newest end of this timeline.
@@ -245,6 +248,18 @@ impl CacheDb {
             match op {
                 CacheOp::SaveBoot { boot, saved_at, clear_timelines } => {
                     write_boot(&tx, self.workspace, &self.key, boot, *saved_at, *clear_timelines)?;
+                }
+                CacheOp::SaveBookmarks { channel, snapshot } => {
+                    // A late event must not recreate an evicted channel or change its eviction priority.
+                    if let Some(mut meta) = read_timeline_meta(&tx, self.workspace, &self.key, *channel)? {
+                        meta.bookmarks = Some(snapshot.clone());
+                        let payload = encrypt_timeline(self.workspace, &self.key, *channel, &meta)?;
+                        tx.execute(
+                            "UPDATE timelines SET payload = ?1 WHERE channel_id = ?2",
+                            params![payload, channel.0.as_bytes().as_slice()],
+                        )
+                        .map_err(map_sql_err)?;
+                    }
                 }
                 CacheOp::SaveTimeline { channel, messages, more_before, tail_seq, touched_at } => {
                     write_timeline(
@@ -468,7 +483,16 @@ fn load_timelines(
         }
         let plain = key.decrypt(&aad_timeline(workspace, channel), &payload).ok_or("decrypt_timeline")?;
         let meta: StoredTimelineMeta = serde_json::from_slice(&plain).map_err(|_| "decode_timeline")?;
-        out.insert(channel, CachedTimeline { channel, messages: Vec::new(), more_before: meta.more_before, tail_seq: meta.tail_seq });
+        out.insert(
+            channel,
+            CachedTimeline {
+                channel,
+                bookmarks: meta.bookmarks,
+                messages: Vec::new(),
+                more_before: meta.more_before,
+                tail_seq: meta.tail_seq,
+            },
+        );
     }
     Ok(out)
 }
@@ -592,7 +616,8 @@ fn write_timeline(
         insert_message_row(tx, workspace, key, channel, &CHANNEL_THREAD_KEY, message)?;
     }
 
-    write_timeline_meta(tx, workspace, key, channel, more_before, tail_seq, touched_at)
+    let bookmarks = read_timeline_meta(tx, workspace, key, channel)?.and_then(|meta| meta.bookmarks);
+    write_timeline_meta(tx, workspace, key, channel, &StoredTimelineMeta { more_before, tail_seq, bookmarks }, touched_at)
 }
 
 /// Writes one thread's confirmed messages and metadata, trimming to `max_messages`.
@@ -656,7 +681,7 @@ fn upsert_message(
                 meta.more_before = true;
             }
             meta.tail_seq = meta.tail_seq.max(message.seq);
-            write_timeline_meta(tx, workspace, key, channel, meta.more_before, meta.tail_seq, touched_at)
+            write_timeline_meta(tx, workspace, key, channel, &meta, touched_at)
         }
         Some(root) => {
             let Some(mut meta) = read_thread_meta(tx, workspace, key, channel, root)? else {
@@ -897,7 +922,7 @@ fn advance_timeline_tail(
     };
     if seq > meta.tail_seq {
         meta.tail_seq = seq;
-        write_timeline_meta(tx, workspace, key, channel, meta.more_before, meta.tail_seq, touched_at)?;
+        write_timeline_meta(tx, workspace, key, channel, &meta, touched_at)?;
     }
     Ok(())
 }
@@ -970,19 +995,22 @@ fn trim_place_count(tx: &Transaction<'_>, channel: ChannelId, thread_bytes: &[u8
     Ok(removed > 0)
 }
 
+/// Binds a channel's messages and bookmarks to the same workspace and channel.
+fn encrypt_timeline(workspace: WorkspaceId, key: &CacheKey, channel: ChannelId, meta: &StoredTimelineMeta) -> Result<Vec<u8>, CacheError> {
+    let plain = serde_json::to_vec(meta).map_err(|_| CacheError::Encoding)?;
+    key.encrypt(&aad_timeline(workspace, channel), &plain).ok_or(CacheError::Crypto)
+}
+
 /// Encrypts and upserts one channel timeline metadata row.
 fn write_timeline_meta(
     tx: &Transaction<'_>,
     workspace: WorkspaceId,
     key: &CacheKey,
     channel: ChannelId,
-    more_before: bool,
-    tail_seq: EventSeq,
+    meta: &StoredTimelineMeta,
     touched_at: Timestamp,
 ) -> Result<(), CacheError> {
-    let meta = StoredTimelineMeta { more_before, tail_seq };
-    let plain = serde_json::to_vec(&meta).map_err(|_| CacheError::Encoding)?;
-    let encrypted = key.encrypt(&aad_timeline(workspace, channel), &plain).ok_or(CacheError::Crypto)?;
+    let encrypted = encrypt_timeline(workspace, key, channel, meta)?;
     tx.execute(
         "INSERT OR REPLACE INTO timelines (channel_id, touched_at, payload) VALUES (?1, ?2, ?3)",
         params![channel.0.as_bytes().as_slice(), timestamp_order_key(touched_at), encrypted.as_slice()],
@@ -1020,7 +1048,7 @@ fn write_thread_meta(
     tail_seq: EventSeq,
     touched_at: Timestamp,
 ) -> Result<(), CacheError> {
-    let meta = StoredTimelineMeta { more_before, tail_seq };
+    let meta = StoredTimelineMeta { more_before, tail_seq, bookmarks: None };
     let plain = serde_json::to_vec(&meta).map_err(|_| CacheError::Encoding)?;
     let encrypted = key.encrypt(&aad_thread(workspace, channel, root), &plain).ok_or(CacheError::Crypto)?;
     tx.execute(
@@ -1187,9 +1215,8 @@ fn enforce_total_size(tx: &Transaction<'_>, workspace: WorkspaceId, key: &CacheK
                         row.get(0)
                     })
                     .map_err(map_sql_err)?;
-                let updated = StoredTimelineMeta { more_before: true, tail_seq: meta.tail_seq };
-                let plain = serde_json::to_vec(&updated).map_err(|_| CacheError::Encoding)?;
-                let encrypted = key.encrypt(&aad_timeline(workspace, channel), &plain).ok_or(CacheError::Crypto)?;
+                let updated = StoredTimelineMeta { more_before: true, ..meta };
+                let encrypted = encrypt_timeline(workspace, key, channel, &updated)?;
                 tx.execute(
                     "UPDATE timelines SET touched_at = ?1, payload = ?2 WHERE channel_id = ?3",
                     params![touched, encrypted.as_slice(), channel.0.as_bytes().as_slice()],
@@ -1201,7 +1228,7 @@ fn enforce_total_size(tx: &Transaction<'_>, workspace: WorkspaceId, key: &CacheK
             if let Some(meta) = read_thread_meta(tx, workspace, key, channel, root)?
                 && !meta.more_before
             {
-                let updated = StoredTimelineMeta { more_before: true, tail_seq: meta.tail_seq };
+                let updated = StoredTimelineMeta { more_before: true, ..meta };
                 let plain = serde_json::to_vec(&updated).map_err(|_| CacheError::Encoding)?;
                 let encrypted = key.encrypt(&aad_thread(workspace, channel, root), &plain).ok_or(CacheError::Crypto)?;
                 tx.execute(

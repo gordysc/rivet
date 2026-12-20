@@ -8,11 +8,13 @@ use rivet_core::account::{
 use rivet_core::workspace::{AcceptInvite, Create, WorkspaceEntry};
 use rivet_core::{ApiError, ErrorCode};
 use rune::{El, TextEdit, TextStyle, Tx, col, el, icon, row, text};
+use rune_kit::Dialog;
 use url::{Host, Url};
 
 use crate::app::App;
 use crate::cache::{self, LoadedCache};
-use crate::ui::{Ui, avatar, widgets};
+use crate::link::InviteLink;
+use crate::ui::{Ui, avatar, dialogs, widgets};
 use crate::{icons, saved, theme};
 
 /// The server a new window suggests: one on this computer, as `make server/run` starts.
@@ -39,7 +41,9 @@ pub struct SignIn {
     pub second_step: TextEdit,
     /// The name of a workspace to make.
     pub workspace: TextEdit,
-    /// An invite's code.
+    /// A link stays out of editable text, undo history and saved state.
+    pub(crate) invite: Option<InviteLink>,
+    /// A manually entered invite code or link.
     pub code: TextEdit,
     /// Waiting for the server.
     pub busy: bool,
@@ -59,6 +63,7 @@ impl Default for SignIn {
             challenge: None,
             second_step: TextEdit::default(),
             workspace: TextEdit::default(),
+            invite: None,
             code: TextEdit::default(),
             busy: false,
             error: None,
@@ -117,10 +122,26 @@ impl App {
     /// Signs back in as whoever was last in [`App::saved`], reading their token and last cached
     /// workspace off the UI thread so the app can draw at once even offline.
     fn resume_with_loaded(&mut self) {
-        let Some(server) = self.saved.last_server.clone() else { return };
-        let Some(known) = self.saved.servers.iter().find(|known| known.url == server) else { return };
-        self.sign_in.server = TextEdit::new(shown_address(&server));
-        let Some(account_id) = known.last_account else { return };
+        let Some(server) = self.saved.last_server.clone() else {
+            self.resolve_pending_link(None);
+            return;
+        };
+        let Some(known) = self.saved.servers.iter().find(|known| known.url == server) else {
+            self.resolve_pending_link(None);
+            return;
+        };
+        // A cold launch from an invite must never use credentials saved for another server.
+        if let Some(invite) = &self.sign_in.invite {
+            if invite.server != server {
+                return;
+            }
+        } else {
+            self.sign_in.server = TextEdit::new(shown_address(&server));
+        }
+        let Some(account_id) = known.last_account else {
+            self.resolve_pending_link(None);
+            return;
+        };
         let saved_account = known.accounts.iter().find(|known| known.id == account_id).cloned();
         if let Some(account) = &saved_account {
             self.sign_in.email = TextEdit::new(account.email.clone());
@@ -164,11 +185,15 @@ impl App {
                             app.arrive(server, token);
                         }
                     }
-                    Ok(None) => app.sign_in.busy = false,
+                    Ok(None) => {
+                        app.sign_in.busy = false;
+                        app.resolve_pending_link(None);
+                    }
                     Err(error) => {
                         tracing::warn!(%error, "couldn't read the keychain");
                         app.sign_in.busy = false;
                         app.sign_in.error = Some("Your keychain couldn't be opened, so please sign in again.".into());
+                        app.pending_link = None;
                     }
                 }
             },
@@ -187,20 +212,36 @@ impl App {
             match answer {
                 Ok(me) => app.signed_in(me),
                 // An ended session is nothing to be alarmed about: signing in again is what's asked.
-                Err(error) if error.code == ErrorCode::Unauthenticated => app.backend.set_api(None),
-                Err(error) => app.sign_in.error = Some(error.message),
+                Err(error) if error.code == ErrorCode::Unauthenticated => {
+                    app.backend.set_api(None);
+                    app.resolve_pending_link(None);
+                }
+                Err(error) => {
+                    app.sign_in.error = Some(error.message);
+                    app.pending_link = None;
+                }
             }
         });
     }
 
     /// Stores the account and workspaces returned by `Me`, prunes any removed workspace caches,
-    /// then opens the last or first workspace.
+    /// then opens the workspace targeted by a queued cold-start link (if signed in to it) or the
+    /// last/first workspace.
     fn signed_in(&mut self, me: MeOutput) {
         self.reconcile_account(me);
+        if self.sign_in.invite.is_some() {
+            // Show the join form before opening any of the account's existing workspaces.
+            return;
+        }
+        let preferred = self.pending_link_workspace();
         let last = self.saved_account().and_then(|account| account.last_workspace);
-        let open = self.workspaces.iter().find(|entry| Some(entry.workspace.id) == last).or_else(|| self.workspaces.first());
-        if let Some(id) = open.map(|entry| entry.workspace.id) {
+        let open = preferred
+            .or_else(|| self.workspaces.iter().find(|entry| Some(entry.workspace.id) == last).map(|entry| entry.workspace.id))
+            .or_else(|| self.workspaces.first().map(|entry| entry.workspace.id));
+        if let Some(id) = open {
             self.open_workspace(id);
+        } else {
+            self.resolve_pending_link(None);
         }
     }
 
@@ -227,6 +268,9 @@ impl App {
             Ok(api) => api,
             Err(reason) => return self.sign_in_failed(reason),
         };
+        if form.invite.as_ref().is_some_and(|invite| &invite.server != api.server()) {
+            return self.sign_in_failed("Use the server from the invite or cancel the invite first.".into());
+        }
         let new_account = form.new_account;
         self.sign_in.busy = true;
         self.sign_in.error = None;
@@ -361,15 +405,71 @@ impl App {
         crate::actions::workspaces::dispatch_create(self, Create { name, org_id: None }, App::workspace_gained);
     }
 
-    /// Submits the invite-code form when its code is non-empty and no request is in flight.
+    /// Prefills the join form without changing an active session or sending a request.
+    pub(crate) fn open_join_form(&mut self, invite: InviteLink) {
+        if self.account.is_some() {
+            // A second link cannot replace a code while the reader is confirming the first one.
+            if self.sign_in.invite.is_some() || self.sign_in.busy {
+                self.toast_error("Finish the current step first. Then open the invite again.");
+                return;
+            }
+            if !self.invite_matches(&invite) {
+                self.toast_error("This invite is for another server. Sign out and open the link again.");
+                return;
+            }
+        } else {
+            // An external link must never redirect a password or challenge already in the form.
+            let form = &mut self.sign_in;
+            if !form.password.text.is_empty() || form.challenge.is_some() || (self.saved_loaded && form.busy) {
+                let server = address(&form.server.text).ok().and_then(|url| Api::server_address(url).ok());
+                if server.as_ref() != Some(&invite.server) {
+                    self.toast_error("Finish signing in first. Then open the invite again.");
+                    return;
+                }
+            } else {
+                form.server = TextEdit::new(invite.server.as_str());
+            }
+        }
+        self.sign_in.error = None;
+        self.sign_in.invite = Some(invite);
+    }
+
+    /// Checks the session again at submission, including links pasted in the manual form.
+    fn invite_matches(&self, invite: &InviteLink) -> bool {
+        self.cache_identity().is_some_and(|(server, _)| server == invite.server)
+    }
+
+    /// Drops the credential when the reader dismisses the invitation.
+    pub(crate) fn cancel_join(&mut self) {
+        if !self.sign_in.busy {
+            self.sign_in.invite = None;
+            self.sign_in.error = None;
+        }
+    }
+
+    /// Only the reader can submit an invitation. A failed request can use the same code again.
     fn accept_invite(&mut self) {
-        let code = self.sign_in.code.text.trim().to_owned();
-        if self.sign_in.busy || code.is_empty() {
+        if self.sign_in.busy || self.account.is_none() {
             return;
         }
+        let input = self.sign_in.code.text.trim();
+        // The form keeps its copy for a retry. A pasted link belongs to this request alone.
+        let code = if let Some(invite) = self.sign_in.invite.clone().or_else(|| InviteLink::parse(input)) {
+            if !self.invite_matches(&invite) {
+                return self.sign_in_failed("Sign in to the server that sent this invite.".into());
+            }
+            invite.code
+        } else {
+            // Earlier links contained only a code. Keep accepting them alongside bare codes.
+            let code = input.strip_prefix("rivet://invite#").unwrap_or(input);
+            if code.is_empty() || code.contains("://") {
+                return self.sign_in_failed("Enter a valid invite code or link.".into());
+            }
+            Secret::new(code)
+        };
         self.sign_in.busy = true;
         self.sign_in.error = None;
-        self.backend.call(AcceptInvite { code: Secret::new(code) }, App::workspace_gained);
+        self.backend.call(AcceptInvite { code }, App::workspace_gained);
     }
 
     /// Records a newly created or joined workspace and opens it.
@@ -383,6 +483,7 @@ impl App {
                 }
                 self.sign_in.workspace = TextEdit::default();
                 self.sign_in.code = TextEdit::default();
+                self.sign_in.invite = None;
                 self.open_workspace(id);
             }
             Err(error) => self.sign_in.error = Some(error.message),
@@ -455,6 +556,7 @@ fn account_form(app: &App, ui: &Ui<'_>) -> El {
     } else {
         ("Sign in", "Use the account you have on your team's server.", "Sign in", "New here?", "Make an account")
     };
+    let detail = if form.invite.is_some() { "Check the server address before you sign in to use this invite." } else { detail };
     let mut fields =
         col().w_full().gap(14.0).child(widgets::field(k, &form.server, "Server", "chat.example.com", |s| &mut s.sign_in.server, submit));
     if form.new_account {
@@ -472,6 +574,9 @@ fn account_form(app: &App, ui: &Ui<'_>) -> El {
         );
     }
     let mut body = col().key("account-form").w_full().gap(20.0).child(heading(ui, title, detail)).child(fields.key("fields"));
+    if form.invite.is_some() {
+        body = body.child(widgets::quiet(k, "Cancel invite", App::cancel_join).key("cancel-invite"));
+    }
     if let Some(error) = &form.error {
         body = body.child(widgets::problem(k, error));
     }
@@ -520,6 +625,26 @@ fn second_step_form(app: &App, ui: &Ui<'_>) -> El {
         .child(widgets::quiet(k, "Use another account", |s: &mut App| s.leave_second_step()).key("leave"))
 }
 
+/// Offers a prefilled invite above the current workspace or chooser without exposing the code.
+pub(crate) fn join_dialog(app: &App, ui: &mut Ui<'_>) {
+    let (Some(account), Some(invite)) = (&app.account, &app.sign_in.invite) else { return };
+    let k = ui.k;
+    let cancel = widgets::secondary(k, "Cancel", App::cancel_join).key("join-cancel").autofocus();
+    let join = widgets::primary(k, "Join", App::accept_invite).key("join-invite");
+    let mut body = col().w_full();
+    if let Some(error) = &app.sign_in.error {
+        body = body.child(widgets::problem(k, error).key("join-error"));
+    }
+    Dialog::new("join-workspace", "Join workspace")
+        .description(format!("Use the invite on {} as {}?", invite.server, account.email))
+        .width(440.0)
+        .fit()
+        .open(true)
+        .on_close(App::cancel_join)
+        .child(body.child(dialogs::footer(cancel, join).disabled(app.sign_in.busy)))
+        .build(k, &mut ui.layer);
+}
+
 /// The reader's workspaces, and ways to get another.
 fn choose(app: &App, account: &Account, ui: &Ui<'_>) -> El {
     let k = ui.k;
@@ -551,7 +676,7 @@ fn choose(app: &App, account: &Account, ui: &Ui<'_>) -> El {
             .gap(8.0)
             .items_end()
             .child(
-                widgets::field(k, &form.code, "Invite code", "Paste the code", |s| &mut s.sign_in.code, |s, _| s.accept_invite())
+                widgets::field(k, &form.code, "Invite code", "Paste the code or link", |s| &mut s.sign_in.code, |s, _| s.accept_invite())
                     .grow(1.0)
                     .min_w(0.0),
             )

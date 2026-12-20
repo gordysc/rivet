@@ -152,6 +152,16 @@ impl NotificationsState {
         self.notifier.supports_system_settings()
     }
 
+    /// Brings the main Rivet window forward using an optional desktop activation token.
+    pub(crate) fn bring_to_front(&mut self, activation_token: Option<&str>) {
+        self.notifier.bring_to_front(activation_token);
+    }
+
+    /// Requests the live app runtime to quit cleanly.
+    pub(crate) fn quit(&mut self) {
+        self.notifier.quit();
+    }
+
     /// Replaces the platform notifier and refreshes cached [`Self::availability`].
     pub fn set_notifier(&mut self, notifier: Box<dyn Notifier>) {
         self.availability = notifier.availability();

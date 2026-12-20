@@ -852,6 +852,9 @@ fn actions(home: &Home, k: &Kit, member: &Member) -> El {
         s.toast(copied);
     })
     .key("profile-copy-name");
+    let target = member.id;
+    let copy_link = small_action(k, &icons::LINK, "Copy link to profile", move |s: &mut App, tx: &mut Tx| s.copy_member_link(target, tx))
+        .key("profile-copy-link");
 
     let line = row().w_full().gap(8.0).center_y();
     let line = match main {
@@ -861,7 +864,7 @@ fn actions(home: &Home, k: &Kit, member: &Member) -> El {
         }
         None => line.child(wide_action(k, ButtonVariant::Neutral, "Find messages", find).key("profile-find-messages")),
     };
-    line.child(copy)
+    line.child(copy).child(copy_link)
 }
 
 /// Builds the button that fills the line of actions.

@@ -4,8 +4,11 @@
 //! page derives from the workspace up to date. Handlers that change something call it last; answers
 //! and updates from the server do so in [`crate::backend`].
 
+pub(crate) mod bookmarks;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -29,6 +32,7 @@ use uuid::Uuid;
 use crate::actions::{ActionError, ActionTracker, ReadTarget};
 use crate::activity::ActivityPageState;
 use crate::attach::{AttachState, UploadState};
+use crate::autostart::AutostartState;
 use crate::backend::Backend;
 use crate::cache::CacheStore;
 use crate::compose::{self, ComposerLayouts, ComposerState, Editing, Resizing};
@@ -57,6 +61,7 @@ use crate::threads_page::ThreadsPageState;
 use crate::ui::dialogs::{Confirm, InviteCode, IssuedInvite};
 use crate::ui::emoji;
 use crate::ui::markup::{MarkupEmoji, Names};
+use crate::updater::UpdateState;
 
 /// Messages asked for at a time: about three screens.
 const PAGE: u16 = 60;
@@ -162,6 +167,8 @@ impl ManualUnread {
 
 /// A workspace being shown.
 pub struct Home {
+    /// Bookmark controls and requests for the current channel.
+    pub(crate) bookmarks: bookmarks::Bookmarks,
     /// What the server has told us.
     pub store: Store,
     /// Whether what's shown is live.
@@ -253,6 +260,7 @@ impl Home {
         let recent_channels = channel.map(|(id, _)| vec![id]).unwrap_or_default();
         Self {
             store,
+            bookmarks: bookmarks::Bookmarks::default(),
             connection: Connection::Connecting,
             showing_cached: false,
             synced_at: None,
@@ -492,7 +500,7 @@ pub struct App {
     /// Encrypted per-workspace disk cache configuration. `None` keeps nothing on disk.
     pub(crate) cache_store: Option<CacheStore>,
     /// Background thread that writes `saved` in order off the UI thread.
-    saver: Option<saved::Saver<SavedState>>,
+    saver: Option<Arc<saved::Saver<SavedState>>>,
     /// `false` until startup finishes loading `saved_path` off the UI thread, preventing early saves
     /// from overwriting the file with empty state.
     pub(crate) saved_loaded: bool,
@@ -526,6 +534,8 @@ pub struct App {
     pub directory: DirectoryState,
     /// Workspace file browser page (`Ctrl+Shift+F` / `Cmd+Shift+F`).
     pub file_browser: FileBrowserState,
+    /// Administration forms and one-time credentials live only while this page is open.
+    pub workspace_settings: Option<crate::workspace_settings::Settings>,
     /// `true` when the open thread or profile pane was opened on top of an active utility page
     /// (such as opening a colleague's profile from the People directory), so it stays above the
     /// utility page in narrow windows and closes first on Escape.
@@ -547,7 +557,7 @@ pub struct App {
     /// Preferences kept on this computer across workspaces.
     pub preferences: Preferences,
     /// Background thread that writes `preferences` in order off the UI thread.
-    preferences_saver: Option<saved::Saver<Preferences>>,
+    preferences_saver: Option<Arc<saved::Saver<Preferences>>>,
     /// The active Preferences section while the Preferences dialog is open.
     pub preferences_open: Option<Section>,
     /// How tall the parts of each composer on the page are, for the limits of their size.
@@ -558,6 +568,12 @@ pub struct App {
     pub writing: WritingHelp,
     /// Desktop notifications, tray/badge bridge, and Preferences > Notifications state.
     pub notifications: NotificationsState,
+    /// Native start-at-login state backed by a testable OS trait.
+    pub autostart: AutostartState,
+    /// Signed desktop updater state, schedule, and UI status.
+    pub updates: UpdateState,
+    /// Validated `rivet://` link waiting for startup, a workspace switch, or a message edit.
+    pub(crate) pending_link: Option<rivet_core::links::RivetLink>,
     /// What a field edits when what it belonged to went away with its last key on the way.
     pub(crate) stray: TextEdit,
     /// Fallback sortable state if a sidebar drag handler ever fires after a workspace closes.
@@ -569,7 +585,7 @@ pub struct App {
     /// Monotonic counter identifying the newest in-flight workspace switch.
     switch_id: u64,
     /// Active workspace-switch attempt ID while `open_workspace` is booting a target workspace.
-    switching: Option<u64>,
+    pub(crate) switching: Option<u64>,
     /// Pending [`crate::actions::workspaces::OpenWorkspace`] action ID for [`Self::switching`].
     switch_action: Option<u64>,
     /// Monotonic counter assigning a unique session ID to each inline message edit.
@@ -608,6 +624,7 @@ impl App {
             search: SearchState::default(),
             directory: DirectoryState::default(),
             file_browser: FileBrowserState::default(),
+            workspace_settings: None,
             inspector_over_utility: false,
             sidebar: PaneState::new(304.0).range(240.0, 420.0),
             pane: PaneState::new(400.0).range(320.0, 640.0),
@@ -623,6 +640,9 @@ impl App {
             composer_resizing: None,
             writing: WritingHelp::default(),
             notifications: NotificationsState::default(),
+            autostart: AutostartState::default(),
+            updates: UpdateState::default(),
+            pending_link: None,
             stray: TextEdit::default(),
             stray_sort: SortableState::default(),
             stray_zoom: ImageZoom::new(),
@@ -647,7 +667,7 @@ impl App {
     ///
     /// Does no file IO on the calling thread; [`Self::resume`] loads `path` in the background.
     pub fn configure_saved(&mut self, path: PathBuf) {
-        self.saver = Some(saved::Saver::new(path.clone()));
+        self.saver = Some(Arc::new(saved::Saver::new(path.clone())));
         self.saved_path = Some(path);
         self.saved_loaded = false;
         self.sign_in.busy = true;
@@ -657,7 +677,7 @@ impl App {
     ///
     /// Does no file IO on the calling thread.
     pub fn configure_preferences(&mut self, path: PathBuf) {
-        self.preferences_saver = Some(saved::Saver::new(path));
+        self.preferences_saver = Some(Arc::new(saved::Saver::new(path)));
     }
 
     /// Whether the right-hand thread or profile pane is currently visible: either no utility page
@@ -690,6 +710,7 @@ impl App {
         self.search.is_page()
             || self.browser.is_page()
             || self.directory.open
+            || self.workspace_settings.is_some()
             || self.file_browser.open
             || self.home.as_ref().is_some_and(|home| home.later.open || home.activity.open || home.threads_page.open)
     }
@@ -704,6 +725,8 @@ impl App {
     #[must_use]
     pub fn has_blocking_dialog(&self) -> bool {
         self.confirm.is_some()
+            || (self.account.is_some() && self.sign_in.invite.is_some())
+            || self.settings_dialog_open()
             || self.invite.is_some()
             || self.preferences_open.is_some()
             || self.quick_switcher.open
@@ -711,7 +734,8 @@ impl App {
             || self.details.is_open()
             || self.profile.has_dialog()
             || self.home.as_ref().is_some_and(|home| {
-                home.sidebar.dialog.is_some()
+                home.bookmarks.form.is_some()
+                    || home.sidebar.dialog.is_some()
                     || home.groups.manager.is_some()
                     || home.files.viewer.is_some()
                     || home.apps.is_open()
@@ -758,6 +782,7 @@ impl App {
                 transcript.sync(&home.store, &zone);
             }
         }
+        self.sync_bookmarks();
         self.load_if_empty();
         self.mark_read();
         self.request_preview_images();
@@ -788,6 +813,7 @@ impl App {
         if read_due {
             self.mark_read();
         }
+        self.sync_bookmarks();
         let pins_due = self.home.as_ref().and_then(|home| {
             let channel = home.transcript.place()?.channel;
             (!home.store.pins_loaded(channel) && home.pins_retry.get(&channel).is_some_and(|retry| retry.ready(now))).then_some(channel)
@@ -833,6 +859,7 @@ impl App {
             self.save();
         }
         self.tick_notifications(now);
+        self.tick_updates(now);
     }
 
     // The workspace
@@ -861,6 +888,8 @@ impl App {
         if let Some(prev) = self.switch_action.take() {
             self.actions.fail_one(prev, ActionError::workspace_changed());
         }
+        // A switch closes the settings page, which belongs to the workspace it leaves.
+        self.workspace_settings = None;
         self.switch_id += 1;
         let attempt = self.switch_id;
         self.switching = Some(attempt);
@@ -877,10 +906,26 @@ impl App {
         if self.switching != Some(attempt) {
             return false;
         }
+        self.settle_switch();
+        true
+    }
+
+    /// Ends the active switch because its workspace opens now. A queued link can then start another one.
+    pub(crate) fn settle_switch(&mut self) {
         self.switching = None;
         self.switch_action = None;
         self.sign_in.busy = false;
-        true
+    }
+
+    /// Gives up the active switch and fails the action that asked for it. Returns whether one was active.
+    ///
+    /// Late answers do nothing, because their callbacks check the attempt number first.
+    pub(crate) fn cancel_switch(&mut self) -> bool {
+        let active = self.switching.take().is_some();
+        if let Some(action) = self.switch_action.take() {
+            self.actions.fail_one(action, ActionError::workspace_changed());
+        }
+        active
     }
 
     /// Ends actions that cannot receive replies once the backend changes its workspace.
@@ -894,6 +939,7 @@ impl App {
     pub(crate) fn activate_booted_workspace(&mut self, id: WorkspaceId, store: Store) {
         self.flush_all_drafts();
         self.set_workspace(Some(id));
+        self.settle_switch();
         if let Some(account) = self.saved_account_mut() {
             account.last_workspace = Some(id);
         }
@@ -914,6 +960,7 @@ impl App {
         let retry = home.reload.get_or_insert_with(Retry::in_flight);
         retry.next_at = None;
         home.connection = Connection::Connecting;
+        home.reset_bookmarks();
         self.backend.call(Boot {}, |app, answer| match answer.and_then(Store::new) {
             Ok(store) => {
                 let seq = store.seq();
@@ -1012,6 +1059,7 @@ impl App {
         if !switching_workspace {
             self.on_workspace_reloaded_status();
             self.on_workspace_reloaded_files();
+            self.refresh_settings_access();
         }
         if had_cache {
             // A fresh `workspaces.boot` may have jumped over missed events; clear stale cached
@@ -1023,6 +1071,7 @@ impl App {
         }
         self.on_workspace_shown_notifications();
         self.changed();
+        self.resolve_pending_link(None);
     }
 
     /// Takes in news from the gateway.
@@ -1030,7 +1079,10 @@ impl App {
         let now = self.now;
         let Some(home) = &mut self.home else { return };
         match update {
-            Update::Connecting => home.connection = Connection::Connecting,
+            Update::Connecting => {
+                home.connection = Connection::Connecting;
+                self.sync_bookmarks();
+            }
             Update::Online { active } => {
                 home.connection = Connection::Online;
                 home.showing_cached = false;
@@ -1057,6 +1109,7 @@ impl App {
                 let threads_open = home.threads_page.open;
                 self.cache_boot(false);
                 self.load_if_empty();
+                self.sync_bookmarks();
                 self.on_gateway_online();
                 self.flush_outbox();
                 if self.workspaces.is_empty() && self.account.is_some() {
@@ -1073,7 +1126,10 @@ impl App {
                     self.refresh_threads();
                 }
             }
-            Update::Offline { .. } => home.connection = Connection::Offline,
+            Update::Offline { .. } => {
+                home.connection = Connection::Offline;
+                self.sync_bookmarks();
+            }
             Update::Signal(signal) => home.store.signal(signal, now),
             Update::Event { seq, event } => {
                 let during_catch_up = home.connection != Connection::Online;
@@ -1120,6 +1176,13 @@ impl App {
                 let was_guest = home.store.me().role == Role::Guest;
                 let applied = home.store.apply(seq, event);
                 if applied.applied {
+                    // An admin can edit a public preview. Respect a change to its archive or access status.
+                    if let rivet_core::Event::ChannelUpdated { channel } = &notify_event
+                        && home.is_previewing()
+                        && home.channel().is_some_and(|shown| shown.id == channel.id)
+                    {
+                        home.previewing = Some(channel.clone());
+                    }
                     home.synced_at = Some(now);
                     if !was_guest && home.store.me().role == Role::Guest {
                         home.later.invalidate_sent_requests();
@@ -1135,6 +1198,8 @@ impl App {
                     self.cache_event(seq, &event, &applied);
                 }
                 self.react_to(applied.clone());
+                self.sync_bookmarks();
+                self.settings_event(&notify_event);
                 self.on_files_gateway_event(&notify_event, prev_message_files);
                 // An access change can cancel the first search before the tab has any results.
                 if sent_loading
@@ -1237,12 +1302,10 @@ impl App {
 
     /// Shows the reader's workspaces, to choose or add one, flushing unsent drafts first.
     pub fn leave_workspace(&mut self) {
+        self.pending_link = None;
         self.flush_all_drafts();
         self.save();
-        self.switching = None;
-        if let Some(action_id) = self.switch_action.take() {
-            self.actions.fail_one(action_id, ActionError::workspace_changed());
-        }
+        self.cancel_switch();
         self.sign_in.busy = false;
         self.backend.unfollow();
         self.set_workspace(None);
@@ -1260,12 +1323,16 @@ impl App {
     ///
     /// Call this before another workspace takes its place, so none of it stays on screen there.
     pub(crate) fn close_workspace_pages(&mut self) {
+        if let Some(home) = &mut self.home {
+            home.reset_bookmarks();
+        }
         self.browser.close();
         self.details.close();
         self.profile.reset();
         self.quick_switcher.close();
         self.search.close();
         self.directory.close();
+        self.workspace_settings = None;
         self.file_browser.reset();
         self.inspector_over_utility = false;
     }
@@ -1326,6 +1393,7 @@ impl App {
 
     /// Forgets who was signed in, their token, and every encrypted workspace cache and key.
     pub(crate) fn forget(&mut self) {
+        self.pending_link = None;
         self.switching = None;
         self.switch_action = None;
         let active_writer = self.home.as_mut().and_then(|home| home.cache.take());
@@ -1437,16 +1505,31 @@ impl App {
     /// Queues the current saved state, preferences, and workspace cache and waits for background
     /// writers to finish, for quitting.
     pub fn flush_save(&mut self) {
+        let flush = self.prepare_flush();
+        flush();
+    }
+
+    /// Queues the latest state and returns the disk waits so the updater can run them off the window thread.
+    pub(crate) fn prepare_flush(&mut self) -> impl FnOnce() + Send + 'static {
         self.record_waiting_attachment_sends_failed();
         self.save();
-        if let Some(saver) = &self.saver {
-            saver.flush();
+        self.save_preferences();
+        // Share the writers so the app can still save changes if a restart fails.
+        let state = self.saver.clone();
+        let preferences = self.preferences_saver.clone();
+        let cache_dir = self.cache_store.as_ref().map(|store| store.dir.clone());
+        move || {
+            if let Some(saver) = state {
+                saver.flush();
+            }
+            if let Some(saver) = preferences {
+                saver.flush();
+            }
+            if let Some(dir) = cache_dir {
+                // This includes both the open workspace and any recently detached writers.
+                rivet_cache::flush_all_in(&dir);
+            }
         }
-        if let Some(saver) = &self.preferences_saver {
-            saver.save(self.preferences);
-            saver.flush();
-        }
-        self.flush_cache();
     }
 
     // Channels
@@ -1472,6 +1555,7 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        self.workspace_settings = None;
         if self.file_browser.open {
             self.file_browser.close();
         }
@@ -1578,6 +1662,7 @@ impl App {
             self.browser.close();
         }
         self.directory.close();
+        self.workspace_settings = None;
         if self.file_browser.open {
             self.file_browser.close();
         }
@@ -2137,6 +2222,7 @@ impl App {
 
     /// Starts editing a message in place, restoring its mention pills and unescaped text.
     pub fn start_editing(&mut self, place: Place, message: &Message) {
+        self.pause_link_for_edit();
         self.next_edit_session += 1;
         let session = self.next_edit_session;
         let Some(home) = &mut self.home else { return };
@@ -2185,6 +2271,7 @@ impl App {
         {
             home.focus(editing.place);
             tx.focus(crate::pages::composer::composer_key(editing.place), false);
+            self.resolve_pending_link(Some(tx));
         }
     }
 
@@ -2209,6 +2296,7 @@ impl App {
             if let Some(done) = home.editing.take() {
                 home.focus(done.place);
             }
+            self.resolve_pending_link(None);
             return;
         }
         editing.saving = true;
@@ -2245,6 +2333,10 @@ impl App {
                         editing.submitted = None;
                         editing.original_markup = submitted_trimmed;
                     }
+                }
+                let finished = matches_session && home.editing.is_none();
+                if finished {
+                    self.resolve_pending_link(None);
                 }
             }
             Err(error) => {
@@ -2403,6 +2495,10 @@ impl App {
         if section == Section::Writing {
             // The person may have installed a tool or signed in to it since the last time.
             self.check_provider();
+        }
+        if section == Section::General {
+            // Query real OS autostart state in case the person changed it outside Rivet.
+            self.refresh_autostart();
         }
     }
 
@@ -2585,9 +2681,9 @@ impl App {
     /// 7. Preferences dialog (`preferences_open`)
     /// 8. Quick switcher (`quick_switcher`)
     /// 9. Create-channel, add-people, or direct-message dialog (`browser` dialogs)
-    /// 10. Channel details inner editor or add-people picker (`details` inner)
+    /// 10. Bookmark picker, form or menu, then the channel details editor or the people picker
     /// 11. Channel details dialog (`details`)
-    /// 12. User groups dialog, or a group card opened over it (`home.groups.manager`)
+    /// 12. Workspace settings confirmation or one-time secret, then user groups dialog, or a group card opened over it (`home.groups.manager`)
     /// 13. Forward, Remind, Schedule, or Edit-scheduled dialog (`home.later` dialogs)
     /// 14. Workspace apps dialog, stepping back one inner layer at a time (`home.apps.manager`)
     /// 15. Custom emoji management dialog, or its inner form/rename (`home.emoji_manager`)
@@ -2612,7 +2708,7 @@ impl App {
     /// 34. Full search page (`search.is_page()`)
     /// 35. Channel browser page (`browser.is_page()`)
     /// 36. People directory page (`directory.open`)
-    /// 37. File browser page (`file_browser.open`)
+    /// 37. Workspace settings editor or page, or file browser page (`file_browser.open`)
     /// 38. Activity page (`home.activity.open`)
     /// 39. Threads page (`home.threads_page.open`)
     /// 40. Later page (`home.later.open`)
@@ -2621,6 +2717,10 @@ impl App {
     ///
     /// Restores keyboard focus cleanly on close. Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
+        if self.account.is_some() && self.sign_in.invite.is_some() {
+            self.cancel_join();
+            return true;
+        }
         if self.confirm.take().is_some() {
             return true;
         }
@@ -2662,11 +2762,18 @@ impl App {
             self.browser.close_dialog_with_focus(tx);
             return true;
         }
+        if self.close_bookmark_layer(tx) {
+            return true;
+        }
         if self.details.close_inner_escape(tx) {
             return true;
         }
         if self.details.is_open() {
             self.details.close_with_focus(tx);
+            return true;
+        }
+        if self.settings_dialog_open() {
+            self.close_settings_layer(tx);
             return true;
         }
         if self.close_groups_manager_top(tx) {
@@ -2727,6 +2834,10 @@ impl App {
             return true;
         }
         if self.close_standalone_group_card() {
+            return true;
+        }
+        if self.workspace_settings.is_some() && !self.inspector_visible() {
+            self.close_settings_layer(tx);
             return true;
         }
         if self.close_composer_overlays(tx) {

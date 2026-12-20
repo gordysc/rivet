@@ -2,6 +2,7 @@
 
 pub mod activity;
 pub mod apps;
+pub(crate) mod bookmarks;
 pub mod browse;
 pub mod channel;
 pub mod composer;
@@ -26,4 +27,6 @@ pub mod sign_in;
 pub mod status;
 pub mod threads;
 pub mod transcript;
+pub mod updates;
+pub mod workspace_settings;
 pub mod writing_help;
