@@ -324,6 +324,9 @@ impl App {
             self.search.close();
         }
         self.directory.close();
+        if self.file_browser.open {
+            self.file_browser.close();
+        }
         if let Some(home) = &mut self.home {
             home.later.open = false;
             home.later.schedule_menu = None;
