@@ -10,6 +10,7 @@
 //! account signs out, or the window closes, so no caller waits forever.
 
 pub mod activity;
+pub mod agents;
 pub mod apps;
 pub mod blocks;
 pub mod channels;
@@ -648,6 +649,11 @@ pub const ACTIONS: &[ActionSpec] = &[
     spec::<preferences::GetPreferences>(),
     spec::<preferences::SetPreferences>(),
     spec::<preferences::SetMcp>(),
+    // Local agent permissions and exclusions
+    spec::<agents::SetPermission>(),
+    spec::<agents::ClearDownloadFolder>(),
+    spec::<agents::SetWorkspaceHidden>(),
+    spec::<agents::SetChannelHidden>(),
     // Workspace apps, bot tokens, and incoming webhooks
     spec::<apps::ListApps>(),
     spec::<apps::CreateApp>(),

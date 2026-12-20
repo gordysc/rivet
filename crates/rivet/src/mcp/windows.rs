@@ -74,3 +74,9 @@ impl Listener {
         self.0.accept().await.map(Stream)
     }
 }
+
+impl super::protocol::PeerOutput for &DuplexPipeStream<Bytes> {
+    async fn peer_closed(&self) {
+        // Windows named pipes do not support half-close, so read EOF always means a dead peer.
+    }
+}
