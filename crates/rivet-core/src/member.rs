@@ -26,6 +26,7 @@ pub const MAX_SCHEDULED_STATUSES: usize = 50;
 pub const MAX_SCHEDULED_STATUS_AHEAD_DAYS: i64 = 365;
 
 /// Someone in a workspace.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Member {
     /// Their ID in this workspace.
@@ -50,6 +51,7 @@ pub struct Member {
     pub status: Option<Status>,
     /// Notifications are paused until this time, when it's in the future.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub paused_until: Option<Timestamp>,
     /// Daily hours when notifications are paused, in [`time_zone`](Self::time_zone).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -63,8 +65,10 @@ pub struct Member {
     pub deactivated: bool,
     /// When a guest's access ends automatically. `None` for non-guests or guests with no end date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub guest_expires_at: Option<Timestamp>,
     /// When they joined the workspace.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub joined_at: Timestamp,
 }
 
@@ -103,6 +107,7 @@ impl Member {
 ///
 /// A status with [`until`](Self::until) expires at that instant: every reader must treat it as
 /// cleared once `at >= until`, even before the server removes it from the database.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
     /// An emoji's short name, such as `palm_tree`, without colons.
@@ -113,6 +118,7 @@ pub struct Status {
     pub text: String,
     /// When this status clears itself. `None` keeps it until the member changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub until: Option<Timestamp>,
     /// Pause notifications while this status is active, without changing the member's own pause or
     /// schedule.
@@ -129,6 +135,7 @@ impl Status {
 }
 
 /// A day of the week, for a [`DndSchedule`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Weekday {
@@ -166,11 +173,14 @@ impl From<JiffWeekday> for Weekday {
 ///
 /// When [`start`](Self::start) is later than [`end`](Self::end), the window crosses midnight: each
 /// day in [`days`](Self::days) begins a pause at `start` that ends at `end` the next morning.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DndSchedule {
     /// Local time when the pause begins, inclusive.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub start: Time,
     /// Local time when the pause ends, exclusive. Must differ from [`start`](Self::start).
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub end: Time,
     /// Which days the pause begins on. Non-empty, ordered Monday to Sunday without duplicates.
     pub days: Vec<Weekday>,
@@ -181,7 +191,9 @@ pub struct DndSchedule {
 /// On a request whose field carries `#[serde(default, skip_serializing_if = "Update::is_keep")]`,
 /// omitting the JSON field means [`Keep`](Self::Keep), `null` means [`Clear`](Self::Clear), and a
 /// value means [`Set`](Self::Set).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", schemars(with = "Option<T>"))]
 pub enum Update<T> {
     /// Leave the setting as it is.
     #[default]
@@ -370,6 +382,7 @@ pub struct ListOutput {
 /// status still has time left when the later one ends, the earlier one returns before any
 /// pre-schedule status. Setting or clearing a status by hand ends any active scheduled statuses
 /// without affecting upcoming ones.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledStatus {
     /// Its ID.
@@ -381,16 +394,20 @@ pub struct ScheduledStatus {
     #[serde(default)]
     pub text: String,
     /// When this status starts.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub starts_at: Timestamp,
     /// When this status ends, or `None` to leave it until the member changes it.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub ends_at: Option<Timestamp>,
     /// Pause notifications while this status lasts, without altering manual DND settings.
     #[serde(default)]
     pub pause_notifications: bool,
     /// When this scheduled status was created.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When this scheduled status last changed.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
 }
 
@@ -426,6 +443,7 @@ pub struct ListScheduledStatuses {}
 method!(ListScheduledStatuses, "members.listScheduledStatuses" => ScheduledStatusesOutput);
 
 /// The caller's pending scheduled statuses at one workspace event position.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledStatusesOutput {
     /// Pending scheduled statuses, ordered by [`ScheduledStatus::starts_at`] then [`ScheduledStatus::id`].

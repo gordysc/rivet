@@ -36,6 +36,7 @@ pub enum Scope {
 pub const WORKSPACE_HEADER: &str = "rivet-workspace";
 
 /// The output of a method with nothing to say.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Empty {}
 

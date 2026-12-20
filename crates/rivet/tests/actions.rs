@@ -201,6 +201,7 @@ const EXPECTED_ACTIONS: &[(&str, Effect)] = &[
     ("notifications.set_channel", Effect::Write),
     ("preferences.get", Effect::Read),
     ("preferences.set", Effect::Window),
+    ("preferences.set_mcp", Effect::Window),
     // Workspace apps, bot tokens, and incoming webhooks
     ("apps.list", Effect::Read),
     ("apps.create", Effect::Write),

@@ -14,7 +14,7 @@ use crate::actions::{Action, ActionError, Effect, call_workspace_api, require_wo
 use crate::app::App;
 
 /// Lists the signed-in member's joined conversations with unread and mention counts.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListChannels {
     /// Include archived channels when `true`.
     #[serde(default)]
@@ -26,7 +26,7 @@ pub struct ListChannels {
 impl_no_secret!(ListChannels { include_archived, unread_only });
 
 /// One conversation row matching what the sidebar shows.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ConversationView {
     /// Channel metadata.
     pub channel: Channel,
@@ -45,7 +45,7 @@ pub struct ConversationView {
 impl_no_secret!(ConversationView { channel, title, membership, has_unread, mentions, section });
 
 /// Joined conversations returned by [`ListChannels`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListChannelsOutput {
     /// Joined channels and direct messages in stable name order.
     pub channels: Vec<ConversationView>,
@@ -92,7 +92,7 @@ impl Action for ListChannels {
 }
 
 /// Browses visible workspace channels via `channels.browse`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BrowseChannels {
     /// Part of a channel name or description. Empty lists all visible channels.
     #[serde(default)]
@@ -122,7 +122,7 @@ impl Action for BrowseChannels {
 }
 
 /// Creates a public or private channel in the open workspace.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CreateChannel {
     /// Channel name, normalized via [`normalize_name`].
     pub name: String,
@@ -170,7 +170,7 @@ impl Action for CreateChannel {
 }
 
 /// Joins a public channel by ID.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct JoinChannel {
     /// Public channel to join.
     pub channel: ChannelId,
@@ -200,7 +200,7 @@ impl Action for JoinChannel {
 }
 
 /// Leaves a joined channel by ID.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LeaveChannel {
     /// Channel to leave.
     pub channel: ChannelId,
@@ -230,7 +230,7 @@ impl Action for LeaveChannel {
 }
 
 /// Opens or creates a direct message or group direct message with the listed members.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OpenDirectChannel {
     /// Other member IDs (empty for a self-DM, one for a 1:1 DM, up to eight for a group DM).
     pub members: Vec<MemberId>,
@@ -260,7 +260,7 @@ impl Action for OpenDirectChannel {
 }
 
 /// Updates a channel's name, topic, or description (`None` leaves a field unchanged).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct UpdateChannel {
     /// Channel to update.
     pub channel: ChannelId,
@@ -337,7 +337,7 @@ impl Action for UpdateChannel {
 }
 
 /// Archives a channel so no new messages can be posted to it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ArchiveChannel {
     /// Channel to archive.
     pub channel: ChannelId,
@@ -367,7 +367,7 @@ impl Action for ArchiveChannel {
 }
 
 /// Reopens an archived channel.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct UnarchiveChannel {
     /// Archived channel to reopen.
     pub channel: ChannelId,
@@ -397,7 +397,7 @@ impl Action for UnarchiveChannel {
 }
 
 /// Irreversibly converts a public channel into a private channel.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MakeChannelPrivate {
     /// Public channel to convert to private.
     pub channel: ChannelId,
@@ -427,7 +427,7 @@ impl Action for MakeChannelPrivate {
 }
 
 /// Permanently deletes a channel and all of its messages.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeleteChannel {
     /// Channel to delete permanently.
     pub channel: ChannelId,
@@ -457,7 +457,7 @@ impl Action for DeleteChannel {
 }
 
 /// Lists members of a channel via `channels.members`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListChannelMembers {
     /// Channel whose members to list.
     pub channel: ChannelId,
@@ -483,7 +483,7 @@ impl Action for ListChannelMembers {
 }
 
 /// Adds one or more workspace members to a channel.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct InviteToChannel {
     /// Channel to add members to.
     pub channel: ChannelId,
@@ -519,7 +519,7 @@ impl Action for InviteToChannel {
 }
 
 /// Removes a member from a channel.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RemoveChannelMember {
     /// Channel to remove the member from.
     pub channel: ChannelId,
@@ -551,7 +551,7 @@ impl Action for RemoveChannelMember {
 }
 
 /// Marks a channel as read up to `seq` (or up to the channel's latest message when omitted).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MarkChannelRead {
     /// Channel to mark as read.
     pub channel: ChannelId,
@@ -594,7 +594,7 @@ impl Action for MarkChannelRead {
 }
 
 /// Stars or mutes a channel for the signed-in member.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SetChannelPreferences {
     /// Channel to update.
     pub channel: ChannelId,

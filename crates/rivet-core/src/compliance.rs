@@ -31,6 +31,7 @@ pub const DEFAULT_HOLD_ITEMS_PAGE: u16 = 50;
 pub const MAX_HOLD_ITEMS_PAGE: u16 = 100;
 
 /// How long messages are kept before automatic removal.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "days", rename_all = "snake_case")]
 pub enum RetentionPolicy {

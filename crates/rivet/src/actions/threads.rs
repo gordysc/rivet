@@ -14,7 +14,7 @@ use crate::app::App;
 const DEFAULT_THREAD_PAGE: u16 = 60;
 
 /// Lists threads followed by the signed-in member via `threads.list`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListThreads {
     /// Pagination cursor from a previous [`ListOutput::next`].
     #[serde(default)]
@@ -50,7 +50,7 @@ impl Action for ListThreads {
 }
 
 /// Reads one followed thread's preview and unread state via `threads.get`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GetThread {
     /// Channel holding the thread.
     pub channel: ChannelId,
@@ -83,7 +83,7 @@ impl Action for GetThread {
 }
 
 /// Fetches a page of messages in a specific thread via `messages.history`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GetThreadMessages {
     /// Channel holding the thread.
     pub channel: ChannelId,
@@ -128,7 +128,7 @@ impl Action for GetThreadMessages {
 }
 
 /// Follows a thread so new replies notify the signed-in member.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FollowThread {
     /// Channel holding the thread.
     pub channel: ChannelId,
@@ -149,7 +149,7 @@ impl Action for FollowThread {
 }
 
 /// Stops following a thread.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct UnfollowThread {
     /// Channel holding the thread.
     pub channel: ChannelId,
@@ -175,7 +175,7 @@ impl Action for UnfollowThread {
 }
 
 /// Marks a thread read up to `seq` via `threads.markRead`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MarkThreadRead {
     /// Channel holding the thread.
     pub channel: ChannelId,

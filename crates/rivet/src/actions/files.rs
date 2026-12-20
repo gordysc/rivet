@@ -16,7 +16,7 @@ use crate::attach::format_bytes;
 use crate::files::{FileOrigin, downloads_dir};
 
 /// Lists files shared in readable workspace channels via `files.list`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListFiles {
     /// Restrict to files shared in this channel.
     #[serde(default)]
@@ -66,7 +66,7 @@ impl Action for ListFiles {
 }
 
 /// Uploads a local file from a filesystem path to the open workspace without touching any draft.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct UploadFile {
     /// Path to a readable file on this computer.
     pub path: String,
@@ -200,7 +200,7 @@ fn inspect_upload_path(path: PathBuf, chosen_name: Option<String>) -> InspectedU
 }
 
 /// Downloads a workspace file to disk without opening it in an external application.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DownloadFile {
     /// File ID to download.
     pub file: FileId,
@@ -217,7 +217,7 @@ pub struct DownloadFile {
 impl_no_secret!(DownloadFile { file, name, dest_dir, expected_size });
 
 /// Saved location returned by [`DownloadFile`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DownloadFileOutput {
     /// Downloaded file ID.
     pub file: FileId,
@@ -286,7 +286,7 @@ impl Action for DownloadFile {
 }
 
 /// Renames a workspace file via `files.rename`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RenameFile {
     /// File ID to rename.
     pub file: FileId,
@@ -336,7 +336,7 @@ impl Action for RenameFile {
 }
 
 /// Permanently deletes a workspace file via `files.delete`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeleteFile {
     /// File ID to delete permanently.
     pub file: FileId,

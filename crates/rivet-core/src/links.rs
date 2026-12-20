@@ -46,6 +46,7 @@ pub const MAX_DESCRIPTION_LEN: usize = 500;
 /// Every text field is decoded from HTML entities, stripped of control characters, and stored as
 /// plain text clamped to its length limit. Images are always served from the Rivet server, never
 /// directly from third-party hosts.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkPreview {
     /// The link address as written in the message, clamped to [`MAX_URL_LEN`].
@@ -228,6 +229,7 @@ pub fn message_links(text: &str) -> Vec<(String, MessageLink)> {
 ///
 /// Never stored in the database or event log: the server resolves these per reader and silently
 /// omits any linked message the caller cannot access.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageExpansion {
     /// The message whose text contains the link.
@@ -244,6 +246,7 @@ pub struct MessageExpansion {
     /// Member who posted the linked message.
     pub author: MemberId,
     /// When the linked message was posted.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// Text of the linked message, in [`markup`].
     pub text: String,

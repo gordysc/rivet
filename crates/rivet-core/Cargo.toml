@@ -12,21 +12,31 @@ publish = false
 [lints]
 workspace = true
 
+# Production dependencies. Only the desktop app needs schemas.
 [dependencies]
+# Derive schemas for types in action inputs and outputs, with UUID support.
+schemars = { workspace = true, optional = true }
 # Checks built-in Unicode emoji shortcodes so custom emoji names cannot shadow them.
 emojis.workspace = true
+# Timestamps and local times. The serde feature supports JSON.
 jiff.workspace = true
+# The derive feature supplies the API serialization traits.
 serde.workspace = true
 # Small structured JSON objects carried in audit log entries.
 serde_json.workspace = true
 # Lets IDs and enums be read from and written to Postgres. Only the server turns it on.
 sqlx = { workspace = true, optional = true }
+# Derive error messages for API failures.
 thiserror.workspace = true
 # Validates bookmark links so only `http` and `https` URLs are accepted.
 url.workspace = true
+# Typed IDs use UUIDs with v4 and v7 generation and serde support.
 uuid.workspace = true
 
 [features]
+# Expose action types to the desktop schema generator.
+schema = ["dep:schemars"]
 # Shared data for tests in the client and desktop app.
 samples = []
+# Enable Postgres conversions for server builds.
 sqlx = ["dep:sqlx"]

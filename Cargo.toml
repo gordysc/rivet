@@ -10,6 +10,8 @@ license = "MIT"
 repository = "https://github.com/gordysc/rivet"
 
 [workspace.dependencies]
+# Derive JSON schemas from serde types. The uuid1 feature describes UUIDs.
+schemars = { version = "1.2", features = ["derive", "uuid1"] }
 rivet-cache = { path = "crates/rivet-cache" }
 rivet-client = { path = "crates/rivet-client" }
 rivet-core = { path = "crates/rivet-core" }

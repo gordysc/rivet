@@ -18,7 +18,7 @@ use crate::app::{App, Connection, Home};
 const DEFAULT_HISTORY_PAGE: u16 = 60;
 
 /// Fetches a page of messages for a channel or thread via `messages.history`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GetMessageHistory {
     /// Channel to read messages from.
     pub channel: ChannelId,
@@ -64,7 +64,7 @@ impl Action for GetMessageHistory {
 }
 
 /// Posts a new message or thread reply via `messages.post`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SendMessage {
     /// Channel to post into.
     pub channel: ChannelId,
@@ -125,7 +125,7 @@ impl Action for SendMessage {
 }
 
 /// Edits an existing message's text via `messages.edit`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EditMessage {
     /// Message to edit.
     pub message: MessageId,
@@ -167,7 +167,7 @@ impl Action for EditMessage {
 }
 
 /// Permanently deletes a message via `messages.delete`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeleteMessage {
     /// Message to delete.
     pub message: MessageId,
@@ -197,7 +197,7 @@ impl Action for DeleteMessage {
 }
 
 /// Adds or removes an emoji reaction on a message via `messages.react`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReactToMessage {
     /// Message to react to.
     pub message: MessageId,
@@ -240,7 +240,7 @@ impl Action for ReactToMessage {
 }
 
 /// Forwards a message into another channel or thread via `messages.forward`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ForwardMessage {
     /// Source message to forward.
     pub message: MessageId,
@@ -298,7 +298,7 @@ impl Action for ForwardMessage {
 }
 
 /// Builds the canonical `rivet://` link for a message by ID.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GetMessageLink {
     /// Channel holding the message.
     pub channel: ChannelId,
@@ -314,7 +314,7 @@ pub struct GetMessageLink {
 impl_no_secret!(GetMessageLink { channel, message, thread, seq });
 
 /// Canonical `rivet://` link returned by [`GetMessageLink`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MessageLinkOutput {
     /// Formatted `rivet://` URL string.
     pub url: String,
@@ -356,7 +356,7 @@ impl Action for GetMessageLink {
 }
 
 /// Marks a channel unread starting at `message` via `channels.markUnread`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MarkUnreadFromMessage {
     /// First message to treat as unread.
     pub message: MessageId,
@@ -391,7 +391,7 @@ impl Action for MarkUnreadFromMessage {
 }
 
 /// Lists pinned messages in a channel via `pins.list`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListPins {
     /// Channel whose pins to list.
     pub channel: ChannelId,
@@ -421,7 +421,7 @@ impl Action for ListPins {
 }
 
 /// Pins a message in its channel via `pins.add`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AddPin {
     /// Message to pin.
     pub message: MessageId,
@@ -452,7 +452,7 @@ impl Action for AddPin {
 }
 
 /// Unpins a message in its channel via `pins.remove`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RemovePin {
     /// Message to unpin.
     pub message: MessageId,
@@ -486,7 +486,7 @@ impl Action for RemovePin {
 }
 
 /// Lists saved messages for the signed-in member via `saved.list`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListSaved {
     /// Which saved-item state to list (defaults to [`SavedState::InProgress`]).
     #[serde(default)]
@@ -524,12 +524,13 @@ impl Action for ListSaved {
 }
 
 /// Saves a message for later via `saved.save`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SaveMessage {
     /// Message to save.
     pub message: MessageId,
     /// Optional due time to remind the member about this saved message.
     #[serde(default)]
+    #[schemars(with = "Option<String>")]
     pub due_at: Option<Timestamp>,
 }
 impl_no_secret!(SaveMessage { message, due_at });
@@ -558,7 +559,7 @@ impl Action for SaveMessage {
 }
 
 /// Updates a saved message's state or due time via `saved.update`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct UpdateSaved {
     /// Saved message ID to update.
     pub message: MessageId,
@@ -594,7 +595,7 @@ impl Action for UpdateSaved {
 }
 
 /// Removes a message from saved items via `saved.remove`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RemoveSaved {
     /// Saved message ID to remove.
     pub message: MessageId,
@@ -624,7 +625,7 @@ impl Action for RemoveSaved {
 }
 
 /// Removes one link preview (or all link previews) from a message via `links.remove`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RemoveLinkPreview {
     /// Message whose link preview(s) to remove.
     pub message: MessageId,

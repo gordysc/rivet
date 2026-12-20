@@ -15,6 +15,7 @@ pub const MAX_NAME: usize = 50;
 pub const MAX_EMOJI: usize = 100;
 
 /// How conversations inside a sidebar section are ordered.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -29,6 +30,7 @@ pub enum SectionSort {
 }
 
 /// One of the sidebar's built-in conversation groups.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -56,6 +58,7 @@ impl BuiltInGroup {
 }
 
 /// Synced collapsed and sort state for one built-in sidebar group.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuiltInSection {
     /// Which built-in group these settings belong to.
@@ -99,6 +102,7 @@ pub struct SectionMeta {
 }
 
 /// A custom sidebar section belonging to one member of one workspace, with its channels.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Section {
     /// Its ID.
@@ -151,6 +155,7 @@ impl Section {
 }
 
 /// All sidebar section state for the caller, returned in [`BootOutput`](crate::workspace::BootOutput).
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidebarSections {
     /// Custom sections in display order, ascending by [`Section::position`].
@@ -202,6 +207,7 @@ pub fn check_emoji(input: &str) -> Result<Option<&str>, ApiError> {
 }
 
 /// A custom section and the workspace event position of the change that produced it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SectionOutput {
     /// The created or updated custom section.
@@ -266,6 +272,7 @@ pub struct Reorder {
 method!(Reorder, "sections.reorder" => ReorderOutput);
 
 /// The authoritative display order after [`Reorder`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReorderOutput {
     /// All of the caller's custom section IDs in their new display order.
@@ -293,6 +300,7 @@ pub struct MoveChannel {
 method!(MoveChannel, "sections.moveChannel" => MoveChannelOutput);
 
 /// The resulting section channel order after [`MoveChannel`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MoveChannelOutput {
     /// Target custom section, or `None` when returned to built-in groups.
@@ -306,6 +314,7 @@ pub struct MoveChannelOutput {
 }
 
 /// A built-in sidebar group's state and the workspace event position of the change that produced it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuiltInSectionOutput {
     /// The updated built-in group state.

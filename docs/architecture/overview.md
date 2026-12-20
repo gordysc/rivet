@@ -82,3 +82,33 @@ computer and the provider. The server takes no part and doesn't know.
 - Mentions, links and code are replaced with tokens such as `[[1]]` before a draft leaves the computer.
   An answer that changes a token is refused.
 - The answer replaces the draft, as one step to undo. Rivet never sends it.
+
+## Local agents
+
+MCP is off by default. Preferences > Agents controls access on this computer.
+Any program under the same OS account can use the read tools, including tools for messages and drafts.
+A client name proves nothing. The window checks each action's effect before it runs the action.
+Other people can put instructions in messages. Both result formats mark workspace text as untrusted data.
+
+Linux uses a private directory under the login runtime directory. macOS uses a short private path under
+`/private/tmp`. Both ends check peer credentials. The directory has mode `0700` and the socket has
+mode `0600`. Windows checks the account SID through a protected pipe access list and rejects remote clients.
+Rivet opens no TCP port for MCP.
+
+`rivet mcp` answers discovery on standard streams, even when the app is closed.
+Each call opens a new local connection. A cancellation closes only that connection.
+A restart cannot replay a call. The bridge saves nothing and never opens the keychain.
+The app uses its existing session and server permissions.
+
+Rivet implements the small protocol subset with serde and Tokio. The diagnostics crate already uses
+`rmcp`. Its full session machinery adds code to the desktop and still needs a separate local transport.
+One dispatcher serves both the bridge and the socket. It supports the
+[per-request version](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning)
+and the 2025-11-25 and 2025-06-18 handshakes.
+`schemars` derives both schemas from each action. Only the desktop enables schemas in core.
+
+Tokio handles streams, deadlines and JSON-RPC. Each agent gets four concurrent calls and 60 calls per minute.
+The app accepts 32 connections, queues 16 calls and admits at most 240 calls per minute across connections.
+Rune takes at most two calls per frame and calls `actions::run_json` without a queue lock.
+A dropped receiver stops the wait and signals the window to cancel any download.
+The switch closes the queue, listener and connections. A new listener gets a new queue.

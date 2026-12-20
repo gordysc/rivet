@@ -538,6 +538,8 @@ pub struct App {
     pub workspace_menu: bool,
     /// Preferences kept on this computer across workspaces.
     pub preferences: Preferences,
+    /// Local agent access. Demo and diagnostic windows never listen.
+    pub(crate) mcp: Option<crate::mcp::Service>,
     /// Background thread that writes `preferences` in order off the UI thread.
     preferences_saver: Option<saved::Saver<Preferences>>,
     /// The active Preferences section while the Preferences dialog is open.
@@ -605,6 +607,7 @@ impl App {
             invite_asked: 0,
             workspace_menu: false,
             preferences: Preferences::default(),
+            mcp: None,
             preferences_saver: None,
             preferences_open: None,
             writing: WritingHelp::default(),

@@ -17,6 +17,7 @@ const fn default_limit() -> u16 {
 }
 
 /// Where a saved item stands in a member's list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -31,6 +32,7 @@ pub enum SavedState {
 }
 
 /// How [`Update`] changes a saved item's due time.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DueChange {
@@ -38,7 +40,7 @@ pub enum DueChange {
     #[default]
     Keep,
     /// Set or replace the due time.
-    Set(Timestamp),
+    Set(#[cfg_attr(feature = "schema", schemars(with = "String"))] Timestamp),
     /// Remove the due time.
     Clear,
 }
@@ -64,6 +66,7 @@ pub struct SavedEntry {
 }
 
 /// A saved message returned by the API, pairing its status with the message itself.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedItem {
     /// The saved message, as it stands now.
@@ -71,10 +74,13 @@ pub struct SavedItem {
     /// Where the item stands in the member's list.
     pub state: SavedState,
     /// Optional due time. Fires once per due time while in progress.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub due_at: Option<Timestamp>,
     /// When the member first saved the message.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub saved_at: Timestamp,
     /// When the item's state or due time last changed.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
 }
 
@@ -148,6 +154,7 @@ pub struct List {
 method!(List, "saved.list" => ListOutput);
 
 /// One page of the caller's saved items.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListOutput {
     /// Saved items in the requested state, most recently changed first.

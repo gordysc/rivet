@@ -12,7 +12,7 @@ use crate::actions::{Action, ActionError, Effect, require_workspace};
 use crate::app::App;
 
 /// Reads the signed-in member's sidebar sections and built-in group settings.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListSections {}
 impl_no_secret!(ListSections {});
 
@@ -44,7 +44,7 @@ impl Action for ListSections {
 }
 
 /// Creates a new custom sidebar section via `sections.create`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CreateSection {
     /// Display name for the section.
     pub name: String,
@@ -97,7 +97,7 @@ impl Action for CreateSection {
 }
 
 /// Updates a custom sidebar section's name, emoji, collapsed state, or sort order.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct UpdateSection {
     /// Custom section ID to update.
     pub section: SectionId,
@@ -163,7 +163,7 @@ impl Action for UpdateSection {
 }
 
 /// Updates a built-in sidebar group's collapsed state or sort order via `sections.updateBuiltIn`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct UpdateBuiltInSection {
     /// Built-in sidebar group (`starred`, `channels`, or `direct_messages`).
     pub group: BuiltInGroup,
@@ -203,7 +203,7 @@ impl Action for UpdateBuiltInSection {
 }
 
 /// Deletes a custom sidebar section via `sections.delete`, returning its channels to built-in groups.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DeleteSection {
     /// Custom section ID to delete.
     pub section: SectionId,
@@ -233,7 +233,7 @@ impl Action for DeleteSection {
 }
 
 /// Reorders custom sidebar sections via `sections.reorder`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ReorderSections {
     /// Complete ordered list of custom section IDs.
     pub order: Vec<SectionId>,
@@ -264,7 +264,7 @@ impl Action for ReorderSections {
 
 /// Moves a conversation into a custom sidebar section (or back to built-in groups) via
 /// `sections.moveChannel`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MoveChannelToSection {
     /// Channel or direct message to move.
     pub channel: ChannelId,

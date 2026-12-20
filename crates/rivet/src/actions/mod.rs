@@ -180,7 +180,7 @@ impl From<ApiError> for ActionError {
 /// The [`NoSecret`] bounds on both `Self` and [`Self::Output`] guarantee at compile time that no
 /// action input or answer can carry a password, session token, invite code, bot token secret, or
 /// webhook secret.
-pub trait Action: Serialize + DeserializeOwned + NoSecret + Send + 'static {
+pub trait Action: Serialize + DeserializeOwned + schemars::JsonSchema + NoSecret + Send + 'static {
     /// Stable dotted identifier, such as `"messages.send"` or `"channels.create"`.
     const NAME: &'static str;
     /// Short sentence describing what this action does, for both people and agents.
@@ -188,7 +188,7 @@ pub trait Action: Serialize + DeserializeOwned + NoSecret + Send + 'static {
     /// Side-effect classification for this action.
     const EFFECT: Effect;
     /// Typed answer delivered to the caller when the action succeeds.
-    type Output: Serialize + DeserializeOwned + NoSecret + Send + 'static;
+    type Output: Serialize + DeserializeOwned + schemars::JsonSchema + NoSecret + Send + 'static;
 
     /// Runs this action against `app` and passes its result or error to `done`.
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static);
@@ -210,6 +210,8 @@ pub struct ActionSpec {
     input_type: fn() -> &'static str,
     /// Returns the Rust type name of the action's output type, for diagnostics and tests.
     output_type: fn() -> &'static str,
+    /// Produces the input and result schemas without an instance of the action.
+    pub(crate) schemas: fn() -> (schemars::Schema, schemars::Schema),
     /// Decodes a JSON input value, runs the typed action, and encodes the answer as JSON.
     run_json: fn(&mut App, serde_json::Value, JsonDone),
 }
@@ -244,6 +246,7 @@ const fn spec<A: Action>() -> ActionSpec {
         name: A::NAME,
         description: A::DESCRIPTION,
         effect: A::EFFECT,
+        schemas: crate::mcp::schemas::<A>,
         input_type: std::any::type_name::<A>,
         output_type: std::any::type_name::<A::Output>,
         run_json: run_typed_json::<A>,
@@ -362,6 +365,19 @@ impl ActionTracker {
             }),
         });
         (id, Completion { slot, fallback: ActionError::window_closed() })
+    }
+
+    /// Identifies the last registration so a caller can distinguish an immediate answer.
+    pub(crate) fn last_id(&self) -> u64 {
+        self.next_id
+    }
+
+    /// Releases one callback and returns its download ID, if it has one.
+    pub(crate) fn cancel(&mut self, id: u64) -> Option<u64> {
+        let index = self.pending.iter().position(|entry| entry.id == id)?;
+        let entry = self.pending.swap_remove(index);
+        (entry.abort)(ActionError::window_closed());
+        entry.file_download.map(|(_, transfer)| transfer)
     }
 
     /// Unregisters action `id` after its normal completion has run.
@@ -588,6 +604,7 @@ pub const ACTIONS: &[ActionSpec] = &[
     spec::<preferences::SetChannelNotifications>(),
     spec::<preferences::GetPreferences>(),
     spec::<preferences::SetPreferences>(),
+    spec::<preferences::SetMcp>(),
     // Workspace apps, bot tokens, and incoming webhooks
     spec::<apps::ListApps>(),
     spec::<apps::CreateApp>(),
