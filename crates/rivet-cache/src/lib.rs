@@ -143,6 +143,9 @@ impl fmt::Debug for CachedThread {
 /// silently missing its attachment.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CachedPendingSend {
+    /// Older queues contain only ordinary messages.
+    #[serde(default)]
+    pub kind: rivet_core::message::PostKind,
     /// Client-generated nonce so resending the message after reconnect is idempotent.
     pub nonce: Uuid,
     /// Channel the message is being posted to.

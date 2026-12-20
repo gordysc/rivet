@@ -292,6 +292,7 @@ pub fn check_command_text(input: &str) -> Result<String, ApiError> {
 
 /// One slash command registered by a workspace app. Returned only to app managers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AppCommand {
     /// Its ID.
     pub id: AppCommandId,
@@ -309,13 +310,16 @@ pub struct AppCommand {
     /// Member who registered this command.
     pub created_by: MemberId,
     /// When the command was created.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When the command was last updated.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
 }
 
 /// Registers a new slash command for an app. App managers only.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CreateCommand {
     /// The app that owns the new command (must be enabled and hold the `commands` scope).
     pub app: BotAppId,
@@ -343,6 +347,7 @@ pub struct CreateCommandOutput {
 
 /// Updates an existing slash command. Fields left as `None` stay unchanged. App managers only.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct UpdateCommand {
     /// The command to update.
     pub command: AppCommandId,
@@ -363,6 +368,7 @@ method!(UpdateCommand, "apps.updateCommand" => AppCommand);
 
 /// Deletes a registered slash command. App managers only.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DeleteCommand {
     /// The command to delete.
     pub command: AppCommandId,
@@ -371,6 +377,7 @@ method!(DeleteCommand, "apps.deleteCommand" => Empty);
 
 /// Lists slash commands configured on one app (including callback URLs). App managers only.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ListAppCommands {
     /// The app whose slash commands to list.
     pub app: BotAppId,
@@ -379,6 +386,7 @@ method!(ListAppCommands, "apps.listCommands" => AppCommandList);
 
 /// Registered slash commands for one app.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AppCommandList {
     /// Commands registered on this app, sorted by name.
     pub commands: Vec<AppCommand>,
@@ -386,6 +394,7 @@ pub struct AppCommandList {
 
 /// Whether an available command in composer autocompletion is built-in or belongs to an app.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CommandSource {
     /// Built-in client command.
@@ -402,6 +411,7 @@ pub enum CommandSource {
 /// One slash command available to the calling member for composer autocompletion. Never exposes
 /// callback URLs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AvailableCommand {
     /// Lowercase command name without leading `/`.
     pub name: String,
@@ -416,11 +426,13 @@ pub struct AvailableCommand {
 
 /// Lists all built-in and enabled app slash commands that the caller can use for autocompletion.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct List {}
 method!(List, "commands.list" => ListOutput);
 
 /// All commands available to the caller, sorted alphabetically by name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ListOutput {
     /// Built-in and active app commands available in this workspace.
     pub commands: Vec<AvailableCommand>,
@@ -428,6 +440,7 @@ pub struct ListOutput {
 
 /// Invokes a workspace app's slash command in a channel or thread.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Run {
     /// Channel where the caller invoked the command (must be writable by the caller).
     pub channel: ChannelId,
@@ -445,6 +458,7 @@ method!(Run, "commands.run" => RunOutput);
 /// Immediate answer from running a slash command. Both fields are `None` when the app acknowledged
 /// silently and plans to answer later via its `response_url` or open a modal.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RunOutput {
     /// Channel message posted if the app returned `response_type: "in_channel"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -456,6 +470,7 @@ pub struct RunOutput {
 
 /// Visibility of a slash command or response URL message.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseType {
     /// Visible only to the member who ran the command or triggered the interaction.
@@ -467,6 +482,7 @@ pub enum ResponseType {
 
 /// JSON body an app may return synchronously when answering a signed `slash_command` callback.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CommandResponse {
     /// Whether the answer is ephemeral (default) or posted in the channel.
     #[serde(default)]
@@ -481,6 +497,7 @@ pub struct CommandResponse {
 
 /// JSON body an app sends to a short-lived `response_url` (`POST /apps/respond/{id}/{secret}`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ResponseUrlPayload {
     /// Whether a newly created message is ephemeral (default) or posted in the channel.
     #[serde(default)]
@@ -506,6 +523,7 @@ pub struct ResponseUrlPayload {
 /// scoped exclusively to [`recipient`](Self::recipient). Lives only in client memory for the
 /// current session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct EphemeralMessage {
     /// Unique identifier for this ephemeral message.
     pub id: EphemeralMessageId,
@@ -524,6 +542,7 @@ pub struct EphemeralMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocks: Vec<Block>,
     /// When the ephemeral message was created.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
 }
 
@@ -534,6 +553,7 @@ pub struct EphemeralMessage {
 /// Configures or removes an app's HTTPS interaction URL for `block_actions`, `view_actions`, `view_submission`,
 /// and `view_closed` callbacks. App managers only.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SetInteractions {
     /// The app to configure (must hold the `interactions` scope when setting a URL).
     pub app: BotAppId,
@@ -558,6 +578,7 @@ pub struct SetInteractionsOutput {
 
 /// Reads an app's configured interaction URL. App managers only.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct GetInteractions {
     /// The app to inspect.
     pub app: BotAppId,
@@ -566,6 +587,7 @@ method!(GetInteractions, "apps.getInteractions" => GetInteractionsOutput);
 
 /// Result of [`GetInteractions`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct GetInteractionsOutput {
     /// The inspected app ID.
     pub app: BotAppId,
@@ -576,6 +598,7 @@ pub struct GetInteractionsOutput {
 
 /// Called by a client when a person uses an interactive block control on a message.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Act {
     /// The message holding the interactive block.
     pub message: MessageId,
@@ -590,6 +613,7 @@ method!(Act, "interactions.act" => ActOutput);
 
 /// Synchronous result returned to the client from [`Act`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ActOutput {
     /// Updated channel message if the app answered by updating the message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -604,6 +628,7 @@ pub struct ActOutput {
 
 /// Identifies the control and value in a signed `block_actions` or `view_actions` callback.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InteractionAction {
     /// The block ID containing the control.
     pub block_id: String,
@@ -615,6 +640,7 @@ pub struct InteractionAction {
 
 /// JSON body an app may return synchronously when answering a signed `block_actions` callback.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InteractionResponse {
     /// Acknowledge silently (the app may still use `response_url` or `views.open`).
@@ -646,6 +672,7 @@ pub enum InteractionResponse {
 
 /// Modal definition supplied by an app when opening or updating a modal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ModalViewInput {
     /// App-defined identifier that Rivet includes in each callback for this view.
     pub callback_id: String,
@@ -669,6 +696,7 @@ pub struct ModalViewInput {
 
 /// Client-facing state of an open modal dialog. Never contains `private_metadata`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ModalView {
     /// Server-assigned modal ID.
     pub id: ModalId,
@@ -691,6 +719,7 @@ pub struct ModalView {
     /// Monotonically increasing revision bumped on every `views.update`.
     pub revision: i64,
     /// When this modal expires if not submitted or closed.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub expires_at: Timestamp,
 }
 
@@ -699,6 +728,7 @@ pub struct ModalView {
 /// Consumes `trigger_id` atomically so a trigger can never open more than one modal. Bot method
 /// requiring [`BotScope::Interactions`](crate::apps::BotScope::Interactions).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OpenModal {
     /// Single-use, short-lived `rvt_...` trigger ID from a `slash_command` or `block_actions` callback.
     pub trigger_id: String,
@@ -710,6 +740,7 @@ method!(OpenModal, "views.open", bot: Interactions => ModalView);
 /// Replaces the contents of an open modal owned by this app. Bot method requiring
 /// [`BotScope::Interactions`](crate::apps::BotScope::Interactions).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct UpdateModal {
     /// The open modal to update.
     pub modal: ModalId,
@@ -723,6 +754,7 @@ method!(UpdateModal, "views.update", bot: Interactions => ModalView);
 
 /// Sends one control change from the current modal without submitting the form.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ActModal {
     /// The modal visible to the caller.
     pub modal: ModalId,
@@ -739,6 +771,7 @@ method!(ActModal, "modals.act" => Empty);
 
 /// Submits a member's filled-in modal form to the owning app.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SubmitModal {
     /// The open modal being submitted.
     pub modal: ModalId,
@@ -750,6 +783,7 @@ method!(SubmitModal, "modals.submit" => SubmitModalOutput);
 
 /// Outcome returned to the client after [`SubmitModal`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum SubmitModalOutput {
     /// The app accepted the submission and the modal is now closed.
@@ -768,6 +802,7 @@ pub enum SubmitModalOutput {
 
 /// Closes an open modal without submitting it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CloseModal {
     /// The open modal to close.
     pub modal: ModalId,
@@ -776,6 +811,7 @@ method!(CloseModal, "modals.close" => Empty);
 
 /// Fetches the current state of one open modal belonging to the caller (for reconnect recovery).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct GetModal {
     /// The open modal to fetch.
     pub modal: ModalId,
@@ -784,6 +820,7 @@ method!(GetModal, "modals.get" => ModalView);
 
 /// JSON body an app may return synchronously when answering a signed `view_submission` callback.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "response_action", rename_all = "snake_case")]
 pub enum ViewSubmissionResponse {
     /// Accept the submission and close the modal.

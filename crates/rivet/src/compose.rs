@@ -375,6 +375,8 @@ pub struct Editing {
 /// What kind of autocomplete trigger the caret is currently typing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TriggerKind {
+    /// A slash at the start of a draft.
+    Command,
     /// `@` for members, `@channel`, and `@here`.
     Mention,
     /// `#` for channels.
@@ -397,6 +399,8 @@ pub struct Trigger {
 /// One candidate row in the composer's suggestion popup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Suggestion {
+    /// A local or workspace app command.
+    Command(rivet_core::commands::AvailableCommand),
     /// A workspace member mentioned with `@`.
     Member {
         /// Member ID written into `<@id>` on send.
@@ -459,6 +463,7 @@ impl Suggestion {
     #[must_use]
     pub fn id(&self) -> String {
         match self {
+            Self::Command(cmd) => format!("command-{}", cmd.name),
             Self::Member { id, .. } => format!("member-{id}"),
             Self::Group { id, .. } => format!("group-{id}"),
             Self::Special { label, .. } => format!("special-{label}"),
@@ -1505,6 +1510,12 @@ pub fn detect_trigger(edit: &TextEdit) -> Option<Trigger> {
     if fenced_block_at(&edit.text, caret).is_some() || enclosing_inline(&edit.text, caret, '`').is_some() {
         return None;
     }
+    if caret == edit.text.len()
+        && let Some(query) = edit.text.strip_prefix('/')
+        && query.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Some(Trigger { kind: TriggerKind::Command, range: 0..caret, query: query.to_ascii_lowercase() });
+    }
     // Never trigger inside or across an existing mention pill.
     let pills: Vec<Range<usize>> = edit.pills().map(|(r, _)| r).collect();
     if pills.iter().any(|r| r.start < caret && caret < r.end) {
@@ -1580,6 +1591,7 @@ pub fn suggestions_for(store: &Store, trigger: &Trigger) -> Vec<Suggestion> {
 #[must_use]
 pub fn suggestions_for_with_recent(store: &Store, trigger: &Trigger, recent: &[String], tone: EmojiSkinTone) -> Vec<Suggestion> {
     match trigger.kind {
+        TriggerKind::Command => crate::slash::builtins().filter(|c| c.name.starts_with(&trigger.query)).map(Suggestion::Command).collect(),
         TriggerKind::Mention => mention_suggestions(store, &trigger.query),
         TriggerKind::Channel => channel_suggestions(store, &trigger.query),
         TriggerKind::Emoji => emoji_suggestions(store, &trigger.query, recent, tone),
@@ -1746,6 +1758,11 @@ pub fn accept_suggestion(edit: &mut TextEdit, trigger: &Trigger, suggestion: &Su
     let needs_space = edit.text[end..].chars().next().is_none_or(|c| !c.is_whitespace());
 
     edit.undo_group(|e| match suggestion {
+        Suggestion::Command(cmd) => {
+            let replacement = format!("/{} ", cmd.name);
+            splice(e, start..end, &replacement);
+            e.set_caret(start + replacement.len());
+        }
         Suggestion::Member { id, display_name, .. } => {
             e.replace_with_pill(start..end, format!("@{id}"), &format!("@{display_name}"));
             if needs_space {

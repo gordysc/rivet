@@ -86,6 +86,7 @@ fn round_trips_boot_timelines_threads_and_pending_sends() {
     let m2 = make_message(101, ch_a.channel.id, None, 11, "Second message in general");
     let reply = make_message(102, ch_a.channel.id, Some(root.id), 12, "Reply inside thread");
     let pending_1 = CachedPendingSend {
+        kind: Default::default(),
         nonce: Uuid::from_u128(501),
         channel: ch_a.channel.id,
         thread: None,
@@ -99,6 +100,7 @@ fn round_trips_boot_timelines_threads_and_pending_sends() {
         started_seq: EventSeq(42),
     };
     let pending_2 = CachedPendingSend {
+        kind: Default::default(),
         nonce: Uuid::from_u128(502),
         channel: ch_b.channel.id,
         thread: None,
@@ -367,6 +369,7 @@ fn no_plaintext_content_appears_on_disk() {
         created_at: t(9),
     });
     let pending = CachedPendingSend {
+        kind: Default::default(),
         nonce: Uuid::from_u128(702),
         channel: ch.channel.id,
         thread: None,
@@ -448,6 +451,7 @@ fn losing_a_channel_removes_all_its_rows_from_disk() {
         },
         CacheOp::SavePending {
             send: CachedPendingSend {
+                kind: Default::default(),
                 nonce: Uuid::from_u128(810),
                 channel: lost_event.channel.id,
                 thread: None,
@@ -470,6 +474,7 @@ fn losing_a_channel_removes_all_its_rows_from_disk() {
         },
         CacheOp::SavePending {
             send: CachedPendingSend {
+                kind: Default::default(),
                 nonce: Uuid::from_u128(811),
                 channel: lost_boot.channel.id,
                 thread: None,
@@ -565,6 +570,7 @@ fn debug_output_never_reveals_keys_or_message_text() {
 
     let ch = make_channel(80, "general");
     let send = CachedPendingSend {
+        kind: Default::default(),
         nonce: Uuid::from_u128(999),
         channel: ch.channel.id,
         thread: None,
@@ -790,6 +796,7 @@ fn pending_sends_preserve_uploaded_file_ids_and_read_legacy_rows() {
     let f2 = FileId(Uuid::from_u128(1102));
 
     let with_text = CachedPendingSend {
+        kind: Default::default(),
         nonce: Uuid::from_u128(1201),
         channel: ch.channel.id,
         thread: None,
@@ -803,6 +810,7 @@ fn pending_sends_preserve_uploaded_file_ids_and_read_legacy_rows() {
         started_seq: EventSeq(5),
     };
     let file_only = CachedPendingSend {
+        kind: Default::default(),
         nonce: Uuid::from_u128(1202),
         channel: ch.channel.id,
         thread: None,
@@ -816,6 +824,7 @@ fn pending_sends_preserve_uploaded_file_ids_and_read_legacy_rows() {
         started_seq: EventSeq(5),
     };
     let missing_file = CachedPendingSend {
+        kind: Default::default(),
         nonce: Uuid::from_u128(1203),
         channel: ch.channel.id,
         thread: None,
@@ -857,6 +866,7 @@ fn pending_sends_preserve_uploaded_file_ids_and_read_legacy_rows() {
         ch.channel.id
     );
     let decoded: CachedPendingSend = serde_json::from_str(&legacy_json).unwrap();
+    assert_eq!(decoded.kind, rivet_core::message::PostKind::Text);
     assert!(decoded.files.is_empty());
     assert!(!decoded.missing_files);
     assert_eq!(decoded.text, "Legacy queued text");

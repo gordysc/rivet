@@ -594,7 +594,17 @@ impl Backend {
         done: impl FnOnce(&mut App, Result<M::Output, ApiError>) + Send + 'static,
     ) {
         // Both backends run this closure only after the session check.
-        let deliver = move |app: &mut App, answer| {
+        let deliver = move |app: &mut App, answer: Result<M::Output, ApiError>| {
+            // Commands can start in different parts of the window. Deliver private answers
+            // once, after the session check, even if their originating editor has closed.
+            if workspace_override.is_none()
+                && let Ok(output) = &answer
+                && let Some(output) = (output as &dyn std::any::Any).downcast_ref::<rivet_core::commands::RunOutput>()
+                && let Some(message) = &output.ephemeral
+                && let Some(home) = &mut app.home
+            {
+                home.store.add_ephemeral(message.clone());
+            }
             done(app, answer);
             if refresh_window {
                 app.changed();
@@ -855,7 +865,12 @@ impl Backend {
                 let window = Arc::clone(&live.window);
                 let runtime = live.runtime.clone();
                 live.runtime.spawn(async move {
-                    let answer = match api.get_preview_image(&path, max_bytes).await {
+                    let bytes = if path.starts_with("/links/images/") {
+                        api.get_preview_image(&path, max_bytes).await
+                    } else {
+                        api.get_block_image(&path, max_bytes).await
+                    };
+                    let answer = match bytes {
                         Ok(bytes) => match runtime.spawn_blocking(move || decode(&bytes)).await {
                             Ok(decoded) => decoded,
                             Err(_) => Err(ApiError::new(rivet_core::ErrorCode::Unreachable, "Couldn't decode the preview image.")),

@@ -569,6 +569,10 @@ impl App {
     /// Clears the composer, staged files, broadcast toggle, and synced draft only after the server
     /// accepts the request; on refusal or validation error nothing is lost.
     pub fn schedule_place(&mut self, place: Place, send_at: Timestamp, dialog_id: Option<u64>) {
+        if self.home.as_ref().is_some_and(|h| h.drafts.get(&place).is_some_and(|d| d.text.starts_with('/'))) {
+            self.toast_error("You cannot schedule a command. Send it now or remove the slash.");
+            return;
+        }
         let now = self.now;
         let zone = self.zone.clone();
         let fail = |app: &mut App, msg: &str| {

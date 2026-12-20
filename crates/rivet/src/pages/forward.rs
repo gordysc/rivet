@@ -200,7 +200,9 @@ pub fn card(app: &App, home: &Home, k: &Kit, forwarded: &Forwarded, compact: boo
         .child(text(when).font(k.ty.small).color(k.c.text_faint));
 
     let mut content = col().grow(1.0).min_w(0.0).gap(if compact { 4.0 } else { 6.0 }).child(header);
-    if !forwarded.text.is_empty() {
+    if !forwarded.blocks.is_empty() {
+        content = content.child(crate::ui::blocks::snapshot(app, home, k, &forwarded.blocks));
+    } else if !forwarded.text.is_empty() {
         content = content.child(markup::view(k, home, &forwarded.text));
     }
     if !forwarded.files.is_empty() {
@@ -300,7 +302,9 @@ pub fn compact_card(app: &App, home: &Home, k: &Kit, forwarded: &Forwarded, comp
                 .child(text(author_name.to_owned()).font(k.ty.text_small_medium).color(k.c.text_base).truncate())
                 .child(text(when).font(k.ty.small).color(k.c.text_faint)),
         );
-    if !forwarded.text.is_empty() {
+    if !forwarded.blocks.is_empty() {
+        content = content.child(crate::ui::blocks::snapshot(app, home, k, &forwarded.blocks));
+    } else if !forwarded.text.is_empty() {
         content = content.child(col().w_full().min_w(0.0).max_h(k.text_size(96.0)).clip_rounded(0.0).child(markup::view(
             k,
             home,
@@ -506,17 +510,17 @@ fn preview_card(app: &App, home: &Home, k: &Kit, preview: &Forwarded, body_max_h
     meta = meta.child(text(when).font(k.ty.small).color(k.c.text_faint));
 
     let mut content = col().grow(1.0).min_w(0.0).gap(6.0).child(meta);
-    if !preview.text.trim().is_empty() {
+    if !preview.blocks.is_empty() || !preview.text.trim().is_empty() {
         // Render normal message markup inside a height-bounded container so quotes and paragraph
         // breaks stay intact without stretching the dialog on long messages.
         content = content.child(
-            col()
-                .key("forward-preview-body")
-                .w_full()
-                .min_w(0.0)
-                .max_h(body_max_h)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .child(markup::view(k, home, &preview.text)),
+            col().key("forward-preview-body").w_full().min_w(0.0).max_h(body_max_h).scroll(ScrollSpec { stick_bottom: false }).child(
+                if preview.blocks.is_empty() {
+                    markup::view(k, home, &preview.text)
+                } else {
+                    crate::ui::blocks::snapshot(app, home, k, &preview.blocks)
+                },
+            ),
         );
     }
     if !preview.files.is_empty() {
