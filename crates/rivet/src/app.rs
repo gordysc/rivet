@@ -559,7 +559,7 @@ pub struct App {
     pub(crate) composer_layouts: ComposerLayouts,
     /// The drag that is resizing a composer, while the pointer is down.
     pub(crate) composer_resizing: Option<Resizing>,
-    /// Setting up the provider that refines drafts.
+    /// Setting up the providers that refine drafts.
     pub writing: WritingHelp,
     /// Desktop notifications, tray/badge bridge, and Preferences > Notifications state.
     pub notifications: NotificationsState,
@@ -2450,8 +2450,8 @@ impl App {
             self.notifications.sync_schedule_editor(home.store.workspace().id, home.store.me().dnd_schedule.as_ref());
         }
         if section == Section::Writing {
-            // The person may have installed a tool or signed in to it since the last time.
-            self.check_provider();
+            // The person may have installed a tool or signed in to one since the last time.
+            self.check_providers();
         }
         if section == Section::General {
             // Query real OS autostart state in case the person changed it outside Rivet.
@@ -2465,6 +2465,7 @@ impl App {
         // An API key that was typed and not saved doesn't stay in memory.
         self.writing.key = TextEdit::default();
         self.writing.error = None;
+        self.writing.close_menus();
         self.notifications.custom_pause_open = false;
         self.notifications.keyword_error = None;
         self.notifications.custom_pause_error = None;
@@ -2474,7 +2475,7 @@ impl App {
     /// Queues local preferences to be written off the UI thread when persistence is configured.
     pub fn save_preferences(&self) {
         if let Some(saver) = &self.preferences_saver {
-            saver.save(self.preferences);
+            saver.save(self.preferences.clone());
         }
     }
 
@@ -2634,7 +2635,8 @@ impl App {
     /// 3. Workspace invite dialog (`invite`)
     /// 4. Status dialog inner layer (its emoji picker, then `profile` inner: date picker popover, cancel confirmation, or scheduled-status edit view)
     /// 5. Status or edit-profile dialog (`profile` dialogs)
-    /// 6. Custom notification pause input inside Preferences (`notifications.custom_pause_open`)
+    /// 6. Custom notification pause input, or a menu of models or efforts, inside Preferences
+    ///    (`notifications.custom_pause_open`, `writing`)
     /// 7. Preferences dialog (`preferences_open`)
     /// 8. Quick switcher (`quick_switcher`)
     /// 9. Create-channel, add-people, or direct-message dialog (`browser` dialogs)
@@ -2704,6 +2706,9 @@ impl App {
             self.notifications.custom_pause_open = false;
             self.notifications.custom_pause_error = None;
             tx.focus("dnd-pause-custom", false);
+            return true;
+        }
+        if self.preferences_open == Some(Section::Writing) && self.writing.close_menus() {
             return true;
         }
         if self.preferences_open.is_some() {
