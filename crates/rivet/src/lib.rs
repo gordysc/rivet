@@ -24,6 +24,7 @@ pub mod later;
 pub mod launch;
 pub mod link;
 pub mod link_previews;
+pub mod models;
 pub mod notifications;
 pub mod notifier;
 pub mod pages;

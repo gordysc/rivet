@@ -7,6 +7,7 @@ use rivet::backend::Backend;
 use rivet::compose::ComposerTarget;
 use rivet::demo;
 use rivet::launch::{DEFAULT_SIZE, MIN_SIZE, SCENES, spec};
+use rivet::models::{Catalog, Effort};
 use rivet::pages::sidebar;
 use rivet::preferences::{Appearance, Density, Section, ThemeId};
 use rivet::providers::{Provider, Readiness};
@@ -1387,7 +1388,7 @@ fn refining_without_a_provider_opens_writing_help() {
 
     press(&mut runtime, "refine-with-codex");
     assert_eq!(runtime.state.preferences.refine_with, Some(Provider::Codex));
-    assert!(runtime.find("refine-check").is_none(), "the first check is still running");
+    assert!(runtime.find("refine-check-codex").is_none(), "the first check is still running");
     press(&mut runtime, "refine-with-off");
     assert_eq!(runtime.state.preferences.refine_with, None);
 }
@@ -1440,6 +1441,106 @@ fn refining_stops_when_asked_and_when_the_draft_changes_or_is_sent() {
     }
 }
 
+/// Verifies that each provider keeps its own model and effort, whoever is chosen to refine drafts, and
+/// that a model only gets an effort that it accepts.
+#[test]
+fn each_provider_keeps_its_own_model_and_effort() {
+    let mut runtime = window("preferences-writing-models", (1280.0, 1400.0));
+    let codex = runtime.state.preferences.choice(Provider::Codex);
+    assert_eq!((codex.model.as_deref(), codex.effort), (Some("gpt-6-luna"), Some(Effort::Medium)));
+
+    press(&mut runtime, "refine-model-claude-option-claude-sonnet-5-5");
+    press(&mut runtime, "refine-effort-claude-trigger");
+    press(&mut runtime, "refine-effort-claude-option-high");
+    let claude = runtime.state.preferences.choice(Provider::Claude);
+    assert_eq!((claude.model.as_deref(), claude.effort), (Some("claude-sonnet-5-5"), Some(Effort::High)));
+
+    press(&mut runtime, "refine-model-claude-trigger");
+    press(&mut runtime, "refine-model-claude-option-claude-haiku-4-5");
+    assert_eq!(runtime.state.preferences.choice(Provider::Claude).effort, None);
+    press(&mut runtime, "refine-effort-claude-trigger");
+    assert!(runtime.find("refine-effort-claude-option-low").is_none(), "this model has no effort to choose");
+
+    press(&mut runtime, "refine-with-codex");
+    assert_eq!(runtime.state.preferences.choice(Provider::Codex), codex);
+    assert_eq!(runtime.state.preferences.choice(Provider::Claude).model.as_deref(), Some("claude-haiku-4-5"));
+}
+
+/// Verifies that every provider fits on the page at once, and that arrow keys move between providers
+/// and not into the menus beside them.
+#[test]
+fn every_provider_is_in_reach_without_scrolling() {
+    let mut runtime = window("preferences-writing-key", DEFAULT_SIZE);
+    let elements = runtime.elements();
+    let bottom = |key: &str| {
+        // The bounds of an element are its left, top, width and height.
+        let [_, top, _, height] = elements.iter().find(|el| el.key.as_deref() == Some(key)).expect("it's on the page").rect;
+        top + height
+    };
+    assert!(bottom("refine-privacy") <= bottom("pref-panel-writing"), "the last line ends inside the page");
+
+    press(&mut runtime, "refine-with-claude");
+    key(&mut runtime, Key::Down);
+    assert_eq!(runtime.state.preferences.refine_with, Some(Provider::Codex));
+    key(&mut runtime, Key::Down);
+    assert_eq!(runtime.state.preferences.refine_with, Some(Provider::Antigravity));
+    key(&mut runtime, Key::Down);
+    assert_eq!(runtime.state.preferences.refine_with, None);
+}
+
+/// Verifies that a saved key that Anthropic refuses can be removed, and that checking again hides the
+/// old failure while it runs.
+#[test]
+fn a_refused_api_key_can_be_removed_or_checked_again() {
+    let mut runtime = window("preferences-writing-refused-key", DEFAULT_SIZE);
+    press(&mut runtime, "refine-key-remove");
+    assert!(runtime.state.writing.saving, "the key is being removed");
+
+    let mut runtime = window("preferences-writing-refused-key", DEFAULT_SIZE);
+    press(&mut runtime, "refine-check-claude");
+    let claude = runtime.state.writing.of(Provider::Claude);
+    assert_eq!((&claude.readiness, &claude.catalog), (&Readiness::Checking, &Catalog::Unknown));
+}
+
+/// Verifies that arrow keys in the field for an API key don't choose another provider.
+#[test]
+fn arrow_keys_stay_in_the_api_key_field() {
+    let mut runtime = window("preferences-writing", DEFAULT_SIZE);
+    press(&mut runtime, "refine-key");
+    for arrow in [Key::Down, Key::Up, Key::Left, Key::Right] {
+        key(&mut runtime, arrow);
+    }
+    assert_eq!(runtime.state.preferences.refine_with, Some(Provider::Claude));
+}
+
+/// Verifies that coming back to the window looks again for the tools that weren't ready, and only those.
+#[test]
+fn returning_to_the_window_rechecks_tools_that_were_not_ready() {
+    let mut runtime = window("preferences-writing-signed-out", DEFAULT_SIZE);
+    runtime.update(|s, _| s.recheck_tools());
+    assert_eq!(runtime.state.writing.of(Provider::Codex).readiness, Readiness::Checking);
+    assert_eq!(runtime.state.writing.of(Provider::Claude).readiness, Readiness::Ready);
+    assert_eq!(runtime.state.writing.of(Provider::Antigravity).readiness, Readiness::Installed);
+
+    let mut runtime = window("preferences-writing-signed-out", DEFAULT_SIZE);
+    runtime.update(|s, _| {
+        s.close_preferences();
+        s.recheck_tools();
+    });
+    assert_eq!(runtime.state.writing.of(Provider::Codex).readiness, Readiness::SignedOut);
+}
+
+/// Verifies that Escape closes an open menu of models first, and Preferences after that.
+#[test]
+fn escape_closes_the_menu_of_models_before_preferences() {
+    let mut runtime = window("preferences-writing-models", DEFAULT_SIZE);
+    key(&mut runtime, Key::Escape);
+    assert!(!runtime.state.writing.of(Provider::Claude).model_menu.is_open());
+    assert_eq!(runtime.state.preferences_open, Some(Section::Writing));
+    key(&mut runtime, Key::Escape);
+    assert_eq!(runtime.state.preferences_open, None);
+}
+
 /// Verifies that an API key leaves the window's memory when it's saved and when Preferences closes.
 #[test]
 fn a_typed_api_key_is_not_kept() {
@@ -1454,7 +1555,7 @@ fn a_typed_api_key_is_not_kept() {
 
     runtime.update(|s, _| s.anthropic_key_saved(Ok(())));
     assert_eq!(runtime.state.writing.key.text, "");
-    assert_eq!(runtime.state.writing.readiness, Readiness::Checking);
+    assert_eq!(runtime.state.writing.of(Provider::Claude).readiness, Readiness::Checking);
 
     runtime.update(|s, _| s.writing.key = TextEdit::new("not-a-real-key"));
     runtime.update(|s, _| s.close_preferences());
