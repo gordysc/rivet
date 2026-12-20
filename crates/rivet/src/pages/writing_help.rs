@@ -181,7 +181,7 @@ fn provider_row(app: &App, k: &Kit, provider: Provider, narrow: bool, menus: &mu
     let mut top = row().w_full().gap(MENU_GAP).min_h(k.text_size(28.0)).center_y().flex_wrap().child(radio);
     if has_menus(setup) {
         top = top.child(model_and_effort(app, k, provider, narrow, menus));
-    } else if let Some(step) = next_step(k, setup, provider) {
+    } else if let Some(step) = next_step(k, writing, provider) {
         top = top.child(step);
     }
     let mut below = col().w_full().pl(BELOW_NAME).gap(8.0).child(status(writing, k, provider));
@@ -198,7 +198,8 @@ fn provider_row(app: &App, k: &Kit, provider: Provider, narrow: bool, menus: &mu
 }
 
 /// Draws the buttons that help to set `provider` up. `None` when nothing is left to do.
-fn next_step(k: &Kit, setup: &ProviderSetup, provider: Provider) -> Option<El> {
+fn next_step(k: &Kit, writing: &WritingHelp, provider: Provider) -> Option<El> {
+    let setup = writing.of(provider);
     let slug = provider.slug();
     let guide = |label: &str| {
         let url = provider.setup_url();
@@ -215,6 +216,8 @@ fn next_step(k: &Kit, setup: &ProviderSetup, provider: Provider) -> Option<El> {
     match (&setup.readiness, &setup.catalog) {
         (Readiness::NoKey, _) => Some(steps.child(guide("Get a key"))),
         (Readiness::NotInstalled, _) => Some(steps.child(guide("How to install")).child(check())),
+        // Anthropic may have refused the saved key, and removing it makes room for another.
+        (Readiness::Ready, Catalog::Failed(_)) if provider == Provider::Claude => Some(steps.child(remove_key(writing, k)).child(check())),
         (Readiness::SignedOut | Readiness::Failed(_), _) | (Readiness::Ready | Readiness::Installed, Catalog::Failed(_)) => {
             Some(steps.child(check()))
         }
@@ -350,21 +353,25 @@ fn status(writing: &WritingHelp, k: &Kit, provider: Provider) -> El {
         line = line.child(command_chip(k, slug, command));
     }
     if provider == Provider::Claude && setup.readiness == Readiness::Ready {
-        line = line.child(if writing.saving {
-            widgets::busy(k, "Removing…").key("refine-key-saving")
-        } else {
-            Button::new("Remove key")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut App| s.remove_anthropic_key())
-                .build(k)
-                .key("refine-key-remove")
-                .focus_group_item(false)
-        });
+        line = line.child(remove_key(writing, k));
     }
     // The icon stays outside of the part that wraps, so it never ends up on a line of its own.
     let glyph = row().h(k.text_size(20.0)).center_y().a11y_hidden().child(icon(glyph, k.text_size(14.0)).color(color));
     row().key(key).w_full().gap(6.0).items_start().role("status").child(glyph).child(line)
+}
+
+/// Draws the button that removes the saved API key, or that it's being removed.
+fn remove_key(writing: &WritingHelp, k: &Kit) -> El {
+    if writing.saving {
+        return widgets::busy(k, "Removing…").key("refine-key-saving");
+    }
+    Button::new("Remove key")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut App| s.remove_anthropic_key())
+        .build(k)
+        .key("refine-key-remove")
+        .focus_group_item(false)
 }
 
 /// Draws the small text below a name.
@@ -484,6 +491,10 @@ impl App {
         let setup = self.writing.of_mut(provider);
         setup.check += 1;
         setup.readiness = Readiness::Checking;
+        // An old failure would hide that Rivet is looking again. Models from before stay usable.
+        if matches!(setup.catalog, Catalog::Failed(_)) {
+            setup.catalog = Catalog::Unknown;
+        }
         let check = setup.check;
         self.backend.spawn(providers::check(provider), move |app, readiness| {
             let setup = app.writing.of_mut(provider);

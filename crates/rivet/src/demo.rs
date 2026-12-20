@@ -48,7 +48,7 @@ use crate::pages::apps::{RevealedToken, RevealedWebhook};
 use crate::pages::message_actions::{JUMP_HIGHLIGHT_DURATION, MenuAnchor};
 use crate::pages::{details, profile};
 use crate::preferences::{Density, Section as PrefSection, ThemeId};
-use crate::providers::{Provider, Readiness};
+use crate::providers::{self, Provider, Readiness};
 use crate::sidebar::{MenuTarget, SectionDialog, SidebarMenu, SidebarSubmenu};
 use crate::ui::dialogs::InviteCode;
 
@@ -1121,6 +1121,12 @@ pub fn preferences_writing_key_scene(app: &mut App) {
 pub fn preferences_writing_models_scene(app: &mut App) {
     preferences_writing_key_scene(app);
     app.writing.of_mut(Provider::Claude).model_menu.open();
+}
+
+/// Writing help with a saved key that Anthropic refuses.
+pub fn preferences_writing_refused_key_scene(app: &mut App) {
+    writing_help(app, Provider::Claude, [Readiness::Ready, Readiness::Ready, Readiness::Installed]);
+    app.writing.of_mut(Provider::Claude).catalog = Catalog::Failed(providers::KEY_REFUSED.to_owned());
 }
 
 /// Writing help with Codex installed and nobody signed in to it.

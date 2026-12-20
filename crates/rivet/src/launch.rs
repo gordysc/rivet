@@ -70,6 +70,7 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("preferences-writing", demo::preferences_writing_scene),
     ("preferences-writing-key", demo::preferences_writing_key_scene),
     ("preferences-writing-models", demo::preferences_writing_models_scene),
+    ("preferences-writing-refused-key", demo::preferences_writing_refused_key_scene),
     ("preferences-writing-signed-out", demo::preferences_writing_signed_out_scene),
     ("sidebar-paused", demo::sidebar_paused_scene),
     ("sidebar-channel-notifications", demo::sidebar_channel_notifications_scene),

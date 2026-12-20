@@ -373,11 +373,14 @@ fn claude(key: &Secret) -> Result<Client, String> {
     Client::new(key.expose()).map_err(|_| "This doesn't look like an Anthropic API key. Copy it again from the Claude Console.".to_owned())
 }
 
+/// What to say when Anthropic doesn't accept the API key, such as a revoked one.
+pub(crate) const KEY_REFUSED: &str = "Anthropic didn't accept the API key. Add a working key in Preferences.";
+
 /// Says what to do about a failed call. It never repeats Anthropic's own message.
 fn claude_problem(error: &CallError) -> String {
     match error {
         CallError::Api(error) => match error.kind() {
-            ApiErrorKind::Authentication => "Anthropic didn't accept the API key. Add a working key in Preferences.",
+            ApiErrorKind::Authentication => KEY_REFUSED,
             ApiErrorKind::PermissionDenied | ApiErrorKind::NotFound => {
                 "This API key may not use that model. Choose another in Preferences, or check the key in the Claude Console."
             }

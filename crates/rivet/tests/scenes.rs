@@ -7,7 +7,7 @@ use rivet::backend::Backend;
 use rivet::compose::ComposerTarget;
 use rivet::demo;
 use rivet::launch::{DEFAULT_SIZE, MIN_SIZE, SCENES, spec};
-use rivet::models::Effort;
+use rivet::models::{Catalog, Effort};
 use rivet::pages::sidebar;
 use rivet::preferences::{Appearance, Density, Section, ThemeId};
 use rivet::providers::{Provider, Readiness};
@@ -1486,6 +1486,20 @@ fn every_provider_is_in_reach_without_scrolling() {
     assert_eq!(runtime.state.preferences.refine_with, Some(Provider::Antigravity));
     key(&mut runtime, Key::Down);
     assert_eq!(runtime.state.preferences.refine_with, None);
+}
+
+/// Verifies that a saved key that Anthropic refuses can be removed, and that checking again hides the
+/// old failure while it runs.
+#[test]
+fn a_refused_api_key_can_be_removed_or_checked_again() {
+    let mut runtime = window("preferences-writing-refused-key", DEFAULT_SIZE);
+    press(&mut runtime, "refine-key-remove");
+    assert!(runtime.state.writing.saving, "the key is being removed");
+
+    let mut runtime = window("preferences-writing-refused-key", DEFAULT_SIZE);
+    press(&mut runtime, "refine-check-claude");
+    let claude = runtime.state.writing.of(Provider::Claude);
+    assert_eq!((&claude.readiness, &claude.catalog), (&Readiness::Checking, &Catalog::Unknown));
 }
 
 /// Verifies that arrow keys in the field for an API key don't choose another provider.
