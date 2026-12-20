@@ -255,6 +255,8 @@ struct ImportRow {
     slack_team_id: String,
     /// Whether remote file downloads are enabled.
     download_files: bool,
+    /// Whether Slack users matching an unverified workspace member are left out of email matching.
+    skip_unverified_matches: bool,
     /// Encrypted optional Slack Bearer token (never exposed in API responses).
     encrypted_slack_token: Option<Vec<u8>>,
     /// Saved dry-run check JSON, if checked.
@@ -289,7 +291,7 @@ struct ImportRow {
 macro_rules! import_columns {
     () => {
         "id, workspace_id, requested_by, status, archive_name, storage_key, archive_size_bytes, \
-         slack_team_id, download_files, encrypted_slack_token, check_report, cursor_state, \
+         slack_team_id, download_files, skip_unverified_matches, encrypted_slack_token, check_report, cursor_state, \
          progress_state, report_state, lease_token, attempts, failure_reason, \
          created_at, updated_at, started_at, finished_at, stopped_by, stopped_at"
     };
@@ -589,6 +591,35 @@ async fn start(app: App, actor: Actor, req: StartImport) -> Result<WorkspaceImpo
     let encrypted_token = encrypt_optional_token(&app, req.import, req.slack_token.as_ref())?;
     let has_token = encrypted_token.is_some();
 
+    // Pre-check outside any workspace lock for Slack users matching an existing unverified member.
+    // Structurally broken archives pass through here so the worker can mark them `failed` cleanly.
+    if !req.skip_unverified_matches {
+        let mut tx = app.snapshot().await?;
+        let snap_actor = actor.refresh(&mut tx, app.now()).await?;
+        snap_actor.require_human("start a workspace import")?;
+        snap_actor.require(Role::Owner, "start a workspace import")?;
+        let meta: Option<(ImportStatus, Option<String>, i64)> =
+            sqlx::query_as("select status, storage_key, archive_size_bytes from workspace_imports where id = $1 and workspace_id = $2")
+                .bind(req.import)
+                .bind(snap_actor.workspace)
+                .fetch_optional(&mut *tx)
+                .await?;
+        tx.commit().await?;
+
+        if let Some((ImportStatus::Uploaded | ImportStatus::Checked, Some(storage_key), size_bytes)) = meta {
+            let limits = app.imports.options.archive_limits(app.max_file_bytes);
+            let archive_size = u64::try_from(size_bytes).unwrap_or_default();
+            let unverified_count =
+                slack::count_unverified_email_matches(&app, snap_actor.workspace, &storage_key, archive_size, limits).await?;
+            if unverified_count > 0 {
+                return Err(ApiError::conflict(
+                    "Some workspace members match Slack users by an unverified email address. Ask these members to verify their email first, or start the import with skip_unverified_matches enabled.",
+                )
+                .into());
+            }
+        }
+    }
+
     let now = pg_timestamp(app.now())?;
     let now_sql = jiff_sqlx::Timestamp::from(now);
 
@@ -631,9 +662,10 @@ async fn start(app: App, actor: Actor, req: StartImport) -> Result<WorkspaceImpo
             set status = 'pending',
                 slack_team_id = $2,
                 download_files = $3,
-                encrypted_slack_token = $4,
+                skip_unverified_matches = $4,
+                encrypted_slack_token = $5,
                 failure_reason = null,
-                updated_at = $5
+                updated_at = $6
           where id = $1
          returning ",
         import_columns!()
@@ -641,6 +673,7 @@ async fn start(app: App, actor: Actor, req: StartImport) -> Result<WorkspaceImpo
     .bind(before.id)
     .bind(&team_id)
     .bind(req.download_files)
+    .bind(req.skip_unverified_matches)
     .bind(encrypted_token)
     .bind(now_sql)
     .fetch_one(change.db())
@@ -653,7 +686,11 @@ async fn start(app: App, actor: Actor, req: StartImport) -> Result<WorkspaceImpo
         "import.started",
         "import",
         Some(before.id.0),
-        json!({ "download_files": req.download_files, "has_token": has_token }),
+        json!({
+            "download_files": req.download_files,
+            "has_token": has_token,
+            "skip_unverified_matches": req.skip_unverified_matches,
+        }),
         now,
     )
     .await?;
@@ -1088,6 +1125,7 @@ async fn run_claimed_import(app: App, row: ImportRow, _permit: OwnedSemaphorePer
             archive_size: u64::try_from(row.archive_size_bytes).unwrap_or_default(),
             slack_team_id: row.slack_team_id,
             download_files: row.download_files,
+            skip_unverified_matches: row.skip_unverified_matches,
             slack_token,
             lease_token,
             attempt_started_at,

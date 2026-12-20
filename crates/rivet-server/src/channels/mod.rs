@@ -494,7 +494,18 @@ async fn open_direct(app: App, actor: Actor, req: OpenDirect) -> Result<ChannelE
         .fetch_optional(change.db())
         .await?;
     if let Some(id) = existing {
-        return entry(change.db(), id, actor.member).await;
+        let is_member: bool = sqlx::query_scalar("select exists(select from channel_members where channel_id = $1 and member_id = $2)")
+            .bind(id)
+            .bind(actor.member)
+            .fetch_one(change.db())
+            .await?;
+        if is_member {
+            return entry(change.db(), id, actor.member).await;
+        }
+        if !members::all_visible(change.db(), &actor, &members).await? {
+            return Err(ApiError::not_found("Someone you chose isn't in this workspace any more.").into());
+        }
+        return Err(ApiError::forbidden("You can't open a direct message that you are no longer a member of.").into());
     }
     if !members::all_visible(change.db(), &actor, &members).await? {
         return Err(ApiError::not_found("Someone you chose isn't in this workspace any more.").into());

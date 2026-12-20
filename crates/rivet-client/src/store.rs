@@ -3083,7 +3083,7 @@ impl Store {
             None => {
                 let known_at: HashMap<MessageId, EventSeq> = incoming.iter().map(|m| (m.id, output.seq)).collect();
                 let tail_seq = if output.more_after { EventSeq::ZERO } else { output.seq };
-                let floor_seq = if output.more_before { incoming.first().map_or(output.seq, |m| m.seq) } else { EventSeq::ZERO };
+                let floor_seq = if output.more_before { incoming.first().map_or(output.seq, |m| m.seq) } else { EventSeq(i64::MIN) };
                 Timeline {
                     items: incoming.into_iter().map(Item::Message).collect(),
                     more_before: output.more_before,
@@ -6284,7 +6284,7 @@ fn merge_or_replace(
                 existing.more_after
             };
             let tail_seq = if more_after { EventSeq::ZERO } else { existing.tail_seq.max(page_seq) };
-            let floor_seq = if more_before { merged.first().map_or(existing.floor_seq, |m| m.seq) } else { EventSeq::ZERO };
+            let floor_seq = if more_before { merged.first().map_or(existing.floor_seq, |m| m.seq) } else { EventSeq(i64::MIN) };
             (merged, more_before, more_after, known_at, deleted_at, tail_seq, floor_seq)
         }
         (Some((e_min, e_max)), Some((_, p_max)))
@@ -6301,11 +6301,11 @@ fn merge_or_replace(
                 merged.push(m);
             }
             merged.extend(existing_msgs);
-            let floor_seq = if in_more_before { merged.first().map_or(existing.floor_seq, |m| m.seq) } else { EventSeq::ZERO };
+            let floor_seq = if in_more_before { merged.first().map_or(existing.floor_seq, |m| m.seq) } else { EventSeq(i64::MIN) };
             (merged, in_more_before, existing.more_after, known_at, deleted_at, existing.tail_seq, floor_seq)
         }
         (Some((e_min, e_max)), None) if matches!(from, Anchor::Before(anchor) if e_min <= anchor && anchor <= e_max) => {
-            let floor_seq = if in_more_before { existing.floor_seq } else { EventSeq::ZERO };
+            let floor_seq = if in_more_before { existing.floor_seq } else { EventSeq(i64::MIN) };
             (
                 existing_msgs,
                 in_more_before,
@@ -6347,7 +6347,7 @@ fn merge_or_replace(
         _ => {
             let known_at: HashMap<MessageId, EventSeq> = incoming.iter().map(|m| (m.id, page_seq)).collect();
             let tail_seq = if in_more_after { EventSeq::ZERO } else { page_seq };
-            let floor_seq = if in_more_before { incoming.first().map_or(page_seq, |m| m.seq) } else { EventSeq::ZERO };
+            let floor_seq = if in_more_before { incoming.first().map_or(page_seq, |m| m.seq) } else { EventSeq(i64::MIN) };
             (incoming, in_more_before, in_more_after, known_at, HashMap::new(), tail_seq, floor_seq)
         }
     };

@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use futures_util::StreamExt as _;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use rivet_core::account::Secret;
@@ -16,7 +17,7 @@ use rivet_core::channel::{ChannelKind, MAX_NAME, MAX_PURPOSE, MAX_TOPIC};
 use rivet_core::file::{FileKind, MAX_PER_MESSAGE, clean_name};
 use rivet_core::imports::{
     ChannelClash, ClashResolution, ImportCheck, ImportIssue, ImportIssueKind, ImportPhase, ImportProgress, ImportReport,
-    MAX_CHECK_CHANNEL_CLASHES, MAX_CHECK_MATCHED_USERS, MAX_REPORT_ISSUES, MatchedUser,
+    MAX_CHECK_CHANNEL_CLASHES, MAX_CHECK_MATCHED_USERS, MAX_REPORT_ISSUES, MatchedUser, UnverifiedUserMatch,
 };
 use rivet_core::member::{MAX_DISPLAY_NAME, MAX_FULL_NAME, MAX_PHONE, MAX_PRONOUNS, MAX_TITLE};
 use rivet_core::message::{MAX_TEXT, MessageKind};
@@ -38,17 +39,18 @@ use crate::imports::zip::{ArchiveIndex, ArchiveLimits, UnpackBudget, ZipReadErro
 use crate::reminders::pg_timestamp;
 use crate::storage::Storage;
 
-/// Base negative [`EventSeq`] offset for imported messages (`-5 * 10^18`), keeping all imported
-/// sequence numbers strictly negative while sorting monotonically by original Slack timestamp.
-const IMPORT_SEQ_BASE: i64 = -5_000_000_000_000_000_000;
-/// Tie-breaker stride per microsecond inside [`IMPORT_SEQ_BASE`] space.
-const IMPORT_SEQ_STRIDE: i64 = 100;
+/// Base negative [`EventSeq`] offset for imported messages (`-4.2 * 10^15`), keeping all imported
+/// sequence numbers strictly negative through the year 2103 and safely within IEEE-754's exact
+/// integer range (`±(2^53 - 1)`) for JSON/JavaScript clients.
+const IMPORT_SEQ_BASE: i64 = -4_200_000_000_000_000;
+/// Largest magnitude representable without precision loss in JSON / IEEE-754 double (`2^53 - 1`).
+const MAX_SAFE_JSON_INT: i64 = (1_i64 << 53) - 1;
 /// Maximum distinct emoji reactions allowed on one imported message (matches `messages::MAX_REACTIONS`).
 const MAX_REACTIONS_PER_MESSAGE: usize = 50;
 /// Earliest supported Unix timestamp (1970-01-01T00:00:00Z).
 const MIN_UNIX_SECS: i64 = 0;
-/// Latest supported Unix timestamp (2200-01-01T00:00:00Z) to keep sequence math overflow-free.
-const MAX_UNIX_SECS: i64 = 7_258_118_400;
+/// Latest supported Unix timestamp (2103-02-02T03:33:19Z) so `IMPORT_SEQ_BASE + ts_us <= -1`.
+const MAX_UNIX_SECS: i64 = 4_199_999_999;
 
 /// Persistent resumable cursor stored as JSONB in `workspace_imports.cursor_state`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -94,6 +96,8 @@ pub(crate) struct ImportJob {
     pub slack_team_id: String,
     /// Whether to download remote Slack files when bytes are not in the archive.
     pub download_files: bool,
+    /// Leave Slack users whose email matches an unverified workspace member out of email matching.
+    pub skip_unverified_matches: bool,
     /// Optional decrypted Slack Bearer token held only in memory for this run.
     pub slack_token: Option<Secret>,
     /// Worker lease token verified inside every commit batch.
@@ -486,22 +490,31 @@ pub(crate) async fn check_archive(
     let mut check = ImportCheck::default();
     let mut not_imported_set: HashSet<String> = HashSet::new();
 
-    // Load existing workspace emails and channel names in one repeatable-read snapshot (no lock).
+    // Load existing workspace emails (distinguishing verified/unclaimed from unverified) and
+    // channel names in one repeatable-read snapshot (no lock).
     let mut tx = app.snapshot().await.map_err(CheckError::Server)?;
-    let existing_emails: HashMap<String, MemberId> = {
-        let rows: Vec<(String, MemberId)> = sqlx::query_as(
-            "select lower(coalesce(a.email::text, m.import_email::text)) as email, m.id
+    let existing_emails: HashMap<String, (MemberId, String, bool)> = {
+        let rows: Vec<(String, MemberId, String, bool)> = sqlx::query_as(
+            "select lower(coalesce(a.email::text, m.import_email::text)) as email,
+                    m.id,
+                    m.display_name,
+                    (m.imported_unclaimed or a.email_verified_at is not null) as verified
                from members m
                left join accounts a on a.id = m.account_id
               where m.workspace_id = $1
                 and not m.is_bot
-                and coalesce(a.email::text, m.import_email::text) is not null",
+                and coalesce(a.email::text, m.import_email::text) is not null
+              order by (m.imported_unclaimed or a.email_verified_at is not null) desc, m.id asc",
         )
         .bind(workspace)
         .fetch_all(&mut *tx)
         .await
         .map_err(|e| CheckError::Server(e.into()))?;
-        rows.into_iter().collect()
+        let mut map = HashMap::new();
+        for (email, id, display_name, verified) in rows {
+            map.entry(email).or_insert((id, display_name, verified));
+        }
+        map
     };
     let existing_channels: HashMap<String, (ChannelId, ChannelKind)> = {
         let rows: Vec<(String, ChannelId, ChannelKind)> =
@@ -528,6 +541,7 @@ pub(crate) async fn check_archive(
     let team_id = detect_team_id(&users);
     check.slack_team_id = team_id;
     let mut seen_matched_emails: HashSet<String> = HashSet::new();
+    let mut seen_unverified_emails: HashSet<String> = HashSet::new();
     for u in &users {
         if u.is_bot || u.id.eq_ignore_ascii_case("USLACKBOT") {
             check.counts.bots += 1;
@@ -539,12 +553,31 @@ pub(crate) async fn check_archive(
         }
         if let Some(raw_email) = u.profile.email.as_deref()
             && let Ok(email) = tidy_email(raw_email)
-            && let Some(&member_id) = existing_emails.get(&email)
-            && seen_matched_emails.insert(email.clone())
+            && let Some((member_id, display_name, verified)) = existing_emails.get(&email)
         {
-            check.matched_users_total += 1;
-            if check.matched_users.len() < MAX_CHECK_MATCHED_USERS {
-                check.matched_users.push(MatchedUser { slack_id: u.id.clone(), email, member_id });
+            if *verified {
+                if seen_matched_emails.insert(email.clone()) {
+                    check.matched_users_total += 1;
+                    if check.matched_users.len() < MAX_CHECK_MATCHED_USERS {
+                        check.matched_users.push(MatchedUser { slack_id: u.id.clone(), email, member_id: *member_id });
+                    }
+                }
+            } else if seen_unverified_emails.insert(email) {
+                check.unverified_matches_total += 1;
+                if check.unverified_matches.len() < MAX_CHECK_MATCHED_USERS {
+                    check.unverified_matches.push(UnverifiedUserMatch {
+                        slack_id: u.id.clone(),
+                        member_id: *member_id,
+                        display_name: display_name.clone(),
+                    });
+                }
+                push_issue(
+                    &mut check.issues,
+                    &mut check.issues_truncated,
+                    ImportIssueKind::UnverifiedEmailMatch,
+                    format!("user:{}", u.id),
+                    "Existing member has not verified this email address. Ask these members to verify their email first, or start the import with skip_unverified_matches enabled.".to_owned(),
+                );
             }
         }
     }
@@ -567,7 +600,9 @@ pub(crate) async fn check_archive(
         if matches!(conv.kind, ChannelKind::Public | ChannelKind::Private) {
             let norm = sanitize_channel_name(&conv.raw_name, &conv.slack_id);
             if let Some(&(existing_id, existing_kind)) = existing_channels.get(&norm) {
-                let (resolution, resolved_name) = if existing_kind == conv.kind {
+                // Only merge public with public by name. Private channels never merge by name so
+                // separate groups never gain access to each other's history.
+                let (resolution, resolved_name) = if conv.kind == ChannelKind::Public && existing_kind == ChannelKind::Public {
                     (ClashResolution::Merge, norm.clone())
                 } else {
                     let renamed = pick_disambiguated_name(&norm, &mut claimed_names);
@@ -676,6 +711,75 @@ pub(crate) async fn check_archive(
     not_imported.sort();
     check.not_imported = not_imported;
     Ok(check)
+}
+
+/// Counts how many non-bot users in `users.json` match an existing unverified account in
+/// `workspace` (ignoring already-mapped Slack users and verified/unclaimed members).
+///
+/// Returns `Ok(0)` when the archive itself cannot be opened so hostile or corrupt archives still
+/// flow through the worker and record a clear `failed` status.
+pub(crate) async fn count_unverified_email_matches(
+    app: &App,
+    workspace: WorkspaceId,
+    storage_key: &str,
+    archive_size: u64,
+    limits: ArchiveLimits,
+) -> crate::Result<u64> {
+    let Ok(index) = ArchiveIndex::open(&app.storage, storage_key, archive_size, limits).await else {
+        return Ok(0);
+    };
+    let mut budget = UnpackBudget::default();
+    let mut issues = Vec::new();
+    let mut trunc = 0u64;
+    let Ok(users) =
+        read_optional_json_array::<SlackUser>(&index, &app.storage, "users.json", limits, &mut budget, &mut issues, &mut trunc).await
+    else {
+        return Ok(0);
+    };
+    if users.is_empty() {
+        return Ok(0);
+    }
+
+    let mut tx = app.snapshot().await?;
+    let unverified_emails: HashSet<String> = sqlx::query_scalar(
+        "select lower(a.email::text)
+           from members m
+           join accounts a on a.id = m.account_id
+          where m.workspace_id = $1
+            and not m.is_bot
+            and a.email_verified_at is null
+            and not exists (
+                select from members m2
+                left join accounts a2 on a2.id = m2.account_id
+               where m2.workspace_id = $1
+                 and not m2.is_bot
+                 and ((a2.email = a.email and a2.email_verified_at is not null)
+                      or (m2.imported_unclaimed and m2.import_email = a.email))
+            )",
+    )
+    .bind(workspace)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
+    tx.commit().await?;
+
+    if unverified_emails.is_empty() {
+        return Ok(0);
+    }
+    let mut count = 0u64;
+    for u in &users {
+        if u.is_bot || u.id.eq_ignore_ascii_case("USLACKBOT") {
+            continue;
+        }
+        if let Some(raw_email) = u.profile.email.as_deref()
+            && let Ok(email) = tidy_email(raw_email)
+            && unverified_emails.contains(&email)
+        {
+            count += 1;
+        }
+    }
+    Ok(count)
 }
 
 /// Error returned by [`check_archive`], distinguishing hostile/invalid archives from server errors.
@@ -966,7 +1070,10 @@ async fn run_users_phase(
             let is_bot = user.is_bot || user.id.eq_ignore_ascii_case("USLACKBOT");
             let email = if is_bot { None } else { user.profile.email.as_deref().and_then(|raw| tidy_email(raw).ok()) };
 
-            // Match existing human member (claimed or unclaimed) by email without overwriting them.
+            // Match existing human member ONLY when the account's email is verified, or when an
+            // existing unclaimed imported row already owns that `import_email`. Never grant Slack
+            // channels or direct messages to an unproven email address.
+            let mut insert_email = email.clone();
             if let Some(ref clean_email) = email {
                 let matched: Option<MemberId> = sqlx::query_scalar(
                     "select m.id
@@ -974,7 +1081,8 @@ async fn run_users_phase(
                        left join accounts a on a.id = m.account_id
                       where m.workspace_id = $1
                         and not m.is_bot
-                        and (a.email = $2::citext or (m.imported_unclaimed and m.import_email = $2::citext))
+                        and ((a.email = $2::citext and a.email_verified_at is not null)
+                             or (m.imported_unclaimed and m.import_email = $2::citext))
                       limit 1",
                 )
                 .bind(job.workspace)
@@ -986,6 +1094,40 @@ async fn run_users_phase(
                     new_users.push((user.id.clone(), member_id));
                     state.report.users_matched += 1;
                     continue;
+                }
+
+                let has_unverified: bool = sqlx::query_scalar(
+                    "select exists(
+                         select from members m
+                         join accounts a on a.id = m.account_id
+                        where m.workspace_id = $1
+                          and not m.is_bot
+                          and a.email = $2::citext
+                          and a.email_verified_at is null
+                     )",
+                )
+                .bind(job.workspace)
+                .bind(clean_email)
+                .fetch_one(change.db())
+                .await?;
+                if has_unverified {
+                    if !job.skip_unverified_matches {
+                        change.rollback().await;
+                        return Err(ImportStop::InvalidArchive(
+                            "Some workspace members match Slack users by an unverified email address. Ask these members to verify their email first, or start the import with skip_unverified_matches enabled.".to_owned(),
+                        ));
+                    }
+                    // Owner opted to leave unverified members out of email matching: create a
+                    // separate unlinked placeholder member (`import_email = null`) so the
+                    // unverified account never gains access to imported channels or messages.
+                    insert_email = None;
+                    push_issue(
+                        &mut state.report.issues,
+                        &mut state.report.issues_truncated,
+                        ImportIssueKind::UnverifiedEmailMatch,
+                        format!("user:{}", user.id),
+                        "Left out of email matching because an existing member has not verified this email. Imported as an unlinked placeholder member.".to_owned(),
+                    );
                 }
             }
 
@@ -1044,7 +1186,7 @@ async fn run_users_phase(
                 .bind(&pronouns)
                 .bind(&phone)
                 .bind(time_zone.as_deref())
-                .bind(email.as_deref())
+                .bind(insert_email.as_deref())
                 .bind(deactivated_at)
                 .bind(now_sql)
                 .execute(change.db())
@@ -1117,8 +1259,9 @@ async fn run_channels_phase(
             }
             let member_ids = resolve_member_list(&conv.members, &maps.users);
 
-            // Already mapped on an earlier run: keep existing channel metadata untouched, only add
-            // any newly mapped members so repeat runs never undo edits.
+            // Already mapped on an earlier run: keep existing channel metadata untouched and add
+            // only `(channel, member)` pairs that were never imported before so people who left or
+            // were removed in Rivet are never added back.
             if let Some(&existing_id) = maps.channels.get(&conv.slack_id) {
                 let exists: bool = sqlx::query_scalar("select exists(select from channels where workspace_id = $1 and id = $2)")
                     .bind(job.workspace)
@@ -1126,7 +1269,18 @@ async fn run_channels_phase(
                     .fetch_one(change.db())
                     .await?;
                 if exists {
-                    if add_channel_members_quiet(change.db(), existing_id, &member_ids).await? > 0 {
+                    if sync_imported_channel_members(
+                        change.db(),
+                        job.workspace,
+                        &state.cursor.slack_team_id,
+                        &conv.slack_id,
+                        existing_id,
+                        &conv.members,
+                        &maps.users,
+                    )
+                    .await?
+                        > 0
+                    {
                         state.cursor.wrote_anything = true;
                     }
                     continue;
@@ -1152,7 +1306,16 @@ async fn run_channels_phase(
                     .fetch_optional(change.db())
                     .await?;
                 let channel_id = if let Some(id) = existing {
-                    add_channel_members_quiet(change.db(), id, &member_ids).await?;
+                    sync_imported_channel_members(
+                        change.db(),
+                        job.workspace,
+                        &state.cursor.slack_team_id,
+                        &conv.slack_id,
+                        id,
+                        &conv.members,
+                        &maps.users,
+                    )
+                    .await?;
                     state.report.channels_merged += 1;
                     id
                 } else {
@@ -1178,7 +1341,16 @@ async fn run_channels_phase(
                     .bind(&dm_key)
                     .execute(change.db())
                     .await?;
-                    add_channel_members_quiet(change.db(), id, &member_ids).await?;
+                    sync_imported_channel_members(
+                        change.db(),
+                        job.workspace,
+                        &state.cursor.slack_team_id,
+                        &conv.slack_id,
+                        id,
+                        &conv.members,
+                        &maps.users,
+                    )
+                    .await?;
                     state.report.channels_created += 1;
                     id
                 };
@@ -1198,9 +1370,19 @@ async fn run_channels_phase(
                     .await?;
 
             let channel_id = match existing {
-                Some((existing_id, existing_kind)) if existing_kind == conv.kind => {
-                    // Same visibility: merge history without overwriting existing topic/purpose/archived.
-                    add_channel_members_quiet(change.db(), existing_id, &member_ids).await?;
+                Some((existing_id, existing_kind)) if conv.kind == ChannelKind::Public && existing_kind == ChannelKind::Public => {
+                    // Only public merges with public by name, keeping existing topic/purpose/archived
+                    // untouched and adding only never-imported `(channel, member)` pairs.
+                    sync_imported_channel_members(
+                        change.db(),
+                        job.workspace,
+                        &state.cursor.slack_team_id,
+                        &conv.slack_id,
+                        existing_id,
+                        &conv.members,
+                        &maps.users,
+                    )
+                    .await?;
                     state.report.channels_merged += 1;
                     existing_id
                 }
@@ -1214,6 +1396,13 @@ async fn run_channels_phase(
                         let mut used: HashSet<String> = existing_names.into_iter().collect();
                         let renamed = pick_disambiguated_name(&norm, &mut used);
                         state.report.channels_renamed += 1;
+                        push_issue(
+                            &mut state.report.issues,
+                            &mut state.report.issues_truncated,
+                            ImportIssueKind::ChannelRenamed,
+                            format!("channel:{}", conv.slack_id),
+                            "Created a separate renamed channel because private channels never merge by name.".to_owned(),
+                        );
                         renamed
                     } else {
                         state.report.channels_created += 1;
@@ -1241,7 +1430,16 @@ async fn run_channels_phase(
                     .bind(archived_at)
                     .execute(change.db())
                     .await?;
-                    add_channel_members_quiet(change.db(), id, &member_ids).await?;
+                    sync_imported_channel_members(
+                        change.db(),
+                        job.workspace,
+                        &state.cursor.slack_team_id,
+                        &conv.slack_id,
+                        id,
+                        &conv.members,
+                        &maps.users,
+                    )
+                    .await?;
                     id
                 }
             };
@@ -1278,6 +1476,7 @@ async fn run_channels_phase(
 
 /// Prepared file stored in object storage outside the workspace lock, ready to attach inside a
 /// short [`Change`] batch.
+#[derive(Clone, Debug)]
 struct PreparedFile {
     /// Slack file ID (empty if none).
     slack_file_id: String,
@@ -1288,7 +1487,7 @@ struct PreparedFile {
     /// Stored byte length.
     size: i64,
     /// Magic-byte sniffed MIME type.
-    media_type: &'static str,
+    media_type: String,
     /// Coarse [`FileKind`].
     kind: FileKind,
     /// Original image width if thumbnailed.
@@ -1300,7 +1499,7 @@ struct PreparedFile {
     /// Optional thumbnail key (claimed in `storage_deletions`).
     thumbnail_key: Option<String>,
     /// Optional thumbnail MIME type.
-    thumbnail_media_type: Option<&'static str>,
+    thumbnail_media_type: Option<String>,
     /// Optional thumbnail byte size.
     thumbnail_size: Option<i64>,
     /// Uploader Slack user ID (resolved inside the batch).
@@ -1434,9 +1633,10 @@ async fn run_messages_phase(
                 .collect()
             };
 
-            // Stage 1 (outside workspace lock): unpack or download files for new messages in batch.
+            // Stage 1 (outside workspace lock): unpack, copy, or download files for new messages.
             let now = pg_timestamp(app.now())?;
             let mut prepared_by_msg: Vec<Vec<PreparedFile>> = Vec::with_capacity(slice.len());
+            let mut batch_prepared: HashMap<String, PreparedFile> = HashMap::new();
             let mut all_claimed_keys: Vec<String> = Vec::new();
             let mut file_issues: Vec<ImportIssue> = Vec::new();
             let mut batch_files_failed = 0u64;
@@ -1461,28 +1661,43 @@ async fn run_messages_phase(
                             });
                             continue;
                         }
+
+                        // When the same Slack file is shared across multiple messages, copy the
+                        // stored object (and thumbnail) into a fresh attachment row so the second
+                        // message keeps its file and never disappears silently.
+                        let mut outcome: Option<FilePrepOutcome> = None;
                         if !sf.id.is_empty() {
-                            let file_exists: bool = sqlx::query_scalar(
-                                "select exists(
-                                     select from import_mappings
-                                      where workspace_id = $1 and slack_team_id = $2 and entity_kind = 'file' and slack_id = $3
-                                 )",
-                            )
-                            .bind(job.workspace)
-                            .bind(&state.cursor.slack_team_id)
-                            .bind(&sf.id)
-                            .fetch_one(&app.db)
-                            .await?;
-                            if file_exists {
-                                batch_files_skipped += 1;
-                                continue;
+                            if let Some(prior) = batch_prepared.get(&sf.id) {
+                                outcome = Some(copy_prepared_file(app, prior, sf, now).await);
+                            } else {
+                                let mapped_file: Option<FileId> = sqlx::query_scalar(
+                                    "select rivet_id
+                                       from import_mappings
+                                      where workspace_id = $1 and slack_team_id = $2 and entity_kind = 'file' and slack_id = $3",
+                                )
+                                .bind(job.workspace)
+                                .bind(&state.cursor.slack_team_id)
+                                .bind(&sf.id)
+                                .fetch_optional(&app.db)
+                                .await?;
+                                if let Some(existing_file_id) = mapped_file {
+                                    outcome = copy_existing_db_file(app, job.workspace, existing_file_id, sf, now).await?;
+                                }
                             }
                         }
-                        match prepare_one_file(app, job, index, archive_files, sf, limits, &mut state.budget, now).await {
+
+                        let resolved = match outcome {
+                            Some(out) => out,
+                            None => prepare_one_file(app, job, index, archive_files, sf, limits, &mut state.budget, now).await,
+                        };
+                        match resolved {
                             FilePrepOutcome::Prepared(pf) => {
                                 all_claimed_keys.push(pf.storage_key.clone());
                                 if let Some(ref tk) = pf.thumbnail_key {
                                     all_claimed_keys.push(tk.clone());
+                                }
+                                if !pf.slack_file_id.is_empty() {
+                                    batch_prepared.entry(pf.slack_file_id.clone()).or_insert_with(|| pf.clone());
                                 }
                                 msg_prepared.push(pf);
                             }
@@ -1584,10 +1799,17 @@ async fn run_messages_phase(
                         format!("Message exceeded {MAX_TEXT} characters and was truncated."),
                     );
                 }
-                // Skip completely empty unsupported messages that carry no files or tombstone state.
+                // Never drop an empty message silently: record why it was skipped in the report.
                 if kind == MessageKind::Text && text.trim().is_empty() && deleted_at.is_none() && prepared_files.is_empty() {
                     state.report.messages_skipped += 1;
                     state.progress.messages_skipped += 1;
+                    push_issue(
+                        &mut state.report.issues,
+                        &mut state.report.issues_truncated,
+                        ImportIssueKind::Other,
+                        format!("{}:{}", target.slack_channel_id, msg.ts),
+                        "Skipped an empty message with no text or imported files.".to_owned(),
+                    );
                     continue;
                 }
 
@@ -1614,6 +1836,16 @@ async fn run_messages_phase(
                     .bind(channel_id)
                     .fetch_optional(change.db())
                     .await?;
+                    if root_uuid.is_none() {
+                        state.report.orphan_replies += 1;
+                        push_issue(
+                            &mut state.report.issues,
+                            &mut state.report.issues_truncated,
+                            ImportIssueKind::OrphanThreadReply,
+                            format!("{}:{}", target.slack_channel_id, msg.ts),
+                            "Imported thread reply as a channel message because its parent message was not found.".to_owned(),
+                        );
+                    }
                     root_uuid.map(MessageId)
                 } else {
                     None
@@ -1735,7 +1967,7 @@ async fn run_messages_phase(
                     let (thumb_key, thumb_mime, thumb_size) = if let Some(ref tk) = pf.thumbnail_key {
                         if files::keep_key(change.db(), tk).await? {
                             kept_keys.insert(tk.clone());
-                            (Some(tk.clone()), pf.thumbnail_media_type, pf.thumbnail_size)
+                            (Some(tk.clone()), pf.thumbnail_media_type.clone(), pf.thumbnail_size)
                         } else {
                             (None, None, None)
                         }
@@ -1759,7 +1991,7 @@ async fn run_messages_phase(
                     .bind(pos)
                     .bind(&pf.name)
                     .bind(pf.size)
-                    .bind(pf.media_type)
+                    .bind(&pf.media_type)
                     .bind(pf.kind)
                     .bind(pf.width)
                     .bind(pf.height)
@@ -1771,8 +2003,15 @@ async fn run_messages_phase(
                     .execute(change.db())
                     .await?;
                     if !pf.slack_file_id.is_empty() {
-                        upsert_mapping(change.db(), job.workspace, &state.cursor.slack_team_id, "file", &pf.slack_file_id, pf.file_id.0)
-                            .await?;
+                        insert_mapping_if_absent(
+                            change.db(),
+                            job.workspace,
+                            &state.cursor.slack_team_id,
+                            "file",
+                            &pf.slack_file_id,
+                            pf.file_id.0,
+                        )
+                        .await?;
                     }
                     state.report.files_imported += 1;
                     state.progress.files_imported += 1;
@@ -2099,12 +2338,89 @@ async fn upsert_mapping(
     Ok(())
 }
 
-/// Adds `members` to `channel_id` with `last_read = greatest(c.last_seq, 0)` and updates
-/// `channels.member_count` without logging any gateway events.
-async fn add_channel_members_quiet(db: &mut PgConnection, channel_id: ChannelId, members: &[MemberId]) -> Result<u64, ImportStop> {
-    if members.is_empty() {
+/// Inserts a Slack-to-Rivet ID mapping row only if no mapping exists yet for that key.
+async fn insert_mapping_if_absent(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    slack_team_id: &str,
+    entity_kind: &str,
+    slack_id: &str,
+    rivet_id: Uuid,
+) -> Result<(), ImportStop> {
+    sqlx::query(
+        "insert into import_mappings (workspace_id, slack_team_id, entity_kind, slack_id, rivet_id)
+         values ($1, $2, $3, $4, $5)
+         on conflict (workspace_id, slack_team_id, entity_kind, slack_id) do nothing",
+    )
+    .bind(workspace)
+    .bind(slack_team_id)
+    .bind(entity_kind)
+    .bind(slack_id)
+    .bind(rivet_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Adds only `(slack_channel_id, slack_user_id)` pairs that have never been imported before into
+/// `channel_id` with `last_read = greatest(c.last_seq, 0)` and records each pair in
+/// `import_mappings('channel_member', ...)` so people who later leave or are removed in Rivet are
+/// never added back on a repeat or newer import.
+async fn sync_imported_channel_members(
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    slack_team_id: &str,
+    slack_channel_id: &str,
+    channel_id: ChannelId,
+    slack_members: &[String],
+    user_map: &HashMap<String, MemberId>,
+) -> Result<u64, ImportStop> {
+    // Pair each mapped Slack user ID with its Rivet MemberId, deduplicating by Slack user ID.
+    let mut pairs: Vec<(String, MemberId)> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    for uid in slack_members {
+        if let Some(&member_id) = user_map.get(uid) {
+            let map_key = message_mapping_key(slack_channel_id, uid);
+            if seen_keys.insert(map_key.clone()) {
+                pairs.push((map_key, member_id));
+            }
+        }
+    }
+    if pairs.is_empty() {
         return Ok(0);
     }
+
+    let keys: Vec<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
+    let already_imported: HashSet<String> = sqlx::query_scalar(
+        "select slack_id
+           from import_mappings
+          where workspace_id = $1
+            and slack_team_id = $2
+            and entity_kind = 'channel_member'
+            and slack_id = any($3)",
+    )
+    .bind(workspace)
+    .bind(slack_team_id)
+    .bind(&keys)
+    .fetch_all(&mut *db)
+    .await?
+    .into_iter()
+    .collect();
+
+    let mut fresh_pairs: Vec<(String, MemberId)> = Vec::new();
+    let mut fresh_members: Vec<MemberId> = Vec::new();
+    for (map_key, member_id) in pairs {
+        if !already_imported.contains(&map_key) {
+            fresh_pairs.push((map_key, member_id));
+            fresh_members.push(member_id);
+        }
+    }
+    if fresh_pairs.is_empty() {
+        return Ok(0);
+    }
+
+    fresh_members.sort_unstable();
+    fresh_members.dedup();
     let added = sqlx::query(
         "insert into channel_members (channel_id, member_id, last_read)
          select c.id, m, greatest(c.last_seq, 0)
@@ -2113,15 +2429,19 @@ async fn add_channel_members_quiet(db: &mut PgConnection, channel_id: ChannelId,
          on conflict (channel_id, member_id) do nothing",
     )
     .bind(channel_id)
-    .bind(members)
+    .bind(&fresh_members)
     .execute(&mut *db)
     .await?
     .rows_affected();
     if added > 0 {
         sqlx::query("update channels set member_count = (select count(*) from channel_members where channel_id = $1) where id = $1")
             .bind(channel_id)
-            .execute(db)
+            .execute(&mut *db)
             .await?;
+    }
+
+    for (map_key, member_id) in fresh_pairs {
+        insert_mapping_if_absent(db, workspace, slack_team_id, "channel_member", &map_key, member_id.0).await?;
     }
     Ok(added)
 }
@@ -2471,17 +2791,171 @@ async fn prepare_one_file(
         file_id: FileId(timestamped_uuid_v7(created_at)),
         name: display_name,
         size,
-        media_type,
+        media_type: media_type.to_owned(),
         kind,
         width,
         height,
+        storage_key: blob_key,
+        thumbnail_key,
+        thumbnail_media_type: thumbnail_media_type.map(str::to_owned),
+        thumbnail_size,
+        uploader_slack_id: sf.user.clone(),
+        created_at,
+    })
+}
+
+/// Streams an existing object-storage key into a brand-new claimed destination key in constant
+/// memory, releasing the destination key if copying fails.
+async fn copy_storage_object(app: &App, source_key: &str, dest_prefix: &str) -> Option<String> {
+    let dest_key = Storage::new_key(dest_prefix);
+    if files::claim_key(app, &dest_key).await.is_err() {
+        return None;
+    }
+    let Ok(Some(mut stream)) = app.storage.get_stream(source_key, None).await else {
+        files::release_key(app, &dest_key).await;
+        return None;
+    };
+    let Ok(mut upload) = app.storage.start_upload(&dest_key) else {
+        files::release_key(app, &dest_key).await;
+        return None;
+    };
+    while let Some(chunk) = stream.next().await {
+        let Ok(bytes) = chunk else {
+            upload.abort().await;
+            files::release_key(app, &dest_key).await;
+            return None;
+        };
+        if upload.write(bytes).await.is_err() {
+            upload.abort().await;
+            files::release_key(app, &dest_key).await;
+            return None;
+        }
+    }
+    if upload.finish().await.is_err() {
+        files::release_key(app, &dest_key).await;
+        return None;
+    }
+    Some(dest_key)
+}
+
+/// Copies a file already prepared earlier in the same batch into fresh storage keys so a second
+/// message referencing the same Slack file keeps its own independent attachment.
+async fn copy_prepared_file(app: &App, prior: &PreparedFile, sf: &SlackFile, now: Timestamp) -> FilePrepOutcome {
+    let label_id = file_label_id(sf);
+    let Some(blob_key) = copy_storage_object(app, &prior.storage_key, "blobs").await else {
+        return FilePrepOutcome::Failed(ImportIssue {
+            kind: ImportIssueKind::FileFailed,
+            location: format!("file:{label_id}"),
+            reason: "Could not copy shared file bytes for this message.".to_owned(),
+        });
+    };
+    let (thumbnail_key, thumbnail_media_type, thumbnail_size) = if let Some(ref src_thumb) = prior.thumbnail_key {
+        match copy_storage_object(app, src_thumb, "thumbs").await {
+            Some(tk) => (Some(tk), prior.thumbnail_media_type.clone(), prior.thumbnail_size),
+            None => (None, None, None),
+        }
+    } else {
+        (None, None, None)
+    };
+    let created_unix = if sf.created > 0 { sf.created } else { sf.timestamp };
+    let created_at = unix_or_now(created_unix, now);
+    FilePrepOutcome::Prepared(PreparedFile {
+        slack_file_id: sf.id.clone(),
+        file_id: FileId(timestamped_uuid_v7(created_at)),
+        name: prior.name.clone(),
+        size: prior.size,
+        media_type: prior.media_type.clone(),
+        kind: prior.kind,
+        width: prior.width,
+        height: prior.height,
+        storage_key: blob_key,
+        thumbnail_key,
+        thumbnail_media_type,
+        thumbnail_size,
+        uploader_slack_id: sf.user.clone().or_else(|| prior.uploader_slack_id.clone()),
+        created_at,
+    })
+}
+
+/// Row loaded from `files` when copying an already-imported Slack file for a second message.
+#[derive(sqlx::FromRow)]
+struct ExistingFileRow {
+    /// Display filename.
+    name: String,
+    /// Byte size.
+    size: i64,
+    /// Sniffed MIME type.
+    media_type: String,
+    /// Coarse file kind.
+    kind: FileKind,
+    /// Optional image width.
+    width: Option<i32>,
+    /// Optional image height.
+    height: Option<i32>,
+    /// Existing object-storage key for file bytes.
+    storage_key: String,
+    /// Optional existing thumbnail storage key.
+    thumbnail_key: Option<String>,
+    /// Optional existing thumbnail MIME type.
+    thumbnail_media_type: Option<String>,
+    /// Optional existing thumbnail byte size.
+    thumbnail_size: Option<i64>,
+    /// Original file creation timestamp.
+    created_at: jiff_sqlx::Timestamp,
+}
+
+/// Copies an already-imported `files` row into fresh object-storage keys when a second message
+/// shares the same Slack file ID. Returns `Ok(None)` if the original row no longer exists so the
+/// caller falls back to reading from the archive or downloading from Slack.
+async fn copy_existing_db_file(
+    app: &App,
+    workspace: WorkspaceId,
+    existing_file_id: FileId,
+    sf: &SlackFile,
+    now: Timestamp,
+) -> Result<Option<FilePrepOutcome>, ImportStop> {
+    let row: Option<ExistingFileRow> = sqlx::query_as(
+        "select name, size, media_type, kind, width, height,
+                storage_key, thumbnail_key, thumbnail_media_type, thumbnail_size, created_at
+           from files
+          where id = $1 and workspace_id = $2",
+    )
+    .bind(existing_file_id)
+    .bind(workspace)
+    .fetch_optional(&app.db)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let Some(blob_key) = copy_storage_object(app, &row.storage_key, "blobs").await else {
+        return Ok(None);
+    };
+    let (thumbnail_key, thumbnail_media_type, thumbnail_size) = if let Some(ref src_thumb) = row.thumbnail_key {
+        match copy_storage_object(app, src_thumb, "thumbs").await {
+            Some(tk) => (Some(tk), row.thumbnail_media_type, row.thumbnail_size),
+            None => (None, None, None),
+        }
+    } else {
+        (None, None, None)
+    };
+    let created_unix = if sf.created > 0 { sf.created } else { sf.timestamp };
+    let created_at = if created_unix > 0 { unix_or_now(created_unix, now) } else { row.created_at.to_jiff() };
+    Ok(Some(FilePrepOutcome::Prepared(PreparedFile {
+        slack_file_id: sf.id.clone(),
+        file_id: FileId(timestamped_uuid_v7(created_at)),
+        name: row.name,
+        size: row.size,
+        media_type: row.media_type,
+        kind: row.kind,
+        width: row.width,
+        height: row.height,
         storage_key: blob_key,
         thumbnail_key,
         thumbnail_media_type,
         thumbnail_size,
         uploader_slack_id: sf.user.clone(),
         created_at,
-    })
+    })))
 }
 
 /// Releases every storage key in `keys` back to the background sweep.
@@ -2849,48 +3323,73 @@ pub(crate) fn parse_slack_ts(raw: &str) -> Option<(i64, i32)> {
     Some((secs, usec))
 }
 
-/// Computes a strictly negative, timestamp-ordered [`EventSeq`] for an imported message.
-pub(crate) fn import_seq_for(secs: i64, usec: i32, tie: i64) -> EventSeq {
+/// Computes a strictly negative, timestamp-ordered [`EventSeq`] for an imported message using
+/// microsecond resolution without a stride so every sequence number fits safely inside JSON /
+/// IEEE-754's exact integer range (`-(2^53 - 1)..=-1`).
+pub(crate) fn import_seq_for(secs: i64, usec: i32) -> EventSeq {
     let clamped_secs = secs.clamp(MIN_UNIX_SECS, MAX_UNIX_SECS);
     let clamped_usec = i64::from(usec.clamp(0, 999_999));
     let ts_us = clamped_secs.saturating_mul(1_000_000).saturating_add(clamped_usec);
-    let raw = IMPORT_SEQ_BASE.saturating_add(ts_us.saturating_mul(IMPORT_SEQ_STRIDE)).saturating_add(tie.clamp(0, IMPORT_SEQ_STRIDE - 1));
-    EventSeq(raw.clamp(i64::MIN + 1, -1))
+    let raw = IMPORT_SEQ_BASE.saturating_add(ts_us);
+    EventSeq(raw.clamp(-MAX_SAFE_JSON_INT, -1))
 }
 
-/// Allocates a channel-unique negative [`EventSeq`] for `(secs, usec)`, bumping the tie-breaker if
-/// another imported message already occupies that exact slot in `channel_id`.
+/// Allocates a channel-unique negative [`EventSeq`] for `(secs, usec)`, picking the nearest free
+/// negative integer in `channel_id` within `-(2^53 - 1)..=-1` on a timestamp tie.
 async fn allocate_unique_import_seq(db: &mut PgConnection, channel_id: ChannelId, secs: i64, usec: i32) -> Result<EventSeq, ImportStop> {
-    let base = import_seq_for(secs, usec, 0);
-    let end = import_seq_for(secs, usec, IMPORT_SEQ_STRIDE - 1);
+    const WINDOW: i64 = 1024;
+    let base = import_seq_for(secs, usec).0;
+    let lo = base.saturating_sub(WINDOW).max(-MAX_SAFE_JSON_INT);
+    let hi = base.saturating_add(WINDOW).min(-1);
     let used: HashSet<EventSeq> = sqlx::query_scalar("select seq from messages where channel_id = $1 and seq >= $2 and seq <= $3")
         .bind(channel_id)
-        .bind(base)
-        .bind(end)
+        .bind(EventSeq(lo))
+        .bind(EventSeq(hi))
         .fetch_all(&mut *db)
         .await?
         .into_iter()
         .collect();
-    for tie in 0..IMPORT_SEQ_STRIDE {
-        let candidate = import_seq_for(secs, usec, tie);
-        if !used.contains(&candidate) {
-            return Ok(candidate);
+    if let Some(found) = nearest_free_seq(base, &used, WINDOW) {
+        return Ok(found);
+    }
+    // Fallback if >2048 messages shared the exact same microsecond: probe outward staying within
+    // the safe negative JSON integer range.
+    let mut delta = WINDOW + 1;
+    while base - delta >= -MAX_SAFE_JSON_INT || base + delta <= -1 {
+        for candidate in [base.saturating_add(delta), base.saturating_sub(delta)] {
+            if (-MAX_SAFE_JSON_INT..=-1).contains(&candidate) {
+                let taken: bool = sqlx::query_scalar("select exists(select from messages where channel_id = $1 and seq = $2)")
+                    .bind(channel_id)
+                    .bind(EventSeq(candidate))
+                    .fetch_one(&mut *db)
+                    .await?;
+                if !taken {
+                    return Ok(EventSeq(candidate));
+                }
+            }
+        }
+        delta = delta.saturating_add(1);
+    }
+    Ok(EventSeq(-MAX_SAFE_JSON_INT))
+}
+
+/// Returns the nearest negative [`EventSeq`] to `base` within `±window` and `-(2^53 - 1)..=-1`
+/// that is not present in `used`.
+fn nearest_free_seq(base: i64, used: &HashSet<EventSeq>, window: i64) -> Option<EventSeq> {
+    if !used.contains(&EventSeq(base)) {
+        return Some(EventSeq(base));
+    }
+    for delta in 1..=window {
+        let up = base.saturating_add(delta);
+        if (-MAX_SAFE_JSON_INT..=-1).contains(&up) && !used.contains(&EventSeq(up)) {
+            return Some(EventSeq(up));
+        }
+        let down = base.saturating_sub(delta);
+        if (-MAX_SAFE_JSON_INT..=-1).contains(&down) && !used.contains(&EventSeq(down)) {
+            return Some(EventSeq(down));
         }
     }
-    // Fallback if >100 messages shared the exact same microsecond: step down to the nearest free slot.
-    let mut seq = base.0.saturating_sub(1);
-    while seq > i64::MIN + 1 {
-        let taken: bool = sqlx::query_scalar("select exists(select from messages where channel_id = $1 and seq = $2)")
-            .bind(channel_id)
-            .bind(EventSeq(seq))
-            .fetch_one(&mut *db)
-            .await?;
-        if !taken {
-            return Ok(EventSeq(seq));
-        }
-        seq = seq.saturating_sub(1);
-    }
-    Ok(EventSeq(i64::MIN + 1))
+    None
 }
 
 /// Converts `(secs, usec)` into a [`Timestamp`], falling back to `fallback` if out of range.
@@ -3125,19 +3624,40 @@ mod tests {
 
     use super::*;
 
-    /// Confirms imported negative sequence numbers preserve chronological order and stay below zero.
+    /// Confirms imported negative sequence numbers preserve chronological order, stay strictly
+    /// negative, fit within IEEE-754's exact 53-bit integer range, and pick the nearest free slot
+    /// on timestamp ties.
     #[test]
-    fn import_seq_orders_chronologically_below_zero() {
+    fn import_seq_orders_chronologically_and_fits_in_2_pow_53() {
+        let max_safe = (1_i64 << 53) - 1;
         let (s1, u1) = parse_slack_ts("1600000000.000100").unwrap();
         let (s2, u2) = parse_slack_ts("1600000000.000200").unwrap();
         let (s3, u3) = parse_slack_ts("1750000000.000000").unwrap();
-        let q1 = import_seq_for(s1, u1, 0);
-        let q1_tie = import_seq_for(s1, u1, 1);
-        let q2 = import_seq_for(s2, u2, 0);
-        let q3 = import_seq_for(s3, u3, 0);
-        assert!(q1 < q1_tie && q1_tie < q2 && q2 < q3);
-        assert!(q3 < EventSeq::ZERO);
-        assert!(q1 > EventSeq(i64::MIN));
+        let q_min = import_seq_for(MIN_UNIX_SECS, 0);
+        let q1 = import_seq_for(s1, u1);
+        let q2 = import_seq_for(s2, u2);
+        let q3 = import_seq_for(s3, u3);
+        let q_max = import_seq_for(MAX_UNIX_SECS, 999_999);
+
+        assert!(q_min < q1 && q1 < q2 && q2 < q3 && q3 < q_max);
+        for q in [q_min, q1, q2, q3, q_max] {
+            assert!(q.0 < 0, "imported seq must be negative: {}", q.0);
+            assert!(q.0.abs() <= max_safe, "imported seq {} exceeds 2^53 - 1", q.0);
+        }
+
+        // Tie resolution picks the nearest free negative integer within ±2^53.
+        let mut used = HashSet::from([q1]);
+        let tie1 = nearest_free_seq(q1.0, &used, 16).unwrap();
+        assert_eq!(tie1, EventSeq(q1.0 + 1));
+        assert!(tie1.0.abs() <= max_safe);
+        used.insert(tie1);
+        let tie2 = nearest_free_seq(q1.0, &used, 16).unwrap();
+        assert_eq!(tie2, EventSeq(q1.0 - 1));
+        assert!(tie2.0.abs() <= max_safe);
+
+        // Tie at the top boundary (-1) steps downward to -2 so seq stays negative.
+        let top_used = HashSet::from([EventSeq(-1)]);
+        assert_eq!(nearest_free_seq(-1, &top_used, 16), Some(EventSeq(-2)));
     }
 
     /// Confirms Slack mentions, channel links, broadcast tags, dates, links, and code blocks convert cleanly.

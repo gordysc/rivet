@@ -1078,9 +1078,14 @@ async fn unfollow(app: App, actor: Actor, req: Unfollow) -> Result<ThreadState> 
 async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<ThreadState> {
     let (mut change, actor) = Change::begin(&app, actor).await?;
     access(change.db(), &actor, req.channel).await?;
-    let _ = find_root(change.db(), req.channel, req.thread).await?;
-    // Reading ahead of the log would hide replies nobody has written yet.
-    let read = req.seq.clamp(EventSeq::ZERO, change.position());
+    let (root_seq, _) = find_root(change.db(), req.channel, req.thread).await?;
+    // Allow negative read positions in threads containing imported history, while still clamping
+    // non-imported threads at 0 and never reading ahead of the workspace log.
+    let min_reply: Option<EventSeq> =
+        sqlx::query_scalar("select min(seq) from messages where thread_id = $1").bind(req.thread).fetch_one(change.db()).await?;
+    let earliest = min_reply.map_or(root_seq, |reply_seq| root_seq.min(reply_seq));
+    let floor = if earliest.0 < 0 { EventSeq(earliest.0.saturating_sub(1)) } else { EventSeq::ZERO };
+    let read = req.seq.clamp(floor, change.position());
 
     let existing: Option<(bool, EventSeq)> =
         sqlx::query_as("select following, last_read from thread_follows where member_id = $1 and thread_id = $2")

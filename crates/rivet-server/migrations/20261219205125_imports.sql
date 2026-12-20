@@ -26,8 +26,9 @@ create table workspace_imports (
     archive_name          text not null default 'export.zip',
     storage_key           text unique,
     archive_size_bytes    bigint not null check (archive_size_bytes >= 0),
-    slack_team_id         text not null default '',
-    download_files        boolean not null default false,
+    slack_team_id           text not null default '',
+    download_files          boolean not null default false,
+    skip_unverified_matches boolean not null default false,
     -- XChaCha20-Poly1305 ciphertext bound to `id`; never stored in clear text, cleared when finished.
     encrypted_slack_token bytea,
     check_report          jsonb,
@@ -69,7 +70,7 @@ create index workspace_imports_running on workspace_imports (workspace_id, lease
 create table import_mappings (
     workspace_id  uuid not null references workspaces on delete cascade,
     slack_team_id text not null,
-    entity_kind   text not null check (entity_kind in ('user', 'bot', 'channel', 'message', 'file', 'pin')),
+    entity_kind   text not null check (entity_kind in ('user', 'bot', 'channel', 'channel_member', 'message', 'file', 'pin')),
     slack_id      text not null,
     rivet_id      uuid not null,
     created_at    timestamptz not null default now(),

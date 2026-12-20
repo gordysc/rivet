@@ -207,8 +207,8 @@ impl ThreadStore {
             .filter(|e| e.root.replies.as_ref().is_some_and(|r| r.count > 0))
             .collect();
         entries.sort_by(|a, b| {
-            let a_seq = a.root.replies.as_ref().map_or(EventSeq::ZERO, |r| r.last_seq);
-            let b_seq = b.root.replies.as_ref().map_or(EventSeq::ZERO, |r| r.last_seq);
+            let a_seq = a.root.replies.as_ref().map_or(EventSeq(i64::MIN), |r| r.last_seq);
+            let b_seq = b.root.replies.as_ref().map_or(EventSeq(i64::MIN), |r| r.last_seq);
             b_seq.cmp(&a_seq).then_with(|| b.root.id.cmp(&a.root.id))
         });
         entries

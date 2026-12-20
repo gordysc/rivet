@@ -818,7 +818,17 @@ pub(super) async fn create(State(app): State<App>, req: Request) -> Response {
 
             if ws_id == default_ws && existing.is_none() {
                 if norm.active {
-                    let member_id = workspaces::add_member_with_guest(&mut change, ws_id, account_id, Role::Member, now, None, &[]).await?;
+                    let member_id = workspaces::add_member_with_guest(
+                        &mut change,
+                        ws_id,
+                        account_id,
+                        Role::Member,
+                        now,
+                        None,
+                        &[],
+                        workspaces::ClaimPolicy::VerifiedOnly,
+                    )
+                    .await?;
                     // Apply SCIM profile fields onto the newly created membership row.
                     apply_profile_fields_in_change(
                         &mut change,
@@ -845,26 +855,45 @@ pub(super) async fn create(State(app): State<App>, req: Request) -> Response {
                     )
                     .await?;
                 } else {
-                    let member_id = MemberId::new();
-                    let row: MemberRow = sqlx::query_as(concat!(
-                        "insert into members (id, workspace_id, account_id, role, display_name, full_name, title, phone,
-                                              time_zone, deactivated_at, deactivated_by, left_voluntarily, joined_at)
-                         values ($1, $2, $3, 'member', $4, $5, $6, $7, $8, $9, $10, false, $9)
-                         returning ",
-                        member_columns!()
-                    ))
-                    .bind(member_id)
-                    .bind(ws_id)
-                    .bind(account_id)
-                    .bind(&norm.display_name)
-                    .bind(&norm.full_name)
-                    .bind(&norm.title)
-                    .bind(&norm.phone)
-                    .bind(norm.time_zone.as_deref())
-                    .bind(now_sql)
-                    .bind(audit_actor)
-                    .fetch_one(change.db())
+                    let claimed = workspaces::claim_unclaimed_member_inactive(
+                        &mut change,
+                        ws_id,
+                        account_id,
+                        &norm.display_name,
+                        &norm.full_name,
+                        &norm.title,
+                        &norm.phone,
+                        norm.time_zone.as_deref(),
+                        audit_actor,
+                        now,
+                    )
                     .await?;
+                    let row: MemberRow = match claimed {
+                        Some(row) => row,
+                        None => {
+                            let member_id = MemberId::new();
+                            sqlx::query_as(concat!(
+                                "insert into members (id, workspace_id, account_id, role, display_name, full_name, title, phone,
+                                                      time_zone, deactivated_at, deactivated_by, left_voluntarily, joined_at)
+                                 values ($1, $2, $3, 'member', $4, $5, $6, $7, $8, $9, $10, false, $9)
+                                 returning ",
+                                member_columns!()
+                            ))
+                            .bind(member_id)
+                            .bind(ws_id)
+                            .bind(account_id)
+                            .bind(&norm.display_name)
+                            .bind(&norm.full_name)
+                            .bind(&norm.title)
+                            .bind(&norm.phone)
+                            .bind(norm.time_zone.as_deref())
+                            .bind(now_sql)
+                            .bind(audit_actor)
+                            .fetch_one(change.db())
+                            .await?
+                        }
+                    };
+                    let member_id = row.id;
                     members::announce(&mut change, row.into_member(now)).await?;
                     if let Some(actor_id) = audit_actor {
                         record_audit(
@@ -1565,7 +1594,17 @@ async fn apply_user_changes(
         let Some(before) = existing else {
             // Only reachable when reactivating a SCIM user who had no workspace membership yet.
             if desired_active == Some(true) {
-                let member_id = workspaces::add_member_with_guest(&mut change, ws_id, account_id, Role::Member, now, None, &[]).await?;
+                let member_id = workspaces::add_member_with_guest(
+                    &mut change,
+                    ws_id,
+                    account_id,
+                    Role::Member,
+                    now,
+                    None,
+                    &[],
+                    workspaces::ClaimPolicy::VerifiedOnly,
+                )
+                .await?;
                 apply_profile_fields_in_change(
                     &mut change,
                     ws_id,

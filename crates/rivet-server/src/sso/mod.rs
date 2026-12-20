@@ -1663,7 +1663,17 @@ async fn complete_sso_identity(
 
     if let Some((&first_ws, rest_ws)) = join_workspaces.split_first() {
         let mut change = Change::within(app, tx, first_ws).await?;
-        let member_id = workspaces::add_member_with_guest(&mut change, first_ws, account_id, Role::Member, now, None, &[]).await?;
+        let member_id = workspaces::add_member_with_guest(
+            &mut change,
+            first_ws,
+            account_id,
+            Role::Member,
+            now,
+            None,
+            &[],
+            workspaces::ClaimPolicy::VerifiedOnly,
+        )
+        .await?;
         record_audit(
             &mut change,
             first_ws,
@@ -1677,7 +1687,17 @@ async fn complete_sso_identity(
         .await?;
         for &ws_id in rest_ws {
             change.advance_workspace(ws_id).await?;
-            let member_id = workspaces::add_member_with_guest(&mut change, ws_id, account_id, Role::Member, now, None, &[]).await?;
+            let member_id = workspaces::add_member_with_guest(
+                &mut change,
+                ws_id,
+                account_id,
+                Role::Member,
+                now,
+                None,
+                &[],
+                workspaces::ClaimPolicy::VerifiedOnly,
+            )
+            .await?;
             record_audit(
                 &mut change,
                 ws_id,

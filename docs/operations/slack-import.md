@@ -37,7 +37,8 @@ Call `imports.check` with the import ID. Rivet reads the archive as a stream and
 The response reports:
 
 - Counts of users, bots, deleted accounts, public channels, private channels, direct messages, group messages, daily files, messages, and files.
-- Existing workspace members whose email matches a user in `users.json`.
+- Existing verified workspace members whose email matches a user in `users.json`.
+- Existing workspace members whose unverified email matches a user in `users.json`.
 - Channel names that clash with existing Rivet channels, and whether Rivet will merge or rename each one.
 - Archive items and Slack features that Rivet will not import.
 - Non-fatal JSON problems found in individual archive entries.
@@ -48,6 +49,7 @@ Call `imports.start` with the import ID.
 
 - To import files bundled in the archive, leave `download_files` set to `false`.
 - To download remote Slack file links, set `download_files` to `true` and pass a `slack_token`.
+- If `imports.check` reports unverified email matches, ask those members to verify their email first. Alternatively, set `skip_unverified_matches` to `true` to leave those members out of email matching.
 
 > **Caution:** Configure `RIVET_SECRET_KEY` on the server before you pass `slack_token`. Rivet refuses to store a Slack token in clear text.
 
@@ -62,9 +64,9 @@ Rivet encrypts `slack_token` with `RIVET_SECRET_KEY`, never logs or returns it, 
 
 ### 5. Repeat with a newer archive
 
-To bring over newer Slack activity, upload the newer ZIP archive and run `imports.start`. Rivet keeps a mapping table from each Slack team, user, bot, channel, message `ts`, pin, and file to its Rivet ID.
+To bring over newer Slack activity, upload the newer ZIP archive and run `imports.start`. Rivet keeps a mapping table from each Slack team, user, bot, channel, channel-member pair, message `ts`, pin, and file to its Rivet ID.
 
-A second run imports only new items and never overwrites messages, profiles, channels, or pins that people changed in Rivet.
+A second run imports only new items and never overwrites messages, profiles, channels, or pins that people changed in Rivet. Rivet also remembers every imported channel-member pair, so a repeat run never adds back a person who left or was removed from a channel.
 
 ### 6. Delete the archive
 
@@ -72,15 +74,17 @@ After the import finishes, call `imports.delete` to remove the import record and
 
 ## Imported people and sign-in security
 
-- **Matched by email:** If a Slack user's email matches an existing member of the workspace, Rivet maps their history to that member and leaves their profile unchanged.
-- **New people:** If no member matches, Rivet creates an unclaimed member without a login account or password. Rivet sends no email and no invite.
-- **Claim an account:** An unclaimed member cannot sign in until an admin invites them to the workspace or single sign-on matches their verified email. Once claimed, they inherit their imported history and channels.
+- **Matched by verified email:** Rivet matches a Slack user to an existing member only when that member's account email is verified. Rivet leaves their existing profile unchanged.
+- **Unverified existing members:** If a Slack user's email matches an existing member whose email is not verified, `imports.check` reports the match and `imports.start` refuses to run. Ask those members to verify their email first, or start the import with `skip_unverified_matches` set to `true`. When you skip unverified matches, Rivet imports each affected Slack user as a separate unlinked placeholder member with no import email so the unverified account never gains access to their channels or direct messages.
+- **New people:** If no verified member matches, Rivet creates an unclaimed member without a login account or password. Rivet sends no email and no invite.
+- **Claim an account:** An unclaimed member cannot sign in until an admin invites them or single sign-on or SCIM matches their verified email. To claim an unclaimed member, the joining account must have a verified email, or an admin must send an email invite directly to that exact address. Otherwise Rivet refuses the invite before using it and never creates a second member beside the unclaimed one.
+- **Guest claims:** If an imported non-guest member claims an account through a guest invite, Rivet removes their other channels, direct messages, and group messages. The guest keeps only the channels named in the invite.
 - **Deleted users and bots:** Deleted Slack users import as deactivated members. Slack bots and bot messages import as bot members with their shown name.
 
 ## Channel name clashes
 
-- **Same visibility:** If a Slack public channel matches an existing Rivet public channel (such as `#general`), Rivet merges imported history into the existing channel and leaves its topic, purpose, and archive state unchanged. The same rule applies when two private channels match.
-- **Different visibility:** If a Slack private channel clashes with an existing Rivet public channel, Rivet creates a new private channel with a `-imported` suffix so private history never leaks into a public channel.
+- **Public with public:** If a Slack public channel matches an existing Rivet public channel (such as `#general`), Rivet merges imported history into the existing channel and leaves its topic, purpose, and archive state unchanged.
+- **Private channels never merge by name:** Rivet never merges a Slack private channel into an existing Rivet channel by name, even if the existing channel is also private. On any name clash, Rivet creates a separate private channel with a `-imported` suffix so separate groups never read each other's history.
 
 ## Order, unread counts, search, compliance, and open clients
 

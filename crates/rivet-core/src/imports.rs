@@ -127,6 +127,12 @@ pub enum ImportIssueKind {
     MessageTruncated,
     /// A user entry had a duplicate email or missing fields and was adjusted.
     UserAdjusted,
+    /// A Slack user's email matched an existing workspace member whose email is not verified.
+    UnverifiedEmailMatch,
+    /// A private Slack channel was renamed so it never merges with an existing channel.
+    ChannelRenamed,
+    /// A thread reply's parent message was missing, so it was kept as a normal channel message.
+    OrphanThreadReply,
     /// A channel folder did not match any conversation manifest entry.
     OrphanChannel,
     /// Another non-fatal problem noted without stopping the import.
@@ -150,15 +156,15 @@ pub struct ImportIssue {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClashResolution {
-    /// Both channels have the same visibility, so history merges into the existing channel without
-    /// changing its topic, purpose, or archive state.
+    /// Both channels are public, so history merges into the existing channel without changing its
+    /// topic, purpose, or archive state.
     Merge,
-    /// Visibility differs (such as private Slack vs public Rivet), so the import creates a new
-    /// channel with a disambiguated name to protect privacy.
+    /// At least one channel is private, so the import creates a new channel with a disambiguated
+    /// name and never merges private history by name.
     Rename,
 }
 
-/// A Slack user whose email matches an existing member of this workspace.
+/// A Slack user whose email matches an existing verified member of this workspace.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MatchedUser {
     /// Slack user identifier from `users.json`.
@@ -167,6 +173,19 @@ pub struct MatchedUser {
     pub email: String,
     /// Existing Rivet member ID that will own this user's imported history.
     pub member_id: MemberId,
+}
+
+/// An existing workspace member whose unverified account email matches a Slack user in `users.json`.
+///
+/// Rivet never grants Slack channels or direct messages to an account with an unverified email.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnverifiedUserMatch {
+    /// Slack user identifier from `users.json`.
+    pub slack_id: String,
+    /// Existing Rivet member ID whose account email is not verified.
+    pub member_id: MemberId,
+    /// Display name of the existing Rivet member.
+    pub display_name: String,
 }
 
 /// A Slack channel whose name clashes with an existing channel in this workspace.
@@ -235,12 +254,20 @@ pub struct ImportCheck {
     /// Counts of people, channels, days, messages, and files found in the archive.
     #[serde(default)]
     pub counts: ImportCheckCounts,
-    /// Existing workspace members matched by email (capped at [`MAX_CHECK_MATCHED_USERS`]).
+    /// Existing verified workspace members matched by email (capped at [`MAX_CHECK_MATCHED_USERS`]).
     #[serde(default)]
     pub matched_users: Vec<MatchedUser>,
-    /// Total count of email-matched users (may exceed `matched_users.len()` when capped).
+    /// Total count of verified email-matched users (may exceed `matched_users.len()` when capped).
     #[serde(default)]
     pub matched_users_total: u64,
+    /// Existing workspace members whose unverified email matches a Slack user (capped at
+    /// [`MAX_CHECK_MATCHED_USERS`]). Ask these members to verify their email first, or start with
+    /// `skip_unverified_matches: true` to leave them out of email matching.
+    #[serde(default)]
+    pub unverified_matches: Vec<UnverifiedUserMatch>,
+    /// Total count of Slack users whose email matches an existing unverified workspace member.
+    #[serde(default)]
+    pub unverified_matches_total: u64,
     /// Channel names that clash with existing channels (capped at [`MAX_CHECK_CHANNEL_CLASHES`]).
     #[serde(default)]
     pub channel_clashes: Vec<ChannelClash>,
@@ -273,10 +300,11 @@ pub struct ImportReport {
     /// New channels, DMs, or group messages created.
     #[serde(default)]
     pub channels_created: u64,
-    /// Slack channels merged into existing same-kind channels or DMs.
+    /// Slack channels merged into existing public channels or matching direct messages.
     #[serde(default)]
     pub channels_merged: u64,
-    /// Slack channels renamed because their name clashed with a different-kind channel.
+    /// Slack channels renamed because their name clashed with an existing channel (private channels
+    /// never merge by name).
     #[serde(default)]
     pub channels_renamed: u64,
     /// New messages imported into Rivet.
@@ -285,6 +313,9 @@ pub struct ImportReport {
     /// Messages skipped (already imported on an earlier run, legal-hold snapshots, or unsupported).
     #[serde(default)]
     pub messages_skipped: u64,
+    /// Thread replies kept as normal channel messages because their parent message was missing.
+    #[serde(default)]
+    pub orphan_replies: u64,
     /// Reactions imported.
     #[serde(default)]
     pub reactions_imported: u64,
@@ -393,6 +424,11 @@ pub struct StartImport {
     /// Optional override for the Slack team identifier used to deduplicate repeated runs.
     #[serde(default)]
     pub source_team: Option<String>,
+    /// Leave Slack users whose email matches an unverified workspace member out of email matching
+    /// instead of refusing to start. Those Slack users import as unlinked placeholder members with
+    /// no import email so the unverified account never gains access to their channels or messages.
+    #[serde(default)]
+    pub skip_unverified_matches: bool,
 }
 method!(StartImport, "imports.start" => WorkspaceImport);
 
