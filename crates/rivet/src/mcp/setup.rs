@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::policy::{Agent, Level, Target, closed};
 use super::{local, protocol};
@@ -43,6 +44,7 @@ impl Client {
     /// Where the person puts the copied text.
     pub(crate) const fn advice(self) -> &'static str {
         match self {
+            Self::ClaudeCode | Self::Codex if cfg!(windows) => "Run this command in PowerShell.",
             Self::ClaudeCode | Self::Codex => "Run this command in a terminal.",
             Self::ClaudeDesktop => {
                 "Open Settings > Developer > Edit config. Add these lines to the file, then restart Claude Desktop. If the file already has \"mcpServers\", add only the \"rivet\" part."
@@ -66,14 +68,23 @@ impl Client {
     }
 }
 
-/// Writes a path as one word of a command. Windows shells use double quotes, and no Windows path can
-/// hold one. Other shells take everything between single quotes as it is, except a single quote.
+/// Writes a path as one word of a command, for PowerShell on Windows and a POSIX shell elsewhere.
+///
+/// Both take everything between single quotes as it is, except a single quote. PowerShell also ends
+/// the text at a curly single quote, and reads two of any kind as one.
 fn quoted(path: &Path, windows: bool) -> String {
     let text = path.to_string_lossy();
     if text.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:".contains(c) || (windows && c == '\\')) {
         text.into_owned()
     } else if windows {
-        format!("\"{text}\"")
+        let mut word = String::from("'");
+        for c in text.chars() {
+            if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
+                word.push(c);
+            }
+            word.push(c);
+        }
+        word + "'"
     } else {
         format!("'{}'", text.replace('\'', r"'\''"))
     }
@@ -124,6 +135,8 @@ pub(super) const BAD_NAME: &str = "Its name is longer than 80 characters or has 
 const BUSY: &str = "Rivet is open, but it does not answer. Wait a moment and try again. If that does not help, restart Rivet.";
 
 /// What an agent would find now. The window and `rivet mcp --check` both show this.
+///
+/// Any program under this account can ask, without a grant. So this says nothing about a workspace.
 pub(super) fn report(app: &App) -> Connection {
     if !app.preferences.mcp {
         return Connection::failed("Local agents are off. Turn on \"Allow local agents\" in Preferences > Agents.");
@@ -147,10 +160,16 @@ pub(super) fn report(app: &App) -> Connection {
             message.push_str(&format!("{} connected last, at {}. {access}", agent.name, time::clock(*at, &app.zone)));
         }
     }
-    if Target::current(app).workspace.is_some_and(|workspace| closed(app, workspace)) {
-        message.push_str(" An owner turned agents off in the open workspace.");
-    }
     Connection { ready: true, message }
+}
+
+/// The report for the person at the window, who may also know what the owners chose.
+pub(super) fn local_report(app: &App) -> Connection {
+    let mut found = report(app);
+    if found.ready && Target::current(app).workspace.is_some_and(|workspace| closed(app, workspace)) {
+        found.message.push_str(" An owner turned agents off in the open workspace.");
+    }
+    found
 }
 
 /// Says what to do when nothing answers on the local endpoint.
@@ -166,29 +185,59 @@ fn advice(error: &io::Error) -> &'static str {
     }
 }
 
-/// Opens the local endpoint as an agent does, then closes it.
+/// Opens the local endpoint as an agent does, and waits until the app answers.
 ///
 /// # Errors
 /// Returns advice if nothing answers or if the endpoint is not safe.
 async fn reach() -> Result<(), &'static str> {
-    local::connect().await.map(drop).map_err(|error| advice(&error))
+    let stream = local::connect().await.map_err(|error| advice(&error))?;
+    greeted(stream).await
+}
+
+/// Asks for a report and waits for the start of any answer. An open connection alone proves nothing,
+/// because the app accepts one before it looks for a free place.
+///
+/// # Errors
+/// Returns advice if the app closes the connection or sends nothing in time.
+async fn greeted(mut stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<(), &'static str> {
+    let ask = async {
+        stream.write_all(protocol::check_request().as_bytes()).await?;
+        stream.read_u8().await
+    };
+    match tokio::time::timeout(super::BRIDGE_DRAIN_TIMEOUT, ask).await {
+        Ok(Ok(_)) => Ok(()),
+        // The app closes a connection of its own window only when every place is taken.
+        Ok(Err(_)) => Err(TOO_MANY),
+        Err(_) => Err(BUSY),
+    }
+}
+
+/// Answers the test of the window without a report, which the window can make itself.
+///
+/// It then reads until the window closes its end, because Windows can lose an answer that nobody has
+/// read yet.
+pub(super) async fn greet(mut read: impl AsyncRead + Unpin, mut write: impl AsyncWrite + Unpin) {
+    // A window that stopped waiting needs no answer, so an error changes nothing.
+    if write.write_all(b"\n").await.is_ok() {
+        let _ = tokio::io::copy(&mut read, &mut tokio::io::sink()).await;
+    }
 }
 
 /// Tests the endpoint for the window. The button and the action both use this path.
 pub(crate) fn test(app: &mut App, done: impl FnOnce(&mut App, Connection) + Send + 'static) {
     if !app.preferences.mcp {
-        let off = report(app);
+        let off = local_report(app);
         return done(app, off);
     }
     app.backend.spawn(reach(), move |app, result| {
-        let found = result.map_or_else(Connection::failed, |()| report(app));
+        let found = result.map_or_else(Connection::failed, |()| local_report(app));
         done(app, found);
     });
 }
 
 /// Tests the endpoint from a terminal, and asks the app what it knows.
 pub(super) async fn check() -> Connection {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, BufReader};
     let mut stream = match local::connect().await {
         Ok(stream) => stream,
         Err(error) => return Connection::failed(advice(&error)),
@@ -225,10 +274,26 @@ mod tests {
             ("/Applications/My Apps/Rivet.app/Contents/MacOS/rivet", false, "'/Applications/My Apps/Rivet.app/Contents/MacOS/rivet'"),
             ("/home/o'neil/$x/rivet", false, r"'/home/o'\''neil/$x/rivet'"),
             (r"C:\Rivet\rivet.exe", true, r"C:\Rivet\rivet.exe"),
-            (r"C:\Program Files\Rivet\rivet.exe", true, r#""C:\Program Files\Rivet\rivet.exe""#),
+            (r"C:\Program Files\Rivet\rivet.exe", true, r"'C:\Program Files\Rivet\rivet.exe'"),
+            (r"C:\Apps\$team\`$(x)\rivet.exe", true, r"'C:\Apps\$team\`$(x)\rivet.exe'"),
+            ("C:\\o'neil\\\u{2019}s\\rivet.exe", true, "'C:\\o''neil\\\u{2019}\u{2019}s\\rivet.exe'"),
         ] {
             assert_eq!(quoted(Path::new(path), windows), expected);
         }
+    }
+
+    /// The window needs an answer. A connection that the app drops at once is not a success.
+    #[tokio::test]
+    async fn an_open_connection_is_not_enough() {
+        let (window, app) = tokio::io::duplex(8);
+        drop(app);
+        assert_eq!(greeted(window).await, Err(TOO_MANY));
+
+        let (window, app) = tokio::io::duplex(8);
+        let (read, write) = tokio::io::split(app);
+        // `greet` ends only after `greeted` drops its side of the stream.
+        let (found, ()) = tokio::join!(greeted(window), greet(read, write));
+        assert_eq!(found, Ok(()));
     }
 
     /// The settings are JSON with the exact path, and each command ends with the bridge.

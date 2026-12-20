@@ -307,35 +307,37 @@ async fn serve_agents(listener: local::Listener, dispatch: Dispatch) -> io::Resu
             Some(_) = agents.join_next(), if !agents.is_empty() => {}
             stream = listener.accept() => {
                 let stream = stream?;
+                #[cfg(unix)]
+                let pid = stream.peer_cred().ok().and_then(|cred|cred.pid()).and_then(|p| u32::try_from(p).ok());
+                #[cfg(windows)]
+                let pid = stream.0.client_process_id().ok();
+                // The window also connects to itself to test the endpoint. That is no news about an agent.
+                let own = pid == Some(std::process::id());
                 if agents.len() < 32 {
                     let mut dispatch = dispatch.clone();
                     agents.spawn(async move {
-                        #[cfg(unix)]
-                        let pid = stream.peer_cred().ok().and_then(|cred|cred.pid()).and_then(|p| u32::try_from(p).ok());
-                        #[cfg(windows)]
-                        let pid = stream.0.client_process_id().ok();
-                        let program = match pid {
-                            Some(pid) => tokio::task::spawn_blocking(move || peer::program(pid)).await.ok().flatten(),
-                            None => None,
-                        };
-                        let Some(program) = program else {
-                            // The window also connects to itself to test the endpoint. It is not an agent.
-                            if pid != Some(std::process::id()) {
-                                dispatch.refuse(setup::UNKNOWN_PROGRAM);
-                            }
-                            return;
-                        };
-                        dispatch.program=program;
-                        dispatch.stream=Arc::new(Wait{window:dispatch.window.clone()});
                         #[cfg(windows)]
                         let (read, write) = (&stream.0, &stream.0);
                         #[cfg(unix)]
                         let mut stream = stream;
                         #[cfg(unix)]
                         let (read, write) = stream.split();
+                        let program = match pid {
+                            Some(pid) => tokio::task::spawn_blocking(move || peer::program(pid)).await.ok().flatten(),
+                            None => None,
+                        };
+                        let Some(program) = program else {
+                            // The system does not always name the program that started the app.
+                            if own {
+                                return setup::greet(read, write).await;
+                            }
+                            return dispatch.refuse(setup::UNKNOWN_PROGRAM);
+                        };
+                        dispatch.program=program;
+                        dispatch.stream=Arc::new(Wait{window:dispatch.window.clone()});
                         let _ = protocol::serve(read, write, Some(dispatch)).await;
                     });
-                } else {
+                } else if !own {
                     dispatch.refuse(setup::TOO_MANY);
                 }
             }

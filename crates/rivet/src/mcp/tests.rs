@@ -447,7 +447,10 @@ async fn a_test_names_the_last_agent() {
         says(&app, words);
     }
     owners_choose(&mut app, false);
-    says(&app, "An owner turned agents off");
+    // Only the person at the window learns this. Any program can ask for the other report.
+    let owners = "An owner turned agents off";
+    assert!(!report(&app).message.contains(owners));
+    assert!(setup::local_report(&app).message.contains(owners));
 
     // The terminal gets the same report over the stream, also for a blocked agent.
     let (control, changes) = watch::channel(None);

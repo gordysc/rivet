@@ -11,7 +11,7 @@ This is off until you turn it on. Rivet asks you before each new agent can read 
 1. In Rivet, open **Preferences > Agents**.
 2. Turn on **Allow local agents**.
 3. Choose your agent app. Copy the command or the settings that Rivet shows.
-4. Run the command, or put the settings in the file of your agent app.
+4. Run the command, or put the settings in the file of your agent app. On Windows, use PowerShell for the command.
 5. Start the agent. Rivet asks whether it may read. Press **Allow read only** or **Block**.
 6. To let the agent make changes, choose another level for it in **Preferences > Agents**.
 
@@ -32,7 +32,7 @@ rivet mcp --tools messages,channels,search
 
 Press **Test the connection** in **Preferences > Agents**. Rivet says whether agents can reach it, which agent connected last, and what that agent may do.
 
-This command prints the same report in a terminal. It exits with code 1 if agents cannot reach Rivet.
+This command prints the report in a terminal. It leaves out whether an owner turned agents off. It exits with code 1 if agents cannot reach Rivet.
 
 ```sh
 rivet mcp --check

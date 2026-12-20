@@ -142,8 +142,8 @@ The small `rivet-pipe` crate isolates these Windows calls. Rivet opens no TCP po
 An owner can turn agents off for a workspace. The app then treats it as a hidden workspace, but tells the agent why.
 The server stores this setting and cannot enforce it.
 
-Preferences > Agents and `rivet mcp --check` show the same report: whether the endpoint answers, and what the last agent did.
-The terminal gets the report over the socket without a grant. It names the last agent and nothing from a workspace.
+Preferences > Agents and `rivet mcp --check` show whether the endpoint answers, and what the last agent did.
+The terminal gets the report over the socket without a grant. It names the last agent and nothing from a workspace. Only the page also says that an owner turned agents off.
 
 `rivet mcp` keeps one connection open while the app is available. This lets the window show an idle agent.
 If the bridge starts offline, it answers discovery itself and tries a fresh connection for each later call.
