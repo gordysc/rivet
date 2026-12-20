@@ -683,6 +683,7 @@ fn list_row(app: &App, home: &Home, index: usize, m: &Metrics, compact: bool, k:
     // The time gives way to the actions in the same place, so nothing moves under the pointer.
     let when = text(about.when.clone()).font(k.ty.text_small).color(k.c.text_muted).help(about.when_long.clone());
     let actions = actions(home, item, active, k);
+    let actions = if active { actions } else { actions.group_opacity(0.0, 1.0) };
     let trailing = row()
         .w(m.trailing)
         .h_full()
@@ -738,7 +739,7 @@ fn tile(app: &App, home: &Home, index: usize, m: &Metrics, k: &Kit) -> El {
         .radius(k.radius.md)
         .fill(theme::tokens(k).raised)
         .border(1.0, k.c.border_base)
-        .child(actions(home, item, true, k));
+        .child(actions(home, item, active, k));
     let bar = if active { bar } else { bar.group_opacity(0.0, 1.0) };
 
     let mut shell =
@@ -786,9 +787,9 @@ fn open_button(item: &BrowserFile, index: usize, about: &Details) -> El {
         .on_press(move |s: &mut App, tx: &mut Tx| open_browser_item_in_viewer(s, index, tx))
 }
 
-/// Draws one file's actions as icons. They fade in with the pointer unless `shown`, and Tab reaches
-/// them only then.
-fn actions(home: &Home, item: &BrowserFile, shown: bool, k: &Kit) -> El {
+/// Draws one file's actions as icons. Tab reaches them only when the file is `active`. The caller
+/// hides them for any other file until the pointer is over it, and Tab must not stop on a hidden button.
+fn actions(home: &Home, item: &BrowserFile, active: bool, k: &Kit) -> El {
     let file = &item.file;
     let id = file.id;
     let origin = item.origin;
@@ -799,7 +800,7 @@ fn actions(home: &Home, item: &BrowserFile, shown: bool, k: &Kit) -> El {
                 s.show_file_in_channel(origin, tx);
             })
             .key(format!("files-browser-show-{id}"))
-            .focusable(shown),
+            .focusable(active),
         );
     }
     // The progress bar has its own way to stop, so a second download can't start beside it.
@@ -811,7 +812,7 @@ fn actions(home: &Home, item: &BrowserFile, shown: bool, k: &Kit) -> El {
                     s.download_workspace_file_from(target.clone(), origin, true);
                 })
                 .key(format!("files-browser-open-{id}"))
-                .focusable(shown),
+                .focusable(active),
             );
         }
         let target = file.clone();
@@ -820,10 +821,10 @@ fn actions(home: &Home, item: &BrowserFile, shown: bool, k: &Kit) -> El {
                 s.download_workspace_file_from(target.clone(), origin, false);
             })
             .key(format!("files-browser-dl-{id}"))
-            .focusable(shown),
+            .focusable(active),
         );
     }
-    if shown { bar } else { bar.group_opacity(0.0, 1.0) }
+    bar
 }
 
 /// Mounts the open menu of actions for one file, with the same actions as its icons and words for

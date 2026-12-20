@@ -444,6 +444,33 @@ fn file_browser_keyboard_selects_opens_menu_and_returns_from_viewer() {
     assert!(runtime.state.file_browser.open);
 }
 
+/// Tab stops on the actions of the selected file only. Those of other files are invisible, and there
+/// can be hundreds of them.
+#[test]
+fn file_browser_tab_skips_hidden_actions_in_both_layouts() {
+    for layout in [FileBrowserLayout::List, FileBrowserLayout::Grid] {
+        let mut runtime = window("file-browser");
+        let id = runtime.state.file_browser.items[1].file.id;
+        runtime.update(|app, tx| {
+            app.set_file_browser_layout(layout);
+            app.file_browser.selected = Some(id);
+            tx.focus(files_page::LIST_KEY, true);
+        });
+        settle(&mut runtime);
+
+        let mut reached = Vec::new();
+        for _ in 0..12 {
+            send_key(&mut runtime, Key::Tab, Mods::NONE);
+            let focused = runtime.elements().into_iter().find(|element| element.focused).and_then(|element| element.key);
+            let is_action = |key: &String| ["show", "open", "dl"].iter().any(|name| key.starts_with(&format!("files-browser-{name}-")));
+            reached.extend(focused.filter(is_action));
+        }
+        assert!(reached.contains(&format!("files-browser-dl-{id}")), "{layout:?}: Tab reaches the selected file's actions");
+        let hidden: Vec<_> = reached.iter().filter(|key| !key.ends_with(&id.to_string())).collect();
+        assert!(hidden.is_empty(), "{layout:?}: Tab stops on hidden buttons: {hidden:?}");
+    }
+}
+
 /// The menu of a file closes whenever that file leaves the page, so it can't act on another one or
 /// take an Escape while nothing shows. It stays open while its file stays.
 #[test]
