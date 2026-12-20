@@ -20,6 +20,7 @@ use crate::config::Config;
 use crate::gateway::{self, Hub};
 use crate::limits::{LimitRules, Limiter};
 use crate::links::{LinkPreviewOptions, LinkRuntime};
+use crate::lists::ListLimits;
 use crate::mail::Mailer;
 use crate::metrics::Metrics;
 use crate::ops::{Drain, DrainConfig};
@@ -29,8 +30,8 @@ use crate::sso::{SsoOptions, SsoRuntime};
 use crate::storage::Storage;
 use crate::totp::SecretKey;
 use crate::{
-    accounts, admin, apps, bookmarks, channels, drafts, emoji, files, groups, invites, links, members, messages, metrics, notify, ops,
-    pins, presence, reminders, saved, scheduled, search, sections, sso, threads, workspaces,
+    accounts, admin, apps, bookmarks, channels, drafts, emoji, files, groups, invites, links, lists, members, messages, metrics, notify,
+    ops, pins, presence, reminders, saved, scheduled, search, sections, sso, threads, workspaces,
 };
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
@@ -165,6 +166,8 @@ pub struct AppOptions {
     pub drain: DrainConfig,
     /// OpenID Connect settings, operator-verified domains, and outbound fetch policy.
     pub sso: SsoOptions,
+    /// Per-workspace and per-list limits enforced by [`crate::lists`].
+    pub list_limits: ListLimits,
 }
 
 impl Default for AppOptions {
@@ -184,6 +187,7 @@ impl Default for AppOptions {
             links: LinkPreviewOptions::default(),
             drain: DrainConfig::default(),
             sso: SsoOptions::default(),
+            list_limits: ListLimits::default(),
         }
     }
 }
@@ -229,6 +233,8 @@ pub struct App {
     pub drain: Arc<Drain>,
     /// OpenID Connect runtime, discovery and JWKS caches, and operator-verified domain map.
     pub sso: Arc<SsoRuntime>,
+    /// Per-workspace and per-list limits enforced by [`crate::lists`].
+    pub list_limits: ListLimits,
 }
 
 impl App {
@@ -306,6 +312,7 @@ impl App {
             metrics,
             drain,
             sso: Arc::new(SsoRuntime::new(options.sso)),
+            list_limits: options.list_limits,
         };
         // Clone the cheap shared handles into the spawned tasks so each future is `Send + 'static`.
         tokio::spawn(members::expire_statuses(app.clone()));
@@ -372,6 +379,7 @@ impl App {
         let rpc = drafts::routes(rpc);
         let rpc = files::routes(rpc);
         let rpc = links::routes(rpc);
+        let rpc = lists::routes(rpc);
         let rpc = emoji::routes(rpc);
         let rpc = sso::routes(rpc);
         let rpc = threads::routes(rpc);

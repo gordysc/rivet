@@ -808,6 +808,7 @@ mod tests {
                 "groups.",
                 "invites.",
                 "links.",
+                "lists.",
                 "notifications.",
                 "presence.",
                 "reminders.",

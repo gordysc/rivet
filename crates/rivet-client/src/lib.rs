@@ -8,6 +8,7 @@
 
 pub mod api;
 pub mod gateway;
+pub mod lists;
 pub mod sections;
 pub mod session;
 pub mod store;

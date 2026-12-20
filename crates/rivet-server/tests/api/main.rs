@@ -18,6 +18,7 @@ mod groups;
 mod harness;
 mod limits;
 mod links;
+mod lists;
 mod members;
 mod messages;
 mod notify;

@@ -127,7 +127,7 @@ impl From<FileRow> for File {
 
 /// A file row with its storage keys and sharing state.
 #[derive(Debug, sqlx::FromRow)]
-struct StoredFile {
+pub(crate) struct StoredFile {
     /// File identifier.
     id: FileId,
     /// Member who uploaded the file.
@@ -526,9 +526,9 @@ async fn load_readable(app: &App, actor: Actor, id: FileId) -> Result<StoredFile
 }
 
 /// Loads a file on an existing connection or transaction if `actor` may read it: shared in a
-/// channel they can read, shown in a forwarded message in a channel they can read, or their own
-/// unshared upload. Anything else is "not found".
-async fn load_readable_in(db: &mut PgConnection, actor: &Actor, id: FileId) -> Result<StoredFile> {
+/// channel they can read, shown in a forwarded message in a channel they can read, attached to a
+/// work-tracking list they can read, or their own unshared upload. Anything else is "not found".
+pub(crate) async fn load_readable_in(db: &mut PgConnection, actor: &Actor, id: FileId) -> Result<StoredFile> {
     let gone = || ApiError::not_found("That file doesn't exist.");
     let row: Option<StoredFile> = sqlx::query_as(
         "select id, uploaded_by, message_id, channel_id, name, size, media_type,
@@ -576,7 +576,10 @@ async fn load_readable_in(db: &mut PgConnection, actor: &Actor, id: FileId) -> R
         .fetch_one(&mut *db)
         .await?;
         if !via_forward {
-            return Err(gone().into());
+            let via_list = crate::lists::file_readable_via_list(&mut *db, actor, file.id).await?;
+            if !via_list {
+                return Err(gone().into());
+            }
         }
     }
     Ok(file)
@@ -880,6 +883,7 @@ async fn sweep_once_inner(
                   where message_id is null
                     and not exists (select from scheduled_message_files smf where smf.file_id = files.id)
                     and not exists (select from forwarded_files ff where ff.file_id = files.id)
+                    and not exists (select from list_item_values liv where liv.file_id = files.id)
                     and created_at <= now() - make_interval(secs => $1)
                     and not exists (select from workspaces w where w.icon_file_id = files.id)
                   order by created_at

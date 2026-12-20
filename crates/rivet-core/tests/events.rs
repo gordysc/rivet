@@ -68,6 +68,15 @@ stored_events!(
     EmojiAdded,
     EmojiUpdated,
     EmojiRemoved,
+    ListUpdated,
+    ListRemoved,
+    ListFieldsUpdated,
+    ListViewsUpdated,
+    ListItemUpdated,
+    ListItemDeleted,
+    ListCommentAdded,
+    ListCommentUpdated,
+    ListCommentDeleted,
 );
 
 /// Each stored event still decodes and keeps every value the server wrote.

@@ -587,6 +587,18 @@ impl App {
                 });
                 self.cache_boot(false);
             }
+            Event::ListUpdated { .. }
+            | Event::ListRemoved { .. }
+            | Event::ListFieldsUpdated { .. }
+            | Event::ListViewsUpdated { .. }
+            | Event::ListItemUpdated { .. }
+            | Event::ListItemDeleted { .. }
+            | Event::ListCommentAdded { .. }
+            | Event::ListCommentUpdated { .. }
+            | Event::ListCommentDeleted { .. } => {
+                // Work-tracking lists are fetched on demand; only advance the cached sequence.
+                self.cache_boot(false);
+            }
             Event::Unknown => {
                 // An unknown event from a newer server may have altered cached messages; clear
                 // cached timelines so saved content never lags behind the saved `seq`.

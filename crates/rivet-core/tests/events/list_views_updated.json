@@ -1,0 +1,32 @@
+{
+  "type": "list_views_updated",
+  "list": "019ae000-0000-7000-8000-000000000301",
+  "views": [
+    {
+      "id": "019ae000-0000-7000-8000-000000000331",
+      "list": "019ae000-0000-7000-8000-000000000301",
+      "name": "By status",
+      "kind": "board",
+      "group_by": "019ae000-0000-7000-8000-000000000311",
+      "filters": [
+        {
+          "kind": "completed",
+          "value": false
+        }
+      ],
+      "sort": {
+        "target": {
+          "kind": "title"
+        },
+        "direction": "asc"
+      },
+      "visible_fields": [
+        "019ae000-0000-7000-8000-000000000311"
+      ],
+      "position": 0,
+      "created_by": "019ae000-0000-7000-8000-000000000011",
+      "created_at": "2026-12-19T10:00:00Z",
+      "updated_at": "2026-12-19T10:05:00Z"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "type": "list_fields_updated",
+  "list": "019ae000-0000-7000-8000-000000000301",
+  "fields": [
+    {
+      "id": "019ae000-0000-7000-8000-000000000311",
+      "list": "019ae000-0000-7000-8000-000000000301",
+      "name": "Status",
+      "kind": "single_choice",
+      "allow_multiple": false,
+      "position": 0,
+      "options": [
+        {
+          "id": "019ae000-0000-7000-8000-000000000321",
+          "name": "In progress",
+          "color": "blue",
+          "position": 0
+        }
+      ]
+    }
+  ]
+}

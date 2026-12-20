@@ -9,7 +9,7 @@ use crate::auth::Actor;
 use crate::change::{Audience, Change};
 use crate::channels::{Access, access, announce, check_purpose, fetch};
 use crate::error::is_duplicate;
-use crate::{App, Result, groups, members, messages, reminders, scheduled};
+use crate::{App, Result, groups, lists, members, messages, reminders, scheduled};
 
 /// Trims and validates a channel topic against [`MAX_TOPIC`].
 fn check_topic(input: &str) -> Result<&str> {
@@ -181,6 +181,7 @@ pub(super) async fn make_private(app: App, actor: Actor, req: MakePrivate) -> Re
     let updated = fetch(change.db(), channel.id).await?;
     // Regulars outside the channel previously knew it existed; tell their copies to drop it.
     change.log(Audience::Outsiders(channel.id), &Event::ChannelDeleted { channel: channel.id }).await?;
+    lists::on_channel_made_private(&mut change, channel.id).await?;
     announce(&mut change, updated.clone()).await?;
     for group_id in affected_groups {
         groups::announce_by_id(&mut change, actor.workspace, group_id, now).await?;
@@ -239,10 +240,12 @@ pub(super) async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty>
     let now = reminders::pg_timestamp(now)?;
     scheduled::on_channel_deleted(&mut change, channel.id, now).await?;
     reminders::on_channel_deleted(&mut change, channel.id, now).await?;
+    let list_removals = lists::plan_channel_deleted(change.db(), actor.workspace, &channel).await?;
 
     // Rows that hang off a channel go by cascade, so anything stored outside the database (such as
     // files) must be queued for deletion here before removing the row.
     sqlx::query("delete from channels where id = $1").bind(channel.id).execute(change.db()).await?;
+    lists::announce_channel_deleted(&mut change, list_removals).await?;
     let event = Event::ChannelDeleted { channel: channel.id };
     if channel.kind == ChannelKind::Public {
         change.log(Audience::Regulars, &event).await?;

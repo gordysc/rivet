@@ -14,6 +14,7 @@ use crate::drafts::Draft;
 use crate::emoji::CustomEmoji;
 use crate::group::Group;
 use crate::links::LinkPreview;
+use crate::lists::{Field, ListComment, ListItem, ListView, WorkList};
 use crate::member::ScheduledStatus;
 use crate::message::Message;
 use crate::notify;
@@ -25,8 +26,8 @@ use crate::sections::{BuiltInSection, SectionMeta};
 use crate::thread::ThreadState;
 use crate::workspace::{Member, Workspace};
 use crate::{
-    ApiError, BookmarkId, ChannelId, EmojiId, EventSeq, GroupId, MemberId, MessageId, ReminderId, ScheduledMessageId, ScheduledStatusId,
-    SectionId,
+    ApiError, BookmarkId, ChannelId, EmojiId, EventSeq, GroupId, ListCommentId, ListId, ListItemId, MemberId, MessageId, ReminderId,
+    ScheduledMessageId, ScheduledStatusId, SectionId,
 };
 
 /// Something that changed for good. It's in the workspace's log, at one position.
@@ -294,6 +295,63 @@ pub enum Event {
         emoji: EmojiId,
         /// The short name that was removed.
         name: String,
+    },
+    /// A work-tracking list was created, updated, archived, unarchived, or shared with the receiver.
+    ListUpdated {
+        /// The list metadata as it is now.
+        list: WorkList,
+    },
+    /// A work-tracking list was deleted or the receiver lost access to it.
+    ListRemoved {
+        /// The list to drop from local state.
+        list: ListId,
+    },
+    /// The typed fields or choice options on a list changed.
+    ListFieldsUpdated {
+        /// The list whose schema changed.
+        list: ListId,
+        /// Complete list of fields in display order.
+        #[serde(default)]
+        fields: Vec<Field>,
+    },
+    /// The saved table or board views on a list changed.
+    ListViewsUpdated {
+        /// The list whose views changed.
+        list: ListId,
+        /// Complete list of views in display order.
+        #[serde(default)]
+        views: Vec<ListView>,
+    },
+    /// An item or subitem on a list was created, updated, moved, or completed.
+    ListItemUpdated {
+        /// The item as it is now.
+        item: ListItem,
+    },
+    /// An item or subitem on a list was deleted.
+    ListItemDeleted {
+        /// The list the item belonged to.
+        list: ListId,
+        /// The deleted item's ID.
+        item: ListItemId,
+    },
+    /// A comment was added to an item on a list.
+    ListCommentAdded {
+        /// The new comment.
+        comment: ListComment,
+    },
+    /// A comment on a list item was edited.
+    ListCommentUpdated {
+        /// The edited comment.
+        comment: ListComment,
+    },
+    /// A comment on a list item was deleted.
+    ListCommentDeleted {
+        /// The list owning the item.
+        list: ListId,
+        /// The item the comment belonged to.
+        item: ListItemId,
+        /// The deleted comment's ID.
+        comment: ListCommentId,
     },
     /// From a newer server. The position still counts.
     #[serde(other)]

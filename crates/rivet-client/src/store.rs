@@ -14,6 +14,7 @@ use rivet_core::emoji::{CustomEmoji, EmojiSource, MAX_ALIAS_DEPTH, is_builtin_na
 use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::group::Group;
 use rivet_core::links::{LinkPreview, MessageExpansion, message_links};
+use rivet_core::lists::{Field, ListAccess, ListComment, ListDetail, ListItem, ListSummary, ListView, WorkList};
 use rivet_core::member::{self, DndSchedule, Member, ScheduledStatus, Status};
 use rivet_core::message::{Anchor, Forwarded, History, HistoryOutput, Message, MessageKind, Post, Reaction};
 use rivet_core::notify;
@@ -24,11 +25,12 @@ use rivet_core::scheduled::{self, ScheduledMessage};
 use rivet_core::thread::{GetOutput as ThreadGetOutput, List as ThreadList, ListOutput as ThreadListOutput, ThreadEntry, ThreadState};
 use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceSettings};
 use rivet_core::{
-    ApiError, BookmarkId, ChannelId, EmojiId, ErrorCode, Event, EventSeq, FileId, GroupId, MemberId, MessageId, ReminderId,
-    ScheduledMessageId, ScheduledStatusId,
+    ApiError, BookmarkId, ChannelId, EmojiId, ErrorCode, Event, EventSeq, FileId, GroupId, ListId, ListItemId, MemberId, MessageId,
+    ReminderId, ScheduledMessageId, ScheduledStatusId,
 };
 use uuid::Uuid;
 
+use crate::lists::ListStore;
 use crate::sections::SectionStore;
 use crate::threads::ThreadStore;
 
@@ -132,6 +134,8 @@ pub struct Applied {
     pub scheduled_statuses: bool,
     /// One of the current member's drafts changed.
     pub drafts: bool,
+    /// A work-tracking list, its schema, views, items or comments changed.
+    pub list: Option<ListId>,
     /// A message that calls for the current member in an unmuted channel.
     pub notify: Option<Notify>,
     /// A personal reminder or saved item whose due time just fired.
@@ -1312,6 +1316,8 @@ pub struct Store {
     emoji: HashMap<String, CustomEmoji>,
     /// Bumped whenever [`Self::emoji`] changes so virtualized UI lists redraw.
     emoji_version: u64,
+    /// Bounded cache of work-tracking lists, schemas, views, items and comments.
+    lists: ListStore,
 }
 
 impl Store {
@@ -1431,6 +1437,7 @@ impl Store {
             emoji_event_seq: HashMap::new(),
             emoji,
             emoji_version: 0,
+            lists: ListStore::default(),
         })
     }
 
@@ -1509,6 +1516,87 @@ impl Store {
     #[must_use]
     pub const fn emoji_version(&self) -> u64 {
         self.emoji_version
+    }
+
+    /// Cached work-tracking lists ordered newest first.
+    #[must_use]
+    pub fn lists(&self) -> Vec<&WorkList> {
+        self.lists.lists()
+    }
+
+    /// Looks up one cached work-tracking list by ID.
+    #[must_use]
+    pub fn list(&self, id: ListId) -> Option<&WorkList> {
+        self.lists.list(id)
+    }
+
+    /// Returns the caller's last-known [`ListAccess`] for `id`, if loaded.
+    #[must_use]
+    pub fn list_access(&self, id: ListId) -> Option<ListAccess> {
+        self.lists.access(id)
+    }
+
+    /// Returns cached typed fields for `id` when its body is loaded.
+    #[must_use]
+    pub fn list_fields(&self, id: ListId) -> Option<&[Field]> {
+        self.lists.fields(id)
+    }
+
+    /// Returns cached saved views for `id` when its body is loaded.
+    #[must_use]
+    pub fn list_views(&self, id: ListId) -> Option<&[ListView]> {
+        self.lists.views(id)
+    }
+
+    /// Returns cached items for `id` sorted in manual ASCII rank order.
+    #[must_use]
+    pub fn list_items(&self, id: ListId) -> Vec<&ListItem> {
+        self.lists.items(id)
+    }
+
+    /// Looks up one cached [`ListItem`] in `list`.
+    #[must_use]
+    pub fn list_item(&self, list: ListId, item: ListItemId) -> Option<&ListItem> {
+        self.lists.item(list, item)
+    }
+
+    /// Returns cached comments for `(list, item)` oldest first when loaded.
+    #[must_use]
+    pub fn list_comments(&self, list: ListId, item: ListItemId) -> Option<&[ListComment]> {
+        self.lists.comments(list, item)
+    }
+
+    /// Number of work-tracking list metadata records currently cached in memory.
+    #[must_use]
+    pub fn cached_list_count(&self) -> usize {
+        self.lists.cached_list_count()
+    }
+
+    /// Number of open list bodies (schemas, views, items and comments) currently cached in memory.
+    #[must_use]
+    pub fn loaded_list_body_count(&self) -> usize {
+        self.lists.loaded_body_count()
+    }
+
+    /// Merges one page returned by `lists.list` taken at `seq` into the bounded list cache.
+    pub fn apply_lists_snapshot(&mut self, summaries: Vec<ListSummary>, seq: EventSeq) {
+        self.lists.apply_lists_snapshot(summaries, seq);
+    }
+
+    /// Loads or refreshes one list's metadata, fields and saved views returned by `lists.get`,
+    /// `lists.create`, or `lists.duplicate`.
+    pub fn apply_list_detail(&mut self, detail: ListDetail) {
+        self.lists.apply_list_detail(detail);
+    }
+
+    /// Merges one page returned by `lists.listItems` taken at `seq` into `list`'s bounded body.
+    pub fn apply_list_items_page(&mut self, list: ListId, items: Vec<ListItem>, seq: EventSeq) {
+        self.lists.apply_list_items_page(list, items, seq);
+    }
+
+    /// Merges one page returned by `lists.listComments` taken at `seq` into `(list, item)`'s cache.
+    pub fn apply_list_comments_page(&mut self, list: ListId, item: ListItemId, comments: Vec<ListComment>, seq: EventSeq) {
+        self.lists.apply_list_comments_page(list, item, comments, seq);
     }
 
     /// Looks up a visible custom emoji or alias by its [`EmojiId`].
@@ -2594,6 +2682,8 @@ impl Store {
                         if self.followed.on_became_guest(seq, &self.channels) {
                             applied.threads = true;
                         }
+                        let joined_ids: HashSet<ChannelId> = self.channels.keys().copied().collect();
+                        self.lists.on_became_guest(seq, &joined_ids);
                         self.guest_downgrade_at = Some(self.guest_downgrade_at.map_or(seq, |prev| prev.max(seq)));
                         self.confirmed_expansions.retain(|_, list| {
                             list.retain(|exp| self.channels.contains_key(&exp.channel));
@@ -2695,8 +2785,11 @@ impl Store {
                 let lost_access =
                     self.me.role == Role::Guest || self.channels.get(&channel).is_none_or(|e| e.channel.kind != ChannelKind::Public);
                 self.remove_channel(channel, seq, lost_access, &mut applied);
-                if lost_access && self.followed.on_channel_lost(seq, channel) {
-                    applied.threads = true;
+                if lost_access {
+                    if self.followed.on_channel_lost(seq, channel) {
+                        applied.threads = true;
+                    }
+                    self.lists.on_channel_lost(seq, channel);
                 }
             }
             Event::ChannelDeleted { channel } => {
@@ -2704,6 +2797,7 @@ impl Store {
                 if self.followed.on_channel_lost(seq, channel) {
                     applied.threads = true;
                 }
+                self.lists.on_channel_lost(seq, channel);
             }
             Event::MembershipUpdated { channel, membership } => {
                 if self.channels.contains_key(&channel) {
@@ -2965,6 +3059,46 @@ impl Store {
                 self.confirmed_emoji.remove(&emoji);
                 self.reconcile_emoji();
                 applied.emoji = true;
+            }
+            Event::ListUpdated { list } => {
+                let id = list.id;
+                self.lists.on_list_updated(seq, list);
+                applied.list = Some(id);
+            }
+            Event::ListRemoved { list } => {
+                self.lists.on_list_removed(seq, list);
+                applied.list = Some(list);
+            }
+            Event::ListFieldsUpdated { list, fields } => {
+                self.lists.on_fields_updated(seq, list, fields);
+                applied.list = Some(list);
+            }
+            Event::ListViewsUpdated { list, views } => {
+                self.lists.on_views_updated(seq, list, views);
+                applied.list = Some(list);
+            }
+            Event::ListItemUpdated { item } => {
+                let list = item.list;
+                self.lists.on_item_updated(seq, item);
+                applied.list = Some(list);
+            }
+            Event::ListItemDeleted { list, item } => {
+                self.lists.on_item_deleted(seq, list, item);
+                applied.list = Some(list);
+            }
+            Event::ListCommentAdded { comment } => {
+                let list = comment.list;
+                self.lists.on_comment_added(seq, comment);
+                applied.list = Some(list);
+            }
+            Event::ListCommentUpdated { comment } => {
+                let list = comment.list;
+                self.lists.on_comment_updated(seq, comment);
+                applied.list = Some(list);
+            }
+            Event::ListCommentDeleted { list, item, comment } => {
+                self.lists.on_comment_deleted(seq, list, item, comment);
+                applied.list = Some(list);
             }
             Event::Unknown => {
                 // We couldn't decode this event, so buffered history before it may be incomplete.

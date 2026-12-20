@@ -347,11 +347,12 @@ async fn check_files(db: &mut PgConnection, actor: &Actor, files: &[FileId]) -> 
     if files.is_empty() {
         return Ok(());
     }
-    let rows: Vec<(FileId, MemberId, Option<MessageId>, bool, bool, bool)> = sqlx::query_as(
+    let rows: Vec<(FileId, MemberId, Option<MessageId>, bool, bool, bool, bool)> = sqlx::query_as(
         "select f.id, f.uploaded_by, f.message_id,
                 exists(select from workspaces w where w.id = $2 and w.icon_file_id = f.id),
                 exists(select from scheduled_message_files smf where smf.file_id = f.id),
-                exists(select from forwarded_files ff where ff.file_id = f.id)
+                exists(select from forwarded_files ff where ff.file_id = f.id),
+                exists(select from list_item_values liv where liv.file_id = f.id)
            from files f
           where f.id = any($1) and f.workspace_id = $2
             for update of f",
@@ -360,10 +361,12 @@ async fn check_files(db: &mut PgConnection, actor: &Actor, files: &[FileId]) -> 
     .bind(actor.workspace)
     .fetch_all(db)
     .await?;
-    if rows.len() != files.len() || rows.iter().any(|(_, uploader, _, _, _, _)| *uploader != actor.member) {
+    if rows.len() != files.len() || rows.iter().any(|(_, uploader, _, _, _, _, _)| *uploader != actor.member) {
         return Err(ApiError::not_found("One of those files doesn't exist, or isn't yours.").into());
     }
-    if rows.iter().any(|(_, _, message, is_icon, scheduled, forwarded)| message.is_some() || *is_icon || *scheduled || *forwarded) {
+    if rows.iter().any(|(_, _, message, is_icon, scheduled, forwarded, in_list)| {
+        message.is_some() || *is_icon || *scheduled || *forwarded || *in_list
+    }) {
         return Err(ApiError::conflict("One of those files has already been shared.").into());
     }
     Ok(())
@@ -489,6 +492,36 @@ pub(crate) async fn post_from_webhook(
         forwarded: None,
     };
     insert(change, actor, channel, &new, mentions, now).await
+}
+
+/// Posts a direct-message notification inside an existing [`Change`] when a member is assigned to
+/// an item in a work-tracking list.
+///
+/// Reuses [`insert`] with [`MessageKind::Text`] so the notification flows through the existing
+/// unread counter, gateway event log, and [`rivet_core::notify::decide`] pipeline.
+///
+/// # Errors
+///
+/// When the database fails.
+pub(crate) async fn post_assignment_dm(
+    change: &mut Change,
+    actor: &Actor,
+    channel: ChannelId,
+    text: &str,
+    now: Timestamp,
+) -> Result<Message> {
+    let mut mentions = markup::mentions(text);
+    let new = New {
+        kind: MessageKind::Text,
+        text,
+        thread: None,
+        broadcast: false,
+        nonce: Uuid::now_v7(),
+        client_nonce: None,
+        files: &[],
+        forwarded: None,
+    };
+    insert(change, actor, channel, &new, &mut mentions, now).await
 }
 
 /// Adds a message, and updates everything that counts messages. `mentions` is cut down to people in

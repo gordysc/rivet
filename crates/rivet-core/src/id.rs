@@ -88,6 +88,18 @@ ids! {
     ScheduledStatusId,
     /// An organisation's OpenID Connect identity provider.
     SsoProviderId,
+    /// A work-tracking list in a workspace or channel.
+    ListId,
+    /// One typed column in a work-tracking list.
+    FieldId,
+    /// One selectable choice on a choice field in a work-tracking list.
+    OptionId,
+    /// A saved table or board view on a work-tracking list.
+    ListViewId,
+    /// One row or subitem in a work-tracking list.
+    ListItemId,
+    /// One comment on an item in a work-tracking list.
+    ListCommentId,
 }
 
 /// A position in a workspace's event log.
