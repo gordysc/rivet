@@ -332,7 +332,8 @@ impl Book {
                         .min()?,
                 );
             }
-            if target.channel.is_some_and(|c| self.channels.contains(&c) || home.store.channel(c).is_none()) {
+            // An agent can join a public channel or open it, although this person is not in it.
+            if target.channel.is_some_and(|c| self.channels.contains(&c) || self.channel_title(app, c).is_none()) {
                 return None;
             }
         }
@@ -411,6 +412,14 @@ impl Book {
         let shown = shown.or_else(|| home.store.group(rivet_core::GroupId(id)).map(|group| group.name.clone()));
         let shown = shown.or_else(|| home.store.list(ListId(id)).map(|list| list.name.clone()));
         shown.or_else(|| self.message(app, MessageId(id))).or_else(|| self.seen.get(&id).map(|seen| seen.label.clone()))
+    }
+
+    /// The title of a conversation that this person is in, or of a public channel that an agent has
+    /// read about.
+    fn channel_title(&self, app: &App, id: ChannelId) -> Option<String> {
+        let home = app.home.as_ref()?;
+        let joined = home.store.channel(id).map(|entry| home.channel_title(&entry.channel));
+        joined.or_else(|| self.seen.get(&id.0).filter(|seen| seen.channel.is_none()).map(|seen| seen.label.clone()))
     }
 
     /// The text of a message that this window or an agent has read.
@@ -771,9 +780,8 @@ pub(super) fn describe(app: &App, target: Target, job: &Job) -> Option<String> {
     }
     let mut place = home.store.workspace().name.clone();
     if let Some(id) = target.channel {
-        let channel = &home.store.channel(id)?.channel;
         place.push_str(" / ");
-        place.push_str(&home.channel_title(channel));
+        place.push_str(&book.channel_title(app, id)?);
     }
     if !plain(&place, 512) {
         return None;

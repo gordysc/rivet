@@ -163,6 +163,28 @@ fn a_question_names_people() {
     assert!(app.agents.question.as_ref().unwrap().detail.contains(&member.display_name));
 }
 
+/// An agent can join a public channel that it found. The question names the channel.
+#[test]
+fn an_agent_joins_a_channel_that_it_found() {
+    let (mut app, wait, _) = window(Level::Act);
+    let mut entry = app.home.as_ref().unwrap().channel().unwrap().clone();
+    (entry.id, entry.name) = (ChannelId::new(), "release-notes".into());
+    let arguments = json!({"channel":entry.id});
+    assert_eq!(error(&mut call(&mut app, &wait, "channels.join", arguments.clone())), missing());
+
+    let mut found = call(&mut app, &wait, "channels.browse", json!({}));
+    deliver(&mut app, "channels.browse", json!({"channels":[{"channel":entry,"joined":false}],"next":null}));
+    assert!(found.try_recv().unwrap().is_ok());
+    let _joined = call(&mut app, &wait, "channels.join", arguments.clone());
+    assert!(app.agents.question.as_ref().unwrap().detail.contains("release-notes"));
+    answer(&mut app, true);
+    assert_eq!(app.backend.pending_count("channels.join"), 1);
+
+    // What the person hides later stays out of reach, although the agent has read about it.
+    app.agents.book.channels.insert(entry.id);
+    assert_eq!(error(&mut call(&mut app, &wait, "channels.join", arguments)), missing());
+}
+
 /// No field, list or link in a change can name a hidden conversation.
 #[test]
 fn changes_cannot_name_a_hidden_channel() {
