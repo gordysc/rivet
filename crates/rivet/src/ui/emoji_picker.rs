@@ -22,12 +22,12 @@ const TILE_GAP: f32 = 4.0;
 const GRID_VIEWPORT_HEIGHT: f32 = 264.0;
 
 /// Mounts the unified emoji picker popover into `ui.layer` when [`Home::emoji_picker`] is open for a
-/// reaction or a composer. [`status_overlay`] draws the status dialog's picker.
+/// reaction, a composer or a bookmark. [`status_overlay`] draws the status dialog's picker.
 pub fn overlay(app: &App, home: &Home, ui: &mut Ui<'_>) {
     let Some(picker) = &home.emoji_picker else { return };
     match picker.target {
         PickerTarget::Reaction { place, message } if home.store.find_message(place.channel, place.thread, message).is_none() => {}
-        PickerTarget::Reaction { .. } | PickerTarget::Composer(_) => mount(app, home, picker, ui),
+        PickerTarget::Reaction { .. } | PickerTarget::Composer(_) | PickerTarget::Bookmark => mount(app, home, picker, ui),
         PickerTarget::Status { .. } => {}
     }
 }
