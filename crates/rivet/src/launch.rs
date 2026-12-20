@@ -9,8 +9,12 @@ use rivet_client::session::SavedState;
 use rune::{AppSpec, Chrome, WindowHandle};
 
 use crate::app::App;
+use crate::autostart::{BACKGROUND_ARG, SystemLoginStart};
 use crate::backend::Backend;
+use crate::instance::{self, Acquire, IncomingLaunch, SingleInstance};
+use crate::link::{RivetLink, SCHEME};
 use crate::notifier::SystemNotifier;
+use crate::updater::{InstallKind, UpdateConfig};
 use crate::{demo, demo_files, providers, saved, ui};
 
 /// Names the app to the system, for its windows, keychain entries and links.
@@ -226,6 +230,11 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("apps-webhooks", demo::apps_webhooks_scene),
     ("apps-webhook-form", demo::apps_webhook_form_scene),
     ("bot-profile", demo::bot_profile_scene),
+    ("update-ready", demo::update_ready_scene),
+    ("update-downloading", demo::update_downloading_scene),
+    ("update-installing", demo::update_installing_scene),
+    ("update-failed", demo::update_failed_scene),
+    ("preferences-updates", demo::preferences_updates_scene),
 ];
 
 /// The app with the demo in it, which is what snapshots and tests draw.
@@ -266,6 +275,67 @@ fn set_icon() {
     }
 }
 
+/// Parsed command-line options for a desktop launch.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LaunchOptions {
+    /// Start in offline demo mode (`--demo`); skips single-instance locking and live services.
+    demo: bool,
+    /// Start quietly without opening the window when a system tray is available (`--background`).
+    background: bool,
+    /// Optional validated profile name (`--profile <name>` or `RIVET_PROFILE`).
+    profile: Option<String>,
+    /// Validated `rivet://` link passed on the command line, if any.
+    initial_link: Option<RivetLink>,
+    /// `true` when a `rivet://` argument was passed but rejected by [`RivetLink::parse`].
+    invalid_link: bool,
+}
+
+impl LaunchOptions {
+    /// Parses process arguments (excluding `argv[0]`) and optional `RIVET_PROFILE`.
+    fn parse(args: impl IntoIterator<Item = String>, env_profile: Option<String>) -> Self {
+        let mut opts = Self::default();
+        if let Some(raw) = env_profile
+            && let Some(valid) = instance::validate_profile_name(raw.trim())
+        {
+            opts.profile = Some(valid.to_owned());
+        }
+        let mut iter = args.into_iter();
+        while let Some(arg) = iter.next() {
+            if arg == "--demo" {
+                opts.demo = true;
+            } else if arg == BACKGROUND_ARG {
+                opts.background = true;
+            } else if arg == "--profile" {
+                if let Some(value) = iter.next()
+                    && let Some(valid) = instance::validate_profile_name(value.trim())
+                {
+                    opts.profile = Some(valid.to_owned());
+                }
+            } else if let Some(value) = arg.strip_prefix("--profile=") {
+                if let Some(valid) = instance::validate_profile_name(value.trim()) {
+                    opts.profile = Some(valid.to_owned());
+                }
+            } else if arg.get(..SCHEME.len() + 3).is_some_and(|p| p.eq_ignore_ascii_case("rivet://"))
+                && opts.initial_link.is_none()
+                && !opts.invalid_link
+            {
+                match RivetLink::parse(&arg) {
+                    Some(link) => opts.initial_link = Some(link),
+                    None => opts.invalid_link = true,
+                }
+            }
+        }
+        opts
+    }
+}
+
+/// Forwards handoffs in arrival order once the window can accept updates.
+async fn forward_launches(mut launches: tokio::sync::mpsc::UnboundedReceiver<IncomingLaunch>, mut deliver: impl FnMut(IncomingLaunch)) {
+    while let Some(launch) = launches.recv().await {
+        deliver(launch);
+    }
+}
+
 /// Opens the window, and returns when it's closed.
 ///
 /// # Panics
@@ -286,14 +356,44 @@ pub fn run() {
         logging.init();
     }
 
+    let opts = LaunchOptions::parse(std::env::args().skip(1), std::env::var("RIVET_PROFILE").ok());
     let chrome = Chrome { full_size_content: true, traffic_lights: Some((16.0, 25.0)), drag_regions: true };
-    // Snapshots show the demo, so they look the same on every computer.
-    if rune::is_headless() || std::env::args().any(|arg| arg == "--demo") {
+    // Snapshots and demo runs do not take part in single-instance locking, autostart, or updates.
+    if rune::is_headless() || opts.demo {
         return rune::App::new(spec()).tab_visits_controls(true).chrome(chrome).run();
     }
 
     rune::set_app_id(APP_ID);
+    rune::url_schemes([SCHEME]);
     set_icon();
+
+    // A diagnostic session starts signed out and never replaces the developer's saved workspace.
+    let folder = if diagnostics.is_some() { None } else { saved::folder_for_profile(opts.profile.as_deref()) };
+
+    // The backend and notifier need a shared slot before Rune creates the window handle.
+    let window: crate::backend::Window = Arc::new(OnceLock::new());
+    // The listener can acknowledge a launch before Rune has a handle. One receiver keeps
+    // startup handoffs in order with later arrivals, without a race at window creation.
+    let (incoming_tx, incoming_rx) = tokio::sync::mpsc::unbounded_channel();
+    let single_instance: Arc<Mutex<Option<SingleInstance>>> = Arc::new(Mutex::new(None));
+    if diagnostics.is_none()
+        && let Some(profile_dir) = folder.as_deref()
+    {
+        let ipc_dir = instance::instance_folder(profile_dir);
+        let launch_payload = IncomingLaunch { link: opts.initial_link, activation_token: instance::env_activation_token() };
+        match instance::acquire_in(&ipc_dir, launch_payload, move |incoming| {
+            let _ = incoming_tx.send(incoming);
+        }) {
+            Ok(Acquire::HandedOff) => return,
+            Ok(Acquire::Primary(guard)) => {
+                *single_instance.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(guard);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "couldn't initialize single-instance channel; continuing");
+            }
+        }
+    }
+
     let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -302,31 +402,32 @@ pub fn run() {
         }
     };
 
-    // A diagnostic session starts signed out and never replaces the developer's saved workspace.
-    let folder = if diagnostics.is_some() { None } else { saved::folder() };
     let path = folder.as_ref().map(|dir| dir.join("state.json"));
-    let cache_dir = saved::cache_folder();
+    let cache_dir = folder.as_ref().map(|dir| dir.join("cache"));
+    let updates_dir = folder.as_deref().map(saved::updates_folder);
     let prefs_path = folder.map(|dir| dir.join("preferences.json"));
     // Read the small preferences file once before the window opens so the native window chrome and
     // first frame start in the user's chosen light/dark mode without flashing. All saves after
     // start run on a background `Saver` thread, and `state.json` loads in the background.
     let preferences = prefs_path.as_deref().map(saved::load_preferences).unwrap_or_default();
     let initial_scheme = preferences.appearance.color_scheme();
-    // `OnceLock` lets us create `Backend` before the window exists, then fill the handle once.
-    // `Arc` shares that slot safely between the UI thread and background tokio tasks.
-    let window = Arc::new(OnceLock::new());
     // Holds the live native `WindowHandle` once Rune creates the window, for taskbar/Dock badges.
     let window_handle: Arc<Mutex<Option<WindowHandle>>> = Arc::new(Mutex::new(None));
     let notifier = SystemNotifier::start(runtime.handle().clone(), Arc::clone(&window), Arc::clone(&window_handle));
+    let start_in_background = opts.background && notifier.has_tray() && opts.initial_link.is_none() && !opts.invalid_link;
     let backend = Backend::live(runtime.handle().clone(), Arc::clone(&window));
     // `move` transfers paths, preferences, and `backend` into the init closure because it runs inside Rune later.
     // Disk IO stays off the UI thread once the window opens: `resume` loads `state.json` in the background,
     // and both `SavedState` and `Preferences` save through background `Saver` threads.
     let window_slot = Arc::clone(&window_handle);
     let badge_window = Arc::clone(&window);
-    let app = spec()
+    let relaunch_instance = Arc::clone(&single_instance);
+    let initial_link = opts.initial_link;
+    let invalid_link = opts.invalid_link;
+    let mut app = spec()
         .with_init(move || {
-            let mut app = App::new(backend, SavedState::new(), Timestamp::now(), TimeZone::system());
+            let now = Timestamp::now();
+            let mut app = App::new(backend, SavedState::new(), now, TimeZone::system());
             app.preferences = preferences;
             if let Some(port) = diagnostics {
                 app.sign_in.server = rune::TextEdit::new(format!("127.0.0.1:{port}"));
@@ -341,6 +442,21 @@ pub fn run() {
                 app.configure_preferences(prefs_path);
             }
             app.set_notifier(Box::new(notifier));
+            app.set_autostart_backend(Arc::new(SystemLoginStart::new(opts.profile.as_deref())));
+            if diagnostics.is_none() {
+                app.updates.configure(UpdateConfig::from_build(), InstallKind::detect(), updates_dir, now);
+                app.updates.profile = opts.profile;
+                app.updates.set_before_relaunch(Arc::new(move || {
+                    if let Some(mut guard) = relaunch_instance.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+                        guard.release();
+                    }
+                }));
+            }
+            if let Some(link) = initial_link {
+                app.open_rivet_link_opt(link, None);
+            } else if invalid_link {
+                app.toast_error("That Rivet link isn't valid.");
+            }
             app
         })
         .tab_visits_controls(true)
@@ -361,9 +477,23 @@ pub fn run() {
             s.changed();
             s.sync_title(tx);
         })
+        .on_open_url(|s, url, tx| s.open_external_url(url, tx))
         .on_quit(|s, _| s.flush_save());
+    if start_in_background {
+        // Start quietly in the system tray when launched at login with `--background`.
+        app = app.windowless();
+    }
     let handle = app.handle();
     handle.set_color_scheme(initial_scheme);
+    #[cfg(target_os = "windows")]
+    if diagnostics.is_none() {
+        // Register per-user `HKCU\Software\Classes\rivet` so `rivet://` links open Rivet even from
+        // the portable Windows zip. Untested on live Windows because CI runs on Linux.
+        let reg = handle.register_url_scheme(SCHEME);
+        runtime.spawn(async move {
+            let _ = reg.await;
+        });
+    }
     // Clone `handle` so the spawned clock task can own a `'static` copy while `handle` stays here.
     let clock = handle.clone();
     // Nothing else sets it, so it's always empty here.
@@ -371,8 +501,18 @@ pub fn run() {
     // The window must exist before an answer can reach it, so this runs as its first update.
     handle.update(|s, tx| {
         s.resume();
+        s.refresh_autostart();
         s.sync_title(tx);
     });
+    runtime.spawn(forward_launches(incoming_rx, move |incoming| {
+        match incoming.activation_token.as_deref() {
+            Some(token) => handle.activate(token),
+            None => handle.open(),
+        }
+        if let Some(link) = incoming.link {
+            handle.update(move |s, tx| s.open_rivet_link(link, tx));
+        }
+    }));
     runtime.spawn(async move {
         let mut seconds = tokio::time::interval(Duration::from_secs(1));
         loop {
@@ -390,6 +530,40 @@ pub fn run() {
     }
 
     app.chrome(chrome).run();
+    // Release the single-instance lock before shutdown completes.
+    if let Some(mut guard) = single_instance.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+        guard.release();
+    }
     // Calls may be on their way; nothing they're doing is worth waiting for.
     runtime.shutdown_background();
+}
+
+#[cfg(test)]
+mod tests {
+    //! Startup handoffs and profile selection without a native window.
+
+    use super::*;
+
+    /// A handoff can arrive before Rune creates the window or after it starts listening.
+    #[tokio::test]
+    async fn handoffs_wait_for_the_window_in_order() {
+        let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+        let link = RivetLink::Workspace { workspace: rivet_core::WorkspaceId::new() };
+        send.send(IncomingLaunch { link: Some(link), activation_token: None }).unwrap();
+        send.send(IncomingLaunch { link: None, activation_token: None }).unwrap();
+        drop(send);
+        let mut seen = Vec::new();
+        forward_launches(receive, |launch| seen.push(launch.link)).await;
+        assert_eq!(seen, [Some(link), None]);
+    }
+
+    /// Both environment and command line profiles survive a restart.
+    #[test]
+    fn restart_uses_resolved_profile() {
+        for (args, expected) in [(vec![], "home"), (vec!["--profile".to_owned(), "work".to_owned()], "work")] {
+            let opts = LaunchOptions::parse(args, Some("home".into()));
+            let command = crate::updater::relaunch_command(std::path::Path::new("rivet"), opts.profile.as_deref());
+            assert_eq!(command.get_args().collect::<Vec<_>>(), ["--profile", expected]);
+        }
+    }
 }

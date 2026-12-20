@@ -18,14 +18,27 @@ use crate::preferences::Preferences;
 /// when the system doesn't say where home is.
 #[must_use]
 pub fn folder() -> Option<PathBuf> {
+    folder_for_profile(None)
+}
+
+/// Configuration folder for an optional named profile (or the default profile when `None`).
+///
+/// Named profiles live under `<base>/profiles/<name>` so multiple profiles keep separate saved
+/// state, caches, preferences, and single-instance channels.
+#[must_use]
+pub fn folder_for_profile(profile: Option<&str>) -> Option<PathBuf> {
     let var = |name: &str| env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     // `cfg!` evaluates at compile time so all three OS branches still type-check on Linux CI.
-    if cfg!(target_os = "windows") {
+    let base = if cfg!(target_os = "windows") {
         var("APPDATA").map(|d| d.join("Rivet"))
     } else if cfg!(target_os = "macos") {
         var("HOME").map(|d| d.join("Library/Application Support/Rivet"))
     } else {
         var("XDG_CONFIG_HOME").or_else(|| var("HOME").map(|d| d.join(".config"))).map(|d| d.join("rivet"))
+    }?;
+    match profile {
+        Some(name) => Some(base.join("profiles").join(name)),
+        None => Some(base),
     }
 }
 
@@ -33,6 +46,12 @@ pub fn folder() -> Option<PathBuf> {
 #[must_use]
 pub fn cache_folder() -> Option<PathBuf> {
     folder().map(|dir| dir.join("cache"))
+}
+
+/// Private folder where downloaded update binaries are staged under `profile_dir`.
+#[must_use]
+pub fn updates_folder(profile_dir: &Path) -> PathBuf {
+    profile_dir.join("updates")
 }
 
 /// What was saved, or nothing when there is no file or it can't be read.

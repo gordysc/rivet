@@ -51,6 +51,7 @@ use uuid::Uuid;
 use crate::models::{Choice, Effort};
 use crate::preferences::{Appearance, Density, EmojiSkinTone, Preferences, Section as PreferencesSection, ThemeId};
 use crate::providers::Provider;
+use crate::updater::UpdateChannel;
 
 /// Marker trait for types guaranteed not to carry a [`rivet_core::account::Secret`].
 ///
@@ -422,6 +423,7 @@ impl NoSecret for ThemeId {}
 impl NoSecret for Density {}
 impl NoSecret for EmojiSkinTone {}
 impl NoSecret for PreferencesSection {}
+impl NoSecret for UpdateChannel {}
 impl NoSecret for Provider {}
 impl NoSecret for Effort {}
 impl_no_secret!(Choice { model, effort });
@@ -438,5 +440,7 @@ impl_no_secret!(Preferences {
     show_link_previews,
     show_link_preview_images,
     emoji_skin_tone,
+    auto_updates,
+    update_channel,
     composer_height
 });

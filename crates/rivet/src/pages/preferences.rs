@@ -1,10 +1,10 @@
-//! The Preferences dialog: Appearance, Notifications, Accessibility, Keyboard shortcuts, and Writing help.
+//! The Preferences dialog: Appearance, Notifications, Accessibility, Keyboard shortcuts, Writing help, and General.
 
 use rune::{Cx, El, FocusGroupAxis, Icon, Orientation, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{ControlSize, Dialog, IconButton, IconButtonVariant, Keybind, Kit, SegmentedControl, Switch};
 
 use crate::app::App;
-use crate::pages::{notifications, writing_help};
+use crate::pages::{notifications, updates, writing_help};
 use crate::preferences::{Appearance, Density, Section, ThemeId};
 use crate::shortcuts::{self, Group, SHORTCUTS, ShortcutId};
 use crate::ui::{Ui, settings, widgets};
@@ -34,6 +34,7 @@ pub fn view(app: &App, ui: &mut Ui<'_>, cx: &Cx<App>) {
         Section::Shortcuts => shortcuts_section(k),
         // Its columns need more room than the other sections do, so large text stacks them sooner.
         Section::Writing => writing_help::view(app, k, stacked || k.text_scale() > 1.1, &mut menus),
+        Section::General => updates::view(app, k),
     };
     let pane = el()
         .key(format!("pref-panel-{}", section.slug()))
@@ -75,6 +76,7 @@ fn section_icon(section: Section) -> &'static Icon {
         Section::Accessibility => &icons::EYE,
         Section::Shortcuts => &icons::KEYBOARD,
         Section::Writing => &icons::SPARKLES,
+        Section::General => &icons::SETTINGS,
     }
 }
 

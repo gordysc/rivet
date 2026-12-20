@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -29,6 +30,7 @@ use uuid::Uuid;
 use crate::actions::{ActionError, ActionTracker, ReadTarget};
 use crate::activity::ActivityPageState;
 use crate::attach::{AttachState, UploadState};
+use crate::autostart::AutostartState;
 use crate::backend::Backend;
 use crate::cache::CacheStore;
 use crate::compose::{self, ComposerLayouts, ComposerState, Editing, Resizing};
@@ -57,6 +59,7 @@ use crate::threads_page::ThreadsPageState;
 use crate::ui::dialogs::{Confirm, InviteCode, IssuedInvite};
 use crate::ui::emoji;
 use crate::ui::markup::{MarkupEmoji, Names};
+use crate::updater::UpdateState;
 
 /// Messages asked for at a time: about three screens.
 const PAGE: u16 = 60;
@@ -492,7 +495,7 @@ pub struct App {
     /// Encrypted per-workspace disk cache configuration. `None` keeps nothing on disk.
     pub(crate) cache_store: Option<CacheStore>,
     /// Background thread that writes `saved` in order off the UI thread.
-    saver: Option<saved::Saver<SavedState>>,
+    saver: Option<Arc<saved::Saver<SavedState>>>,
     /// `false` until startup finishes loading `saved_path` off the UI thread, preventing early saves
     /// from overwriting the file with empty state.
     pub(crate) saved_loaded: bool,
@@ -547,7 +550,7 @@ pub struct App {
     /// Preferences kept on this computer across workspaces.
     pub preferences: Preferences,
     /// Background thread that writes `preferences` in order off the UI thread.
-    preferences_saver: Option<saved::Saver<Preferences>>,
+    preferences_saver: Option<Arc<saved::Saver<Preferences>>>,
     /// The active Preferences section while the Preferences dialog is open.
     pub preferences_open: Option<Section>,
     /// How tall the parts of each composer on the page are, for the limits of their size.
@@ -558,6 +561,12 @@ pub struct App {
     pub writing: WritingHelp,
     /// Desktop notifications, tray/badge bridge, and Preferences > Notifications state.
     pub notifications: NotificationsState,
+    /// Native start-at-login state backed by a testable OS trait.
+    pub autostart: AutostartState,
+    /// Signed desktop updater state, schedule, and UI status.
+    pub updates: UpdateState,
+    /// Validated `rivet://` link waiting for startup, a workspace switch, or a message edit.
+    pub(crate) pending_link: Option<rivet_core::links::RivetLink>,
     /// What a field edits when what it belonged to went away with its last key on the way.
     pub(crate) stray: TextEdit,
     /// Fallback sortable state if a sidebar drag handler ever fires after a workspace closes.
@@ -569,7 +578,7 @@ pub struct App {
     /// Monotonic counter identifying the newest in-flight workspace switch.
     switch_id: u64,
     /// Active workspace-switch attempt ID while `open_workspace` is booting a target workspace.
-    switching: Option<u64>,
+    pub(crate) switching: Option<u64>,
     /// Pending [`crate::actions::workspaces::OpenWorkspace`] action ID for [`Self::switching`].
     switch_action: Option<u64>,
     /// Monotonic counter assigning a unique session ID to each inline message edit.
@@ -623,6 +632,9 @@ impl App {
             composer_resizing: None,
             writing: WritingHelp::default(),
             notifications: NotificationsState::default(),
+            autostart: AutostartState::default(),
+            updates: UpdateState::default(),
+            pending_link: None,
             stray: TextEdit::default(),
             stray_sort: SortableState::default(),
             stray_zoom: ImageZoom::new(),
@@ -647,7 +659,7 @@ impl App {
     ///
     /// Does no file IO on the calling thread; [`Self::resume`] loads `path` in the background.
     pub fn configure_saved(&mut self, path: PathBuf) {
-        self.saver = Some(saved::Saver::new(path.clone()));
+        self.saver = Some(Arc::new(saved::Saver::new(path.clone())));
         self.saved_path = Some(path);
         self.saved_loaded = false;
         self.sign_in.busy = true;
@@ -657,7 +669,7 @@ impl App {
     ///
     /// Does no file IO on the calling thread.
     pub fn configure_preferences(&mut self, path: PathBuf) {
-        self.preferences_saver = Some(saved::Saver::new(path));
+        self.preferences_saver = Some(Arc::new(saved::Saver::new(path)));
     }
 
     /// Whether the right-hand thread or profile pane is currently visible: either no utility page
@@ -833,6 +845,7 @@ impl App {
             self.save();
         }
         self.tick_notifications(now);
+        self.tick_updates(now);
     }
 
     // The workspace
@@ -877,10 +890,26 @@ impl App {
         if self.switching != Some(attempt) {
             return false;
         }
+        self.settle_switch();
+        true
+    }
+
+    /// Ends the active switch because its workspace opens now. A queued link can then start another one.
+    pub(crate) fn settle_switch(&mut self) {
         self.switching = None;
         self.switch_action = None;
         self.sign_in.busy = false;
-        true
+    }
+
+    /// Gives up the active switch and fails the action that asked for it. Returns whether one was active.
+    ///
+    /// Late answers do nothing, because their callbacks check the attempt number first.
+    pub(crate) fn cancel_switch(&mut self) -> bool {
+        let active = self.switching.take().is_some();
+        if let Some(action) = self.switch_action.take() {
+            self.actions.fail_one(action, ActionError::workspace_changed());
+        }
+        active
     }
 
     /// Ends actions that cannot receive replies once the backend changes its workspace.
@@ -894,6 +923,7 @@ impl App {
     pub(crate) fn activate_booted_workspace(&mut self, id: WorkspaceId, store: Store) {
         self.flush_all_drafts();
         self.set_workspace(Some(id));
+        self.settle_switch();
         if let Some(account) = self.saved_account_mut() {
             account.last_workspace = Some(id);
         }
@@ -1023,6 +1053,7 @@ impl App {
         }
         self.on_workspace_shown_notifications();
         self.changed();
+        self.resolve_pending_link(None);
     }
 
     /// Takes in news from the gateway.
@@ -1237,12 +1268,10 @@ impl App {
 
     /// Shows the reader's workspaces, to choose or add one, flushing unsent drafts first.
     pub fn leave_workspace(&mut self) {
+        self.pending_link = None;
         self.flush_all_drafts();
         self.save();
-        self.switching = None;
-        if let Some(action_id) = self.switch_action.take() {
-            self.actions.fail_one(action_id, ActionError::workspace_changed());
-        }
+        self.cancel_switch();
         self.sign_in.busy = false;
         self.backend.unfollow();
         self.set_workspace(None);
@@ -1326,6 +1355,7 @@ impl App {
 
     /// Forgets who was signed in, their token, and every encrypted workspace cache and key.
     pub(crate) fn forget(&mut self) {
+        self.pending_link = None;
         self.switching = None;
         self.switch_action = None;
         let active_writer = self.home.as_mut().and_then(|home| home.cache.take());
@@ -1437,16 +1467,31 @@ impl App {
     /// Queues the current saved state, preferences, and workspace cache and waits for background
     /// writers to finish, for quitting.
     pub fn flush_save(&mut self) {
+        let flush = self.prepare_flush();
+        flush();
+    }
+
+    /// Queues the latest state and returns the disk waits so the updater can run them off the window thread.
+    pub(crate) fn prepare_flush(&mut self) -> impl FnOnce() + Send + 'static {
         self.record_waiting_attachment_sends_failed();
         self.save();
-        if let Some(saver) = &self.saver {
-            saver.flush();
+        self.save_preferences();
+        // Share the writers so the app can still save changes if a restart fails.
+        let state = self.saver.clone();
+        let preferences = self.preferences_saver.clone();
+        let cache_dir = self.cache_store.as_ref().map(|store| store.dir.clone());
+        move || {
+            if let Some(saver) = state {
+                saver.flush();
+            }
+            if let Some(saver) = preferences {
+                saver.flush();
+            }
+            if let Some(dir) = cache_dir {
+                // This includes both the open workspace and any recently detached writers.
+                rivet_cache::flush_all_in(&dir);
+            }
         }
-        if let Some(saver) = &self.preferences_saver {
-            saver.save(self.preferences.clone());
-            saver.flush();
-        }
-        self.flush_cache();
     }
 
     // Channels
@@ -2137,6 +2182,7 @@ impl App {
 
     /// Starts editing a message in place, restoring its mention pills and unescaped text.
     pub fn start_editing(&mut self, place: Place, message: &Message) {
+        self.pause_link_for_edit();
         self.next_edit_session += 1;
         let session = self.next_edit_session;
         let Some(home) = &mut self.home else { return };
@@ -2185,6 +2231,7 @@ impl App {
         {
             home.focus(editing.place);
             tx.focus(crate::pages::composer::composer_key(editing.place), false);
+            self.resolve_pending_link(Some(tx));
         }
     }
 
@@ -2209,6 +2256,7 @@ impl App {
             if let Some(done) = home.editing.take() {
                 home.focus(done.place);
             }
+            self.resolve_pending_link(None);
             return;
         }
         editing.saving = true;
@@ -2245,6 +2293,10 @@ impl App {
                         editing.submitted = None;
                         editing.original_markup = submitted_trimmed;
                     }
+                }
+                let finished = matches_session && home.editing.is_none();
+                if finished {
+                    self.resolve_pending_link(None);
                 }
             }
             Err(error) => {
@@ -2403,6 +2455,10 @@ impl App {
         if section == Section::Writing {
             // The person may have installed a tool or signed in to one since the last time.
             self.check_providers();
+        }
+        if section == Section::General {
+            // Query real OS autostart state in case the person changed it outside Rivet.
+            self.refresh_autostart();
         }
     }
 

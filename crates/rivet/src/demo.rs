@@ -3196,6 +3196,70 @@ pub fn bot_profile_scene(app: &mut App) {
     app.open_profile(bot_id);
 }
 
+/// Seeds placeholder update configuration on `app` so demo update scenes render without network IO.
+fn configure_demo_updates(app: &mut App) {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use crate::autostart::{LoginStartStatus, NullLoginStart};
+    use crate::updater::{InstallKind, TrustedKey, UpdateConfig};
+
+    let config = UpdateConfig {
+        manifest_url: "https://updates.northwind.example/rivet/{channel}.json".into(),
+        keys: vec![TrustedKey { id: "demo".into(), bytes: [0u8; 32] }],
+        download_page: "https://updates.northwind.example/releases".into(),
+    };
+    app.set_autostart_backend(Arc::new(NullLoginStart::with_status(LoginStartStatus::Disabled)));
+    app.autostart.status = LoginStartStatus::Disabled;
+    app.updates.configure(Some(config), InstallKind::AppImage(PathBuf::from("/home/maya/Applications/Rivet.AppImage")), None, app.now);
+    app.updates.last_checked = Some(ago(12));
+}
+
+/// Workspace showing a quiet sidebar notice that a verified update is ready to install.
+pub fn update_ready_scene(app: &mut App) {
+    use std::path::PathBuf;
+
+    use crate::updater::UpdateStatus;
+
+    configure_demo_updates(app);
+    app.updates.status =
+        UpdateStatus::ReadyToInstall { version: "0.2.0".into(), staged_path: PathBuf::from("/tmp/staged-0.2.0"), sha256: [0u8; 32] };
+}
+
+/// Workspace showing a quiet sidebar notice while a verified update downloads in the background.
+pub fn update_downloading_scene(app: &mut App) {
+    use crate::updater::UpdateStatus;
+
+    configure_demo_updates(app);
+    app.updates.status = UpdateStatus::Downloading { version: "0.2.0".into(), downloaded: 28_200_000, total: 44_000_000 };
+}
+
+/// The sidebar shows progress while a background worker installs the verified release.
+pub fn update_installing_scene(app: &mut App) {
+    configure_demo_updates(app);
+    app.updates.status = crate::updater::UpdateStatus::Installing { version: "0.2.0".into() };
+}
+
+/// Workspace showing a quiet sidebar notice when an update check or verification fails.
+pub fn update_failed_scene(app: &mut App) {
+    use crate::updater::UpdateStatus;
+
+    configure_demo_updates(app);
+    app.updates.status = UpdateStatus::Failed { message: "The update signature wasn't valid, so Rivet refused the update.".into() };
+}
+
+/// Preferences dialog on the General section showing Start at login, version, channel, and updates.
+pub fn preferences_updates_scene(app: &mut App) {
+    use std::path::PathBuf;
+
+    use crate::updater::UpdateStatus;
+
+    configure_demo_updates(app);
+    app.updates.status =
+        UpdateStatus::ReadyToInstall { version: "0.2.0".into(), staged_path: PathBuf::from("/tmp/staged-0.2.0"), sha256: [0u8; 32] };
+    app.open_preferences(PrefSection::General);
+}
+
 /// Looks up one built-in demo channel by numeric suffix, returning `None` if absent.
 fn demo_channel(n: u128) -> Option<Channel> {
     channels().into_iter().find(|e| e.channel.id == channel_id(n)).map(|e| e.channel)

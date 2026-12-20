@@ -14,7 +14,7 @@ use rune_kit::{
 };
 
 use crate::app::{App, Connection, Home};
-use crate::pages::{activity, later, threads};
+use crate::pages::{activity, later, threads, updates};
 use crate::preferences::{Density, Section as PrefSection};
 use crate::shortcuts::{self, ShortcutId};
 use crate::sidebar::{
@@ -151,6 +151,12 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
     if let Some(paused) = crate::notifications::sidebar_paused_banner(app, home, k) {
         bar = bar.header(paused);
     }
+    let mut footer = col().w_full().gap(6.0);
+    if let Some(notice) = updates::sidebar_notice(app, k) {
+        footer = footer.child(notice);
+    }
+    footer = footer.child(connection(home, ui));
+
     bar.header(find(ui))
         .header(activity::sidebar_row(app, home, ui))
         .header(threads::sidebar_row(app, home, ui))
@@ -158,7 +164,7 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         .header(files_nav(app, ui))
         .header(controls(home, ui))
         .body(body)
-        .footer(connection(home, ui))
+        .footer(footer)
         .build(k)
 }
 
@@ -917,13 +923,17 @@ fn build_channel_menu(menu: Menu, home: &Home, entry: &ChannelEntry) -> Menu {
 
     let copy_value = if is_direct { home.channel_title(&entry.channel) } else { format!("#{}", entry.channel.name) };
     let copy_toast = if is_direct { "Name copied.".to_owned() } else { format!("Copied #{}.", entry.channel.name) };
-    menu = menu.separator().item(MenuItem::new("Copy name").key("ctx-copy-name").icon(&icons::COPY).on_select_tx(
-        move |s: &mut App, tx: &mut Tx| {
+    menu = menu
+        .separator()
+        .item(MenuItem::new("Copy link").key("ctx-copy-link").icon(&icons::LINK).on_select_tx(move |s: &mut App, tx: &mut Tx| {
+            s.close_sidebar_menu();
+            s.copy_channel_link(id, tx);
+        }))
+        .item(MenuItem::new("Copy name").key("ctx-copy-name").icon(&icons::COPY).on_select_tx(move |s: &mut App, tx: &mut Tx| {
             s.close_sidebar_menu();
             tx.copy(&copy_value);
             s.toast(copy_toast.clone());
-        },
-    ));
+        }));
 
     if !is_direct {
         let perms = Permissions::for_channel(home.store.me().role, home.store.me().id, &entry.channel, true);
@@ -1233,6 +1243,12 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         }));
     }
     menu.separator()
+        .item(MenuItem::new("Copy workspace link").key("copy-workspace-link").icon(&icons::LINK).on_select_tx(
+            |s: &mut App, tx: &mut Tx| {
+                s.workspace_menu = false;
+                s.copy_workspace_link(tx);
+            },
+        ))
         .item(
             MenuItem::new("Preferences…")
                 .key("preferences")

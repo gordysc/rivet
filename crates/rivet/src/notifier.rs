@@ -592,6 +592,12 @@ impl SystemNotifier {
             last_shell: None,
         }
     }
+
+    /// Whether a system tray icon was successfully created for this session.
+    #[must_use]
+    pub const fn has_tray(&self) -> bool {
+        self.tray.is_some()
+    }
 }
 
 /// Dispatches a [`SystemEvent`] onto the Rune UI thread once the window handle is bound.

@@ -32,10 +32,22 @@ rivet-core.workspace = true
 # default features, which hold Managed Agents; enables `reqwest` and `rustls` for HTTPS, and
 # `rt-tokio` for timeouts and retries on Tokio).
 anthropic.workspace = true
+# Ed25519 signature verification over signed update manifests (reuses AWS-LC already linked via
+# rustls; enables `aws-lc-sys` and `alloc` only).
+aws-lc-rs.workspace = true
+# Standard base64 decoding for built-in Ed25519 public keys, manifest payloads, and signatures.
+base64.workspace = true
 # Maps emoji shortcodes and skin-tone modifiers to Unicode characters.
 emojis.workspace = true
+# Async stream helpers (`StreamExt`) for bounded chunked downloads of update packages.
+futures-util.workspace = true
 # Timestamps, calendar dates, and local time zones (`serde` for JSON).
 jiff.workspace = true
+# Jittered scheduling for periodic update checks and random per-profile IPC handoff tokens.
+rand.workspace = true
+# HTTPS client for fetching signed update manifests and streaming verified packages (`json`,
+# `stream`, and `rustls` only; plain HTTP redirects are refused).
+reqwest.workspace = true
 # Native windowing, layout, and rendering toolkit (`native-file-dialog` for OS pickers).
 rune.workspace = true
 # Native desktop notifications: freedesktop D-Bus and XDG portal on Linux, UNUserNotificationCenter
@@ -49,6 +61,8 @@ rune-kit.workspace = true
 serde.workspace = true
 # Reads and writes the local `state.json` file.
 serde_json.workspace = true
+# SHA-256 checksums for verifying downloaded update packages and scoping per-profile IPC names.
+sha2.workspace = true
 # Gives the Codex and Antigravity command-line tools an empty folder to run in, and deletes it after.
 tempfile = "3"
 # Background async runtime for network calls and timers (`rt-multi-thread`, `macros`,
