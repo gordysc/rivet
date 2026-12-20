@@ -201,7 +201,7 @@ impl App {
     }
 
     /// Uses a token that's known to have worked, and shows the workspace that was open last.
-    fn arrive(&mut self, server: Url, token: Secret) {
+    pub(crate) fn arrive(&mut self, server: Url, token: Secret) {
         match Api::new(server) {
             Ok(api) => self.backend.set_api(Some(api.with_token(token))),
             Err(error) => return self.sign_in_failed(error.to_string()),
