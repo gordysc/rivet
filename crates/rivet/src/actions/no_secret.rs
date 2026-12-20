@@ -1,7 +1,7 @@
 //! Compile-time guard ensuring no action input or answer can carry a secret.
 //!
 //! [`NoSecret`] is an opt-in marker trait implemented only for types known to contain no
-//! [`rivet_core::account::Secret`]. Action structs implement it through `impl_no_secret!`,
+//! [`rivet_core::account::Secret`]. Action and core structs implement it through `impl_no_secret!`,
 //! which destructures every field exhaustively and checks that each field implements [`NoSecret`].
 //! Adding a password, session token, invite code, bot token secret, or webhook secret to any
 //! action therefore fails to compile.
@@ -10,11 +10,14 @@ use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use jiff::civil::Time;
-use rivet_core::activity::{ActivityFilter, ActivityItemRef, ListOutput as ActivityListOutput, MarkReadOutput};
+use rivet_core::activity::{
+    ActivityFilter, ActivityItem, ActivityItemRef, ActivityKind, ListOutput as ActivityListOutput, MarkReadOutput, MentionKind,
+};
 use rivet_core::apps::{BotApp, BotScope, BotTokenInfo, ListOutput as AppsListOutput, TokenList, WebhookInfo, WebhookList};
 use rivet_core::channel::{
     BrowseEntry, BrowseFilter, BrowseOutput, Channel, ChannelEntry, ChannelKind, MembersOutput as ChannelMembersOutput, Membership,
 };
+use rivet_core::compliance::RetentionPolicy;
 use rivet_core::drafts::{ClearOutput as DraftClearOutput, Draft, ListOutput as DraftsListOutput, SetOutput as DraftSetOutput};
 use rivet_core::emoji::{CustomEmoji, EmojiImage, EmojiSource, ListOutput as EmojiListOutput};
 use rivet_core::file::{File, FileKind, FileShare, ListOutput as FilesListOutput};
@@ -48,10 +51,22 @@ use crate::providers::Provider;
 /// Never implement this trait for [`rivet_core::account::Secret`] or any type that contains one
 /// (such as `CreatedBotToken`, `CreatedWebhook`, `Invite`, `AcceptInvite`, `Session`, `SignIn`,
 /// `SignUp`, or two-factor setup payloads).
+///
+/// The field check rejects secrets even inside optional collections.
+///
+/// ```compile_fail,E0277
+/// use rivet::impl_no_secret;
+/// use rivet_core::account::Secret;
+///
+/// struct Details { values: Option<Vec<Secret>> }
+/// impl_no_secret!(Details { values });
+/// ```
 pub trait NoSecret {}
 
 /// Checks exhaustively at compile time that every field of `$ty` implements [`NoSecret`], then
 /// implements [`NoSecret`] for `$ty`.
+#[doc(hidden)]
+#[macro_export]
 macro_rules! impl_no_secret {
     ($ty:ident {}) => {
         impl $crate::actions::no_secret::NoSecret for $ty {}
@@ -80,6 +95,25 @@ macro_rules! impl_no_secret {
 
 pub(crate) use impl_no_secret;
 
+/// Checks each variant and its payload so an enum cannot hide a secret inside a struct.
+macro_rules! check_enum {
+    ($ty:ident { $($variant:ident $(($payload:ident))? $({ $field:ident })?),+ $(,)? }) => {
+        impl NoSecret for $ty {}
+        /// Rust checks the match even though the app never calls this function.
+        const _: fn(&$ty) = |value| {
+            match value {
+                $($ty::$variant $(($payload))? $({ $field })? => {
+                    $(check($payload);)?
+                    $(check($field);)?
+                })+
+            }
+        };
+    };
+}
+
+/// Requires each payload and ID value to pass the same check as a named field.
+fn check<T: NoSecret>(_: &T) {}
+
 // Standard primitives and containers.
 impl NoSecret for () {}
 impl NoSecret for bool {}
@@ -97,142 +131,250 @@ impl NoSecret for Uuid {}
 
 impl<T: NoSecret> NoSecret for Option<T> {}
 impl<T: NoSecret> NoSecret for Vec<T> {}
+impl<T: NoSecret> NoSecret for Box<T> {}
 impl<K: NoSecret, V: NoSecret> NoSecret for BTreeMap<K, V> {}
 impl<T: NoSecret> NoSecret for MemberUpdate<T> {}
 
+/// The bound above checks the caller's value. Using `()` here checks the variants independently.
+const _: fn(&MemberUpdate<()>) = |update| match update {
+    MemberUpdate::Keep | MemberUpdate::Clear => {}
+    MemberUpdate::Set(value) => check(value),
+};
+
 // Core IDs and empty output.
-impl NoSecret for Empty {}
-impl NoSecret for AccountId {}
-impl NoSecret for OrgId {}
-impl NoSecret for WorkspaceId {}
-impl NoSecret for MemberId {}
-impl NoSecret for ChannelId {}
-impl NoSecret for MessageId {}
-impl NoSecret for FileId {}
-impl NoSecret for InviteId {}
-impl NoSecret for GroupId {}
-impl NoSecret for SectionId {}
-impl NoSecret for EmojiId {}
-impl NoSecret for ReminderId {}
-impl NoSecret for ScheduledMessageId {}
-impl NoSecret for ScheduledStatusId {}
-impl NoSecret for PreviewImageId {}
-impl NoSecret for BotAppId {}
-impl NoSecret for BotTokenId {}
-impl NoSecret for WebhookId {}
-impl NoSecret for EventSeq {}
+impl_no_secret!(Empty {});
+
+/// Each ID and event position wraps one value. Destructuring it checks the number of fields too.
+macro_rules! check_wrappers {
+    ($($ty:ident),+ $(,)?) => {$(
+        impl NoSecret for $ty {}
+        /// Checks the wrapped value without constructing an ID.
+        const _: fn(&$ty) = |$ty(value)| check(value);
+    )+};
+}
+
+check_wrappers!(
+    AccountId,
+    OrgId,
+    WorkspaceId,
+    MemberId,
+    ChannelId,
+    MessageId,
+    FileId,
+    InviteId,
+    GroupId,
+    SectionId,
+    EmojiId,
+    ReminderId,
+    ScheduledMessageId,
+    ScheduledStatusId,
+    PreviewImageId,
+    BotAppId,
+    BotTokenId,
+    WebhookId,
+    EventSeq,
+);
 
 // Non-secret core domain types.
-impl NoSecret for Role {}
-impl NoSecret for WhoCan {}
-impl NoSecret for EditWindow {}
-impl NoSecret for WorkspaceSettings {}
-impl NoSecret for Workspace {}
-impl NoSecret for WorkspaceEntry {}
+check_enum!(Role { Guest, Member, Admin, Owner });
+check_enum!(WhoCan { Members, Admins, Owners });
+check_enum!(EditWindow { Always, Never, Seconds(value) });
+check_enum!(RetentionPolicy { Forever, Days(value) });
+impl_no_secret!(WorkspaceSettings {
+    create_channels,
+    invite_members,
+    mention_everyone,
+    manage_groups,
+    add_emoji,
+    manage_apps,
+    message_edit_window,
+    allowed_domains,
+    link_previews,
+    message_retention
+});
+impl_no_secret!(Workspace { id, org_id, name, slug, icon_file, settings, created_at });
+impl_no_secret!(WorkspaceEntry { workspace, org_name, member_id, role });
 
-impl NoSecret for ChannelKind {}
-impl NoSecret for Channel {}
-impl NoSecret for Membership {}
-impl NoSecret for ChannelEntry {}
-impl NoSecret for BrowseFilter {}
-impl NoSecret for BrowseEntry {}
-impl NoSecret for BrowseOutput {}
-impl NoSecret for ChannelMembersOutput {}
+check_enum!(ChannelKind { Public, Private, Dm, Group });
+impl_no_secret!(Channel {
+    id,
+    kind,
+    name,
+    topic,
+    purpose,
+    created_by,
+    created_at,
+    archived,
+    is_default,
+    member_count,
+    dm_members,
+    last_seq,
+    retention
+});
+impl_no_secret!(Membership { last_read, mentions, muted, starred, notifications });
+impl_no_secret!(ChannelEntry { channel, membership });
+check_enum!(BrowseFilter { All, Mine, NotJoined, Private, Archived });
+impl_no_secret!(BrowseEntry { channel, joined });
+impl_no_secret!(BrowseOutput { channels, next });
+impl_no_secret!(ChannelMembersOutput { members, next });
 
-impl NoSecret for Anchor {}
-impl NoSecret for MessageKind {}
-impl NoSecret for Reaction {}
-impl NoSecret for ThreadSummary {}
-impl NoSecret for Forwarded {}
-impl NoSecret for LinkPreview {}
-impl NoSecret for MessageExpansion {}
-impl NoSecret for Message {}
-impl NoSecret for HistoryOutput {}
+check_enum!(Anchor { Latest, Before(value), After(value), Around(value) });
+check_enum!(MessageKind { Text, Joined, Left, Notice });
+impl_no_secret!(Reaction { emoji, members });
+impl_no_secret!(ThreadSummary { count, last_seq, last_at, members });
+impl_no_secret!(Forwarded { message, channel, author, created_at, text, files });
+impl_no_secret!(LinkPreview { url, site_name, title, description, image, image_width, image_height });
+impl_no_secret!(MessageExpansion { source, url, message, channel, channel_name, author, created_at, text });
+impl_no_secret!(Message {
+    id,
+    channel,
+    seq,
+    author,
+    text,
+    kind,
+    thread,
+    broadcast,
+    replies,
+    reactions,
+    files,
+    previews,
+    forwarded,
+    created_at,
+    edited_at,
+    deleted
+});
+impl_no_secret!(HistoryOutput { messages, more_before, more_after, seq, expansions });
 
-impl NoSecret for Pin {}
-impl NoSecret for PinsListOutput {}
+impl_no_secret!(Pin { channel, message, pinned_by, pinned_at });
+impl_no_secret!(PinsListOutput { pins, seq });
 
-impl NoSecret for SavedState {}
-impl NoSecret for DueChange {}
-impl NoSecret for SavedItem {}
-impl NoSecret for SavedListOutput {}
+check_enum!(SavedState { InProgress, Archived, Completed });
+check_enum!(DueChange { Keep, Set(value), Clear });
+impl_no_secret!(SavedItem { message, state, due_at, saved_at, updated_at });
+impl_no_secret!(SavedListOutput { items, next, seq });
 
-impl NoSecret for ActivityFilter {}
-impl NoSecret for ActivityItemRef {}
-impl NoSecret for ActivityListOutput {}
-impl NoSecret for MarkReadOutput {}
+check_enum!(ActivityKind { Mention, ThreadReply, Reaction, ChannelInvite });
+check_enum!(ActivityFilter { All, Mentions, Threads, Reactions });
+check_enum!(MentionKind { Direct, Group { group }, Here, Channel, Everyone });
+impl_no_secret!(ActivityItemRef { kind, message });
+impl_no_secret!(ActivityItem {
+    kind,
+    seq,
+    message_seq,
+    channel,
+    message,
+    thread,
+    actor,
+    created_at,
+    excerpt,
+    unread,
+    mention,
+    reactions,
+    file_count
+});
+impl_no_secret!(ActivityListOutput { items, next, last_read, unread_activity, seq });
+impl_no_secret!(MarkReadOutput { last_read, unread_activity, seq });
 
-impl NoSecret for ThreadState {}
-impl NoSecret for FollowedThread {}
-impl NoSecret for ThreadEntry {}
-impl NoSecret for ThreadsListOutput {}
-impl NoSecret for ThreadGetOutput {}
+impl_no_secret!(ThreadState { following, last_read, unread, has_mention });
+impl_no_secret!(FollowedThread { channel, thread, last_read, unread, has_mention });
+impl_no_secret!(ThreadEntry { channel, root, replies, last_read, unread, has_mention });
+impl_no_secret!(ThreadsListOutput { threads, next, unread_threads, seq });
+impl_no_secret!(ThreadGetOutput { thread, unread_threads, seq });
 
-impl NoSecret for FileKind {}
-impl NoSecret for File {}
-impl NoSecret for FileShare {}
-impl NoSecret for FilesListOutput {}
+check_enum!(FileKind { Image, Video, Audio, Text, Pdf, Other });
+impl_no_secret!(File { id, name, size, media_type, kind, width, height, has_thumbnail, uploaded_by, created_at });
+impl_no_secret!(FileShare { file, channel, message, thread, seq });
+impl_no_secret!(FilesListOutput { files, next, shares });
 
-impl NoSecret for Reminder {}
-impl NoSecret for RemindersListOutput {}
+impl_no_secret!(Reminder { id, text, channel, message, due_at, fired_at, completed_at, created_at, updated_at });
+impl_no_secret!(RemindersListOutput { reminders, seq });
 
-impl NoSecret for ScheduledMessageStatus {}
-impl NoSecret for ScheduledMessage {}
-impl NoSecret for ScheduledListOutput {}
+check_enum!(ScheduledMessageStatus { Pending, Sent, Failed });
+impl_no_secret!(ScheduledMessage {
+    id,
+    channel,
+    thread,
+    broadcast,
+    text,
+    files,
+    send_at,
+    status,
+    failure_reason,
+    message,
+    created_at,
+    updated_at
+});
+impl_no_secret!(ScheduledListOutput { messages, seq });
 
-impl NoSecret for Draft {}
-impl NoSecret for DraftsListOutput {}
-impl NoSecret for DraftSetOutput {}
-impl NoSecret for DraftClearOutput {}
+impl_no_secret!(Draft { channel, thread, text, version, updated_at });
+impl_no_secret!(DraftsListOutput { drafts, seq });
+impl_no_secret!(DraftSetOutput { draft, version });
+impl_no_secret!(DraftClearOutput { version });
 
-impl NoSecret for Sort {}
-impl NoSecret for Highlight {}
-impl NoSecret for Excerpt {}
-impl NoSecret for MessageHit {}
-impl NoSecret for MessagesOutput {}
-impl NoSecret for FileHit {}
-impl NoSecret for FilesOutput {}
-impl NoSecret for QuickChannel {}
-impl NoSecret for QuickOutput {}
+check_enum!(Sort { Relevance, Newest });
+impl_no_secret!(Highlight { start, end });
+impl_no_secret!(Excerpt { text, highlights });
+impl_no_secret!(MessageHit { message, channel, excerpt });
+impl_no_secret!(MessagesOutput { hits, next });
+impl_no_secret!(FileHit { file, channel, message, thread, seq, excerpt });
+impl_no_secret!(FilesOutput { hits, next });
+impl_no_secret!(QuickChannel { channel, joined });
+impl_no_secret!(QuickOutput { channels, members });
 
-impl NoSecret for SectionSort {}
-impl NoSecret for BuiltInGroup {}
-impl NoSecret for BuiltInSection {}
-impl NoSecret for SidebarSection {}
-impl NoSecret for SidebarSections {}
-impl NoSecret for SectionOutput {}
-impl NoSecret for BuiltInSectionOutput {}
-impl NoSecret for ReorderOutput {}
-impl NoSecret for MoveChannelOutput {}
+check_enum!(SectionSort { Alphabetical, Recent, Manual });
+check_enum!(BuiltInGroup { Starred, Channels, DirectMessages });
+impl_no_secret!(BuiltInSection { group, collapsed, sort });
+impl_no_secret!(SidebarSection { id, name, emoji, position, collapsed, sort, channels });
+impl_no_secret!(SidebarSections { custom, built_in });
+impl_no_secret!(SectionOutput { section, seq });
+impl_no_secret!(BuiltInSectionOutput { section, seq });
+impl_no_secret!(ReorderOutput { order, seq });
+impl_no_secret!(MoveChannelOutput { section, order, seq });
 
-impl NoSecret for Group {}
-impl NoSecret for GroupsListOutput {}
-impl NoSecret for GroupMembersOutput {}
+impl_no_secret!(Group { id, name, handle, description, default_channels, member_count, created_by, created_at, updated_at, disabled });
+impl_no_secret!(GroupsListOutput { groups });
+impl_no_secret!(GroupMembersOutput { members, next });
 
-impl NoSecret for EmojiImage {}
-impl NoSecret for EmojiSource {}
-impl NoSecret for CustomEmoji {}
-impl NoSecret for EmojiListOutput {}
+impl_no_secret!(EmojiImage { media_type, size, width, height, animated });
+check_enum!(EmojiSource { Image(value), Alias { target } });
+impl_no_secret!(CustomEmoji { id, name, source, created_by, created_at });
+impl_no_secret!(EmojiListOutput { emoji, seq });
 
-impl NoSecret for Weekday {}
-impl NoSecret for DndSchedule {}
-impl NoSecret for Status {}
-impl NoSecret for ScheduledStatus {}
-impl NoSecret for ScheduledStatusesOutput {}
-impl NoSecret for Member {}
+check_enum!(Weekday { Mon, Tue, Wed, Thu, Fri, Sat, Sun });
+impl_no_secret!(DndSchedule { start, end, days });
+impl_no_secret!(Status { emoji, text, until, pause_notifications });
+impl_no_secret!(ScheduledStatus { id, emoji, text, starts_at, ends_at, pause_notifications, created_at, updated_at });
+impl_no_secret!(ScheduledStatusesOutput { statuses, seq });
+impl_no_secret!(Member {
+    id,
+    display_name,
+    full_name,
+    title,
+    pronouns,
+    phone,
+    time_zone,
+    status,
+    paused_until,
+    dnd_schedule,
+    role,
+    bot,
+    deactivated,
+    guest_expires_at,
+    joined_at
+});
 
-impl NoSecret for Level {}
-impl NoSecret for ChannelLevel {}
-impl NoSecret for ChannelOverride {}
-impl NoSecret for NotificationPreferences {}
+check_enum!(Level { All, Mentions, Nothing });
+check_enum!(ChannelLevel { Default, All, Mentions, Nothing });
+impl_no_secret!(ChannelOverride { level, mention_everyone });
+impl_no_secret!(NotificationPreferences { level, thread_replies, keywords, show_preview, sound });
 
-impl NoSecret for BotScope {}
-impl NoSecret for BotApp {}
-impl NoSecret for AppsListOutput {}
-impl NoSecret for BotTokenInfo {}
-impl NoSecret for TokenList {}
-impl NoSecret for WebhookInfo {}
-impl NoSecret for WebhookList {}
+check_enum!(BotScope { ChannelsRead, MessagesRead, MessagesWrite, ReactionsWrite, PeopleRead, FilesRead, FilesWrite });
+impl_no_secret!(BotApp { id, name, description, bot_member, created_by, scopes, enabled, created_at, updated_at });
+impl_no_secret!(AppsListOutput { apps });
+impl_no_secret!(BotTokenInfo { id, app, name, created_by, created_at, last_used_at, revoked_at });
+impl_no_secret!(TokenList { tokens });
+impl_no_secret!(WebhookInfo { id, app, channel, name, created_by, created_at, rotated_at, last_used_at, revoked_at });
+impl_no_secret!(WebhookList { webhooks });
 
 // Non-secret desktop preference types.
 impl NoSecret for Appearance {}
@@ -241,4 +383,17 @@ impl NoSecret for Density {}
 impl NoSecret for EmojiSkinTone {}
 impl NoSecret for PreferencesSection {}
 impl NoSecret for Provider {}
-impl NoSecret for Preferences {}
+impl_no_secret!(Preferences {
+    version,
+    appearance,
+    theme,
+    density,
+    text_size,
+    reduced_motion,
+    underline_links,
+    refine_with,
+    show_link_previews,
+    show_link_preview_images,
+    emoji_skin_tone,
+    composer_height
+});

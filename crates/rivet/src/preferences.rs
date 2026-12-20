@@ -376,6 +376,10 @@ pub struct Preferences {
     /// Preferred skin tone for emoji in the picker and suggestions.
     #[serde(default)]
     pub emoji_skin_tone: EmojiSkinTone,
+    /// The height in points that the person gave the message box's writing area. `None` lets it
+    /// grow with the text. The window limits what is drawn, so a saved height can be larger.
+    #[serde(default)]
+    pub composer_height: Option<u16>,
 }
 
 /// Returns [`VERSION`] for serde default initialization.
@@ -415,6 +419,7 @@ impl Preferences {
             show_link_previews: true,
             show_link_preview_images: true,
             emoji_skin_tone: EmojiSkinTone::Default,
+            composer_height: None,
         }
     }
 
@@ -529,6 +534,7 @@ mod tests {
             show_link_previews: false,
             show_link_preview_images: false,
             emoji_skin_tone: EmojiSkinTone::Medium,
+            composer_height: Some(180),
         };
         let bytes = serde_json::to_vec(&prefs).unwrap();
         assert_eq!(Preferences::from_json(&bytes), Some(prefs));
@@ -555,6 +561,7 @@ mod tests {
         assert_eq!(decoded.text_size, 130);
         assert_eq!(decoded.reduced_motion, None);
         assert!(!decoded.underline_links);
+        assert_eq!(decoded.composer_height, None);
     }
 
     /// Checks stepping up, stepping down, clamping at both bounds, and resetting to 100%.

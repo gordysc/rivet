@@ -364,7 +364,7 @@ impl App {
             return false;
         };
         let seq = store.seq();
-        self.backend.set_workspace(Some(workspace));
+        self.set_workspace(Some(workspace));
         if let Some(account) = self.saved_account_mut() {
             account.last_workspace = Some(workspace);
         }

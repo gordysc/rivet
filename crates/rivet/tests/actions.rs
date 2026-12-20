@@ -1730,3 +1730,93 @@ fn sent_pagination_ignores_old_generations_and_concurrent_actions() {
     assert_eq!(later.sent_hits.len(), 2);
     assert!(!later.sent_loading_more && later.sent_next.is_none());
 }
+
+/// A reload can remove the only channel that gave the reader access to a file.
+#[test]
+fn reload_cancels_download_when_the_share_disappears() {
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+    let home = app.home.as_ref().expect("open workspace");
+    let mut boot = home.store.boot_snapshot();
+    let channel = home.channel().expect("open channel").id;
+    boot.channels.retain(|entry| entry.channel.id != channel);
+    let file = samples::file();
+    let share = rivet_core::file::FileShare { file: file.id, channel, message: MessageId::new(), thread: None, seq: None };
+    let list = start(&mut app, ListFiles::default());
+    app.backend
+        .take_call("files.list")
+        .expect("list files")
+        .deliver(&mut app, Ok(FilesListOutput { files: vec![file.clone()], shares: vec![share], next: None }));
+    assert!(take_result(&list).is_ok());
+
+    let slot = start(&mut app, DownloadFile { file: file.id, name: None, dest_dir: None, expected_size: None });
+    let download = app.backend.take_download_for(file.id).expect("download started");
+    app.apply(GatewayUpdate::Reload);
+    app.backend.take_call("workspaces.boot").expect("reload").deliver(&mut app, Ok(boot));
+    assert!(download.is_cancelled());
+    assert_eq!(take_result(&slot).expect_err("reload cancels download").code, ActionErrorCode::WorkspaceChanged);
+}
+
+/// Both a rename reply and a later change from another device supply the default download name.
+#[test]
+fn downloads_use_the_latest_file_name() {
+    let mut app = demo::app(Backend::null());
+    app.backend.clear_pending();
+    let mut file = samples::file();
+    let list = start(&mut app, ListFiles::default());
+    app.backend
+        .take_call("files.list")
+        .expect("list files")
+        .deliver(&mut app, Ok(FilesListOutput { files: vec![file.clone()], ..FilesListOutput::default() }));
+    assert!(take_result(&list).is_ok());
+    let download = DownloadFile { file: file.id, name: None, dest_dir: None, expected_size: None };
+    file.name = "outline.txt".into();
+    let rename = start(&mut app, RenameFile { file: file.id, name: file.name.clone() });
+    app.backend.take_call("files.rename").expect("rename").deliver(&mut app, Ok(file.clone()));
+    assert!(take_result(&rename).is_ok());
+    let first = start(&mut app, download.clone());
+    let pending = app.backend.take_download_for(file.id).expect("first download");
+    assert_eq!(pending.name, file.name);
+    pending.finish(&mut app, Ok(file.name.clone().into()), None);
+    assert!(take_result(&first).is_ok());
+
+    file.name = "minutes.txt".into();
+    let home = app.home.as_ref().expect("open workspace");
+    let seq = EventSeq(home.store.seq().0 + 1);
+    let mut message = samples::message("");
+    message.id = MessageId::new();
+    message.channel = home.channel().expect("open channel").id;
+    message.files.push(file.clone());
+    app.apply(GatewayUpdate::Event { seq, event: Event::MessageUpdated { message } });
+    let _second = start(&mut app, download);
+    assert_eq!(app.backend.take_download_for(file.id).expect("second download").name, file.name);
+}
+
+/// An action changes the window frame even when the Preferences page is closed.
+#[test]
+fn appearance_action_updates_window_chrome() {
+    let mut app = demo::app(Backend::null());
+    for appearance in [Appearance::Dark, Appearance::Light, Appearance::System] {
+        let slot = start(&mut app, SetPreferences { appearance: Some(appearance), ..SetPreferences::default() });
+        assert_eq!(take_result(&slot).expect("appearance saved").appearance, appearance);
+        let Backend::Null(backend) = &app.backend else { panic!("expected the offline backend") };
+        assert_eq!(backend.color_scheme, Some(appearance.color_scheme()));
+    }
+}
+
+/// Switching from the chooser ends creation immediately, even if the server replies much later.
+#[test]
+fn workspace_switch_resolves_pending_creation() {
+    let mut app = demo::app(Backend::null());
+    app.leave_workspace();
+    app.backend.clear_pending();
+    let create = start(&mut app, CreateWorkspace { name: "Labs".into(), org_id: None });
+    let pending = app.backend.take_call("workspaces.create").expect("create workspace");
+    let boot = samples::boot();
+    let open = start(&mut app, OpenWorkspace { workspace: boot.workspace.id });
+    app.backend.take_call("workspaces.boot").expect("open workspace").deliver(&mut app, Ok(boot));
+    assert!(take_result(&open).is_ok());
+    assert_eq!(take_result(&create).expect_err("switch ends creation").code, ActionErrorCode::WorkspaceChanged);
+    pending.deliver_err(&mut app, ApiError::forbidden("You cannot create a workspace."));
+    assert!(create.lock().expect("slot lock").is_none());
+}

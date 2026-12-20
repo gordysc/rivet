@@ -14,7 +14,7 @@ use rivet_core::emoji::MAX_IMAGE_BYTES;
 use rivet_core::event::ClientFrame;
 use rivet_core::file::File;
 use rivet_core::{ApiError, EmojiId, EventSeq, FileId, Method, WorkspaceId};
-use rune::{AppHandle, Pixels, Tx};
+use rune::{AppHandle, ColorScheme, Pixels, Tx};
 use serde::Serialize;
 use tokio::runtime::Handle;
 
@@ -393,6 +393,8 @@ impl PendingDownload {
 pub struct Null {
     /// What was called, oldest first.
     pub called: Vec<&'static str>,
+    /// The last window colour scheme requested outside a Rune event handler.
+    pub color_scheme: Option<ColorScheme>,
     /// Monotonic session generation bumped whenever account or workspace credentials change.
     session: u64,
     /// Workspace currently targeted by [`Backend::call`].
@@ -480,6 +482,18 @@ impl Backend {
             uploads: HashMap::new(),
             downloads: HashMap::new(),
         })
+    }
+
+    /// Updates the window frame when an action runs outside a Rune event handler.
+    pub(crate) fn set_color_scheme(&mut self, scheme: ColorScheme) {
+        match self {
+            Self::Null(null) => null.color_scheme = Some(scheme),
+            Self::Live(live) => {
+                if let Some(window) = live.window.get() {
+                    window.set_color_scheme(scheme);
+                }
+            }
+        }
     }
 
     /// Makes later calls with `api`: a server, an account and a workspace. `None` after signing out.

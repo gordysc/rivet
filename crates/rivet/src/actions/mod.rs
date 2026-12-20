@@ -383,53 +383,36 @@ impl ActionTracker {
     /// Fails every pending `files.download` action targeting `file` and returns their backend
     /// transfer IDs so the caller can cancel them on [`crate::backend::Backend`].
     pub(crate) fn fail_file_downloads(&mut self, file: FileId, reason: ActionError) -> Vec<u64> {
-        let mut to_fail = Vec::new();
-        let mut transfers = Vec::new();
-        let mut i = 0;
-        while i < self.pending.len() {
-            if let Some((pending_file, transfer_id)) = self.pending[i].file_download
-                && pending_file == file
-            {
-                transfers.push(transfer_id);
-                to_fail.push(self.pending.swap_remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        for entry in to_fail {
-            (entry.abort)(reason.clone());
-        }
-        transfers
+        self.fail_matching(reason, |entry| entry.file_download.is_some_and(|(id, _)| id == file))
     }
 
-    /// Fails every pending workspace-scoped action with `reason` on the current thread, returning
-    /// any download transfer IDs to cancel on [`crate::backend::Backend`].
+    /// Cancels downloads before a reload discards the record of where each file was shared.
+    pub(crate) fn fail_downloads(&mut self) -> Vec<u64> {
+        let reason = ActionError::new(ActionErrorCode::WorkspaceChanged, "The workspace reloaded. Start the download again.");
+        self.fail_matching(reason, |entry| entry.file_download.is_some())
+    }
+
+    /// Fails actions that belong to the workspace being replaced.
     pub(crate) fn fail_workspace_actions(&mut self, reason: ActionError) -> Vec<u64> {
-        let mut to_fail = Vec::new();
-        let mut transfers = Vec::new();
-        let mut i = 0;
-        while i < self.pending.len() {
-            if self.pending[i].workspace.is_some() {
-                if let Some((_, transfer_id)) = self.pending[i].file_download {
-                    transfers.push(transfer_id);
-                }
-                to_fail.push(self.pending.swap_remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        for entry in to_fail {
-            (entry.abort)(reason.clone());
-        }
-        transfers
+        self.fail_matching(reason, |entry| entry.workspace.is_some())
     }
 
-    /// Fails every pending action (both account-scoped and workspace-scoped) with `reason`,
-    /// returning any download transfer IDs to cancel on [`crate::backend::Backend`].
+    /// Ends requests whose replies the backend will discard when it changes sessions.
+    /// The action that opens the new workspace still needs to report its result.
+    pub(crate) fn fail_previous_session(&mut self, opening: Option<u64>) {
+        // The backend cancels all transfers when it changes sessions.
+        let _ = self.fail_matching(ActionError::workspace_changed(), |entry| Some(entry.id) != opening);
+    }
+
+    /// Fails all pending actions and returns the download IDs to cancel.
     pub(crate) fn fail_all(&mut self, reason: ActionError) -> Vec<u64> {
-        let to_fail: Vec<PendingAction> = std::mem::take(&mut self.pending);
+        self.fail_matching(reason, |_| true)
+    }
+
+    /// Removes matching actions before calling their completions and returns the download IDs to cancel.
+    fn fail_matching(&mut self, reason: ActionError, matches: impl Fn(&PendingAction) -> bool) -> Vec<u64> {
         let mut transfers = Vec::new();
-        for entry in to_fail {
+        for entry in self.pending.extract_if(.., |entry| matches(entry)) {
             if let Some((_, transfer_id)) = entry.file_download {
                 transfers.push(transfer_id);
             }

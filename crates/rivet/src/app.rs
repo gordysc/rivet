@@ -31,7 +31,7 @@ use crate::activity::ActivityPageState;
 use crate::attach::{AttachState, UploadState};
 use crate::backend::Backend;
 use crate::cache::CacheStore;
-use crate::compose::{self, ComposerState, Editing};
+use crate::compose::{self, ComposerLayouts, ComposerState, Editing, Resizing};
 use crate::emoji_images::EmojiImages;
 use crate::emoji_manager::EmojiManager;
 use crate::emoji_picker::EmojiPicker;
@@ -550,6 +550,10 @@ pub struct App {
     preferences_saver: Option<saved::Saver<Preferences>>,
     /// The active Preferences section while the Preferences dialog is open.
     pub preferences_open: Option<Section>,
+    /// How tall the parts of each composer on the page are, for the limits of their size.
+    pub(crate) composer_layouts: ComposerLayouts,
+    /// The drag that is resizing a composer, while the pointer is down.
+    pub(crate) composer_resizing: Option<Resizing>,
     /// Setting up the provider that refines drafts.
     pub writing: WritingHelp,
     /// Desktop notifications, tray/badge bridge, and Preferences > Notifications state.
@@ -615,6 +619,8 @@ impl App {
             preferences: Preferences::default(),
             preferences_saver: None,
             preferences_open: None,
+            composer_layouts: ComposerLayouts::default(),
+            composer_resizing: None,
             writing: WritingHelp::default(),
             notifications: NotificationsState::default(),
             stray: TextEdit::default(),
@@ -877,11 +883,17 @@ impl App {
         true
     }
 
+    /// Ends actions that cannot receive replies once the backend changes its workspace.
+    pub(crate) fn set_workspace(&mut self, workspace: Option<WorkspaceId>) {
+        self.actions.fail_previous_session(self.switch_action);
+        self.backend.set_workspace(workspace);
+    }
+
     /// Activates a freshly booted `store` for workspace `id`, closing previous workspace pages,
     /// attaching the encrypted disk cache, and connecting the gateway.
     pub(crate) fn activate_booted_workspace(&mut self, id: WorkspaceId, store: Store) {
         self.flush_all_drafts();
-        self.backend.set_workspace(Some(id));
+        self.set_workspace(Some(id));
         if let Some(account) = self.saved_account_mut() {
             account.last_workspace = Some(id);
         }
@@ -954,6 +966,7 @@ impl App {
         home.synced_at = Some(self.now);
         let mut cancelled_downloads: Vec<u64> = Vec::new();
         if let Some(old) = old {
+            cancelled_downloads.extend(self.actions.fail_downloads());
             cancelled_downloads.extend(old.files.downloads.values().map(|dl| dl.id));
             home.cache = old.cache;
             home.outbox_in_flight = old.outbox_in_flight;
@@ -1232,10 +1245,7 @@ impl App {
         }
         self.sign_in.busy = false;
         self.backend.unfollow();
-        self.backend.set_workspace(None);
-        for transfer_id in self.actions.fail_workspace_actions(ActionError::workspace_changed()) {
-            self.backend.cancel_download(transfer_id);
-        }
+        self.set_workspace(None);
         if let Some(home) = &mut self.home {
             home.apps.clear_secrets();
         }
@@ -2401,12 +2411,24 @@ impl App {
 
     /// Changes light, dark, or system appearance, updates window chrome, and saves immediately.
     pub fn set_appearance(&mut self, appearance: Appearance, tx: &mut rune::Tx) {
+        if self.apply_appearance(appearance, Some(tx)) {
+            self.save_preferences();
+        }
+    }
+
+    /// Updates the preference and the window together. The caller saves any changes in one batch.
+    pub(crate) fn apply_appearance(&mut self, appearance: Appearance, tx: Option<&mut Tx>) -> bool {
         if self.preferences.appearance == appearance {
-            return;
+            return false;
         }
         self.preferences.appearance = appearance;
-        tx.set_color_scheme(appearance.color_scheme());
-        self.save_preferences();
+        let scheme = appearance.color_scheme();
+        if let Some(tx) = tx {
+            tx.set_color_scheme(scheme);
+        } else {
+            self.backend.set_color_scheme(scheme);
+        }
+        true
     }
 
     /// Changes the active colour theme and saves immediately.
@@ -2541,7 +2563,7 @@ impl App {
     /// 1. Confirmation dialog (`confirm`)
     /// 2. Full-window file viewer (`home.files.viewer`)
     /// 3. Workspace invite dialog (`invite`)
-    /// 4. Status dialog inner layer (`profile` inner: date picker popover, emoji picker, cancel confirmation, or scheduled-status edit view)
+    /// 4. Status dialog inner layer (its emoji picker, then `profile` inner: date picker popover, cancel confirmation, or scheduled-status edit view)
     /// 5. Status or edit-profile dialog (`profile` dialogs)
     /// 6. Custom notification pause input inside Preferences (`notifications.custom_pause_open`)
     /// 7. Preferences dialog (`preferences_open`)
@@ -2558,7 +2580,7 @@ impl App {
     /// 18. Search filter or sort menu (`search.menu`)
     /// 19. File browser filter menu (`file_browser.menu`)
     /// 20. Schedule-send menu (`home.later.schedule_menu`)
-    /// 21. Unified emoji picker (`home.emoji_picker`)
+    /// 21. Unified emoji picker for a reaction or a composer (`home.emoji_picker`)
     /// 22. Message context menu (`home.message_menu`)
     /// 23. Sidebar section dialog (`home.sidebar.dialog`)
     /// 24. Sidebar context menu (`home.sidebar.menu`)
@@ -2593,6 +2615,10 @@ impl App {
         if self.invite.is_some() {
             self.close_invite();
             tx.focus("workspace", false);
+            return true;
+        }
+        if self.status_emoji_picker_open() {
+            self.close_emoji_picker_with_focus(tx);
             return true;
         }
         if self.profile.close_inner_escape(tx) {

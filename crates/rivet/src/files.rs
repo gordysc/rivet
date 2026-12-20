@@ -1056,8 +1056,8 @@ pub struct FilesState {
     lost_channels: HashSet<ChannelId>,
     /// Files known to have been deleted in this workspace session so stale list answers skip them.
     deleted: HashSet<FileId>,
-    /// File metadata observed through `files.list` and `search.files` so background downloads can
-    /// reuse canonical filenames and byte sizes; evicted whenever a file is revoked.
+    /// File metadata for background downloads. Renames and gateway updates refresh it.
+    /// Revoking access removes the entry.
     known_files: HashMap<FileId, File>,
     /// Optional known media durations (in seconds) seeded by demos or future metadata.
     pub durations: HashMap<FileId, u32>,
@@ -1108,8 +1108,7 @@ impl FilesState {
         self.version = self.version.wrapping_add(1);
     }
 
-    /// Records metadata for a workspace file observed through `files.list` or `search.files`,
-    /// unless it was already deleted in this workspace session.
+    /// Keeps the latest metadata for downloads unless the workspace already reported the file as deleted.
     pub fn record_file(&mut self, file: File) {
         if !self.deleted.contains(&file.id) {
             self.known_files.insert(file.id, file);
@@ -2436,16 +2435,16 @@ impl App {
                         self.evict_lost_file(file_id, true);
                     }
                 }
-                if !message.deleted {
-                    if let Some(home) = &mut self.home {
-                        home.files.record_message_origins(message);
-                        for file in &message.files {
-                            if let Some(viewer) = &mut home.files.viewer {
-                                viewer.update_file(file);
-                            }
+                if !message.deleted
+                    && let Some(home) = &mut self.home
+                    && !home.files.is_channel_lost(message.channel)
+                {
+                    home.files.record_message_origins(message);
+                    for file in message.files.iter().chain(message.forwarded.iter().flat_map(|forward| &forward.files)) {
+                        home.files.record_file(file.clone());
+                        if let Some(viewer) = &mut home.files.viewer {
+                            viewer.update_file(file);
                         }
-                    }
-                    for file in &message.files {
                         self.file_browser.update_file(file);
                         for existing in &mut self.details.files.files {
                             if existing.id == file.id {
