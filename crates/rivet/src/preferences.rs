@@ -4,9 +4,12 @@
 //! session state. Missing, older, newer, or damaged files fall back to [`Preferences::default`] so
 //! startup never fails.
 
+use std::collections::BTreeMap;
+
 use rune::ColorScheme;
 use serde::{Deserialize, Serialize};
 
+use crate::models::Choice;
 use crate::providers::Provider;
 use crate::updater::UpdateChannel;
 
@@ -345,7 +348,7 @@ impl EmojiSkinTone {
 }
 
 /// Local preferences saved on this computer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Preferences {
     /// Format version. Currently [`VERSION`].
     #[serde(default = "current_version")]
@@ -372,6 +375,10 @@ pub struct Preferences {
     /// person chooses one.
     #[serde(default)]
     pub refine_with: Option<Provider>,
+    /// The model and effort for each provider that the person changed, also for those that
+    /// `refine_with` doesn't name. Read them with [`Self::choice`].
+    #[serde(default)]
+    pub refine_choices: BTreeMap<Provider, Choice>,
     /// Show link preview cards and same-workspace message expansions below messages.
     #[serde(default = "default_true")]
     pub show_link_previews: bool,
@@ -427,6 +434,7 @@ impl Preferences {
             reduced_motion: None,
             underline_links: false,
             refine_with: None,
+            refine_choices: BTreeMap::new(),
             show_link_previews: true,
             show_link_preview_images: true,
             emoji_skin_tone: EmojiSkinTone::Default,
@@ -454,15 +462,21 @@ impl Preferences {
         Some(prefs)
     }
 
+    /// The model and effort that refine drafts with `provider`.
+    #[must_use]
+    pub fn choice(&self, provider: Provider) -> Choice {
+        self.refine_choices.get(&provider).cloned().unwrap_or_else(|| provider.first_choice())
+    }
+
     /// Whether the app should draw dark surfaces given the OS `system_dark` state.
     #[must_use]
-    pub const fn is_dark(self, system_dark: bool) -> bool {
+    pub const fn is_dark(&self, system_dark: bool) -> bool {
         self.appearance.is_dark(system_dark)
     }
 
     /// Effective reduced-motion flag, falling back to `system_reduced_motion` when unset.
     #[must_use]
-    pub const fn is_reduced_motion(self, system_reduced_motion: bool) -> bool {
+    pub const fn is_reduced_motion(&self, system_reduced_motion: bool) -> bool {
         match self.reduced_motion {
             Some(on) => on,
             None => system_reduced_motion,
@@ -471,7 +485,7 @@ impl Preferences {
 
     /// Text scale multiplier derived from [`Self::text_size`] (`0.85` to `1.50`).
     #[must_use]
-    pub fn scale(self) -> f32 {
+    pub fn scale(&self) -> f32 {
         f32::from(snap_text_size(self.text_size)) / 100.0
     }
 
@@ -506,13 +520,13 @@ impl Preferences {
 
     /// Whether [`Self::text_size`] can increase further.
     #[must_use]
-    pub fn can_step_up(self) -> bool {
+    pub fn can_step_up(&self) -> bool {
         TEXT_STEPS.last().is_some_and(|&max| snap_text_size(self.text_size) < max)
     }
 
     /// Whether [`Self::text_size`] can decrease further.
     #[must_use]
-    pub fn can_step_down(self) -> bool {
+    pub fn can_step_down(&self) -> bool {
         TEXT_STEPS.first().is_some_and(|&min| snap_text_size(self.text_size) > min)
     }
 }
@@ -531,6 +545,7 @@ mod tests {
     //! Unit tests for preference stepping, snapping, and resilient JSON decoding.
 
     use super::*;
+    use crate::models::Effort;
 
     /// Checks that a full preferences struct survives JSON serialization unchanged.
     #[test]
@@ -544,6 +559,10 @@ mod tests {
             reduced_motion: Some(true),
             underline_links: true,
             refine_with: Some(Provider::Antigravity),
+            refine_choices: BTreeMap::from([
+                (Provider::Codex, Choice { model: Some("gpt-a".into()), effort: Some(Effort::XHigh) }),
+                (Provider::Antigravity, Choice { model: Some("planner".into()), effort: None }),
+            ]),
             show_link_previews: false,
             show_link_preview_images: false,
             emoji_skin_tone: EmojiSkinTone::Medium,
@@ -577,6 +596,15 @@ mod tests {
         assert_eq!(decoded.reduced_motion, None);
         assert!(!decoded.underline_links);
         assert_eq!(decoded.composer_height, None);
+    }
+
+    /// Checks that a file from before models could be chosen keeps its provider and what it used.
+    #[test]
+    fn a_file_without_models_keeps_its_provider() {
+        let decoded = Preferences::from_json(br#"{"version": 1, "refine_with": "claude"}"#).unwrap();
+        assert_eq!(decoded.refine_with, Some(Provider::Claude));
+        assert_eq!(decoded.choice(Provider::Claude).effort, Some(Effort::Low));
+        assert_eq!(decoded.choice(Provider::Codex), Choice::default());
     }
 
     /// Checks stepping up, stepping down, clamping at both bounds, and resetting to 100%.

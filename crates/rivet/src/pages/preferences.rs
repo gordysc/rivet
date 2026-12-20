@@ -25,12 +25,15 @@ pub fn view(app: &App, ui: &mut Ui<'_>, cx: &Cx<App>) {
     // content column keeps the full dialog width and nothing clips.
     let stacked = k.text_scale() > 1.25 || width < 620.0;
 
+    // Menus of the section. They go into the window's layer after the dialog, to be drawn above it.
+    let mut menus = Vec::new();
     let content = match section {
         Section::Appearance => appearance_section(app, k, cx.system_dark()),
         Section::Notifications => notifications::view(app, k),
         Section::Accessibility => accessibility_section(app, k, cx.system_reduced_motion()),
         Section::Shortcuts => shortcuts_section(k),
-        Section::Writing => writing_help::view(app, k),
+        // Its columns need more room than the other sections do, so large text stacks them sooner.
+        Section::Writing => writing_help::view(app, k, stacked || k.text_scale() > 1.1, &mut menus),
         Section::General => updates::view(app, k),
     };
     let pane = el()
@@ -62,6 +65,7 @@ pub fn view(app: &App, ui: &mut Ui<'_>, cx: &Cx<App>) {
         .on_close(|s: &mut App| s.close_preferences())
         .child(body)
         .build(k, &mut ui.layer);
+    ui.layer.append(&mut menus);
 }
 
 /// Returns the Lucide icon paired with `section`.
@@ -183,7 +187,7 @@ fn top_tabs(k: &Kit, active: Section) -> El {
 
 /// Draws the Appearance section: colour mode, theme swatches, and message layout.
 fn appearance_section(app: &App, k: &Kit, system_dark: bool) -> El {
-    let prefs = app.preferences;
+    let prefs = &app.preferences;
     let dark = prefs.is_dark(system_dark);
 
     let mode = SegmentedControl::new(&["System", "Light", "Dark"], Some(prefs.appearance.index()))
@@ -321,7 +325,7 @@ fn theme_card(k: &Kit, id: ThemeId, selected: bool, dark: bool) -> El {
 
 /// Draws the Accessibility section: text size stepper, reduced motion, and underlined links.
 fn accessibility_section(app: &App, k: &Kit, system_reduced_motion: bool) -> El {
-    let prefs = app.preferences;
+    let prefs = &app.preferences;
     let effective_motion = prefs.is_reduced_motion(system_reduced_motion);
 
     let smaller = IconButton::new(&icons::MINUS)
