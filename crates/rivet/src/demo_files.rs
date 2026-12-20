@@ -14,7 +14,8 @@ use uuid::Uuid;
 
 use crate::app::App;
 use crate::files::{
-    BrowserFile, DemoFileArt, FileOrigin, FileViewer, MAX_SNIPPET_BYTES, MAX_VIEWER_TEXT_BYTES, TextContent, ViewerItem, demo_file_image,
+    BrowserFile, DemoFileArt, FileBrowserLayout, FileOrigin, FileViewer, MAX_SNIPPET_BYTES, MAX_VIEWER_TEXT_BYTES, TextContent, ViewerItem,
+    demo_file_image,
 };
 
 /// Sample Rust source file shown in code snippet and text viewer demo scenes.
@@ -302,8 +303,8 @@ pub fn file_viewer_text_scene(app: &mut App) {
     }
 }
 
-/// Full-page workspace File browser showing filters, thumbnails, mixed file kinds, channel tags,
-/// and Show in channel / Open / Download actions.
+/// Full-page workspace File browser showing filters and a list of mixed file kinds, with their
+/// channels and people, under each sort of date heading.
 pub fn file_browser_scene(app: &mut App) {
     let (maya, tomas, yuki) = demo_authors(app);
     let now = app.now;
@@ -324,9 +325,21 @@ pub fn file_browser_scene(app: &mut App) {
     let f4 = demo_file(24, "mk2-thermal-spec.pdf", 2_310_000, "application/pdf", FileKind::Pdf, None, false, maya, mins(180));
     let f5 = demo_file(25, "acoustic-sweep.m4a", 1_240_000, "audio/mp4", FileKind::Audio, None, false, yuki, mins(260));
     let f6 = demo_file(26, "flash-board.sh", 4_200, "text/x-shellscript", FileKind::Other, None, false, tomas, mins(410));
+    // The older files fall under the other date headings.
+    let days = |d: i64| mins(d * 24 * 60);
+    let png = |n, name, art_size, by, at| demo_file(n, name, 980_000, "image/png", FileKind::Image, Some(art_size), true, by, at);
+    let office = |n, name, size, by, at| demo_file(n, name, size, "application/zip", FileKind::Other, None, false, by, at);
+    let f7 = office(27, "mk2-bill-of-materials.xlsx", 10_400, maya, days(1));
+    let f8 = png(28, "mk2-board-layout.png", (720, 405), tomas, days(1));
+    let f9 = office(29, "launch-review.pptx", 4_800_000, yuki, days(3));
+    let f10 = png(30, "dashboard-metrics.png", (640, 480), maya, days(4));
+    let f11 = office(31, "supplier-terms.docx", 88_000, maya, days(40));
+    let f12 = office(32, "field-logs.zip", 48_200_000, tomas, days(41));
 
     if let Some(home) = &mut app.home {
         home.files.thumbs.seed_ready(f1.id, demo_file_image(DemoFileArt::AlpineDusk));
+        home.files.thumbs.seed_ready(f8.id, demo_file_image(DemoFileArt::BoardLayout));
+        home.files.thumbs.seed_ready(f10.id, demo_file_image(DemoFileArt::InterfaceMock));
         home.files.bump();
     }
 
@@ -341,8 +354,39 @@ pub fn file_browser_scene(app: &mut App) {
         BrowserFile { file: f4, origin: make_origin(ch1, 4) },
         BrowserFile { file: f5, origin: make_origin(ch2, 5) },
         BrowserFile { file: f6, origin: make_origin(ch2, 6) },
+        BrowserFile { file: f7, origin: make_origin(ch1, 7) },
+        BrowserFile { file: f8, origin: make_origin(ch1, 8) },
+        BrowserFile { file: f9, origin: make_origin(ch1, 9) },
+        BrowserFile { file: f10, origin: make_origin(ch2, 10) },
+        BrowserFile { file: f11, origin: make_origin(ch1, 11) },
+        BrowserFile { file: f12, origin: make_origin(ch2, 12) },
     ];
-    app.file_browser.next = Some(FileId(demo_uuid(40, 26)));
+    app.file_browser.next = Some(FileId(demo_uuid(40, 32)));
+}
+
+/// Workspace File browser with a file selected, so its actions show, and another one downloading.
+pub fn file_browser_active_scene(app: &mut App) {
+    file_browser_scene(app);
+    app.file_browser.selected = Some(FileId(demo_uuid(40, 22)));
+    if let Some(home) = &mut app.home {
+        home.files.seed_download(FileId(demo_uuid(40, 23)), 7_680_000, Some(18_400_000), false);
+    }
+}
+
+/// Workspace File browser as a grid of previews, with one file selected and another downloading.
+pub fn file_browser_grid_scene(app: &mut App) {
+    file_browser_scene(app);
+    app.file_browser.layout = FileBrowserLayout::Grid;
+    app.file_browser.selected = Some(FileId(demo_uuid(40, 24)));
+    if let Some(home) = &mut app.home {
+        home.files.seed_download(FileId(demo_uuid(40, 22)), 6_000, Some(14_800), false);
+    }
+}
+
+/// Workspace File browser with the menu of actions open for one file, as the keyboard opens it.
+pub fn file_browser_menu_scene(app: &mut App) {
+    file_browser_scene(app);
+    app.open_file_browser_item_menu(FileId(demo_uuid(40, 24)), None);
 }
 
 /// Workspace File browser showing the calm empty state with an active search filter.
