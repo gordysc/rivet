@@ -125,6 +125,11 @@ type_complexity = "allow"
 debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 1
+# Password hashing runs hundreds of times in the API tests; optimise it fully.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 lto = "thin"
