@@ -864,7 +864,9 @@ async fn edit(app: App, actor: Actor, req: Edit) -> Result<Message> {
     };
     let wake_links = links::sync_on_edit(&mut change, before.id, text, settings.link_previews, now).await?;
     let message = fetch(change.db(), before.id).await?;
-    change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message: message.clone() }).await?;
+    change
+        .log_tagged(Audience::Channel(message.channel), &Event::MessageUpdated { message: message.clone() }, Some("message.edited"))
+        .await?;
     if let Some(root) = before.thread.or_else(|| before.replies.is_some().then_some(before.id)) {
         crate::threads::on_message_edited(
             &mut change,
@@ -1036,7 +1038,7 @@ async fn delete(app: App, actor: Actor, req: Delete) -> Result<Empty> {
     links::clear_on_delete(&mut change, before.id).await?;
     crate::pins::drop_for_message(&mut change, before.channel, before.id).await?;
     let message = fetch(change.db(), before.id).await?;
-    change.log(Audience::Channel(message.channel), &Event::MessageUpdated { message }).await?;
+    change.log_tagged(Audience::Channel(message.channel), &Event::MessageUpdated { message }, Some("message.deleted")).await?;
     if let Some(root) = before.thread {
         update_thread(&mut change, root).await?;
         crate::threads::on_message_deleted(

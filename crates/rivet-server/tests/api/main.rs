@@ -7,6 +7,7 @@
 mod accounts;
 mod activity;
 mod admin;
+mod app_events;
 mod apps;
 mod bookmarks;
 mod channels;
