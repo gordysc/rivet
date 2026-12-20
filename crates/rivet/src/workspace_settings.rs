@@ -225,7 +225,7 @@ impl Settings {
             tokens: Vec::new(),
             token_name: TextEdit::default(),
             token_end: TextEdit::default(),
-            archives: Default::default(),
+            archives: archives::Archives::new(),
             refused: false,
             data: data::Data::new(ws.settings.message_retention),
             holds: Vec::new(),
@@ -556,6 +556,33 @@ impl App {
     /// Reloads the affected list after a write with no one-time credential.
     pub(crate) fn save_settings<M: Method>(&mut self, method: M) {
         self.settings_call(method, |app, _| app.settings_saved(None));
+    }
+
+    /// Runs an admin data request through its registered action path for the current visit.
+    pub(crate) fn data_call<M: crate::actions::data::DataRequest>(
+        &mut self,
+        request: M,
+        done: impl FnOnce(&mut App, M::Output) + Send + 'static,
+    ) {
+        let Some(id) = self.begin_settings() else { return };
+        crate::actions::data::dispatch_request(self, request, crate::actions::ReadTarget::Window, move |app, answer| {
+            app.finish_data_call(id, answer, done);
+        });
+    }
+
+    /// Reloads the active admin data section after a write through its registered action path.
+    pub(crate) fn save_data<M: crate::actions::data::DataRequest>(&mut self, request: M) {
+        self.data_call(request, |app, _| app.settings_saved(None));
+    }
+
+    /// Applies one foreground admin data answer only while its settings visit is still current.
+    pub(crate) fn finish_data_call<T>(&mut self, id: Uuid, answer: Result<T, rivet_core::ApiError>, done: impl FnOnce(&mut App, T)) {
+        let Some(page) = self.current_settings(id) else { return };
+        page.busy = false;
+        match answer {
+            Ok(output) => done(self, output),
+            Err(error) => page.fail_data_request(error),
+        }
     }
 
     /// Drops the old form before displaying the one-time result.
