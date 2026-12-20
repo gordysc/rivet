@@ -448,7 +448,7 @@ fn block_view(home: &Home, o: &Open, b: &BlockState, number: usize, k: &Kit) -> 
             s.edit_canvas(|e| e.paste(id, clip.text(), tx));
             true
         })
-        .on_key_preview(move |s: &mut App, event, tx| {
+        .on_key(move |s: &mut App, event, tx| {
             if Format::from_key_event(event, tx) == Some(Format::Link) && s.canvases.open.as_ref().is_some_and(|o| o.access.can_edit()) {
                 s.canvases.ask(Form::Link);
                 return true;
@@ -517,8 +517,7 @@ fn side(app: &App, home: &Home, o: &Open, k: &Kit, panel: Panel) -> El {
     let heading = if panel == Panel::History { "Version history" } else { "Comments" };
     let header = row().center_y().w_full().child(text(heading).font(k.ty.body_medium).color(k.c.text_base).grow(1.0)).child(
         widgets::icon_button(k, &icons::CLOSE, "Close panel", |s: &mut App| {
-            s.canvases.panel = None;
-            s.canvases.preview = None;
+            s.canvases.close_panel();
         })
         .key("canvas-panel-close"),
     );
@@ -601,13 +600,14 @@ fn side(app: &App, home: &Home, o: &Open, k: &Kit, panel: Panel) -> El {
         Panel::History => {
             if let Some(view) = &c.preview {
                 let id = view.version.id;
-                body = body.child(widgets::quiet(k, "All versions", |s: &mut App| s.canvases.preview = None).key("canvas-versions")).child(
-                    text(title(&view.version.title).to_owned())
-                        .key("canvas-preview-title")
-                        .font(k.ty.body_medium)
-                        .color(k.c.text_base)
-                        .wrap(),
-                );
+                body =
+                    body.child(widgets::quiet(k, "All versions", |s: &mut App| s.canvases.clear_preview()).key("canvas-versions")).child(
+                        text(title(&view.version.title).to_owned())
+                            .key("canvas-preview-title")
+                            .font(k.ty.body_medium)
+                            .color(k.c.text_base)
+                            .wrap(),
+                    );
                 if o.access.can_edit() {
                     body =
                         body.child(widgets::primary(k, "Restore version", move |s: &mut App| s.restore_canvas(id)).key("canvas-restore"));
@@ -778,10 +778,8 @@ pub(crate) fn dialog(app: &App, ui: &mut Ui<'_>) {
         if form == Form::Manage {
             body = body.child(
                 widgets::secondary(k, if c.beside { "Show full page" } else { "Show beside conversation" }, |s: &mut App| {
-                    s.canvases.beside = !s.canvases.beside;
                     s.canvases.dialog = None;
-                    s.pane.set_open(true);
-                    s.changed();
+                    let _ = crate::actions::canvases::dispatch_layout(s, !s.canvases.beside);
                 })
                 .key("canvas-layout"),
             );

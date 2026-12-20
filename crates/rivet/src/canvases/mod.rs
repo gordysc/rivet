@@ -136,6 +136,22 @@ pub(crate) struct Canvases {
     pub preview: Option<CanvasVersionView>,
     /// Drag session for the current document.
     pub sort: SortableState,
+    /// Monotonic counter dropping stale comment-list replies.
+    comments_req: u64,
+    /// Monotonic counter dropping stale version-list replies.
+    history_req: u64,
+    /// Monotonic counter dropping stale version-preview replies.
+    preview_req: u64,
+    /// Monotonic counter dropping stale access-refresh replies.
+    access_req: u64,
+    /// Monotonic counter dropping stale share-list replies.
+    shares_req: u64,
+    /// Monotonic counter dropping embed resolutions started before an access reset.
+    cards_req: u64,
+    /// Monotonic counter dropping stale file-picker search replies.
+    files_req: u64,
+    /// Monotonic counter dropping stale rename replies.
+    rename_req: u64,
 }
 
 impl Canvases {
@@ -175,6 +191,20 @@ impl Canvases {
             tx.cancel_quit();
         }
         self.input = TextEdit::default();
+    }
+
+    /// Clears the version preview and invalidates any in-flight preview fetch.
+    pub(crate) fn clear_preview(&mut self) {
+        self.preview = None;
+        self.preview_req = self.preview_req.wrapping_add(1);
+    }
+
+    /// Closes the comments or history side panel and invalidates its in-flight fetches.
+    pub(crate) fn close_panel(&mut self) {
+        self.panel = None;
+        self.clear_preview();
+        self.comments_req = self.comments_req.wrapping_add(1);
+        self.history_req = self.history_req.wrapping_add(1);
     }
 }
 
@@ -299,27 +329,38 @@ impl App {
     }
 
     /// Guards callbacks against dismissal, workspace switches and a later opening of the same ID.
-    fn canvas_call<M: Method>(&mut self, req: M, done: impl FnOnce(&mut App, M::Output) + Send + 'static) {
+    ///
+    /// Routes every canvas action through [`crate::actions::canvases::dispatch`] with
+    /// [`crate::actions::ReadTarget::Window`] so buttons and actions share one path.
+    fn canvas_call<M>(&mut self, req: M, done: impl FnOnce(&mut App, <M as Method>::Output) + Send + 'static)
+    where
+        M: Method + crate::actions::Action<Output = <M as Method>::Output>,
+    {
         let generation = self.canvases.generation;
-        self.backend.call(req, move |s, result| {
-            if s.canvases.generation != generation || !s.canvases.visible {
-                return;
-            }
-            s.canvases.busy = false;
-            match result {
-                Ok(out) => {
-                    s.canvases.error = false;
-                    done(s, out);
-                }
-                Err(e) if matches!(e.code, ErrorCode::NotFound | ErrorCode::Forbidden) && s.canvases.open.is_some() => {
-                    s.refresh_canvas_access();
-                }
-                Err(_) => {
-                    s.canvases.error = true;
-                    s.toast_error("Couldn’t complete that canvas request. Try again.");
-                }
-            }
+        crate::actions::canvases::dispatch(self, req, crate::actions::ReadTarget::Window, move |s, result| {
+            s.finish_canvas_call(generation, result, done);
         });
+    }
+
+    /// Applies one canvas response when its opening generation is still current and visible.
+    fn finish_canvas_call<T>(&mut self, generation: Uuid, result: Result<T, rivet_core::ApiError>, done: impl FnOnce(&mut App, T)) {
+        if self.canvases.generation != generation || !self.canvases.visible {
+            return;
+        }
+        self.canvases.busy = false;
+        match result {
+            Ok(out) => {
+                self.canvases.error = false;
+                done(self, out);
+            }
+            Err(e) if matches!(e.code, ErrorCode::NotFound | ErrorCode::Forbidden) && self.canvases.open.is_some() => {
+                self.refresh_canvas_access();
+            }
+            Err(_) => {
+                self.canvases.error = true;
+                self.toast_error("Couldn’t complete that canvas request. Try again.");
+            }
+        }
     }
 
     /// Rechecks visibility before closing. Losing one share can still leave another.
@@ -327,18 +368,27 @@ impl App {
         let Some(o) = &mut self.canvases.open else { return };
         let canvas = o.summary.id;
         o.cards.clear();
-        self.canvases.preview = None;
+        self.canvases.clear_preview();
         let generation = self.canvases.generation;
-        self.backend.call(Get { canvas }, move |s, answer| {
-            if generation != s.canvases.generation {
+        let access_req = self.canvases.access_req.wrapping_add(1);
+        self.canvases.access_req = access_req;
+        let shares_req = self.canvases.shares_req.wrapping_add(1);
+        self.canvases.shares_req = shares_req;
+        self.canvases.cards_req = self.canvases.cards_req.wrapping_add(1);
+        crate::actions::canvases::dispatch(self, Get { canvas }, crate::actions::ReadTarget::Window, move |s, answer| {
+            if generation != s.canvases.generation || access_req != s.canvases.access_req {
                 return;
             }
             match answer {
                 Ok(view) => {
                     s.canvases.update_access(view.access);
                     if let Some(o) = &mut s.canvases.open {
-                        o.shares = view.shares;
-                        o.summary = view.canvas;
+                        if s.canvases.shares_req == shares_req {
+                            o.shares = view.shares;
+                        }
+                        if view.canvas.seq >= o.summary.seq {
+                            o.summary = view.canvas;
+                        }
                         for block in view.blocks {
                             if let Some(card) = block.embed
                                 && let Some(target) = view.snapshot.blocks.iter().find(|b| b.id == block.id).and_then(|b| b.embed.clone())
@@ -470,12 +520,20 @@ impl App {
         o.cards.retain(|target, _| targets.contains(target));
         let missing: Vec<_> = targets.into_iter().filter(|target| !o.cards.contains_key(target)).collect();
         let canvas = o.summary.id;
+        let generation = self.canvases.generation;
+        let cards_req = self.canvases.cards_req;
         for chunk in missing.chunks(32) {
             let targets = chunk.to_vec();
-            self.canvas_call(ResolveEmbeds { canvas, targets: targets.clone() }, move |s, out| {
-                if let Some(o) = &mut s.canvases.open {
-                    o.cards.extend(targets.into_iter().zip(out.embeds));
-                }
+            // `canvases.resolveEmbeds` (like `canvases.sync` in `rivet-client`) is deliberately
+            // not a desktop action because it accepts arbitrary embed targets outside the canvas.
+            self.backend.call(ResolveEmbeds { canvas, targets: targets.clone() }, move |s, result| {
+                s.finish_canvas_call(generation, result, move |s, out| {
+                    if s.canvases.cards_req == cards_req
+                        && let Some(o) = &mut s.canvases.open
+                    {
+                        o.cards.extend(targets.into_iter().zip(out.embeds));
+                    }
+                });
             });
         }
     }
@@ -495,17 +553,22 @@ impl App {
         }
     }
 
-    /// Reads a block thread. A late page for a different block cannot replace it.
+    /// Reads a block thread. A late page for an earlier request or another block cannot replace it.
     pub(crate) fn load_canvas_comments(&mut self, block: CanvasBlockId) {
         let Some(o) = &self.canvases.open else { return };
+        let canvas = o.summary.id;
         if self.canvases.panel != Some(Panel::Comments(block)) {
             self.canvases.comments.clear();
             self.canvases.reply = None;
             self.canvases.comment = TextEdit::default();
         }
         self.canvases.panel = Some(Panel::Comments(block));
-        self.canvas_call(Comments { canvas: o.summary.id, block: Some(block), include_resolved: true }, move |s, out| {
-            if s.canvases.panel == Some(Panel::Comments(block)) {
+        self.canvases.clear_preview();
+        self.canvases.history_req = self.canvases.history_req.wrapping_add(1);
+        let req = self.canvases.comments_req.wrapping_add(1);
+        self.canvases.comments_req = req;
+        self.canvas_call(Comments { canvas, block: Some(block), include_resolved: true }, move |s, out| {
+            if s.canvases.panel == Some(Panel::Comments(block)) && s.canvases.comments_req == req {
                 s.canvases.comments = out.threads;
             }
         });
@@ -544,22 +607,32 @@ impl App {
     /// Opens the next history page or refreshes the newest versions.
     pub(crate) fn canvas_history(&mut self, after: Option<CanvasVersionId>) {
         let Some(o) = &self.canvases.open else { return };
+        let canvas = o.summary.id;
         self.canvases.panel = Some(Panel::History);
-        self.canvases.preview = None;
+        self.canvases.clear_preview();
+        self.canvases.comments_req = self.canvases.comments_req.wrapping_add(1);
+        let req = self.canvases.history_req.wrapping_add(1);
+        self.canvases.history_req = req;
         if after.is_none() {
             self.canvases.versions.clear();
+            self.canvases.older = None;
         }
-        self.canvas_call(Versions { canvas: o.summary.id, after, limit: None }, |s, out| {
-            s.canvases.versions.extend(out.versions);
-            s.canvases.older = out.next;
+        self.canvas_call(Versions { canvas, after, limit: None }, move |s, out| {
+            if s.canvases.panel == Some(Panel::History) && s.canvases.history_req == req {
+                s.canvases.versions.extend(out.versions);
+                s.canvases.older = out.next;
+            }
         });
     }
 
     /// Loads a historical preview without replacing the live document.
     pub(crate) fn preview_canvas(&mut self, version: CanvasVersionId) {
         let Some(o) = &self.canvases.open else { return };
-        self.canvas_call(GetVersion { canvas: o.summary.id, version }, |s, out| {
-            if s.canvases.panel == Some(Panel::History) {
+        let canvas = o.summary.id;
+        let req = self.canvases.preview_req.wrapping_add(1);
+        self.canvases.preview_req = req;
+        self.canvas_call(GetVersion { canvas, version }, move |s, out| {
+            if s.canvases.panel == Some(Panel::History) && s.canvases.preview_req == req && out.version.id == version {
                 s.canvases.preview = Some(out);
             }
         });
@@ -582,10 +655,12 @@ impl App {
                     s.canvas_call(RestoreVersion { canvas, version }, |s, out| {
                         if let Some(o) = &mut s.canvases.open {
                             let seq = out.view.canvas.seq;
-                            o.summary = out.view.canvas;
+                            if seq >= o.summary.seq {
+                                o.summary = out.view.canvas;
+                            }
                             s.canvas_update(Update::Frame(CanvasServerFrame::Reload { seq, snapshot: out.view.snapshot }));
                         }
-                        s.canvases.panel = None;
+                        s.canvases.close_panel();
                     });
                 }
             },
@@ -595,8 +670,13 @@ impl App {
     /// Changes one grant on a standalone canvas.
     pub(crate) fn share_canvas(&mut self, target: ShareTarget, access: Option<ShareAccess>) {
         let Some(o) = self.canvases.open.as_ref().filter(|o| o.access.can_manage() && o.summary.channel.is_none()) else { return };
-        self.canvas_call(Share { canvas: o.summary.id, target, access }, |s, out| {
-            if let Some(o) = &mut s.canvases.open {
+        let canvas = o.summary.id;
+        let req = self.canvases.shares_req.wrapping_add(1);
+        self.canvases.shares_req = req;
+        self.canvas_call(Share { canvas, target, access }, move |s, out| {
+            if s.canvases.shares_req == req
+                && let Some(o) = &mut s.canvases.open
+            {
                 o.shares = out.shares;
             }
         });
@@ -608,6 +688,9 @@ impl App {
             self.canvases.ask(Dialog::Files);
         }
         let query = self.canvases.input.text.clone();
+        let generation = self.canvases.generation;
+        let req = self.canvases.files_req.wrapping_add(1);
+        self.canvases.files_req = req;
         let request = rivet_core::file::List {
             query: (!query.is_empty()).then_some(query.clone()),
             channel: None,
@@ -615,11 +698,25 @@ impl App {
             kind: None,
             after: None,
         };
-        self.canvas_call(request, move |s, out| {
-            if s.canvases.dialog == Some(Dialog::Files) && s.canvases.input.text == query {
-                s.canvases.files = out.files;
-            }
-        });
+        let match_query = query.clone();
+        crate::actions::files::dispatch_list(
+            self,
+            request,
+            move |s| {
+                s.canvases.generation == generation
+                    && s.canvases.visible
+                    && s.canvases.dialog == Some(Dialog::Files)
+                    && s.canvases.files_req == req
+                    && s.canvases.input.text == match_query
+            },
+            move |s, result| {
+                s.finish_canvas_call(generation, result, move |s, out| {
+                    if s.canvases.dialog == Some(Dialog::Files) && s.canvases.files_req == req && s.canvases.input.text == query {
+                        s.canvases.files = out.files;
+                    }
+                });
+            },
+        );
     }
 
     /// Submits a title, a version label, or a link.
@@ -630,6 +727,7 @@ impl App {
             if self.canvases.busy {
                 return;
             }
+            self.canvases.generation = Uuid::new_v4();
             self.canvases.busy = true;
             self.canvas_call(Create { channel: self.canvases.channel, title, blocks: vec![NewBlock::default()] }, Self::install_canvas);
             return;
@@ -637,14 +735,24 @@ impl App {
         let Some(o) = self.canvases.open.as_ref().filter(|o| o.access.can_edit()) else { return };
         let canvas = o.summary.id;
         match dialog {
-            Dialog::Rename => self.canvas_call(Rename { canvas, title }, |s, out| {
-                if let Some(o) = &mut s.canvases.open {
-                    o.summary = out;
-                }
-                s.canvases.dialog = None;
-            }),
+            Dialog::Rename => {
+                let req = self.canvases.rename_req.wrapping_add(1);
+                self.canvases.rename_req = req;
+                self.canvas_call(Rename { canvas, title }, move |s, out| {
+                    if s.canvases.rename_req == req {
+                        if let Some(o) = &mut s.canvases.open {
+                            o.summary = out;
+                        }
+                        if s.canvases.dialog == Some(Dialog::Rename) {
+                            s.canvases.dialog = None;
+                        }
+                    }
+                });
+            }
             Dialog::Save if !self.canvases.dirty() => self.canvas_call(SaveVersion { canvas, label: title }, |s, _| {
-                s.canvases.dialog = None;
+                if s.canvases.dialog == Some(Dialog::Save) {
+                    s.canvases.dialog = None;
+                }
                 s.canvas_history(None);
             }),
             Dialog::Save => self.toast("Wait for changes to save before making a version."),
@@ -734,5 +842,160 @@ impl App {
     pub(crate) fn canvas_full(&self, width: f32) -> bool {
         self.canvases.visible
             && (!self.canvases.beside || width - self.sidebar.shown_width() - self.pane.width() < crate::ui::MIN_CONVERSATION)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Out-of-order response checks for canvas panels, search, shares, and shared action dispatch.
+    use super::*;
+    use rivet_core::{CanvasSeq, search::CanvasHit};
+
+    /// Opens a demo workspace on a fresh offline app and installs one editable canvas.
+    fn open_demo_canvas() -> (App, CanvasId, CanvasBlockId, MemberId) {
+        let mut app = App::new(
+            crate::backend::Backend::null(),
+            rivet_client::session::SavedState::default(),
+            jiff::Timestamp::UNIX_EPOCH,
+            jiff::tz::TimeZone::UTC,
+        );
+        crate::demo::channel_scene(&mut app);
+        let owner = app.home.as_ref().expect("demo opens a workspace").store.me().id;
+        let mut doc = CanvasDocument::new(Uuid::new_v4());
+        let (block, _) = doc.insert_block(0, BlockKind::Paragraph);
+        let canvas = CanvasId::new();
+        let now = app.now;
+        app.install_canvas(CanvasView {
+            canvas: CanvasSummary {
+                id: canvas,
+                channel: None,
+                owner,
+                title: String::new(),
+                seq: CanvasSeq(1),
+                created_at: now,
+                updated_at: now,
+                updated_by: owner,
+            },
+            access: CanvasAccess::Manage,
+            snapshot: doc.to_snapshot(),
+            blocks: vec![],
+            shares: vec![],
+        });
+        (app, canvas, block, owner)
+    }
+
+    /// Builds a minimal comment thread fixture with generated IDs.
+    fn comment_thread(canvas: CanvasId, block: CanvasBlockId, author: MemberId, now: jiff::Timestamp) -> CanvasCommentThread {
+        CanvasCommentThread {
+            root: CanvasComment {
+                id: CanvasCommentId::new(),
+                canvas,
+                block,
+                parent: None,
+                author,
+                text: Uuid::new_v4().to_string(),
+                resolved_at: None,
+                resolved_by: None,
+                created_at: now,
+                updated_at: now,
+            },
+            replies: vec![],
+        }
+    }
+
+    /// Builds a minimal version summary fixture with generated IDs.
+    fn version_summary(canvas: CanvasId, author: MemberId, seq: i64, now: jiff::Timestamp) -> CanvasVersionSummary {
+        CanvasVersionSummary {
+            id: CanvasVersionId::new(),
+            canvas,
+            seq: CanvasSeq(seq),
+            title: Uuid::new_v4().to_string(),
+            author,
+            label: Uuid::new_v4().to_string(),
+            created_at: now,
+        }
+    }
+
+    /// Late replies for comments, version lists, search, and shares never overwrite newer replies.
+    #[test]
+    fn stale_async_replies_are_dropped() {
+        let (mut app, canvas, block, owner) = open_demo_canvas();
+        let now = app.now;
+
+        // Comments list race: request 2 finishes before request 1.
+        app.load_canvas_comments(block);
+        let first_comments = app.backend.take_call("canvases.comments").expect("first comments call");
+        app.load_canvas_comments(block);
+        let second_comments = app.backend.take_call("canvases.comments").expect("second comments call");
+        let newer_thread = comment_thread(canvas, block, owner, now);
+        let older_thread = comment_thread(canvas, block, owner, now);
+        second_comments.deliver(&mut app, Ok(CommentsOutput { threads: vec![newer_thread.clone()] }));
+        first_comments.deliver(&mut app, Ok(CommentsOutput { threads: vec![older_thread] }));
+        assert_eq!(app.canvases.comments.len(), 1);
+        assert_eq!(app.canvases.comments[0].root.id, newer_thread.root.id);
+
+        // Version list race: request 2 finishes before request 1 (no duplicates or stale cursor).
+        app.canvas_history(None);
+        let first_history = app.backend.take_call("canvases.versions").expect("first history call");
+        app.canvas_history(None);
+        let second_history = app.backend.take_call("canvases.versions").expect("second history call");
+        let v_new = version_summary(canvas, owner, 2, now);
+        let v_old = version_summary(canvas, owner, 1, now);
+        second_history.deliver(&mut app, Ok(VersionsOutput { versions: vec![v_new.clone()], next: None }));
+        first_history.deliver(&mut app, Ok(VersionsOutput { versions: vec![v_old.clone()], next: Some(v_old.id) }));
+        assert_eq!(app.canvases.versions.len(), 1);
+        assert_eq!(app.canvases.versions[0].id, v_new.id);
+        assert_eq!(app.canvases.older, None);
+
+        // Shares race: second share update finishes before first.
+        let target_a = ShareTarget::Member { member: MemberId::new() };
+        let target_b = ShareTarget::Member { member: MemberId::new() };
+        app.share_canvas(target_a, Some(ShareAccess::View));
+        let first_share = app.backend.take_call("canvases.share").expect("first share call");
+        app.share_canvas(target_b, Some(ShareAccess::Edit));
+        let second_share = app.backend.take_call("canvases.share").expect("second share call");
+        let share_b = CanvasShare { target: target_b, access: ShareAccess::Edit, shared_by: owner, updated_at: now };
+        let share_a = CanvasShare { target: target_a, access: ShareAccess::View, shared_by: owner, updated_at: now };
+        second_share.deliver(&mut app, Ok(ShareOutput { shares: vec![share_b] }));
+        first_share.deliver(&mut app, Ok(ShareOutput { shares: vec![share_a] }));
+        assert_eq!(app.canvases.open.as_ref().expect("canvas stays open").shares, vec![share_b]);
+
+        // Search race on the collection view: query B finishes before query A.
+        app.browse_canvases();
+        let _initial = app.backend.take_call("canvases.list");
+        app.canvases.query = TextEdit::new("alpha");
+        app.list_canvases(false);
+        let first_search = app.backend.take_call("search.canvases").expect("first search call");
+        app.canvases.query = TextEdit::new("beta");
+        app.list_canvases(false);
+        let second_search = app.backend.take_call("search.canvases").expect("second search call");
+        let summary_b = CanvasSummary {
+            id: CanvasId::new(),
+            channel: None,
+            owner,
+            title: Uuid::new_v4().to_string(),
+            seq: CanvasSeq::ZERO,
+            created_at: now,
+            updated_at: now,
+            updated_by: owner,
+        };
+        let summary_a = CanvasSummary { id: CanvasId::new(), ..summary_b.clone() };
+        second_search.deliver(
+            &mut app,
+            Ok(search::CanvasesOutput {
+                hits: vec![CanvasHit { canvas: summary_b.clone(), excerpt: search::Excerpt { text: String::new(), highlights: vec![] } }],
+                next: None,
+            }),
+        );
+        first_search.deliver(
+            &mut app,
+            Ok(search::CanvasesOutput {
+                hits: vec![CanvasHit { canvas: summary_a, excerpt: search::Excerpt { text: String::new(), highlights: vec![] } }],
+                next: Some("stale".to_owned()),
+            }),
+        );
+        assert_eq!(app.canvases.list.len(), 1);
+        assert_eq!(app.canvases.list[0].id, summary_b.id);
+        assert_eq!(app.canvases.next, None);
     }
 }
