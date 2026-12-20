@@ -17,8 +17,8 @@ use rivet_core::workspace::Role;
 use rune::{Align, El, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::shell::toolbar_height;
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, DateTimeFieldState, Dialog, HoverCard, IconButton, IconButtonVariant,
-    Kit, Menu, MenuEntry, MenuItem, Placement, TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, Callout, ControlSize, Dialog, HoverCard, IconButton, IconButtonVariant, Kit, Menu,
+    MenuEntry, MenuItem, Placement, TextInput,
 };
 
 use crate::app::{App, Home};
@@ -28,6 +28,7 @@ use crate::preferences::Density;
 use crate::shortcuts::{self, ShortcutId};
 pub use crate::status::{ClearAfter, ScheduledStatusesState, StartAt, StatusDialog, StatusTab};
 use crate::theme;
+use crate::ui::when::WhenState;
 use crate::ui::{Ui, avatar, dialogs, emoji, time, widgets};
 
 /// Element key focused when the profile editor dialog opens.
@@ -106,8 +107,8 @@ pub struct ProfileUi {
     pub dialog_return_focus: Option<&'static str>,
     /// Loading state, optimistic overlays, and stale-answer guards for scheduled statuses.
     pub scheduled: ScheduledStatusesState,
-    /// Fallback date-time state if a segmented field handler fires after the status dialog closes.
-    pub(crate) stray_dt: DateTimeFieldState,
+    /// Fallback date-time state if a date or time handler fires after the status dialog closes.
+    pub(crate) stray_dt: WhenState,
 }
 
 impl ProfileUi {
