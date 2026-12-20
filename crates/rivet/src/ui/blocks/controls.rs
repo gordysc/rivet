@@ -11,6 +11,8 @@ use rivet_core::blocks::{
 };
 use rune::{El, Key, TextEdit, Tx, col, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, Kit, RadioGroup, RadioItem, TextArea, TextInput};
+use std::fmt::{self, Write as _};
+use std::hash::{DefaultHasher, Hasher};
 
 /// Borrows the shared core element without copying its option list into each frame.
 macro_rules! borrow_element {
@@ -77,6 +79,24 @@ pub(super) fn initial(e: E<'_>) -> Option<V> {
     })
 }
 
+/// Sends formatted text straight to a hasher, so that no string is built in each frame.
+struct HashText(DefaultHasher);
+
+impl fmt::Write for HashText {
+    fn write_str(&mut self, part: &str) -> fmt::Result {
+        self.0.write(part.as_bytes());
+        Ok(())
+    }
+}
+
+/// Identifies an element by its options, initial value and limits. Valid only while the app runs.
+pub(super) fn definition(e: E<'_>) -> u64 {
+    let mut text = HashText(DefaultHasher::new());
+    // `write_str` above never fails, and neither does a derived `Debug`.
+    let _ = write!(text, "{e:?}");
+    text.0.finish()
+}
+
 /// The same button palette applies to a confirmation and its initiating control.
 pub(super) fn variant(style: Option<ButtonStyle>) -> ButtonVariant {
     match style {
@@ -93,12 +113,13 @@ pub(super) fn button(title: &str) -> Button {
 }
 
 /// Ties each returned edit buffer to the current borrow of the app.
-fn accessor(access_key: Control, initial: String) -> impl Fn(&mut App) -> Option<&mut TextEdit> {
+fn accessor(access_key: Control, definition: u64, initial: String) -> impl Fn(&mut App) -> Option<&mut TextEdit> {
     move |app: &mut App| -> Option<&mut TextEdit> {
         let state = &mut app.home.as_mut()?.blocks;
         if !state.current(access_key.owner) {
             return None;
         }
+        state.adopt(&access_key, definition);
         Some(state.editors.entry(access_key.clone()).or_insert_with(|| TextEdit::new(&initial)))
     }
 }
@@ -107,9 +128,10 @@ fn accessor(access_key: Control, initial: String) -> impl Fn(&mut App) -> Option
 fn editor(home: &Home, k: &Kit, key: Control, e: &PlainTextInputElement, name: &str, dispatch: bool) -> El {
     let initial = e.initial_value.clone().unwrap_or_default();
     let fallback = TextEdit::new(&initial);
-    let edit = home.blocks.editors.get(&key).unwrap_or(&fallback);
+    let definition = definition(E::PlainTextInput(e));
+    let edit = home.blocks.editors.get(&key).filter(|_| home.blocks.fits(&key, definition)).unwrap_or(&fallback);
     let placeholder = e.placeholder.as_ref().and_then(TextObject::as_str).unwrap_or_default();
-    let access = accessor(key.clone(), initial);
+    let access = accessor(key.clone(), definition, initial);
     let disabled = key.owner == Owner::Snapshot || !home.blocks.current(key.owner) || home.blocks.pending.contains(&key);
     let changed_key = key.clone();
     let changed = move |app: &mut App, _: &mut Tx| {
@@ -128,11 +150,12 @@ fn editor(home: &Home, k: &Kit, key: Control, e: &PlainTextInputElement, name: &
     let send = move |app: &mut App, _: &mut Tx| {
         if dispatch
             && let Some(home) = &mut app.home
+            && home.blocks.fits(&key, definition)
             && home.blocks.dirty.remove(&key)
             && let Some(edit) = home.blocks.editors.get(&key)
         {
             let value = V::PlainTextInput { value: edit.text.clone() };
-            choose(app, None, Choice { key: key.clone(), dispatch, value, url: None }, None);
+            choose(app, None, Choice { key: key.clone(), dispatch, value, url: None, definition }, None);
         }
     };
     if e.multiline {
@@ -178,10 +201,11 @@ pub(super) fn view(
     let busy = home.blocks.pending.contains(&key);
     let locked = busy || !home.blocks.current(owner);
     let disabled = locked || owner == Owner::Snapshot;
-    let selected = home.blocks.values.get(&key).cloned().or_else(|| initial(e));
+    let definition = definition(e);
+    let selected = home.blocks.values.get(&key).filter(|_| home.blocks.fits(&key, definition)).cloned().or_else(|| initial(e));
     let item = match e {
         E::Button(b) => {
-            let choice = Choice { key, dispatch, value: V::Button { value: b.value.clone() }, url: b.url.clone() };
+            let choice = Choice { key, dispatch, value: V::Button { value: b.value.clone() }, url: b.url.clone(), definition };
             let confirm = b.confirm.clone();
             button(label(&b.text))
                 .variant(variant(b.style))
@@ -204,7 +228,7 @@ pub(super) fn view(
                 } else {
                     next.push(o.value.clone());
                 }
-                let choice = Choice { key: key.clone(), dispatch, value: V::Checkboxes { selected: next }, url: None };
+                let choice = Choice { key: key.clone(), dispatch, value: V::Checkboxes { selected: next }, url: None, definition };
                 let confirm = s.confirm.clone();
                 let mut check = Checkbox::new(on).label(label(&o.text)).wrap_anywhere().disabled(disabled);
                 if let Some(d) = &o.description {
@@ -224,7 +248,7 @@ pub(super) fn view(
             for (i, o) in s.options.iter().enumerate() {
                 let value = V::RadioButtons { selected: o.value.clone() };
                 let on = selected.as_ref() == Some(&value);
-                let choice = Choice { key: key.clone(), dispatch, value, url: None };
+                let choice = Choice { key: key.clone(), dispatch, value, url: None, definition };
                 let confirm = s.confirm.clone();
                 let title = label(&o.text).to_owned();
                 let mut radio = RadioItem::new(title.clone(), on)

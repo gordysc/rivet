@@ -65,6 +65,8 @@ struct Choice {
     value: ActionValue,
     /// Optional web destination for buttons and overflow items.
     url: Option<String>,
+    /// [`controls::definition`] of the element that the person saw.
+    definition: u64,
 }
 
 /// The state of the open workspace's interactive messages.
@@ -80,6 +82,9 @@ pub(crate) struct State {
     pending: HashSet<Control>,
     /// Current selections, shared by all copies of a message.
     values: HashMap<Control, ActionValue>,
+    /// The definition behind each message control's selection and text. An app can replace a message
+    /// and keep the same IDs, so a mismatch means that the saved state belongs to the old control.
+    definitions: HashMap<Control, u64>,
     /// Text edits that have not yet been sent on Return or loss of focus.
     dirty: HashSet<Control>,
     /// Text and selection state belong to Rune editors.
@@ -106,6 +111,24 @@ impl State {
             Owner::Modal(id, rev) => self.dialog.as_ref().is_some_and(|d| d.view.id == id && d.view.revision == rev && !d.sending),
             _ => true,
         }
+    }
+
+    /// Whether the saved state of `key` was made with this definition of the control.
+    ///
+    /// A dialog has its own revisions, which [`update`] carries from one to the next.
+    fn fits(&self, key: &Control, definition: u64) -> bool {
+        !matches!(key.owner, Owner::Message(_)) || self.definitions.get(key) == Some(&definition)
+    }
+
+    /// Ties `key` to the definition on screen, and forgets what was saved for an earlier one.
+    fn adopt(&mut self, key: &Control, definition: u64) {
+        if self.fits(key, definition) {
+            return;
+        }
+        self.definitions.insert(key.clone(), definition);
+        self.values.remove(key);
+        self.editors.remove(key);
+        self.dirty.remove(key);
     }
 
     /// Claims a control for the duration of one callback.
@@ -329,7 +352,8 @@ fn choose(app: &mut App, tx: Option<&mut Tx>, choice: Choice, confirm: Option<Co
         state.question = Some((choice, prompt));
         return;
     }
-    let Choice { key, dispatch, value, url } = choice;
+    state.adopt(&choice.key, choice.definition);
+    let Choice { key, dispatch, value, url, .. } = choice;
     if let Owner::Modal(..) = key.owner
         && let Some(form) = &mut state.dialog
     {

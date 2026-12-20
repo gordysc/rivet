@@ -1033,6 +1033,8 @@ impl App {
             home.attach = old.attach;
             if home.store.me().id == old.store.me().id {
                 home.blocks = old.blocks;
+                // Drafts stay, so a command that still runs must keep its draft locked.
+                home.slash = old.slash;
             }
             home.emoji_images = old.emoji_images;
             home.emoji_images.prune_removed(&home.store);
