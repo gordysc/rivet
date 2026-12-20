@@ -455,9 +455,9 @@ fn self_controls_update_optimistically_and_revert_on_refusal() {
 
     // Expanding emoji picker and pressing Escape closes only the emoji picker.
     press(&mut status_rt, "status-emoji-btn");
-    assert!(status_rt.find("status-emoji-grid").is_some());
+    assert!(status_rt.find("reaction-picker").is_some());
     key(&mut status_rt, Key::Escape);
-    assert!(status_rt.find("status-emoji-grid").is_none());
+    assert!(status_rt.find("reaction-picker").is_none());
     assert!(status_rt.state.profile.status_dialog.is_some());
 
     // Pick "Commuting" preset (index 1) and save.

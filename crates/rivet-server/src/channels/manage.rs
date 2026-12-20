@@ -7,7 +7,7 @@ use rivet_core::{ApiError, Empty, Event, GroupId, MemberId, markup};
 
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
-use crate::channels::{Access, access, announce, check_purpose, fetch};
+use crate::channels::{Access, access, announce, announce_tagged, check_purpose, fetch};
 use crate::error::is_duplicate;
 use crate::{App, Result, compliance, groups, members, messages, reminders, scheduled};
 
@@ -65,7 +65,7 @@ pub(super) async fn update(app: App, actor: Actor, req: Update) -> Result<Channe
     }
 
     let updated = fetch(change.db(), channel.id).await?;
-    announce(&mut change, updated.clone()).await?;
+    announce_tagged(&mut change, updated.clone(), renamed.map(|_| "channel.renamed")).await?;
     if let Some(new_name) = renamed {
         let text = format!("renamed the channel from #{} to #{new_name}.", channel.name);
         messages::record(&mut change, &actor, channel.id, MessageKind::Notice, &text).await?;
@@ -121,7 +121,7 @@ pub(super) async fn archive(app: App, actor: Actor, req: Archive) -> Result<Chan
 
     sqlx::query("update channels set archived_at = now() where id = $1").bind(channel.id).execute(change.db()).await?;
     let updated = fetch(change.db(), channel.id).await?;
-    announce(&mut change, updated.clone()).await?;
+    announce_tagged(&mut change, updated.clone(), Some("channel.archived")).await?;
     messages::record(&mut change, &actor, channel.id, MessageKind::Notice, "archived the channel.").await?;
     change.commit().await?;
     Ok(updated)

@@ -26,6 +26,7 @@ use crate::pages::{status as status_page, transcript};
 use crate::preferences::Density;
 use crate::shortcuts::{self, ShortcutId};
 pub use crate::status::{ClearAfter, ScheduledStatusesState, StartAt, StatusDialog, StatusTab};
+use crate::theme;
 use crate::ui::{Ui, avatar, dialogs, emoji, time, widgets};
 
 /// Element key focused when the profile editor dialog opens.
@@ -132,7 +133,7 @@ impl ProfileUi {
         self.dnd_submenu = false;
     }
 
-    /// Closes the topmost inner layer inside the status dialog (date picker popover, emoji picker,
+    /// Closes the topmost inner layer inside the status dialog (date picker popover,
     /// inline cancel confirmation, or scheduled-status edit view) and returns focus to its trigger.
     ///
     /// Returns `true` when an inner layer consumed Escape.
@@ -955,9 +956,10 @@ pub fn self_menu(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         });
     if let Some(status) = active_status
         && !status.emoji.is_empty()
-        && let Some(glyph) = emoji::glyph(&status.emoji)
+        // The toolbar has no room for the `:name:` that stands in for a picture that isn't loaded.
+        && !matches!(emoji::resolve(home, &status.emoji, theme::tokens(k).reduced_motion), emoji::Resolved::Fallback(_))
     {
-        trigger = trigger.child(text(glyph).font(k.text(TextStyle::new(14.0, 400.0))));
+        trigger = trigger.child(emoji::view(k, home, &status.emoji, 14.0));
     }
     if paused {
         trigger = trigger.child(icon(&icons::BELL_OFF, k.text_size(13.0).min(18.0)).color(k.c.icon_muted).a11y_hidden());

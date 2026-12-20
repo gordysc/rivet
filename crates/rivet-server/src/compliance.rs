@@ -1346,7 +1346,8 @@ pub(crate) async fn scrub_message_events(db: &mut PgConnection, workspace: Works
             set payload = '{\"type\":\"redacted\"}'::json,
                 audience = 'member',
                 audience_id = $3,
-                message_id = null
+                message_id = null,
+                app_event_kind = null
           where workspace_id = $1
             and message_id = any($2)",
     )
@@ -1370,7 +1371,8 @@ pub(crate) async fn scrub_channel_events(db: &mut PgConnection, workspace: Works
             set payload = '{\"type\":\"redacted\"}'::json,
                 audience = 'member',
                 audience_id = $3,
-                message_id = null
+                message_id = null,
+                app_event_kind = null
           where workspace_id = $1
             and message_id in (select id from messages where workspace_id = $1 and channel_id = $2)",
     )
@@ -2549,6 +2551,10 @@ pub async fn trim_events_once(app: &App) -> Result<TrimReport> {
     let ttl = SignedDuration::try_from(app.compliance.event_log_ttl).map_err(|_| anyhow::anyhow!("event_log_ttl is out of range"))?;
     let cutoff = now.checked_sub(ttl).map_err(|_| anyhow::anyhow!("event trim cutoff overflowed"))?;
     let cutoff_sql = jiff_sqlx::Timestamp::from(cutoff);
+    let app_events_age =
+        SignedDuration::try_from(app.app_events.max_delivery_age()).map_err(|_| anyhow::anyhow!("max_delivery_age is out of range"))?;
+    let app_events_cutoff = now.checked_sub(app_events_age).map_err(|_| anyhow::anyhow!("app events trim cutoff overflowed"))?;
+    let app_events_cutoff_sql = jiff_sqlx::Timestamp::from(app_events_cutoff);
 
     // Indexed lookup on `events_age (created_at)` measures how overdue the oldest trimmable event is
     // without adding database load to Prometheus scrapes.
@@ -2589,7 +2595,7 @@ pub async fn trim_events_once(app: &App) -> Result<TrimReport> {
             if app.drain.is_stopping() {
                 return Ok(report);
             }
-            let trimmed = trim_workspace_batch(app, workspace, cutoff_sql).await?;
+            let trimmed = trim_workspace_batch(app, workspace, cutoff_sql, app_events_cutoff_sql).await?;
             if trimmed == 0 {
                 done_workspaces.insert(workspace);
             } else {
@@ -2607,9 +2613,18 @@ pub async fn trim_events_once(app: &App) -> Result<TrimReport> {
 
 /// Trims up to [`EVENT_TRIM_BATCH`] oldest contiguous prefix events for one workspace.
 ///
+/// Preserves events within `app_events_cutoff_sql` that an active (unpaused, enabled) app event
+/// subscription has not yet ingested or finished delivering, while dead, paused, or disabled
+/// subscriptions and events past `app_events_cutoff_sql` never block trimming.
+///
 /// Returns `0` when another server holds the workspace's trim lock or no prefix events are older
 /// than `cutoff_sql`.
-async fn trim_workspace_batch(app: &App, workspace: WorkspaceId, cutoff_sql: jiff_sqlx::Timestamp) -> Result<u64> {
+async fn trim_workspace_batch(
+    app: &App,
+    workspace: WorkspaceId,
+    cutoff_sql: jiff_sqlx::Timestamp,
+    app_events_cutoff_sql: jiff_sqlx::Timestamp,
+) -> Result<u64> {
     let mut tx = app.begin_db().await?;
     let acquired: bool = sqlx::query_scalar("select pg_try_advisory_xact_lock($1, $2)")
         .bind(TRIM_LOCK_NAMESPACE)
@@ -2621,15 +2636,52 @@ async fn trim_workspace_batch(app: &App, workspace: WorkspaceId, cutoff_sql: jif
         return Ok(0);
     }
 
-    // Only delete events strictly before the smallest `seq` that is still within the keep window.
-    // Even if two servers had slightly skewed clocks and committed a newer timestamp at an earlier
-    // `seq`, this guarantees `events` only ever loses a strict prefix and never develops a hole.
+    // Only delete events strictly before the smallest `seq` that must stay:
+    // 1. Any event still inside the workspace's event-log TTL window (`created_at > cutoff_sql`).
+    // 2. Any event inside the app-events max delivery age (`created_at > app_events_cutoff_sql`)
+    //    that an active (unpaused, enabled) subscription has not ingested past (`seq > cursor_seq`)
+    //    or still has a pending outbox row for.
+    // Paused subscriptions, disabled apps, and events older than `app_events_cutoff_sql` never hold
+    // back trimming. Deleting only `seq < keep_from` keeps `events` a contiguous suffix with no gaps.
     let removed: i64 = sqlx::query_scalar(
-        "with boundary as (
+        "with ttl_boundary as (
              select min(seq) as keep_from
                from events
               where workspace_id = $1
                 and created_at > $2
+         ),
+         active_sub_cursor as (
+             select min(s.cursor_seq) as min_cursor
+               from app_event_subscriptions s
+               join apps a on a.id = s.app_id
+              where s.workspace_id = $1
+                and s.paused_at is null
+                and a.disabled_at is null
+         ),
+         cursor_boundary as (
+             select min(e.seq) as keep_from
+               from events e
+              where e.workspace_id = $1
+                and e.created_at > $4
+                and (select min_cursor from active_sub_cursor) is not null
+                and e.seq > (select min_cursor from active_sub_cursor)
+         ),
+         delivery_boundary as (
+             select min(d.event_seq) as keep_from
+               from app_event_deliveries d
+               join app_event_subscriptions s on s.app_id = d.app_id
+               join apps a on a.id = s.app_id
+              where d.workspace_id = $1
+                and d.event_created_at > $4
+                and s.paused_at is null
+                and a.disabled_at is null
+         ),
+         boundary as (
+             select least(
+                 (select keep_from from ttl_boundary),
+                 (select keep_from from cursor_boundary),
+                 (select keep_from from delivery_boundary)
+             ) as keep_from
          ),
          victim as (
              select workspace_id, seq
@@ -2651,6 +2703,7 @@ async fn trim_workspace_batch(app: &App, workspace: WorkspaceId, cutoff_sql: jif
     .bind(workspace)
     .bind(cutoff_sql)
     .bind(EVENT_TRIM_BATCH)
+    .bind(app_events_cutoff_sql)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

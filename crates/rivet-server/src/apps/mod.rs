@@ -1,7 +1,13 @@
-//! Workspace apps, their bot users, scoped bot tokens, and incoming webhooks.
+//! Workspace apps, their bot users, scoped bot tokens, incoming webhooks, and outgoing event
+//! subscriptions.
 
+/// Outgoing signed app event subscriptions, URL challenges, ordered delivery queue, and worker.
+mod events;
 /// Incoming webhook HTTP handler (`POST /hooks/{id}/{secret}`) and Slack payload conversion.
 mod webhook;
+
+pub(crate) use events::run_worker;
+pub use events::{AppEventsOptions, AppEventsRuntime};
 
 use axum::Router;
 use rivet_core::apps::{
@@ -28,7 +34,8 @@ use crate::{App, Result, channels, members, workspaces};
 /// The RPC methods of [`rivet_core::apps`]. All are denied to bot tokens by default.
 #[must_use]
 pub fn routes(rpc: Rpc) -> Rpc {
-    rpc.on(create)
+    let rpc = rpc
+        .on(create)
         .on(list)
         .on(update)
         .on(set_enabled)
@@ -38,7 +45,8 @@ pub fn routes(rpc: Rpc) -> Rpc {
         .on(create_webhook)
         .on(list_webhooks)
         .on(rotate_webhook)
-        .on(revoke_webhook)
+        .on(revoke_webhook);
+    events::routes(rpc)
 }
 
 /// The plain HTTP routes for incoming webhooks.
@@ -433,6 +441,8 @@ async fn set_enabled(app: App, actor: Actor, req: SetEnabled) -> Result<BotApp> 
     if !req.enabled {
         // Close every open gateway connection for this bot across all servers immediately.
         app.bus.publish(Notice::MemberEnded { workspace: actor.workspace, member: before.bot_member_id }).await;
+    } else {
+        app.app_events.wake();
     }
     Ok(updated.into())
 }
@@ -805,6 +815,7 @@ mod tests {
                 "apps.",
                 "audit.",
                 "drafts.",
+                "exports.",
                 "groups.",
                 "holds.",
                 "invites.",
