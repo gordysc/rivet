@@ -747,3 +747,105 @@ fn live_subscription_access() {
         assert_eq!(updates.try_recv(), Err(mpsc::error::TryRecvError::Disconnected), "{change}");
     }
 }
+
+/// Local agent settings actions are hidden from tools/list and refused by both protocol and window.
+#[tokio::test]
+async fn agent_settings_actions_refused_by_mcp() {
+    let (mut app, wait) = enabled();
+    let workspace = app.home.as_ref().unwrap().store.workspace().id;
+    let channel = app.home.as_ref().unwrap().channel().unwrap().id;
+    let agent = peer(&wait).agent;
+    app.agents.book.grants.push((agent.clone(), Level::Act));
+    let folder = std::path::PathBuf::from("/tmp/rivet-agent-downloads");
+    app.agents.book.download_folder = Some(folder.clone());
+
+    let cases = [
+        ("agents.set_permission", json!({"agent":agent,"level":"Blocked"})),
+        ("agents.clear_download_folder", json!({})),
+        ("agents.set_workspace_hidden", json!({"workspace":workspace,"hidden":true})),
+        ("agents.set_channel_hidden", json!({"channel":channel,"hidden":true})),
+    ];
+
+    // Protocol layer: none appear in tools/list and every tools/call is rejected with -32602.
+    let meta = json!({"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}});
+    let mut input = format!("{}\n", json!({"jsonrpc":"2.0","id":0,"method":"tools/list","params":{"_meta":meta}}));
+    for (index, (name, arguments)) in cases.iter().enumerate() {
+        let call = json!({"jsonrpc":"2.0","id":index + 1,"method":"tools/call","params":{"name":name,"arguments":arguments,"_meta":meta}});
+        input.push_str(&format!("{call}\n"));
+    }
+    let mut output = Vec::new();
+    protocol::serve(input.as_bytes(), &mut output, None).await.unwrap();
+    let frames: Vec<Value> =
+        output.split(|b| *b == b'\n').filter(|line| !line.is_empty()).map(|line| serde_json::from_slice(line).unwrap()).collect();
+    let tools = frames[0]["result"]["tools"].as_array().unwrap();
+    assert!(tools.iter().all(|tool| !tool["name"].as_str().unwrap_or_default().starts_with("agents.")));
+    for (index, (name, _)) in cases.iter().enumerate() {
+        assert_eq!(frames[index + 1]["error"]["code"], -32602, "{name}");
+    }
+
+    // Window layer: forged jobs fail even at Level::Act and leave app.agents.book untouched.
+    for (name, arguments) in cases {
+        let spec = actions::find(name).unwrap();
+        assert_eq!(spec.effect, Effect::Local);
+        assert!(!allowed(spec));
+        let (request, mut rx) = job(&wait, name, arguments);
+        run(&mut app, request, None);
+        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed), "{name}");
+    }
+    assert_eq!(app.agents.book.grants[0].1, Level::Act);
+    assert_eq!(app.agents.book.download_folder.as_ref(), Some(&folder));
+    assert!(!app.agents.book.workspaces.contains(&workspace));
+    assert!(!app.agents.book.channels.contains(&channel));
+
+    // Local invocation revokes in-flight MCP work just like editing in Preferences > Agents.
+    let (pending, mut rx) = job(&wait, "files.list", json!({}));
+    run(&mut app, pending, None);
+    assert_eq!(app.mcp.as_ref().unwrap().pending.len(), 1);
+    actions::run(&mut app, actions::agents::SetChannelHidden { channel, hidden: true }, |_| {});
+    assert!(app.mcp.as_ref().unwrap().pending.is_empty());
+    assert!(rx.try_recv().is_err());
+    assert!(app.agents.book.channels.contains(&channel));
+}
+
+/// Agent settings actions update grants by identity, clear downloads and toggle exclusions.
+#[test]
+fn agent_settings_actions_update_book_by_identity() {
+    let mut app = demo::app(Backend::null());
+    let workspace = app.home.as_ref().unwrap().store.workspace().id;
+    let channel = app.home.as_ref().unwrap().channel().unwrap().id;
+
+    let first = Agent { name: "Desk assistant".into(), program: "/usr/local/bin/desk-assistant".into() };
+    let second = Agent { name: "Code helper".into(), program: "/usr/local/bin/code-helper".into() };
+    let impostor = Agent { name: second.name.clone(), program: "/tmp/code-helper".into() };
+    app.agents.book.grants.push((second.clone(), Level::Read));
+    // Prepend another grant so `second` moves from index 0 to index 1.
+    app.agents.book.grants.insert(0, (first.clone(), Level::Read));
+
+    let (tx, mut rx) = oneshot::channel();
+    actions::run(&mut app, actions::agents::SetPermission { agent: impostor, level: Level::Act }, move |r| {
+        let _ = tx.send(r);
+    });
+    assert_eq!(rx.try_recv().unwrap().unwrap_err().code, actions::ActionErrorCode::NotFound);
+
+    let (tx, mut rx) = oneshot::channel();
+    actions::run(&mut app, actions::agents::SetPermission { agent: second.clone(), level: Level::Ask }, move |r| {
+        let _ = tx.send(r);
+    });
+    assert!(rx.try_recv().unwrap().is_ok());
+    assert_eq!(app.agents.book.grants[0], (first, Level::Read));
+    assert_eq!(app.agents.book.grants[1], (second, Level::Ask));
+
+    app.agents.book.download_folder = Some(std::path::PathBuf::from("/tmp/rivet-downloads"));
+    actions::run(&mut app, actions::agents::ClearDownloadFolder {}, |_| {});
+    assert!(app.agents.book.download_folder.is_none());
+
+    actions::run(&mut app, actions::agents::SetWorkspaceHidden { workspace, hidden: true }, |_| {});
+    assert!(app.agents.book.workspaces.contains(&workspace));
+    actions::run(&mut app, actions::agents::SetWorkspaceHidden { workspace, hidden: false }, |_| {});
+    assert!(!app.agents.book.workspaces.contains(&workspace));
+
+    actions::run(&mut app, actions::agents::SetChannelHidden { channel, hidden: true }, |_| {});
+    assert!(app.agents.book.channels.contains(&channel));
+    actions::run(&mut app, actions::agents::SetChannelHidden { channel, hidden: false }, |_| {});
+    assert!(!app.agents.book.channels.contains(&channel));
+}
