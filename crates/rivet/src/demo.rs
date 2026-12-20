@@ -1666,7 +1666,7 @@ pub fn set_status_scene(app: &mut App) {
     app.profile.status_dialog = Some(profile::StatusDialog {
         emoji: "calendar".into(),
         text: TextEdit::new("In a meeting"),
-        start_dt: rune_kit::DateTimeFieldState::new(crate::status::default_start_datetime(app.now, &zone)),
+        start_dt: crate::ui::when::WhenState::new(crate::status::default_start_datetime(app.now, &zone)),
         clear_after: profile::ClearAfter::OneHour,
         ..profile::StatusDialog::default()
     });
@@ -2790,12 +2790,29 @@ pub fn set_status_schedule_scene(app: &mut App) {
         emoji: "palm_tree".into(),
         text: TextEdit::new("Out of office"),
         start: profile::StartAt::Later,
-        start_dt: rune_kit::DateTimeFieldState::new(crate::status::datetime_value_from_timestamp(start_ts, &zone)),
+        start_dt: crate::ui::when::WhenState::new(crate::status::datetime_value_from_timestamp(start_ts, &zone)),
         clear_after: profile::ClearAfter::Custom,
-        end_dt: rune_kit::DateTimeFieldState::new(crate::status::datetime_value_from_timestamp(end_ts, &zone)),
+        end_dt: crate::ui::when::WhenState::new(crate::status::datetime_value_from_timestamp(end_ts, &zone)),
         pause_notifications: true,
         ..profile::StatusDialog::default()
     });
+}
+
+/// "Set a status" dialog with the end date's calendar open.
+pub fn set_status_calendar_scene(app: &mut App) {
+    set_status_schedule_scene(app);
+    if let Some(dialog) = &mut app.profile.status_dialog {
+        dialog.end_dt.open_calendar(dialog.start_dt.value());
+    }
+}
+
+/// "Set a status" dialog with the list of end times open.
+pub fn set_status_times_scene(app: &mut App) {
+    set_status_schedule_scene(app);
+    let zone = app.status_zone();
+    if let Some(dialog) = &mut app.profile.status_dialog {
+        dialog.end_dt.open_times(dialog.start_dt.value(), &zone);
+    }
 }
 
 /// "Set a status" dialog showing field-level errors for a skipped DST time and an invalid end time.
@@ -2832,9 +2849,9 @@ pub fn set_status_scheduled_edit_scene(app: &mut App) {
         emoji: first.emoji.clone(),
         text: TextEdit::new(first.text.clone()),
         start: profile::StartAt::Later,
-        start_dt: rune_kit::DateTimeFieldState::new(crate::status::datetime_value_from_timestamp(first.starts_at, &zone)),
+        start_dt: crate::ui::when::WhenState::new(crate::status::datetime_value_from_timestamp(first.starts_at, &zone)),
         clear_after: profile::ClearAfter::Custom,
-        end_dt: rune_kit::DateTimeFieldState::new(first.ends_at.and_then(|ts| crate::status::datetime_value_from_timestamp(ts, &zone))),
+        end_dt: crate::ui::when::WhenState::new(first.ends_at.and_then(|ts| crate::status::datetime_value_from_timestamp(ts, &zone))),
         pause_notifications: first.pause_notifications,
         ..profile::StatusDialog::default()
     });
