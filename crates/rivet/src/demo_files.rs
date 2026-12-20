@@ -95,6 +95,7 @@ fn post_demo_message(app: &mut App, seq: i64, msg_n: u128, author: MemberId, tex
         author,
         kind: MessageKind::Text,
         text: text.to_owned(),
+        blocks: Vec::new(),
         thread: None,
         broadcast: false,
         edited_at: None,

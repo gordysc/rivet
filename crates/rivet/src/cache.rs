@@ -248,6 +248,8 @@ pub(crate) fn hydrate_store(cached: CachedWorkspace) -> Option<(Store, Timestamp
             broadcast: send.broadcast,
             nonce: send.nonce,
             files: send.files,
+            kind: Default::default(),
+            blocks: Vec::new(),
         };
         store.restore_pending(&post, send.created_at, send.failed, send.missing_files, send.order, send.started_seq);
     }
@@ -639,7 +641,16 @@ impl App {
                 home.drafts_dirty = true;
                 let broadcast = place.thread.is_some() && home.broadcast_places.remove(&place);
                 let nonce = Uuid::new_v4();
-                let post = Post { channel: place.channel, text, thread: place.thread, broadcast, nonce, files: ready_ids };
+                let post = Post {
+                    channel: place.channel,
+                    text,
+                    thread: place.thread,
+                    broadcast,
+                    nonce,
+                    files: ready_ids,
+                    kind: Default::default(),
+                    blocks: Vec::new(),
+                };
                 let error = ApiError::invalid(
                     "An attached file didn't finish uploading before Rivet closed, so this message wasn't sent. Attach the file again to send it.",
                 );
@@ -691,6 +702,8 @@ impl App {
                 broadcast: record.broadcast,
                 nonce: record.nonce,
                 files,
+                kind: Default::default(),
+                blocks: Vec::new(),
             }
         };
         self.dispatch_post(next);

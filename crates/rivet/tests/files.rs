@@ -561,6 +561,7 @@ fn origins_recorded_from_all_sources_before_fetch_and_shared_files_survive() {
         author: me_id,
         created_at: hist_msg.created_at,
         text: "Forwarded note".to_owned(),
+        blocks: Vec::new(),
         files: vec![f_fwd.clone()],
     }));
     let pin_msg = sample_message_with_files(priv_ch, 11, vec![f_pin.clone()]);
