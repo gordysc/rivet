@@ -126,6 +126,7 @@ Details, thumbnails and downloads use the same rules and check current canvas vi
 Removing the embed or deleting the canvas retires its grant. History alone gives no file access.
 The sweep locks candidate uploads and checks grants again so a simultaneous embed can protect its upload.
 Deleting a source message or channel detaches files that a canvas still uses.
+Retention does the same when it removes an old message.
 
 ## Live Sync, Cursors, and Several Servers
 

@@ -14,7 +14,7 @@ use crate::auth::{Actor, SignedIn, new_token, token_hash};
 use crate::change::Change;
 use crate::limits::Bucket;
 use crate::rpc::Rpc;
-use crate::{App, Result, mail, members, workspaces};
+use crate::{App, Result, mail, members, scim, workspaces};
 
 /// Invites returned on one page of `invites.list`.
 const PAGE: usize = 50;
@@ -377,6 +377,36 @@ pub(crate) async fn revoke_for_member(
     Ok(count)
 }
 
+/// Revokes all open invites created by `member` without writing an audit entry (used when a
+/// background or SCIM deactivation has no workspace member to attribute the audit entry to).
+///
+/// # Errors
+///
+/// When the database fails.
+pub(crate) async fn revoke_for_member_without_audit(
+    change: &mut Change,
+    workspace: WorkspaceId,
+    member: MemberId,
+    now: Timestamp,
+) -> Result<u64> {
+    let now_sql = jiff_sqlx::Timestamp::from(now);
+    Ok(sqlx::query(
+        "update invites
+            set revoked_at = $3
+          where workspace_id = $1
+            and created_by = $2
+            and revoked_at is null
+            and expires_at > $3
+            and (max_uses is null or uses < max_uses)",
+    )
+    .bind(workspace)
+    .bind(member)
+    .bind(now_sql)
+    .execute(change.db())
+    .await?
+    .rows_affected())
+}
+
 /// Stored fields of an invite locked while accepting it.
 #[derive(Debug, sqlx::FromRow)]
 struct AcceptRow {
@@ -474,6 +504,14 @@ async fn accept(app: App, caller: SignedIn, req: AcceptInvite) -> Result<Workspa
         return Err(used_up().into());
     };
 
+    // Refuse SCIM-deactivated accounts from joining any workspace of that organisation (checked
+    // after validating the invite so invalid invites never reveal organisation status).
+    let org_id: rivet_core::OrgId =
+        sqlx::query_scalar("select org_id from workspaces where id = $1").bind(workspace).fetch_one(change.db()).await?;
+    if scim::is_deactivated_in_org(change.db(), org_id, caller.account).await? {
+        return Err(access_ended_error().into());
+    }
+
     // Check prior membership before incrementing `uses`, so refused attempts never burn an invite.
     if let Some(existing) = members::fetch_member_by_account(change.db(), workspace, caller.account).await? {
         if !existing.is_inactive(now) {
@@ -493,7 +531,13 @@ async fn accept(app: App, caller: SignedIn, req: AcceptInvite) -> Result<Workspa
         }
     }
 
-    sqlx::query("update invites set uses = uses + 1 where id = $1").bind(invite.id).execute(change.db()).await?;
+    // Add or claim the member before incrementing `invites.uses` so any refusal (including an
+    // unverified email trying to claim an imported member) never burns the invite.
+    let claim_policy = if maker_role < Role::Admin {
+        workspaces::ClaimPolicy::Refuse { reason: "An admin must invite you to claim your imported account in this workspace." }
+    } else {
+        workspaces::ClaimPolicy::VerifiedOrAdminEmailInvite { admin_email_invite: invite.email.is_some() }
+    };
     let member_id = workspaces::add_member_with_guest(
         &mut change,
         workspace,
@@ -502,8 +546,10 @@ async fn accept(app: App, caller: SignedIn, req: AcceptInvite) -> Result<Workspa
         now,
         guest_expires_at,
         &invite.guest_channels,
+        claim_policy,
     )
     .await?;
+    sqlx::query("update invites set uses = uses + 1 where id = $1").bind(invite.id).execute(change.db()).await?;
     let via = if invite.email.is_some() { "email_invite" } else { "link_invite" };
     record_audit(
         &mut change,
@@ -563,6 +609,10 @@ async fn discover(app: App, caller: SignedIn, _: DiscoverWorkspaces) -> Result<D
            join organizations o on o.id = w.org_id
           where $1 = any(w.allowed_domains)
             and not exists (
+                select from scim_users su
+                 where su.org_id = w.org_id and su.account_id = $2 and not su.active
+            )
+            and not exists (
                 select from members m
                  where m.workspace_id = w.id
                    and m.account_id = $2
@@ -603,10 +653,13 @@ async fn join_by_domain(app: App, caller: SignedIn, req: JoinByDomain) -> Result
     let domain = email_domain(&email).ok_or_else(|| ApiError::not_found("No workspace matches your email domain."))?;
 
     let mut change = Change::within(&app, tx, req.workspace).await?;
-    let allowed: Vec<String> =
-        sqlx::query_scalar("select allowed_domains from workspaces where id = $1").bind(req.workspace).fetch_one(change.db()).await?;
+    let (org_id, allowed): (rivet_core::OrgId, Vec<String>) =
+        sqlx::query_as("select org_id, allowed_domains from workspaces where id = $1").bind(req.workspace).fetch_one(change.db()).await?;
     if !allowed.iter().any(|entry| entry.eq_ignore_ascii_case(&domain)) {
         return Err(ApiError::not_found("No workspace matches your email domain.").into());
+    }
+    if scim::is_deactivated_in_org(change.db(), org_id, caller.account).await? {
+        return Err(access_ended_error().into());
     }
 
     // Members who left voluntarily may rejoin as a regular member; deactivated members and expired
@@ -620,7 +673,19 @@ async fn join_by_domain(app: App, caller: SignedIn, req: JoinByDomain) -> Result
         }
     }
 
-    let member_id = workspaces::add_member_with_guest(&mut change, req.workspace, caller.account, Role::Member, now, None, &[]).await?;
+    let member_id = workspaces::add_member_with_guest(
+        &mut change,
+        req.workspace,
+        caller.account,
+        Role::Member,
+        now,
+        None,
+        &[],
+        workspaces::ClaimPolicy::Refuse {
+            reason: "Ask an admin to invite you, or sign in with single sign-on, to claim your imported account.",
+        },
+    )
+    .await?;
     record_audit(
         &mut change,
         req.workspace,

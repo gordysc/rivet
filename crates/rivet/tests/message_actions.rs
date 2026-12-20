@@ -94,7 +94,7 @@ fn action_table_enforces_server_permissions_and_message_kinds() {
     let me = app.home.as_ref().unwrap().store.me().id;
 
     // Deleted messages and notices expose zero actions.
-    let notice = all.iter().find(|m| m.kind != MessageKind::Text).expect("demo has a joined notice").clone();
+    let notice = all.iter().find(|m| !m.kind.is_user()).expect("demo has a joined notice").clone();
     let mut deleted = all.iter().find(|m| m.kind == MessageKind::Text).expect("text message").clone();
     deleted.deleted = true;
     {
@@ -115,6 +115,11 @@ fn action_table_enforces_server_permissions_and_message_kinds() {
         assert!(ids.contains(&ActionId::TogglePin));
         assert!(ids.contains(&ActionId::ToggleSave));
         assert!(ids.contains(&ActionId::MarkUnread));
+
+        let mut action = other_msg.clone();
+        action.kind = MessageKind::Action;
+        let action_ids: Vec<_> = available_actions(&ActionContext { home, place, message: &action }).map(|s| s.id).collect();
+        assert_eq!(action_ids, ids);
     }
 
     // Regular member on another member's message: cannot edit and cannot delete.
@@ -512,6 +517,7 @@ fn rivet_message_links_jump_load_around_open_threads_and_reject_other_workspaces
         seq: older_seq,
         author: app.home.as_ref().unwrap().store.me().id,
         text: "Historical note".into(),
+        blocks: Vec::new(),
         kind: MessageKind::Text,
         thread: None,
         broadcast: false,
@@ -668,14 +674,11 @@ fn escape_closes_all_layers_in_single_topmost_order() {
     press(&mut runtime, "reply-fmt-link");
     runtime.update(|s, tx| {
         s.start_editing(place, &message);
-        s.open_reaction_picker(place, message.id, "message-react".to_owned(), tx);
         s.details.show_demo(place.channel, details::Tab::About);
         s.details.show_demo_edit(details::AboutField::Topic, "Updated");
         s.open_preferences(Section::Appearance);
         s.open_status_dialog(tx);
-        if let Some(dialog) = &mut s.profile.status_dialog {
-            dialog.emoji_picker = true;
-        }
+        s.open_status_emoji_picker(tx);
         s.profile.self_menu = true;
         s.ask_to_delete(message.id);
     });
@@ -684,11 +687,12 @@ fn escape_closes_all_layers_in_single_topmost_order() {
     // 1. Confirm dialog closes first.
     key(&mut runtime, Key::Escape);
     assert!(runtime.state.confirm.is_none());
-    assert!(runtime.state.profile.status_dialog.as_ref().is_some_and(|d| d.emoji_picker));
+    assert!(runtime.state.status_emoji_picker_open());
 
-    // 2. Status dialog's expanded emoji picker closes before the status dialog itself.
+    // 2. Status dialog's emoji picker closes before the status dialog itself.
     key(&mut runtime, Key::Escape);
-    assert!(runtime.state.profile.status_dialog.as_ref().is_some_and(|d| !d.emoji_picker));
+    assert!(!runtime.state.status_emoji_picker_open());
+    assert!(runtime.state.profile.status_dialog.is_some());
 
     // 3. Status dialog closes next.
     key(&mut runtime, Key::Escape);
@@ -709,6 +713,10 @@ fn escape_closes_all_layers_in_single_topmost_order() {
     key(&mut runtime, Key::Escape);
     assert!(!runtime.state.details.is_open());
     assert!(runtime.state.profile.self_menu);
+
+    // Only one emoji picker is open at a time, so the reaction picker joins the stack here.
+    runtime.update(|s, tx| s.open_reaction_picker(place, message.id, "message-react".to_owned(), tx));
+    settle(&mut runtime);
 
     // 7. Self menu closes next.
     key(&mut runtime, Key::Escape);
@@ -1060,6 +1068,7 @@ fn opening_message_link_while_loading_queues_around_load_until_current_ends() {
         seq: EventSeq(100),
         author: me,
         text: "Latest update".into(),
+        blocks: Vec::new(),
         kind: MessageKind::Text,
         thread: None,
         broadcast: false,
@@ -1094,6 +1103,7 @@ fn opening_message_link_while_loading_queues_around_load_until_current_ends() {
         seq: EventSeq(42),
         author: me,
         text: "Linked historical message".into(),
+        blocks: Vec::new(),
         kind: MessageKind::Text,
         thread: None,
         broadcast: false,

@@ -44,6 +44,7 @@ changing how the parts fit.
   at two sizes in both themes. Look at it in light and dark: `make app/snap SCENE=thread THEME=light`.
   `make app/sheet` puts many scenes in one picture.
 - **Add a `.key()`** to each element that comes and goes, and to each element that a test presses.
+- **A new button needs an action.** Add every new desktop capability to `actions/` (`actions::ACTIONS`), and share that one path between the UI and the action.
 
 ## The server
 
@@ -118,7 +119,8 @@ that line.
 - **Merge the shared parts first.** Types in core, the schema and the layout of a module go to `main`
   before anyone branches for work that needs them. Otherwise every branch has to be rebased.
 - **Give each worktree its own database**: `make worktree/env ISSUE=42`, then use `make` as usual. Run
-  `make worktree/clean` when you finish.
+  `make worktree/clean` when you finish. Uploads stay beside the database, not in the worktree: in
+  `~/.local/share/rivet-dev/`, with a folder for each database.
 - Optionally run `make branch/rebase` to rebase onto `origin/main` with Python 3. The script uses
   `rustfmt` to join braced imports. After a squash merge, use `make branch/rebase FROM=<old-parent-tip>`
   to replay only the child commits.

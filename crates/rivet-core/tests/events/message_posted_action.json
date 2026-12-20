@@ -1,0 +1,22 @@
+{
+  "type": "message_posted",
+  "message": {
+    "id": "019ae000-0000-7000-8000-000000000091",
+    "channel": "019ae000-0000-7000-8000-000000000021",
+    "seq": 41,
+    "author": "019ae000-0000-7000-8000-000000000012",
+    "text": "checks the release dashboard",
+    "kind": "action",
+    "thread": null,
+    "broadcast": false,
+    "replies": null,
+    "reactions": [],
+    "created_at": "2026-12-19T12:00:00Z",
+    "edited_at": null,
+    "deleted": false
+  },
+  "mentions": {
+    "members": [],
+    "everyone": false
+  }
+}

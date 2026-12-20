@@ -38,6 +38,11 @@ pub enum SignalAudience {
         /// The channels that member is in, so a guest in any of them sees it too.
         channels: Vec<ChannelId>,
     },
+    /// Exactly one member on all of their open connections, never any other member or bot.
+    Member {
+        /// The sole recipient member.
+        member: MemberId,
+    },
 }
 
 /// Kind of ephemeral viewer presence notice for a live canvas session.

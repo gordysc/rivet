@@ -114,7 +114,7 @@ async fn require_can_manage(db: &mut PgConnection, actor: &Actor) -> Result<()> 
 }
 
 /// Trims and validates a group's display name.
-fn check_name(raw: &str) -> Result<String> {
+pub(crate) fn check_name(raw: &str) -> Result<String> {
     let name = raw.trim();
     if name.is_empty() || name.chars().count() > MAX_NAME {
         return Err(ApiError::invalid(format!("Give the group a name, in up to {MAX_NAME} characters.")).into());
@@ -213,7 +213,7 @@ async fn check_active_members(db: &mut PgConnection, workspace: WorkspaceId, raw
 }
 
 /// Loads one group in `workspace` with full regular-member visibility.
-async fn fetch_regular(db: &mut PgConnection, workspace: WorkspaceId, id: GroupId) -> Result<Option<Group>> {
+pub(crate) async fn fetch_regular(db: &mut PgConnection, workspace: WorkspaceId, id: GroupId) -> Result<Option<Group>> {
     let row: Option<GroupRow> = sqlx::query_as(
         "select g.id, g.name, g.handle, g.description, g.member_count, g.created_by, g.created_at, g.updated_at,
                 g.disabled_at is not null as disabled,
@@ -328,7 +328,7 @@ async fn fetch_all(db: &mut PgConnection, actor: &Actor, include_disabled: bool)
 
 /// Logs [`Event::GroupUpdated`] once for regular members and once for each active guest, as that
 /// guest may see the group.
-async fn announce(change: &mut Change, workspace: WorkspaceId, group: Group, now: Timestamp) -> Result<()> {
+pub(crate) async fn announce(change: &mut Change, workspace: WorkspaceId, group: Group, now: Timestamp) -> Result<()> {
     let group_id = group.id;
     change.log(Audience::Regulars, &Event::GroupUpdated { group }).await?;
 
@@ -353,7 +353,7 @@ async fn announce(change: &mut Change, workspace: WorkspaceId, group: Group, now
 
 /// Adds newly added full members of `group` to its active public default channels they aren't
 /// already in. Guests are never added to channels automatically.
-async fn join_group_channels(
+pub(crate) async fn join_group_channels(
     change: &mut Change,
     workspace: WorkspaceId,
     group: GroupId,

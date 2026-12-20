@@ -3,8 +3,8 @@
 
 use jiff::Timestamp;
 use rivet_core::message::Message;
-use rivet_core::reminders::{Complete, Create, Delete, List, MAX_TEXT, Reminder};
-use rivet_core::saved::{self, DueChange, SavedState};
+use rivet_core::reminders::{Create, MAX_TEXT, Reminder};
+use rivet_core::saved::{DueChange, SavedState};
 use rivet_core::{ChannelId, MessageId, ReminderId};
 use rune::{Key, Mods, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, DateTimeField, DateTimeFieldState, Dialog, MenuEntry, MenuItem, TextInput};
@@ -236,29 +236,36 @@ impl App {
         home.later.reminders_request_gen = home.later.reminders_request_gen.wrapping_add(1);
         let request_gen = home.later.reminders_request_gen;
         home.later.reminders_retry.get_or_insert_with(LaterRetry::in_flight).next_at = None;
-        self.backend.call(List { include_completed }, move |app, answer| {
-            let now = app.now;
-            let Some(home) = &mut app.home else { return };
-            // Drop answers superseded by a newer fetch (such as toggling "Show completed" or a
-            // store reload), and never let an open-only answer overwrite completed reminders.
-            if home.later.reminders_request_gen != request_gen
-                || (!include_completed && (home.later.completed_reminders_loaded || home.later.show_completed_reminders))
-            {
-                return;
-            }
-            let stored = match answer {
-                Ok(output) => home.store.set_reminders(output),
-                Err(_) => false,
-            };
-            if stored {
-                if include_completed {
-                    home.later.completed_reminders_loaded = true;
+        crate::actions::later::dispatch_list_reminders(
+            self,
+            include_completed,
+            move |app| {
+                app.home.as_ref().is_some_and(|home| {
+                    home.later.reminders_request_gen == request_gen
+                        && (include_completed || (!home.later.completed_reminders_loaded && !home.later.show_completed_reminders))
+                })
+            },
+            move |app, answer| {
+                let now = app.now;
+                let Some(home) = &mut app.home else { return };
+                // Drop answers superseded by a newer fetch (such as toggling "Show completed" or a
+                // store reload), and never let an open-only answer overwrite completed reminders.
+                if home.later.reminders_request_gen != request_gen
+                    || (!include_completed && (home.later.completed_reminders_loaded || home.later.show_completed_reminders))
+                {
+                    return;
                 }
-                home.later.reminders_retry = None;
-            } else {
-                home.later.reminders_retry.get_or_insert_with(LaterRetry::in_flight).failed(now);
-            }
-        });
+                let stored = matches!(answer, Ok((_, true)));
+                if stored {
+                    if include_completed {
+                        home.later.completed_reminders_loaded = true;
+                    }
+                    home.later.reminders_retry = None;
+                } else {
+                    home.later.reminders_retry.get_or_insert_with(LaterRetry::in_flight).failed(now);
+                }
+            },
+        );
     }
 
     /// Opens the standalone "New reminder" dialog (without a linked message).
@@ -400,15 +407,15 @@ impl App {
         let Some(home) = &self.home else { return };
         let since = home.store.seq();
         let when_text = later::format_when_inline(due_at, self.now, &self.zone);
-        self.backend.call(Create { text: String::new(), due_at, message: Some(message) }, move |app, answer| match answer {
-            Ok(reminder) => {
-                if let Some(home) = &mut app.home {
-                    home.store.apply_local_reminder(reminder, since);
-                }
-                app.toast(format!("Reminder set for {when_text}."));
-            }
-            Err(error) => app.toast_error(error.message),
-        });
+        crate::actions::later::dispatch_create_reminder(
+            self,
+            Create { text: String::new(), due_at, message: Some(message) },
+            since,
+            move |app, answer| match answer {
+                Ok(_) => app.toast(format!("Reminder set for {when_text}.")),
+                Err(error) => app.toast_error(error.message),
+            },
+        );
     }
 
     /// Validates and submits the open Remind / SavedDue dialog.
@@ -450,15 +457,14 @@ impl App {
                 }
                 dialog.busy = true;
                 dialog.error = None;
-                self.backend.call(Create { text, due_at, message }, move |app, answer| {
+                crate::actions::later::dispatch_create_reminder(self, Create { text, due_at, message }, since, move |app, answer| {
                     let same_dialog = app.home.as_ref().and_then(|h| h.later.remind.as_ref()).is_some_and(|d| d.id == dialog_id);
                     match answer {
-                        Ok(reminder) => {
-                            if let Some(home) = &mut app.home {
-                                home.store.apply_local_reminder(reminder, since);
-                                if same_dialog {
-                                    home.later.remind = None;
-                                }
+                        Ok(_) => {
+                            if let Some(home) = &mut app.home
+                                && same_dialog
+                            {
+                                home.later.remind = None;
                             }
                             if let Some(old) = replace {
                                 match old {
@@ -484,25 +490,18 @@ impl App {
             RemindMode::SavedDue { message, .. } => {
                 dialog.busy = true;
                 dialog.error = None;
-                let pending_id = home.store.begin_update_saved(message, None, DueChange::Set(due_at), now);
-                self.backend.call(saved::Update { message, state: None, due: DueChange::Set(due_at) }, move |app, answer| {
+                crate::actions::messages::dispatch_update_saved(self, message, None, DueChange::Set(due_at), move |app, answer| {
                     let same_dialog = app.home.as_ref().and_then(|h| h.later.remind.as_ref()).is_some_and(|d| d.id == dialog_id);
                     match answer {
-                        Ok(item) => {
-                            if let Some(home) = &mut app.home {
-                                if let Some(pid) = pending_id {
-                                    home.store.finish_save(pid, item);
-                                }
-                                if same_dialog {
-                                    home.later.remind = None;
-                                }
+                        Ok(_) => {
+                            if let Some(home) = &mut app.home
+                                && same_dialog
+                            {
+                                home.later.remind = None;
                             }
                             app.toast(format!("Due time set for {when_text}."));
                         }
                         Err(error) => {
-                            if let (Some(home), Some(pid)) = (&mut app.home, pending_id) {
-                                home.store.fail_pending(pid);
-                            }
                             if same_dialog {
                                 if let Some(d) = app.home.as_mut().and_then(|h| h.later.remind.as_mut()).filter(|d| d.id == dialog_id) {
                                     d.busy = false;
@@ -520,84 +519,34 @@ impl App {
 
     /// Optimistically marks reminder `id` completed, rolling back with an error toast on refusal.
     pub fn complete_reminder(&mut self, id: ReminderId) {
-        let now = self.now;
-        let Some(home) = &mut self.home else { return };
-        let pending_id = home.store.begin_complete_reminder(id, now);
-        self.backend.call(Complete { reminder: id }, move |app, answer| match answer {
-            Ok(reminder) => {
-                if let (Some(home), Some(pid)) = (&mut app.home, pending_id) {
-                    home.store.finish_reminder(pid, reminder);
-                }
-            }
-            Err(error) => {
-                if let (Some(home), Some(pid)) = (&mut app.home, pending_id) {
-                    home.store.fail_pending(pid);
-                }
-                app.toast_error(error.message);
-            }
-        });
-        self.changed();
+        if self.home.is_none() {
+            return;
+        }
+        crate::actions::later::dispatch_complete_reminder(self, id, |app, answer| app.report(answer));
     }
 
     /// Optimistically deletes reminder `id`, rolling back with an error toast on refusal.
     pub fn delete_reminder(&mut self, id: ReminderId) {
-        let Some(home) = &mut self.home else { return };
-        let pending_id = home.store.begin_delete_reminder(id);
-        self.backend.call(Delete { reminder: id }, move |app, answer| match answer {
-            Ok(_) => {
-                if let (Some(home), Some(pid)) = (&mut app.home, pending_id) {
-                    home.store.finish_delete_reminder(pid);
-                }
-            }
-            Err(error) => {
-                if let (Some(home), Some(pid)) = (&mut app.home, pending_id) {
-                    home.store.fail_pending(pid);
-                }
-                app.toast_error(error.message);
-            }
-        });
-        self.changed();
+        if self.home.is_none() {
+            return;
+        }
+        crate::actions::later::dispatch_delete_reminder(self, id, |app, answer| app.report(answer));
     }
 
     /// Optimistically updates a saved item's state or due time, rolling back on refusal.
     pub fn update_saved_item(&mut self, message: MessageId, state: Option<SavedState>, due: DueChange) {
-        let now = self.now;
-        let Some(home) = &mut self.home else { return };
-        let pending_id = home.store.begin_update_saved(message, state, due, now);
-        self.backend.call(saved::Update { message, state, due }, move |app, answer| match answer {
-            Ok(item) => {
-                if let (Some(home), Some(pid)) = (&mut app.home, pending_id) {
-                    home.store.finish_save(pid, item);
-                }
-            }
-            Err(error) => {
-                if let (Some(home), Some(pid)) = (&mut app.home, pending_id) {
-                    home.store.fail_pending(pid);
-                }
-                app.toast_error(error.message);
-            }
-        });
-        self.changed();
+        if self.home.is_none() {
+            return;
+        }
+        crate::actions::messages::dispatch_update_saved(self, message, state, due, |app, answer| app.report(answer));
     }
 
     /// Removes a saved item from the Later page, optimistically rolling back on refusal.
     pub fn remove_saved_item(&mut self, message: MessageId) {
-        let Some(home) = &mut self.home else { return };
-        let pending_id = home.store.begin_unsave(message);
-        self.backend.call(saved::Remove { message }, move |app, answer| match answer {
-            Ok(_) => {
-                if let Some(home) = &mut app.home {
-                    home.store.finish_unsave(pending_id);
-                }
-            }
-            Err(error) => {
-                if let Some(home) = &mut app.home {
-                    home.store.fail_pending(pending_id);
-                }
-                app.toast_error(error.message);
-            }
-        });
-        self.changed();
+        if self.home.is_none() {
+            return;
+        }
+        crate::actions::messages::dispatch_remove_saved(self, message, |app, answer| app.report(answer));
     }
 
     /// Handles the "Open" button on a due-reminder toast: jumps to the linked message when
@@ -662,6 +611,8 @@ impl App {
         let link = MessageLink { workspace, channel, message, thread: found.and_then(|m| m.thread), seq: found.map(|m| m.seq) };
         if let Some(home) = &mut self.home {
             home.later.open = false;
+            home.activity.close();
+            home.threads_page.close();
         }
         self.open_message_link(link, tx);
     }

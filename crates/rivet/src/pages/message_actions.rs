@@ -6,12 +6,11 @@
 //! icons, shortcuts, availability rules, and behaviour.
 
 use jiff::SignedDuration;
-use rivet_core::channel::{ChannelEntry, MarkUnread, Permissions};
-use rivet_core::message::{Anchor, Delete, Message, MessageKind, React, Reaction};
-use rivet_core::pins::{self, Pin};
-use rivet_core::saved;
+use rivet_core::channel::{ChannelEntry, Permissions};
+use rivet_core::message::{Anchor, Message, Reaction};
+use rivet_core::pins::Pin;
 use rivet_core::workspace::Role;
-use rivet_core::{EventSeq, MemberId, MessageId};
+use rivet_core::{MemberId, MessageId};
 use rune::{El, Icon, KeyEvent, Tx, el, icon, row};
 use rune_kit::{Kit, Menu, MenuItem, Placement};
 
@@ -115,7 +114,7 @@ impl ActionContext<'_> {
     /// Whether this message can receive any message action at all.
     #[must_use]
     pub fn is_actionable(&self) -> bool {
-        !self.message.deleted && self.message.kind == MessageKind::Text
+        !self.message.deleted && self.message.kind.is_user()
     }
 }
 
@@ -642,156 +641,51 @@ impl App {
             .or_else(|| home.store.find_message(message.channel, None, message.id))
             .unwrap_or(message);
         let on = !current.reactions.iter().any(|reaction| reaction.emoji == emoji_name && reaction.members.contains(&me));
-        let pending_id = home.store.begin_reaction(message.channel, message.id, emoji_name, on);
-        self.backend.call(React { message: message.id, emoji: emoji_name.to_owned(), on }, move |app, answer| match answer {
-            Ok(_) => {
-                if let Some(home) = &mut app.home {
-                    home.store.finish_reaction(pending_id);
-                }
-            }
-            Err(error) => {
-                if let Some(home) = &mut app.home {
-                    home.store.fail_pending(pending_id);
-                }
-                app.toast_error(error.message);
-            }
+        crate::actions::messages::dispatch_react(self, Some(message.channel), message.id, emoji_name.to_owned(), on, |app, answer| {
+            app.report(answer);
         });
-        self.changed();
     }
 
     /// Optimistically saves `message` for later or removes it from saved items, settling on
     /// success or removing only this pending change with a notice if the server refuses.
     pub fn toggle_save(&mut self, message: &Message) {
-        let now = self.now;
-        let Some(home) = &mut self.home else { return };
+        let Some(home) = &self.home else { return };
         if home.store.is_saved(message.id) {
-            let pending_id = home.store.begin_unsave(message.id);
-            self.backend.call(saved::Remove { message: message.id }, move |app, answer| match answer {
-                Ok(_) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.finish_unsave(pending_id);
-                    }
-                }
-                Err(error) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.fail_pending(pending_id);
-                    }
-                    app.toast_error(error.message);
-                }
-            });
+            crate::actions::messages::dispatch_remove_saved(self, message.id, |app, answer| app.report(answer));
         } else {
-            let pending_id = home.store.begin_save(message.clone(), now);
-            self.backend.call(saved::Save { message: message.id, due_at: None }, move |app, answer| match answer {
-                Ok(item) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.finish_save(pending_id, item);
-                    }
-                }
-                Err(error) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.fail_pending(pending_id);
-                    }
-                    app.toast_error(error.message);
-                }
+            crate::actions::messages::dispatch_save_message(self, message.id, None, Some(message.clone()), |app, answer| {
+                app.report(answer);
             });
         }
-        self.changed();
     }
 
     /// Optimistically pins or unpins `message` in its channel, settling on success or removing
     /// only this pending change with a notice if the server refuses.
     pub fn toggle_pin(&mut self, message: &Message) {
-        let now = self.now;
-        let Some(home) = &mut self.home else { return };
+        let Some(home) = &self.home else { return };
         if home.store.pin_for(message.channel, message.id).is_some() {
-            let pending_id = home.store.begin_unpin(message.channel, message.id);
-            self.backend.call(pins::Remove { message: message.id }, move |app, answer| match answer {
-                Ok(_) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.finish_unpin(pending_id);
-                    }
-                }
-                Err(error) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.fail_pending(pending_id);
-                    }
-                    app.toast_error(error.message);
-                }
-            });
+            crate::actions::messages::dispatch_remove_pin(self, Some(message.channel), message.id, |app, answer| app.report(answer));
         } else {
-            let pending_id = home.store.begin_pin(message.clone(), now);
-            self.backend.call(pins::Add { message: message.id }, move |app, answer| match answer {
-                Ok(pin) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.finish_pin(pending_id, pin);
-                    }
-                }
-                Err(error) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.fail_pending(pending_id);
-                    }
-                    app.toast_error(error.message);
-                }
-            });
+            crate::actions::messages::dispatch_add_pin(self, message.id, Some(message.clone()), |app, answer| app.report(answer));
         }
-        self.changed();
     }
 
     /// Optimistically marks the channel unread starting from `message`, settling on success or
     /// removing only this pending change with a notice if the server refuses.
     pub fn mark_unread_from(&mut self, message: &Message) {
-        let Some(home) = &mut self.home else { return };
-        let channel = message.channel;
-        let target = EventSeq(message.seq.0.saturating_sub(1));
-        let Some(pending_id) = home.store.begin_mark_unread(channel, target) else { return };
-        home.read_told.remove(&channel);
-        home.begin_manual_unread(channel, pending_id, target);
-        self.backend.call(MarkUnread { message: message.id }, move |app, answer| match answer {
-            Ok(membership) => {
-                if let Some(home) = &mut app.home {
-                    let accepted = home.store.finish_mark_unread(pending_id, membership);
-                    home.finish_manual_unread(channel, pending_id, accepted);
-                }
-            }
-            Err(error) => {
-                if let Some(home) = &mut app.home {
-                    home.store.fail_pending(pending_id);
-                    home.fail_manual_unread(channel, pending_id);
-                }
-                app.toast_error(error.message);
-            }
+        if self.home.is_none() {
+            return;
+        }
+        crate::actions::messages::dispatch_mark_unread(self, message.id, Some((message.channel, message.seq)), |app, answer| {
+            app.report(answer);
         });
-        self.changed();
     }
 
     /// Asks for confirmation before optimistically deleting `message`.
     pub fn ask_to_delete(&mut self, message: MessageId) {
         self.confirm =
             Some(Confirm::new("Delete this message?", "It's deleted for everyone, and can't be brought back.", "Delete", move |app| {
-                let pending_id = if let Some(home) = &mut app.home {
-                    if home.editing.as_ref().is_some_and(|e| e.message == message) {
-                        home.editing = None;
-                    }
-                    // Locate the message's channel across loaded timelines so deletion updates
-                    // immediately even when invoked from a thread or another view.
-                    let channel = find_channel_for_message(home, message);
-                    channel.and_then(|ch| home.store.begin_delete(ch, message))
-                } else {
-                    None
-                };
-                app.backend.call(Delete { message }, move |app, answer| match answer {
-                    Ok(_) => {
-                        if let (Some(home), Some(pending_id)) = (&mut app.home, pending_id) {
-                            home.store.finish_delete(pending_id);
-                        }
-                    }
-                    Err(error) => {
-                        if let (Some(home), Some(pending_id)) = (&mut app.home, pending_id) {
-                            home.store.fail_pending(pending_id);
-                        }
-                        app.toast_error(error.message);
-                    }
-                });
+                crate::actions::messages::dispatch_delete(app, message, true, |app, answer| app.report(answer));
             }));
     }
 
@@ -920,22 +814,6 @@ impl App {
             self.toast_error("That message couldn't be found.");
         }
     }
-}
-
-/// Finds the channel containing a loaded confirmed `message` across open timelines and threads.
-fn find_channel_for_message(home: &Home, message: MessageId) -> Option<rivet_core::ChannelId> {
-    for entry in home.store.channels() {
-        let channel = entry.channel.id;
-        if home.store.find_message(channel, None, message).is_some() {
-            return Some(channel);
-        }
-    }
-    if let Some(place) = home.thread.as_ref().and_then(transcript::Transcript::place)
-        && home.store.find_message(place.channel, place.thread, message).is_some()
-    {
-        return Some(place.channel);
-    }
-    None
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@ use jiff::Timestamp;
 use rivet_core::apps::{BotScope, BotScopes};
 use rivet_core::event::{ClientFrame, Presence, ServerFrame, Signal};
 use rivet_core::workspace::Role;
-use rivet_core::{ApiError, BotAppId, BotTokenId, ChannelId, ErrorCode, Event, EventSeq, MemberId, SessionId, WorkspaceId};
+use rivet_core::{ApiError, BotAppId, BotTokenId, ChannelId, ErrorCode, Event, EventSeq, ListId, MemberId, SessionId, WorkspaceId};
 use sqlx::PgPool;
 use tokio::sync::{Notify, broadcast, watch};
 use tokio::task::AbortHandle;
@@ -32,7 +32,7 @@ use crate::auth::{Actor, ActorAuth, BotAuth};
 use crate::bus::{Bus, Notice, SignalAudience};
 use crate::change::Audience;
 use crate::metrics::Metrics;
-use crate::{App, Error, Result, members, rpc};
+use crate::{App, Error, Result, lists, members, rpc};
 
 /// Events a connection may fall behind by before it reads them from the database instead.
 const BACKLOG: usize = 1024;
@@ -266,6 +266,12 @@ enum Effect {
     Left(ChannelId),
     /// This channel was deleted, or became private without this member.
     Deleted(ChannelId),
+    /// A list became visible (or its metadata updated) for recipients of this event.
+    ListGained(ListId),
+    /// A list was deleted or became inaccessible to recipients of this event.
+    ListLost(ListId),
+    /// A bulk workspace import finished; open connections must reload via `workspaces.boot`.
+    Reload,
     /// A member's role, guest end date, or whether they're still here, may have changed.
     Member {
         /// Which member changed.
@@ -433,7 +439,12 @@ async fn listen_weak(bus: Bus, hub: Weak<Hub>) {
                 if let Some(feed) = hub.existing(workspace) {
                     let presence = match &signal {
                         Signal::Presence { member, presence } => Some((*member, *presence)),
-                        Signal::Typing { .. } | Signal::Unknown => None,
+                        Signal::Typing { .. }
+                        | Signal::EphemeralMessage { .. }
+                        | Signal::ModalOpened { .. }
+                        | Signal::ModalUpdated { .. }
+                        | Signal::ModalClosed { .. }
+                        | Signal::Unknown => None,
                     };
                     if let (Some(version), Some((member, _))) = (version, presence)
                         && !feed.accept_presence(member, version)
@@ -443,7 +454,11 @@ async fn listen_weak(bus: Bus, hub: Weak<Hub>) {
                     let bot_scope = match &signal {
                         Signal::Typing { .. } => Some(BotScope::MessagesRead),
                         Signal::Presence { .. } => Some(BotScope::PeopleRead),
-                        Signal::Unknown => None,
+                        Signal::EphemeralMessage { .. }
+                        | Signal::ModalOpened { .. }
+                        | Signal::ModalUpdated { .. }
+                        | Signal::ModalClosed { .. }
+                        | Signal::Unknown => None,
                     };
                     match to_frame(&ServerFrame::Signal { signal }) {
                         Ok(frame) => drop(feed.items.send(Item {
@@ -537,13 +552,15 @@ impl Logged {
             // Nobody has this ID, so nobody is sent it.
             Audience::Member(MemberId(Uuid::nil()))
         });
-        // Channel-scoped events are mostly messages and reactions; only `channel_updated` can
-        // signal that another member joined a channel a guest is already in.
+        // Channel-scoped events are mostly messages and reactions; `channel_updated` can signal
+        // that another member joined a channel a guest is already in, while `list_updated` /
+        // `list_removed` add or remove a list from a connection's visible list set.
         let tag = event_tag(&self.payload);
         let bot_scope = tag.and_then(bot_scope_for_event_tag);
         let effect = match audience {
             Audience::Channel(channel) if tag == Some("channel_updated") => Effect::ChannelUpdated(channel),
-            Audience::Channel(_) => Effect::Nothing,
+            Audience::Channel(_) if matches!(tag, Some("list_updated" | "list_removed")) => effect(&self.payload),
+            Audience::Channel(_) | Audience::List(_) => Effect::Nothing,
             _ => effect(&self.payload),
         };
         Item { target: Target::Event(audience), kind: ItemKind::Event(self.seq, effect), bot_scope, frame: self.frame() }
@@ -573,6 +590,7 @@ fn bot_scope_for_event_tag(tag: &str) -> Option<BotScope> {
     match tag {
         "message_posted"
         | "message_updated"
+        | "messages_purged"
         | "link_previews_updated"
         | "reaction_updated"
         | "pin_added"
@@ -600,6 +618,9 @@ fn effect(payload: &str) -> Effect {
         Ok(Event::ChannelJoined { entry }) => Effect::Joined(entry.channel.id),
         Ok(Event::ChannelLeft { channel }) => Effect::Left(channel),
         Ok(Event::ChannelDeleted { channel }) => Effect::Deleted(channel),
+        Ok(Event::ListUpdated { list, .. }) => Effect::ListGained(list.id),
+        Ok(Event::ListRemoved { list }) => Effect::ListLost(list),
+        Ok(Event::WorkspaceImported) => Effect::Reload,
         Ok(Event::MemberUpdated { member }) => {
             Effect::Member { id: member.id, role: member.role, deactivated: member.deactivated, guest_expires_at: member.guest_expires_at }
         }
@@ -638,6 +659,7 @@ pub async fn connect(State(app): State<App>, actor: Actor, upgrade: WebSocketUpg
             metrics: Arc::clone(&app.metrics),
             guest_expires_at: None,
             channels: HashSet::new(),
+            lists: HashSet::new(),
             known_active: HashSet::new(),
             seq: EventSeq::ZERO,
             typed: None,
@@ -721,6 +743,8 @@ struct Connection {
     guest_expires_at: Option<Timestamp>,
     /// The channels the member is in, kept in step with the events sent.
     channels: HashSet<ChannelId>,
+    /// The work-tracking lists the member may currently read, kept in step with events sent.
+    lists: HashSet<ListId>,
     /// Active members this guest connection already knows are active, so newly shared channels
     /// announce active peers once without duplicating known ones. Unused for non-guests.
     known_active: HashSet<MemberId>,
@@ -948,6 +972,11 @@ impl Connection {
         self.actor.role = role;
         self.guest_expires_at = (role == Role::Guest).then_some(guest_expires_at.map(|t| t.to_jiff())).flatten();
         self.channels = channels.into_iter().collect();
+        self.lists = if self.actor.is_bot() {
+            HashSet::new()
+        } else {
+            lists::visible_list_ids(&mut tx, self.actor.workspace, self.actor.member, role > Role::Guest).await?
+        };
 
         // Old events are deleted in time, and a restored database can be behind its clients.
         let deleted = self.seq < now && oldest.is_none_or(|oldest| oldest.0 > self.seq.0 + 1);
@@ -960,6 +989,7 @@ impl Connection {
         } else {
             None
         };
+        let visible_list_vec: Vec<ListId> = self.lists.iter().copied().collect();
         let missed: Vec<Logged> = sqlx::query_as(
             "select seq, audience, audience_id, payload::text as payload from events
               where workspace_id = $1 and seq > $2 and seq <= $3
@@ -968,7 +998,8 @@ impl Connection {
                      or (audience = 'member' and audience_id = $5)
                      or (audience = 'channel' and exists(select from channel_members where channel_id = audience_id and member_id = $5))
                      or (audience = 'outsiders' and $4
-                         and not exists(select from channel_members where channel_id = audience_id and member_id = $5)))
+                         and not exists(select from channel_members where channel_id = audience_id and member_id = $5))
+                     or (audience = 'list' and audience_id = any($7)))
               order by seq limit $6",
         )
         .bind(self.actor.workspace)
@@ -977,6 +1008,7 @@ impl Connection {
         .bind(role > Role::Guest)
         .bind(self.actor.member)
         .bind(MAX_REPLAY + 1)
+        .bind(&visible_list_vec)
         .fetch_all(&mut *tx)
         .await?;
         // Release the database connection before awaiting WebSocket writes to the client.
@@ -989,12 +1021,27 @@ impl Connection {
             if self.is_expired(app.now()) {
                 return Err(member_ended().into());
             }
+            if event_tag(&event.payload) == Some("workspace_imported") {
+                return Err(Ended::Reload);
+            }
             if self.actor.is_bot() && !self.bot_allows_scope(event_tag(&event.payload).and_then(bot_scope_for_event_tag)) {
                 continue;
             }
             if let Some(peers) = &visible_peers
                 && is_hidden_member_update(&event, peers)
             {
+                continue;
+            }
+            // Grants can target a member or channel. Content events already pass the list
+            // audience check in the query above. Both checks use the same snapshot.
+            if event_tag(&event.payload) == Some("list_updated")
+                && !matches!(effect(&event.payload), Effect::ListGained(id) if self.lists.contains(&id))
+            {
+                continue;
+            }
+            // Suppress broad `regulars`/`outsiders` `ListRemoved` frames when the member still has
+            // access to that list through another share or ownership.
+            if is_suppressed_list_removed(&event, &self.lists) {
                 continue;
             }
             self.send_text(event.frame()).await?;
@@ -1014,6 +1061,8 @@ impl Connection {
         let wanted = match item.kind {
             // Already sent while catching up.
             ItemKind::Event(seq, _) if seq <= self.seq => return Ok(()),
+            // A bulk workspace import finished: ask every open client to reload from `workspaces.boot`.
+            ItemKind::Event(_, Effect::Reload) => return Err(Ended::Reload),
             // Stop before forwarding the event itself so the client immediately receives `Closing`.
             ItemKind::Event(_, Effect::Member { id, deactivated: true, .. }) if id == self.actor.member => {
                 return Err(if self.actor.is_bot() { app_disabled().into() } else { member_ended().into() });
@@ -1035,7 +1084,24 @@ impl Connection {
                 return Err(member_ended().into());
             }
         }
-        let visible = self.may_see(&item.target) && !self.is_hidden_workspace_member(&item);
+        let mut visible = self.may_see(&item.target) && !self.is_hidden_workspace_member(&item);
+        // When a broad audience (`regulars` or `outsiders`) receives `ListRemoved`, skip members
+        // who didn't have that list or who still retain access through ownership or another share.
+        if visible
+            && let ItemKind::Event(_, Effect::ListLost(list_id)) = item.kind
+            && matches!(item.target, Target::Event(Audience::Regulars | Audience::Outsiders(_)))
+        {
+            if !self.lists.contains(&list_id) {
+                visible = false;
+            } else {
+                let mut conn = app.db.acquire().await?;
+                if lists::member_can_read(&mut conn, self.actor.workspace, self.actor.member, self.actor.role > Role::Guest, list_id)
+                    .await?
+                {
+                    visible = false;
+                }
+            }
+        }
         if wanted && visible && self.bot_allows_scope(item.bot_scope) {
             self.send_text(item.frame).await?;
             if matches!(item.kind, ItemKind::Event(..)) {
@@ -1068,6 +1134,12 @@ impl Connection {
             Effect::Deleted(channel) if visible => {
                 self.channels.remove(&channel);
                 self.refresh_known_active(app).await?;
+            }
+            Effect::ListGained(list) if visible && !self.actor.is_bot() => {
+                self.lists.insert(list);
+            }
+            Effect::ListLost(list) if visible => {
+                self.lists.remove(&list);
             }
             Effect::Member { id, role, deactivated, guest_expires_at } if id == self.actor.member => {
                 if deactivated {
@@ -1131,7 +1203,8 @@ impl Connection {
             Target::Event(Audience::Regulars) => self.actor.role > Role::Guest,
             Target::Event(Audience::Channel(id)) | Target::Signal(SignalAudience::Channel { channel: id }) => self.channels.contains(id),
             Target::Event(Audience::Outsiders(id)) => self.actor.role > Role::Guest && !self.channels.contains(id),
-            Target::Event(Audience::Member(id)) => *id == self.actor.member,
+            Target::Event(Audience::Member(id)) | Target::Signal(SignalAudience::Member { member: id }) => *id == self.actor.member,
+            Target::Event(Audience::List(id)) => self.lists.contains(id),
             Target::Signal(SignalAudience::Peers { member, channels }) => {
                 self.actor.role > Role::Guest || *member == self.actor.member || channels.iter().any(|id| self.channels.contains(id))
             }
@@ -1338,6 +1411,15 @@ fn is_hidden_member_update(event: &Logged, visible_peers: &HashSet<MemberId>) ->
         return false;
     }
     matches!(serde_json::from_str::<Event>(&event.payload), Ok(Event::MemberUpdated { member }) if !visible_peers.contains(&member.id))
+}
+
+/// Reports whether a replayed event is a broad `regulars`/`outsiders` [`Event::ListRemoved`] for
+/// a list the member still has access to (through ownership or another share).
+fn is_suppressed_list_removed(event: &Logged, visible_lists: &HashSet<ListId>) -> bool {
+    if event.audience != "regulars" && event.audience != "outsiders" {
+        return false;
+    }
+    matches!(serde_json::from_str::<Event>(&event.payload), Ok(Event::ListRemoved { list }) if visible_lists.contains(&list))
 }
 
 /// Serialises a [`ServerFrame`] to a WebSocket UTF-8 text payload.

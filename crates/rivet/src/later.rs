@@ -13,6 +13,7 @@ use jiff::{SignedDuration, Timestamp};
 use rivet_core::message::{Forwarded, Message};
 use rivet_core::saved::SavedState;
 use rivet_core::scheduled::ScheduledStatus;
+use rivet_core::search::MessageHit;
 use rivet_core::{ChannelId, MemberId, MessageId, ReminderId, ScheduledMessageId};
 use rune::TextEdit;
 use rune_kit::{DateTimeFieldState, DateTimeValue, DateValue, TimeValue};
@@ -76,11 +77,13 @@ pub enum LaterTab {
     Scheduled,
     /// Unsent drafts across channels and threads.
     Drafts,
+    /// Messages recently sent by the signed-in member.
+    Sent,
 }
 
 impl LaterTab {
     /// Every tab in display order.
-    pub const ALL: [Self; 4] = [Self::Saved, Self::Reminders, Self::Scheduled, Self::Drafts];
+    pub const ALL: [Self; 5] = [Self::Saved, Self::Reminders, Self::Scheduled, Self::Drafts, Self::Sent];
 
     /// Zero-based index matching [`Self::ALL`].
     #[must_use]
@@ -90,6 +93,7 @@ impl LaterTab {
             Self::Reminders => 1,
             Self::Scheduled => 2,
             Self::Drafts => 3,
+            Self::Sent => 4,
         }
     }
 
@@ -101,6 +105,7 @@ impl LaterTab {
             1 => Some(Self::Reminders),
             2 => Some(Self::Scheduled),
             3 => Some(Self::Drafts),
+            4 => Some(Self::Sent),
             _ => None,
         }
     }
@@ -113,6 +118,7 @@ impl LaterTab {
             Self::Reminders => "Reminders",
             Self::Scheduled => "Scheduled",
             Self::Drafts => "Drafts",
+            Self::Sent => "Sent",
         }
     }
 
@@ -124,6 +130,7 @@ impl LaterTab {
             Self::Reminders => "reminders",
             Self::Scheduled => "scheduled",
             Self::Drafts => "drafts",
+            Self::Sent => "sent",
         }
     }
 }
@@ -159,6 +166,7 @@ impl ForwardSource {
                 author: message.author,
                 created_at: message.created_at,
                 text: message.text.clone(),
+                blocks: message.blocks.clone(),
                 files: message.files.clone(),
             },
         };
@@ -327,6 +335,20 @@ pub struct LaterState {
     pub scheduled_retry: Option<LaterRetry>,
     /// Exponential backoff for `drafts.list`.
     pub drafts_retry: Option<LaterRetry>,
+    /// Loaded sent messages for the Sent tab, newest first.
+    pub sent_hits: Vec<MessageHit>,
+    /// Pagination cursor for the next page of sent messages, or `None` at the end.
+    pub sent_next: Option<String>,
+    /// `true` while the first page of sent messages is loading.
+    pub sent_loading: bool,
+    /// `true` while a subsequent page of sent messages is loading.
+    pub sent_loading_more: bool,
+    /// Error message when loading the first page of sent messages failed.
+    pub sent_error: Option<String>,
+    /// Error message when loading more sent messages failed.
+    pub sent_more_error: Option<String>,
+    /// Monotonic counter so stale `search.messages` answers for Sent are ignored.
+    pub sent_gen: u64,
     /// Whether the "Remind me about this" submenu is currently expanded in `MessageMenu`.
     pub remind_submenu_open: bool,
     /// Open "Forward message" dialog, if any.
@@ -351,6 +373,13 @@ pub struct LaterState {
 }
 
 impl LaterState {
+    /// Rejects both kinds of outstanding Sent requests after a change in access.
+    pub(crate) fn invalidate_sent_requests(&mut self) {
+        self.sent_gen = self.sent_gen.wrapping_add(1);
+        self.sent_loading = false;
+        self.sent_loading_more = false;
+    }
+
     /// Allocates a fresh monotonic dialog/request identifier.
     pub fn next_id(&mut self) -> u64 {
         self.next_dialog_id = self.next_dialog_id.wrapping_add(1);
@@ -396,6 +425,9 @@ impl LaterState {
     /// preserving UI state such as whether Later is open, the active tab and filters, open
     /// dialogs, in-flight schedule guards, and draft sync state.
     pub fn reset_loaded_for_store_replace(&mut self) {
+        self.invalidate_sent_requests();
+        self.sent_hits.clear();
+        self.sent_next = None;
         self.saved_states_loaded.clear();
         self.saved_state_retry.clear();
         self.completed_reminders_loaded = false;

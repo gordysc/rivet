@@ -5,15 +5,14 @@
 //! Mutations update the local [`Store`](rivet_client::store::Store) immediately and roll back with
 //! an error notice if the server refuses them.
 
-use rivet_client::store::{ChannelPatch, PendingId};
+use rivet_client::store::ChannelPatch;
 use rivet_core::channel::{
-    Archive, Browse, Channel, ChannelKind, Delete, Invite, MAX_NAME, MAX_PURPOSE, MAX_TOPIC, MakePrivate, Members, MembersOutput,
-    Permissions, Remove, Unarchive, Update, normalize_name,
+    Browse, Channel, ChannelKind, MAX_NAME, MAX_PURPOSE, MAX_TOPIC, Members, MembersOutput, Permissions, Update, normalize_name,
 };
 use rivet_core::file::{self, File};
 use rivet_core::message::Forwarded;
 use rivet_core::pins::Pin;
-use rivet_core::{ApiError, ChannelId, FileId, MemberId, MessageId, WorkspaceId};
+use rivet_core::{ApiError, ChannelId, FileId, MemberId, MessageId};
 use rune::{El, FocusGroupAxis, Icon, Orientation, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Dialog, Kit, SegmentedControl, TextInput};
 
@@ -478,12 +477,14 @@ impl App {
             return;
         }
         let workspace = home.store.workspace().id;
-        let Some(pending_id) = home.store.begin_channel_update(channel_id, patch) else { return };
         self.details.editing = None;
-        self.backend.call(request, move |app, answer| {
-            apply_channel_answer(app, workspace, pending_id, answer);
+        crate::actions::channels::dispatch_update(self, request, patch, move |app, answer| {
+            if let Err(error) = answer
+                && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+            {
+                app.toast_error(error.message);
+            }
         });
-        self.changed();
     }
 
     /// Loads the first page of `channels.members` for `channel` using the current search query.
@@ -498,7 +499,7 @@ impl App {
         self.details.members.more_error = None;
         let asked = self.details.members.asked;
         let query = self.details.members.query.text.clone();
-        self.backend.call(Members { channel, query, after: None }, move |app, answer| {
+        crate::actions::channels::dispatch_members(self, Members { channel, query, after: None }, move |app, answer| {
             app.channel_members_loaded(channel, asked, false, false, answer);
         });
     }
@@ -512,7 +513,7 @@ impl App {
         self.details.members.more_error = None;
         let asked = self.details.members.asked;
         let query = self.details.members.query.text.clone();
-        self.backend.call(Members { channel, query, after: None }, move |app, answer| {
+        crate::actions::channels::dispatch_members(self, Members { channel, query, after: None }, move |app, answer| {
             app.channel_members_loaded(channel, asked, false, true, answer);
         });
     }
@@ -545,7 +546,7 @@ impl App {
         self.details.members.more_error = None;
         let asked = self.details.members.asked;
         let query = self.details.members.query.text.clone();
-        self.backend.call(Members { channel, query, after: Some(after) }, move |app, answer| {
+        crate::actions::channels::dispatch_members(self, Members { channel, query, after: Some(after) }, move |app, answer| {
             app.channel_members_loaded(channel, asked, true, false, answer);
         });
     }
@@ -625,7 +626,7 @@ impl App {
         let edit_id = self.details.members.begin_pending(true, chosen.clone());
         self.details.adding_members = None;
 
-        self.backend.call(Invite { channel, members: chosen }, move |app, answer| {
+        crate::actions::channels::dispatch_invite(self, channel, chosen, move |app, answer| {
             if app.home.as_ref().map(|h| h.store.workspace().id) != workspace {
                 return;
             }
@@ -641,20 +642,24 @@ impl App {
                     if let Some(pending_id) = pending_id {
                         let needs_reconcile = app.home.as_ref().is_some_and(|home| !home.store.is_pending_superseded(pending_id));
                         if needs_reconcile && let Some(name) = channel_name {
-                            app.backend.call(Browse { query: name, ..Browse::default() }, move |app, browse_answer| {
-                                if app.home.as_ref().map(|h| h.store.workspace().id) != workspace {
-                                    return;
-                                }
-                                if let Some(home) = &mut app.home {
-                                    let count = browse_answer.ok().and_then(|page| {
-                                        page.channels
-                                            .into_iter()
-                                            .find(|entry| entry.channel.id == channel)
-                                            .map(|entry| entry.channel.member_count)
-                                    });
-                                    home.store.finish_channel_member_count(pending_id, count);
-                                }
-                            });
+                            crate::actions::channels::dispatch_browse(
+                                app,
+                                Browse { query: name, ..Browse::default() },
+                                move |app, browse_answer| {
+                                    if app.home.as_ref().map(|h| h.store.workspace().id) != workspace {
+                                        return;
+                                    }
+                                    if let Some(home) = &mut app.home {
+                                        let count = browse_answer.ok().and_then(|page| {
+                                            page.channels
+                                                .into_iter()
+                                                .find(|entry| entry.channel.id == channel)
+                                                .map(|entry| entry.channel.member_count)
+                                        });
+                                        home.store.finish_channel_member_count(pending_id, count);
+                                    }
+                                },
+                            );
                         } else if let Some(home) = &mut app.home {
                             home.store.finish_channel_member_count(pending_id, None);
                         }
@@ -692,7 +697,7 @@ impl App {
         let workspace = self.home.as_ref().map(|h| h.store.workspace().id);
         let pending_id = self.home.as_mut().and_then(|h| h.store.begin_channel_member_count(channel, -1));
         let edit_id = self.details.members.begin_pending(false, vec![member]);
-        self.backend.call(Remove { channel, member }, move |app, answer| {
+        crate::actions::channels::dispatch_remove_member(self, channel, member, move |app, answer| {
             if app.home.as_ref().map(|h| h.store.workspace().id) != workspace {
                 return;
             }
@@ -748,36 +753,46 @@ impl App {
         }
         let asked = self.details.files.asked;
         let after = if append { self.details.files.next } else { None };
-        let request = file::List { channel: Some(channel), from: None, kind: None, after };
-        self.backend.call(request, move |app, answer| {
-            if app.details.channel != Some(channel) || app.details.files.asked != asked {
-                return;
-            }
-            if append {
-                app.details.files.loading_more = false;
-            } else {
-                app.details.files.busy = false;
-            }
-            match answer {
-                Ok(page) => {
-                    app.details.files.loaded = true;
-                    if append {
-                        for item in page.files {
-                            if app.details.files.files.iter().all(|known| known.id != item.id) {
-                                app.details.files.files.push(item);
-                            }
-                        }
-                    } else {
-                        app.details.files.files = page.files;
-                    }
-                    app.details.files.next = page.next;
-                    app.details.files.error = None;
-                    app.details.files.more_error = None;
+        let request = file::List { channel: Some(channel), from: None, kind: None, query: None, after };
+        crate::actions::files::dispatch_list(
+            self,
+            request,
+            move |app| app.details.channel == Some(channel) && app.details.files.asked == asked,
+            move |app, answer| {
+                if app.details.channel != Some(channel) || app.details.files.asked != asked {
+                    return;
                 }
-                Err(error) if append => app.details.files.more_error = Some(error.message),
-                Err(error) => app.details.files.error = Some(error.message),
-            }
-        });
+                if append {
+                    app.details.files.loading_more = false;
+                } else {
+                    app.details.files.busy = false;
+                }
+                match answer {
+                    Ok(page) => {
+                        app.details.files.loaded = true;
+                        let visible: Vec<File> = page
+                            .files
+                            .into_iter()
+                            .filter(|item| app.home.as_ref().is_none_or(|home| !home.files.is_deleted(item.id)))
+                            .collect();
+                        if append {
+                            for item in visible {
+                                if app.details.files.files.iter().all(|known| known.id != item.id) {
+                                    app.details.files.files.push(item);
+                                }
+                            }
+                        } else {
+                            app.details.files.files = visible;
+                        }
+                        app.details.files.next = page.next;
+                        app.details.files.error = None;
+                        app.details.files.more_error = None;
+                    }
+                    Err(error) if append => app.details.files.more_error = Some(error.message),
+                    Err(error) => app.details.files.error = Some(error.message),
+                }
+            },
+        );
     }
 
     /// Asks confirmation before leaving `channel` from the About tab.
@@ -807,17 +822,14 @@ impl App {
 
     /// Optimistically converts `channel` to private via `channels.makePrivate`, undoing on refusal.
     fn make_channel_private(&mut self, channel: ChannelId) {
-        let Some(home) = &mut self.home else { return };
-        let workspace = home.store.workspace().id;
-        let Some(pending_id) =
-            home.store.begin_channel_update(channel, ChannelPatch { kind: Some(ChannelKind::Private), ..ChannelPatch::default() })
-        else {
-            return;
-        };
-        self.backend.call(MakePrivate { channel }, move |app, answer| {
-            apply_channel_answer(app, workspace, pending_id, answer);
+        let Some(workspace) = self.home.as_ref().map(|home| home.store.workspace().id) else { return };
+        crate::actions::channels::dispatch_make_private(self, channel, move |app, answer| {
+            if let Err(error) = answer
+                && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+            {
+                app.toast_error(error.message);
+            }
         });
-        self.changed();
     }
 
     /// Asks confirmation before archiving `channel`, then applies it optimistically.
@@ -844,23 +856,14 @@ impl App {
 
     /// Optimistically archives or unarchives `channel`, undoing with an error notice on refusal.
     fn set_channel_archived(&mut self, channel: ChannelId, archived: bool) {
-        let Some(home) = &mut self.home else { return };
-        let workspace = home.store.workspace().id;
-        let Some(pending_id) =
-            home.store.begin_channel_update(channel, ChannelPatch { archived: Some(archived), ..ChannelPatch::default() })
-        else {
-            return;
-        };
-        if archived {
-            self.backend.call(Archive { channel }, move |app, answer| {
-                apply_channel_answer(app, workspace, pending_id, answer);
-            });
-        } else {
-            self.backend.call(Unarchive { channel }, move |app, answer| {
-                apply_channel_answer(app, workspace, pending_id, answer);
-            });
-        }
-        self.changed();
+        let Some(workspace) = self.home.as_ref().map(|home| home.store.workspace().id) else { return };
+        crate::actions::channels::dispatch_set_archived(self, channel, archived, move |app, answer| {
+            if let Err(error) = answer
+                && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+            {
+                app.toast_error(error.message);
+            }
+        });
     }
 
     /// Asks confirmation before permanently deleting `channel` via `channels.delete`.
@@ -874,34 +877,13 @@ impl App {
             "Delete channel",
             move |app| {
                 app.details.close();
-                app.backend.call(Delete { channel }, move |app, answer| {
+                crate::actions::channels::dispatch_delete(app, channel, move |app, answer| {
                     if app.home.as_ref().is_some_and(|h| h.store.workspace().id == workspace) {
                         app.report(answer);
                     }
                 });
             },
         ));
-    }
-}
-
-/// Settles an optimistic channel mutation via [`rivet_client::store::Store::finish_channel_update`]
-/// on success or [`rivet_client::store::Store::fail_pending`] with an error notice on refusal.
-fn apply_channel_answer(app: &mut App, workspace: WorkspaceId, pending_id: PendingId, answer: Result<Channel, ApiError>) {
-    if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
-        return;
-    }
-    match answer {
-        Ok(channel) => {
-            if let Some(home) = &mut app.home {
-                home.store.finish_channel_update(pending_id, channel);
-            }
-        }
-        Err(error) => {
-            if let Some(home) = &mut app.home {
-                home.store.fail_pending(pending_id);
-            }
-            app.toast_error(error.message);
-        }
     }
 }
 
@@ -1779,16 +1761,36 @@ fn files_tab(app: &App, home: &Home, channel: &Channel, k: &Kit, compact: bool) 
     let pad = if compact { 14.0 } else { 20.0 };
     let badge_side = k.text_size(if compact { 28.0 } else { 34.0 }).min(44.0);
     let icon_side = k.text_size(if compact { 15.0 } else { 17.0 }).min(22.0);
-    let mut rows = list.files.iter().fold(
+    let mut rows = list.files.iter().enumerate().fold(
         col().role("list").label("Shared files").w_full().px(pad).pb(pad).gap(if compact { 6.0 } else { 8.0 }),
-        |col_el, file| {
+        |col_el, (index, file)| {
             let who = home.member_name(file.uploaded_by);
             let when = time::ago(file.created_at, app.now, &app.zone);
             let size = format_bytes(u64::try_from(file.size).unwrap_or(0));
             let meta = format!("{size} · Shared by {who} {when}");
+            let row_key = format!("details-file-{}", file.id);
+            let return_key = row_key.clone();
+            let thumb = if file.kind == file::FileKind::Image
+                && let Some(crate::files::FileImageState::Ready(pixels)) = home.files.thumbs.state(file.id)
+            {
+                el().size(badge_side, badge_side)
+                    .radius(k.radius.sm)
+                    .pixels_fit(pixels, rune::SurfaceFit::Fill)
+                    .border(1.0, k.c.border_weak)
+                    .a11y_hidden()
+            } else {
+                row()
+                    .size(badge_side, badge_side)
+                    .center()
+                    .radius(k.radius.sm)
+                    .fill(k.c.layer_02)
+                    .a11y_hidden()
+                    .child(icon(crate::ui::files::icon_for_file(file), icon_side).color(k.c.icon_muted))
+            };
+            let dl_file = file.clone();
             col_el.child(
                 row()
-                    .key(format!("details-file-{}", file.id))
+                    .key(row_key)
                     .role("listitem")
                     .label(format!("{}, {meta}", file.name))
                     .w_full()
@@ -1802,20 +1804,52 @@ fn files_tab(app: &App, home: &Home, channel: &Channel, k: &Kit, compact: bool) 
                     .border(1.0, k.c.border_weak)
                     .child(
                         row()
-                            .size(badge_side, badge_side)
-                            .center()
-                            .radius(k.radius.sm)
-                            .fill(k.c.layer_02)
-                            .a11y_hidden()
-                            .child(icon(attach::file_icon(file.kind), icon_side).color(k.c.icon_muted)),
-                    )
-                    .child(
-                        col()
                             .grow(1.0)
                             .min_w(0.0)
-                            .gap(2.0)
-                            .child(text(file.name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
-                            .child(text(meta).font(k.ty.text_small).color(k.c.text_muted).truncate()),
+                            .gap(10.0)
+                            .center_y()
+                            .radius(k.radius.sm)
+                            .hover_fill(k.c.hover)
+                            .px(2.0)
+                            .py(2.0)
+                            .role("button")
+                            .label(format!("Open {}, {meta}", file.name))
+                            .focusable(true)
+                            .press_on_return()
+                            .on_press(move |s: &mut App, tx: &mut Tx| {
+                                let items: Vec<crate::files::ViewerItem> = s
+                                    .details
+                                    .files
+                                    .files
+                                    .iter()
+                                    .map(|f| crate::files::ViewerItem {
+                                        file: f.clone(),
+                                        origin: s.home.as_ref().and_then(|h| h.files.origin_for(f.id)),
+                                        duration_secs: s.home.as_ref().and_then(|h| h.files.durations.get(&f.id).copied()),
+                                    })
+                                    .collect();
+                                s.open_file_viewer_items(items, index, Some(return_key.clone()), tx);
+                            })
+                            .child(thumb)
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .gap(2.0)
+                                    .child(text(file.name.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate())
+                                    .child(text(meta).font(k.ty.text_small).color(k.c.text_muted).truncate()),
+                            ),
+                    )
+                    .child(
+                        Button::new("Download")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut App| {
+                                let origin = s.home.as_ref().and_then(|h| h.files.origin_for(dl_file.id));
+                                s.download_workspace_file_from(dl_file.clone(), origin, false);
+                            })
+                            .build(k)
+                            .key(format!("details-file-dl-{}", file.id)),
                     ),
             )
         },

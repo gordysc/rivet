@@ -13,7 +13,7 @@ use rivet_core::channel::{
 use rivet_core::event::{Event, Mentions};
 use rivet_core::file::{self, File, FileKind};
 use rivet_core::links::LinkPreview;
-use rivet_core::member::{SetDnd, SetStatus, Status, UpdateProfile};
+use rivet_core::member::{Member, SetDnd, SetStatus, Status, UpdateProfile};
 use rivet_core::message::{Forwarded, Message, MessageKind};
 use rivet_core::pins::{self, Pin};
 use rivet_core::presence;
@@ -217,7 +217,7 @@ fn files_tab_loads_and_paginates_files() {
     let f2 = File { id: FileId::new(), name: "board-photo.png".into(), kind: FileKind::Image, ..f1.clone() };
 
     runtime.update(|s, _| {
-        page1.deliver(s, Ok(file::ListOutput { files: vec![f1.clone()], next: Some(f1.id) }));
+        page1.deliver(s, Ok(file::ListOutput { files: vec![f1.clone()], next: Some(f1.id), shares: Vec::new() }));
     });
     settle(&mut runtime);
     assert!(runtime.find(&format!("details-file-{}", f1.id)).is_some());
@@ -227,7 +227,7 @@ fn files_tab_loads_and_paginates_files() {
     let page2 = runtime.state.backend.take_call(file::List::NAME).expect("second files.list page");
     assert_eq!(page2.request["after"], f1.id.to_string());
     runtime.update(|s, _| {
-        page2.deliver(s, Ok(file::ListOutput { files: vec![f2.clone()], next: None }));
+        page2.deliver(s, Ok(file::ListOutput { files: vec![f2.clone()], next: None, shares: Vec::new() }));
     });
     settle(&mut runtime);
     assert!(runtime.find(&format!("details-file-{}", f2.id)).is_some());
@@ -420,6 +420,85 @@ fn profile_pane_and_hover_card_work_and_respect_escape_order() {
     assert!(deactivated.find("profile-copy-name").is_some());
 }
 
+/// A new person's own profile offers to add each missing fact, and opens the editor at that field.
+#[test]
+fn own_profile_offers_to_add_what_is_missing() {
+    let mut runtime = window("self-profile-new", DEFAULT_SIZE);
+    for add in ["profile-add-title", "profile-add-pronouns", "profile-add-time-zone", "profile-add-phone"] {
+        assert!(runtime.find(add).is_some(), "{add} is offered");
+    }
+
+    // Typing goes straight to the field that was asked for.
+    press(&mut runtime, "profile-add-pronouns");
+    key(&mut runtime, Key::Text("they/them".into()));
+    let dialog = runtime.state.profile.edit_dialog.as_ref().expect("the editor is open");
+    assert_eq!(dialog.pronouns.text, "they/them");
+    press(&mut runtime, "profile-edit-save");
+    assert!(runtime.find("profile-add-pronouns").is_none(), "a fact that's given isn't asked for");
+    assert!(runtime.find("profile-add-phone").is_some());
+
+    // Other people's missing facts are not the reader's to add.
+    let (_, dev) = open_channel_and_peer(&runtime);
+    runtime.update(|s, _| s.open_profile(dev));
+    settle(&mut runtime);
+    assert!(runtime.find("profile-message").is_some());
+    assert!(runtime.find("profile-add-phone").is_none());
+    assert!(runtime.find("profile-status").is_none());
+}
+
+/// The status on the reader's own profile opens its editor when pressed, and clears in one press.
+#[test]
+fn own_profile_status_edits_and_clears() {
+    let mut runtime = window("self-profile-scheduled", DEFAULT_SIZE);
+    press(&mut runtime, "profile-status");
+    assert!(runtime.state.profile.status_dialog.is_some());
+    key(&mut runtime, Key::Escape);
+    assert!(runtime.state.profile.status_dialog.is_none());
+
+    press(&mut runtime, "profile-clear-status");
+    assert!(runtime.state.profile.status_dialog.is_none(), "clearing doesn't open the editor");
+    assert!(runtime.state.home.as_ref().unwrap().store.me().status.is_none());
+    assert!(runtime.find("profile-clear-status").is_none());
+    assert!(runtime.find("profile-status").is_some(), "the field stays, to set another status");
+    // The button that was pressed is gone, so the keyboard carries on from the field beside it.
+    let focused = runtime.elements().into_iter().find(|el| el.focused).and_then(|el| el.key);
+    assert_eq!(focused.as_deref(), Some("profile-status"));
+}
+
+/// The buttons stay where they are when a status that pauses notifications clears.
+#[test]
+fn profile_actions_stay_put_when_a_pausing_status_clears() {
+    let mut runtime = window("profile-paused", DEFAULT_SIZE);
+    assert!(runtime.find("profile-paused").is_some());
+    let before = runtime.find("profile-message").expect("the button shows");
+
+    let open = runtime.state.profile.open.expect("a profile is open");
+    let member = runtime.state.home.as_ref().unwrap().store.member(open).expect("they are a member").clone();
+    deliver_event(&mut runtime, Event::MemberUpdated { member: Member { status: None, ..member } });
+    assert!(runtime.find("profile-paused").is_none());
+    assert!(runtime.find("profile-status-card").is_none());
+    assert_eq!(runtime.find("profile-message"), Some(before));
+}
+
+/// Pressing a phone number copies it and says so.
+#[test]
+fn profile_phone_number_copies_when_pressed() {
+    let mut runtime = window("profile", DEFAULT_SIZE);
+    press(&mut runtime, "profile-phone");
+    assert!(runtime.state.toasts.iter().any(|toast| !toast.error && toast.text == "Phone number copied."));
+}
+
+/// A profile finds that person's messages, also once they've left.
+#[test]
+fn profile_finds_their_messages() {
+    for (scene, query) in [("profile", "from:@Tomás"), ("profile-deactivated", "from:@Luca"), ("self-profile-new", "from:me")] {
+        let mut runtime = window(scene, DEFAULT_SIZE);
+        press(&mut runtime, "profile-find-messages");
+        assert!(runtime.state.search.is_page());
+        assert_eq!(runtime.state.search.query.text, query);
+    }
+}
+
 /// Self menu toggles away, pauses/resumes notifications, sets status with presets, and edits profile optimistically.
 #[test]
 fn self_controls_update_optimistically_and_revert_on_refusal() {
@@ -455,9 +534,9 @@ fn self_controls_update_optimistically_and_revert_on_refusal() {
 
     // Expanding emoji picker and pressing Escape closes only the emoji picker.
     press(&mut status_rt, "status-emoji-btn");
-    assert!(status_rt.find("status-emoji-grid").is_some());
+    assert!(status_rt.find("reaction-picker").is_some());
     key(&mut status_rt, Key::Escape);
-    assert!(status_rt.find("status-emoji-grid").is_none());
+    assert!(status_rt.find("reaction-picker").is_none());
     assert!(status_rt.state.profile.status_dialog.is_some());
 
     // Pick "Commuting" preset (index 1) and save.
@@ -818,6 +897,7 @@ fn dialogs_block_file_drops_and_pins_render_rich_messages() {
         author: peer,
         created_at: runtime.state.now,
         text: "Forwarded note".into(),
+        blocks: Vec::new(),
         files: vec![forwarded_file],
     }));
     pin_msg.created_at = runtime.state.now;

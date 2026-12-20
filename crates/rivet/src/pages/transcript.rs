@@ -1,5 +1,7 @@
 //! A conversation: a channel's messages or a thread's, day by day, newest at the bottom.
 
+use std::ops::Range;
+
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
@@ -79,6 +81,8 @@ pub struct Transcript {
     highlight: Option<(MessageId, Timestamp)>,
     /// Message waiting to be scrolled into view on the next layout pass after its page loads.
     pending_scroll: Option<MessageId>,
+    /// Range of [`Self::rows`] indices currently visible in the scroll viewport, reported by Rune.
+    visible_rows: Option<Range<usize>>,
 }
 
 impl Transcript {
@@ -301,6 +305,38 @@ impl Transcript {
         place.thread.map_or_else(|| store.timeline(place.channel), |thread| store.thread(thread))
     }
 
+    /// Records the visible slice of display rows reported by the virtual list, returning `true`
+    /// when the range changed.
+    pub fn set_visible_rows(&mut self, range: Range<usize>) -> bool {
+        if self.visible_rows.as_ref() == Some(&range) {
+            return false;
+        }
+        self.visible_rows = Some(range);
+        true
+    }
+
+    /// Maps the currently visible display-row slice to the corresponding [`Timeline::items`]
+    /// index span, or `None` before the first layout pass or when no message rows are visible.
+    #[must_use]
+    pub fn visible_item_range(&self) -> Option<Range<usize>> {
+        let range = self.visible_rows.as_ref()?;
+        let len = self.rows.len();
+        let start = range.start.min(len);
+        let end = range.end.min(len);
+        if start >= end {
+            return None;
+        }
+        let mut first: Option<usize> = None;
+        let mut last: Option<usize> = None;
+        for row in &self.rows[start..end] {
+            if let Row::Item { index, .. } = *row {
+                first = Some(first.map_or(index, |cur| cur.min(index)));
+                last = Some(last.map_or(index, |cur| cur.max(index)));
+            }
+        }
+        first.zip(last).map(|(lo, hi)| lo..hi + 1)
+    }
+
     /// Brings the rows up to date with the messages. Does nothing when no message has changed.
     pub fn sync(&mut self, store: &Store, zone: &TimeZone) {
         let Some(timeline) = self.timeline(store) else { return };
@@ -309,6 +345,9 @@ impl Transcript {
             return;
         }
         self.rows = rows(timeline.items(), self.unread_after, self.manual_unread, store.me().id, zone);
+        if self.rows.is_empty() {
+            self.visible_rows = None;
+        }
         self.version = Some(version);
     }
 }
@@ -319,7 +358,7 @@ fn actionable_ids(timeline: &Timeline) -> Vec<MessageId> {
         .items()
         .iter()
         .filter_map(|item| match item {
-            Item::Message(message) if !message.deleted && message.kind == MessageKind::Text => Some(message.id),
+            Item::Message(message) if !message.deleted && message.kind.is_user() => Some(message.id),
             _ => None,
         })
         .collect()
@@ -335,7 +374,7 @@ fn written(item: &Item, me: MemberId) -> (MemberId, Timestamp) {
 
 /// Whether an item is words someone wrote, rather than a note about what happened.
 fn is_words(item: &Item) -> bool {
-    !matches!(item, Item::Message(message) if message.kind != MessageKind::Text)
+    !matches!(item, Item::Message(message) if !message.kind.is_user())
 }
 
 /// Flattens `items` into display [`Row`]s with day dividers, author grouping, and one `New` line.
@@ -437,20 +476,30 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
             move |s: &App, i| row_key(s, place, i).into(),
             move |s: &App, i| row_at(s, &kit, place, i, window_height),
         )
-        // Include appearance, load state, preview states, preference flags, and custom emoji
-        // changes so virtual rows redraw immediately.
+        // Include appearance, load state, preview states, file cache state, preference flags, and
+        // custom emoji changes so virtual rows redraw immediately.
         .virtual_rows_version((
             transcript.version,
             transcript.rows.len(),
             transcript.load_version,
             home.store.expansions_version(),
             home.link_previews.version(),
+            home.files.version(),
             home.store.emoji_version(),
             home.emoji_images.version(),
             theme::tokens(k).reduced_motion,
             k.dark,
             ui.prefs,
-        ));
+        ))
+        .on_visible_rows(move |s: &mut App, range| {
+            let changed = s.home.as_mut().and_then(|home| home.transcript_at(place)).is_some_and(|tr| tr.set_visible_rows(range));
+            if !changed {
+                return false;
+            }
+            let before = s.home.as_ref().map(|h| h.files.version());
+            s.request_file_previews();
+            s.home.as_ref().map(|h| h.files.version()) != before
+        });
     if let Some(active) = active_descendant {
         rows = rows.active_descendant(active);
     }
@@ -515,6 +564,7 @@ fn handle_list_key(app: &mut App, place: Place, event: &KeyEvent, tx: &mut Tx) -
             || home.later.schedule_menu.is_some()
             || home.sidebar.dialog.is_some()
             || home.sidebar.menu.is_some()
+            || home.files.viewer.is_some()
     });
     if overlay_open {
         return false;
@@ -622,7 +672,7 @@ fn open_menu_on_selected(app: &mut App, place: Place) -> bool {
         let tr = home.transcript_ref_at(place)?;
         let id = tr.selected?;
         let message = home.store.find_message(place.channel, place.thread, id)?;
-        (!message.deleted && message.kind == MessageKind::Text).then_some(id)
+        (!message.deleted && message.kind.is_user()).then_some(id)
     });
     let Some(id) = selected else {
         return false;
@@ -747,7 +797,7 @@ fn row_at(app: &App, k: &Kit, place: Place, i: usize, window_height: f32) -> El 
         }
         Some(Row::New) => divider(k, "New", k.c.text_accent, k.c.text_accent.alpha(0.5), compact),
         Some(Row::Item { index, lead }) => match items.get(*index) {
-            Some(Item::Message(message)) if message.kind != MessageKind::Text => note(app, home, k, message),
+            Some(Item::Message(message)) if !message.kind.is_user() => note(app, home, k, message),
             Some(Item::Message(message)) => {
                 view_message(app, home, transcript, k, MessageRow { place, message, lead: *lead, window_height })
             }
@@ -844,7 +894,7 @@ fn note(app: &App, home: &Home, k: &Kit, message: &Message) -> El {
     let what = match message.kind {
         MessageKind::Joined => "joined".to_owned(),
         MessageKind::Left => "left".to_owned(),
-        MessageKind::Text | MessageKind::Notice => home.plain(&message.text),
+        MessageKind::Text | MessageKind::Action | MessageKind::Notice => home.plain(&message.text),
     };
     let clock = time::clock(message.created_at, &app.zone);
     let gutter = if compact { k.text_size(COMPACT_GUTTER) } else { GUTTER };
@@ -1081,7 +1131,7 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row_da
     let is_editing = home.editing.as_ref().is_some_and(|editing| editing.message == id);
     let pin = (!message.deleted).then(|| home.store.pin_for(message.channel, id)).flatten();
     let is_saved = !message.deleted && home.store.is_saved(id);
-    let actionable = !message.deleted && message.kind == MessageKind::Text;
+    let actionable = !message.deleted && message.kind.is_user();
 
     let mut body = col().w_full().min_w(0.0).gap(if compact { 3.0 } else { 6.0 });
     if let Some(editing) = home.editing.as_ref().filter(|editing| editing.message == id) {
@@ -1096,7 +1146,18 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row_da
             body = body.child(forward::card(app, home, k, forwarded, compact));
         }
         if !message.files.is_empty() {
-            body = body.child(attach::message_files(k, &message.files, compact));
+            body = body.child(crate::ui::files::message_files(
+                home,
+                k,
+                &message.files,
+                crate::ui::files::MessageContext {
+                    channel: place.channel,
+                    thread: place.thread,
+                    origin: Some(crate::files::FileOrigin::from_message(message)),
+                    key_prefix: "msg",
+                    compact,
+                },
+            ));
         }
         if let Some(previews) = link_preview::view(app, home, k, message, compact) {
             body = body.child(previews);

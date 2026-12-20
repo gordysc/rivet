@@ -137,30 +137,35 @@ create table canvas_files (
 );
 create index canvas_files_file on canvas_files (file_id, canvas_id);
 
--- Channel removal detaches files that a canvas still uses, just as it does for forwards.
+-- Channel removal detaches files that a canvas still uses, as it does for forwards, app message
+-- blocks and lists.
 create or replace function preserve_forwarded_files_on_channel_delete() returns trigger language plpgsql as $$
 begin
     -- Wait for concurrent canvas edits before checking which files still have readers.
     perform id from files
-     where channel_id = old.id or id in (select file_id from forwarded_files where channel_id = old.id)
+     where channel_id = old.id
+        or id in (select file_id from forwarded_files where channel_id = old.id)
+        or id in (select file_id from message_block_files where channel_id = old.id)
      order by id for update;
     delete from files f
      where f.channel_id = old.id
-       and not exists (select from canvas_files cf where cf.file_id = f.id)
-       and not exists (
-           select 1 from forwarded_files ff
-            where ff.file_id = f.id and ff.channel_id <> old.id
-       );
+       and not exists (select from forwarded_files where file_id = f.id and channel_id <> old.id)
+       and not exists (select from message_block_files where file_id = f.id and channel_id <> old.id)
+       and not exists (select from list_item_values where file_id = f.id)
+       and not exists (select from canvas_files where file_id = f.id);
     update files
        set message_id = null, channel_id = null, position = null
      where channel_id = old.id;
     delete from files f
      where f.message_id is null
-       and not exists (select from canvas_files cf where cf.file_id = f.id)
-       and exists (select 1 from forwarded_files ff where ff.file_id = f.id and ff.channel_id = old.id)
-       and not exists (select 1 from forwarded_files ff where ff.file_id = f.id and ff.channel_id <> old.id)
-       and not exists (select 1 from scheduled_message_files smf where smf.file_id = f.id)
-       and not exists (select 1 from workspaces w where w.id = f.workspace_id and w.icon_file_id = f.id);
+       and (exists (select from forwarded_files where file_id = f.id and channel_id = old.id)
+            or exists (select from message_block_files where file_id = f.id and channel_id = old.id))
+       and not exists (select from forwarded_files where file_id = f.id and channel_id <> old.id)
+       and not exists (select from message_block_files where file_id = f.id and channel_id <> old.id)
+       and not exists (select from list_item_values where file_id = f.id)
+       and not exists (select from canvas_files where file_id = f.id)
+       and not exists (select from scheduled_message_files where file_id = f.id)
+       and not exists (select from workspaces where icon_file_id = f.id);
     return old;
 end;
 $$;

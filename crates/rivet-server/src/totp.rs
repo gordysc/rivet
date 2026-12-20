@@ -8,7 +8,7 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use jiff::Timestamp;
 use rivet_core::account::Secret;
-use rivet_core::{AccountId, OrgId};
+use rivet_core::{AccountId, BotAppId, ImportId, OrgId};
 use sha2::{Digest as _, Sha256};
 use subtle::ConstantTimeEq as _;
 use totp_rs::{Algorithm, Builder, Totp};
@@ -39,6 +39,10 @@ pub struct SecretKey {
     totp: [u8; 32],
     /// Subkey used to encrypt OpenID Connect secrets bound to an [`OrgId`] and purpose label.
     sso: [u8; 32],
+    /// Subkey used to encrypt outgoing app event signing secrets bound to a [`BotAppId`] and slot.
+    app_events: [u8; 32],
+    /// Subkey used to encrypt optional Slack import file-download tokens bound to an [`ImportId`].
+    imports: [u8; 32],
 }
 
 impl fmt::Debug for SecretKey {
@@ -63,7 +67,11 @@ impl SecretKey {
         hkdf.expand(b"totp-secret-encryption", &mut totp).map_err(|_| anyhow!("couldn't derive encryption key"))?;
         let mut sso = [0u8; 32];
         hkdf.expand(b"sso-secret-encryption", &mut sso).map_err(|_| anyhow!("couldn't derive SSO encryption key"))?;
-        Ok(Self { totp, sso })
+        let mut app_events = [0u8; 32];
+        hkdf.expand(b"app-events-signing-secret", &mut app_events).map_err(|_| anyhow!("couldn't derive app events encryption key"))?;
+        let mut imports = [0u8; 32];
+        hkdf.expand(b"slack-import-token", &mut imports).map_err(|_| anyhow!("couldn't derive import token encryption key"))?;
+        Ok(Self { totp, sso, app_events, imports })
     }
 
     /// Encrypts a raw TOTP secret, binding the ciphertext to `account` so it cannot be moved to
@@ -107,6 +115,57 @@ impl SecretKey {
         let aad = sso_aad(org, purpose);
         decrypt_with_aad(&self.sso, &aad, blob, "SSO secret")
     }
+
+    /// Encrypts an outgoing app event signing secret, binding the ciphertext to `app` and `slot`
+    /// so it cannot be moved across apps or swapped between current and previous secret columns.
+    ///
+    /// # Errors
+    ///
+    /// When encryption fails, which should not happen.
+    pub fn encrypt_app_event_secret(&self, app: BotAppId, slot: &[u8], secret: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let aad = app_event_aad(app, slot);
+        encrypt_with_aad(&self.app_events, &aad, secret, "app event signing secret")
+    }
+
+    /// Decrypts an outgoing app event signing secret and verifies it belongs to `app` and `slot`.
+    ///
+    /// # Errors
+    ///
+    /// When the ciphertext is corrupt, uses an unknown version, or was encrypted with a different
+    /// key, app ID, or slot.
+    pub fn decrypt_app_event_secret(&self, app: BotAppId, slot: &[u8], blob: &[u8]) -> anyhow::Result<Vec<u8>> {
+        let aad = app_event_aad(app, slot);
+        decrypt_with_aad(&self.app_events, &aad, blob, "app event signing secret")
+    }
+
+    /// Encrypts an optional Slack download token for `import`, binding the ciphertext to `import`
+    /// so it cannot be moved to another import row.
+    ///
+    /// # Errors
+    ///
+    /// When encryption fails, which should not happen.
+    pub fn encrypt_import_token(&self, import: ImportId, token: &[u8]) -> anyhow::Result<Vec<u8>> {
+        encrypt_with_aad(&self.imports, import.0.as_bytes(), token, "Slack import token")
+    }
+
+    /// Decrypts a stored Slack download token and verifies it belongs to `import`.
+    ///
+    /// # Errors
+    ///
+    /// When the ciphertext is corrupt, uses an unknown version, or was encrypted with a different
+    /// key or import ID.
+    pub fn decrypt_import_token(&self, import: ImportId, blob: &[u8]) -> anyhow::Result<Vec<u8>> {
+        decrypt_with_aad(&self.imports, import.0.as_bytes(), blob, "Slack import token")
+    }
+}
+
+/// Builds associated authenticated data binding an app event secret to one app and secret slot.
+fn app_event_aad(app: BotAppId, slot: &[u8]) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(16 + 1 + slot.len());
+    aad.extend_from_slice(app.0.as_bytes());
+    aad.push(b':');
+    aad.extend_from_slice(slot);
+    aad
 }
 
 /// Builds associated authenticated data binding an SSO ciphertext to one organisation and purpose.

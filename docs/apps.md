@@ -135,10 +135,20 @@ Every API method is closed to bot tokens by default. A bot can call a method onl
 | --- | --- |
 | `channels:read` | `channels.browse`, `channels.members`, `bookmarks.list`. Also lets the bot read unjoined public channels with other read scopes. |
 | `messages:read` | `messages.history`, `threads.list`, `threads.get`, `pins.list`, `search.messages`, `emoji.list`, `GET /emoji/{id}`, custom emoji events on `/gateway`. |
-| `messages:write` | `messages.post`, `messages.forward` (also requires `messages:read`), `messages.edit` (own messages), `messages.delete` (own messages). |
+| `messages:write` | `messages.post`, `messages.postEphemeral`, `messages.forward` (also requires `messages:read`), `messages.edit` (own messages), `messages.delete` (own messages). |
 | `reactions:write` | `messages.react`. |
 | `people:read` | `members.list`, member update events, and presence signals on `/gateway`. |
 | `files:read` | `files.list`, `search.files`, `GET /files/{id}`, `GET /files/{id}/thumbnail`. |
 | `files:write` | `POST /files`, `files.rename` (own files), `files.delete` (own files). |
+| `commands` | Register and receive workspace slash commands. |
+| `interactions` | Receive `block_actions`, `view_actions`, `view_submission`, and `view_closed` callbacks, and call `views.open` and `views.update`. |
 
 Account methods, sessions, workspace administration, audit logs, app management, invites, custom emoji management, reminders, scheduled messages, drafts, saved items, sidebar sections, and personal preferences are never open to bot tokens. A bot never sees a private channel unless someone adds it to that channel.
+
+## Receive outgoing events
+
+Subscribe an app to signed HTTPS callbacks for messages, mentions, reactions, channels, and workspace joins. See [Receive outgoing app events](app-events.md).
+
+## Build slash commands and interactive messages
+
+Register slash commands, attach interactive blocks to messages, handle button and select callbacks, and open modals. See [Build slash commands and interactive messages](app-commands.md).

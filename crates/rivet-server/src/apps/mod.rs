@@ -1,7 +1,17 @@
-//! Workspace apps, their bot users, scoped bot tokens, and incoming webhooks.
+//! Workspace apps, their bot users, scoped bot tokens, incoming webhooks, and outgoing event
+//! subscriptions.
 
+/// Server-side block validation, safe external image proxying, and authorized image serving.
+pub(crate) mod blocks;
+/// Slash commands, interactive message actions, response URLs, modals, and ephemeral messages.
+pub(crate) mod commands;
+/// Outgoing signed app event subscriptions, URL challenges, ordered delivery queue, and worker.
+mod events;
 /// Incoming webhook HTTP handler (`POST /hooks/{id}/{secret}`) and Slack payload conversion.
 mod webhook;
+
+pub(crate) use events::run_worker;
+pub use events::{AppEventsOptions, AppEventsRuntime};
 
 use axum::Router;
 use rivet_core::apps::{
@@ -28,7 +38,8 @@ use crate::{App, Result, channels, members, workspaces};
 /// The RPC methods of [`rivet_core::apps`]. All are denied to bot tokens by default.
 #[must_use]
 pub fn routes(rpc: Rpc) -> Rpc {
-    rpc.on(create)
+    let rpc = rpc
+        .on(create)
         .on(list)
         .on(update)
         .on(set_enabled)
@@ -38,12 +49,14 @@ pub fn routes(rpc: Rpc) -> Rpc {
         .on(create_webhook)
         .on(list_webhooks)
         .on(rotate_webhook)
-        .on(revoke_webhook)
+        .on(revoke_webhook);
+    let rpc = events::routes(rpc);
+    commands::routes(rpc)
 }
 
-/// The plain HTTP routes for incoming webhooks.
+/// The plain HTTP routes for incoming webhooks, delayed app response URLs, and proxied block images.
 pub fn http_routes() -> Router<App> {
-    webhook::http_routes()
+    webhook::http_routes().merge(commands::http_routes()).merge(blocks::http_routes())
 }
 
 /// One row read from `apps`.
@@ -433,6 +446,8 @@ async fn set_enabled(app: App, actor: Actor, req: SetEnabled) -> Result<BotApp> 
     if !req.enabled {
         // Close every open gateway connection for this bot across all servers immediately.
         app.bus.publish(Notice::MemberEnded { workspace: actor.workspace, member: before.bot_member_id }).await;
+    } else {
+        app.app_events.wake();
     }
     Ok(updated.into())
 }
@@ -786,12 +801,15 @@ mod tests {
             ("messages.forward", BotScope::MessagesWrite),
             ("messages.history", BotScope::MessagesRead),
             ("messages.post", BotScope::MessagesWrite),
+            ("messages.postEphemeral", BotScope::MessagesWrite),
             ("messages.react", BotScope::ReactionsWrite),
             ("pins.list", BotScope::MessagesRead),
             ("search.files", BotScope::FilesRead),
             ("search.messages", BotScope::MessagesRead),
             ("threads.get", BotScope::MessagesRead),
             ("threads.list", BotScope::MessagesRead),
+            ("views.open", BotScope::Interactions),
+            ("views.update", BotScope::Interactions),
         ];
         assert_eq!(allowed, expected, "every method open to bots must be reviewed and listed explicitly");
 
@@ -804,10 +822,17 @@ mod tests {
                 "accounts.",
                 "apps.",
                 "audit.",
+                "commands.",
                 "drafts.",
+                "exports.",
                 "groups.",
+                "holds.",
+                "imports.",
+                "interactions.",
                 "invites.",
                 "links.",
+                "lists.",
+                "modals.",
                 "notifications.",
                 "presence.",
                 "reminders.",

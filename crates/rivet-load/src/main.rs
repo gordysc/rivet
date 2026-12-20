@@ -372,7 +372,16 @@ async fn run_load(args: &Args, target: Target) -> anyhow::Result<Report> {
             let _permit = permit;
             let text = format!("{}{idx}", state.prefix);
             state.mark_sent(idx);
-            let req = Post { channel, text, thread: None, broadcast: false, nonce: Uuid::new_v4(), files: Vec::new() };
+            let req = Post {
+                channel,
+                text,
+                thread: None,
+                broadcast: false,
+                nonce: Uuid::new_v4(),
+                files: Vec::new(),
+                kind: Default::default(),
+                blocks: Vec::new(),
+            };
             match api.call(req).await {
                 Ok(_) => {
                     state.messages_posted.fetch_add(1, Ordering::Relaxed);

@@ -8,13 +8,16 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::activity::ActivityItemRef;
 use crate::bookmarks::Bookmark;
 use crate::canvas::CanvasSummary;
 use crate::channel::{Channel, ChannelEntry, Membership};
+use crate::commands::{EphemeralMessage, ModalView};
 use crate::drafts::Draft;
 use crate::emoji::CustomEmoji;
 use crate::group::Group;
 use crate::links::LinkPreview;
+use crate::lists::{Field, ListAccess, ListComment, ListItem, ListView, WorkList};
 use crate::member::ScheduledStatus;
 use crate::message::Message;
 use crate::notify;
@@ -26,8 +29,8 @@ use crate::sections::{BuiltInSection, SectionMeta};
 use crate::thread::ThreadState;
 use crate::workspace::{Member, Workspace};
 use crate::{
-    ApiError, BookmarkId, CanvasId, ChannelId, EmojiId, EventSeq, GroupId, MemberId, MessageId, ReminderId, ScheduledMessageId,
-    ScheduledStatusId, SectionId,
+    ApiError, BookmarkId, CanvasId, ChannelId, EmojiId, EventSeq, GroupId, ListCommentId, ListId, ListItemId, MemberId, MessageId, ModalId,
+    ReminderId, ScheduledMessageId, ScheduledStatusId, SectionId,
 };
 
 /// Something that changed for good. It's in the workspace's log, at one position.
@@ -311,9 +314,118 @@ pub enum Event {
         /// The canvas to remove from local lists.
         canvas: CanvasId,
     },
+    /// A work-tracking list was created, updated, archived, unarchived, or shared with the receiver.
+    ListUpdated {
+        /// The list metadata as it is now.
+        list: WorkList,
+        /// Effective access for a personal share update. Other updates leave it unchanged.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        access: Option<ListAccess>,
+    },
+    /// A work-tracking list was deleted or the receiver lost access to it.
+    ListRemoved {
+        /// The list to drop from local state.
+        list: ListId,
+    },
+    /// The typed fields or choice options on a list changed.
+    ListFieldsUpdated {
+        /// The list whose schema changed.
+        list: ListId,
+        /// Complete list of fields in display order.
+        #[serde(default)]
+        fields: Vec<Field>,
+    },
+    /// The saved table or board views on a list changed.
+    ListViewsUpdated {
+        /// The list whose views changed.
+        list: ListId,
+        /// Complete list of views in display order.
+        #[serde(default)]
+        views: Vec<ListView>,
+    },
+    /// An item or subitem on a list was created, updated, moved, or completed.
+    ListItemUpdated {
+        /// The item as it is now.
+        item: ListItem,
+    },
+    /// The server reassigned ranks to make room between neighboring items.
+    ListPositionsUpdated {
+        /// The list whose items moved.
+        list: ListId,
+        /// Changed item IDs and their replacement ranks, in batches of at most 100.
+        positions: Vec<(ListItemId, String)>,
+    },
+    /// An item or subitem on a list was deleted.
+    ListItemDeleted {
+        /// The list the item belonged to.
+        list: ListId,
+        /// The deleted item's ID.
+        item: ListItemId,
+    },
+    /// A comment was added to an item on a list.
+    ListCommentAdded {
+        /// The new comment.
+        comment: ListComment,
+    },
+    /// A comment on a list item was edited.
+    ListCommentUpdated {
+        /// The edited comment.
+        comment: ListComment,
+    },
+    /// A comment on a list item was deleted.
+    ListCommentDeleted {
+        /// The list owning the item.
+        list: ListId,
+        /// The item the comment belonged to.
+        item: ListItemId,
+        /// The deleted comment's ID.
+        comment: ListCommentId,
+    },
+    /// The member's activity feed or read position changed.
+    ///
+    /// Carries no message text so event replay never leaks deleted or unreadable messages.
+    ActivityUpdated {
+        /// Position up to which all activity is marked read for this member.
+        last_read: EventSeq,
+        /// Total unread activity items across readable channels now, capped at
+        /// [`MAX_UNREAD_COUNT`](crate::activity::MAX_UNREAD_COUNT).
+        unread_activity: i64,
+        /// Single activity item just marked read, when only one item changed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_item: Option<ActivityItemRef>,
+    },
+    /// Expired messages were removed from a channel by its retention policy.
+    MessagesPurged {
+        /// The channel the messages were removed from.
+        channel: ChannelId,
+        /// The IDs of the messages removed for good.
+        messages: Vec<MessageId>,
+        /// The channel's updated `last_seq` after removing those messages.
+        last_seq: EventSeq,
+    },
+    /// An import completed, stopped, or failed after changing workspace data. Clients reload via `workspaces.boot`.
+    WorkspaceImported,
+    /// A stored event whose payload was scrubbed when its message was removed.
+    Redacted,
     /// From a newer server. The position still counts.
     #[serde(other)]
     Unknown,
+}
+
+impl Event {
+    /// Returns the message ID whose content this event carries, if any.
+    ///
+    /// The server stores this ID on the `events` table so removing a message can scrub every
+    /// stored event carrying its text, previews, or files in one indexed update.
+    #[must_use]
+    pub const fn message_id(&self) -> Option<MessageId> {
+        match self {
+            Self::MessagePosted { message, .. } | Self::MessageUpdated { message } => Some(message.id),
+            Self::PinAdded { pin } => Some(pin.message.id),
+            Self::LinkPreviewsUpdated { message, .. } => Some(*message),
+            _ => None,
+        }
+    }
 }
 
 /// Whom a message calls for.
@@ -355,6 +467,26 @@ pub enum Signal {
         member: MemberId,
         /// Whether they're here now.
         presence: Presence,
+    },
+    /// An ephemeral message visible only to the receiving member. Never stored in history or the log.
+    EphemeralMessage {
+        /// The ephemeral message for this member.
+        message: Box<EphemeralMessage>,
+    },
+    /// An app opened a modal dialog for the receiving member.
+    ModalOpened {
+        /// The newly opened modal view.
+        modal: Box<ModalView>,
+    },
+    /// An app updated an open modal dialog for the receiving member.
+    ModalUpdated {
+        /// The updated modal view.
+        modal: Box<ModalView>,
+    },
+    /// An open modal dialog for the receiving member was closed.
+    ModalClosed {
+        /// The closed modal's ID.
+        modal_id: ModalId,
     },
     /// From a newer server.
     #[serde(other)]

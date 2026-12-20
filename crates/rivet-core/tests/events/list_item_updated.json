@@ -1,0 +1,24 @@
+{
+  "type": "list_item_updated",
+  "item": {
+    "id": "019ae000-0000-7000-8000-000000000341",
+    "list": "019ae000-0000-7000-8000-000000000301",
+    "parent": null,
+    "title": "Publish release notes",
+    "position": "V",
+    "completed": false,
+    "completed_at": null,
+    "completed_by": null,
+    "values": {
+      "019ae000-0000-7000-8000-000000000311": {
+        "kind": "single_choice",
+        "value": "019ae000-0000-7000-8000-000000000321"
+      }
+    },
+    "subitem_count": 0,
+    "comment_count": 1,
+    "created_by": "019ae000-0000-7000-8000-000000000011",
+    "created_at": "2026-12-19T10:10:00Z",
+    "updated_at": "2026-12-19T10:15:00Z"
+  }
+}

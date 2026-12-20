@@ -601,6 +601,8 @@ async fn hidden_embeds_never_leak_to_unauthorized_readers(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![sec_file.id],
+            kind: rivet_core::message::PostKind::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -667,6 +669,8 @@ async fn hidden_embeds_never_leak_to_unauthorized_readers(db: PgPool) {
         broadcast: false,
         nonce: Uuid::new_v4(),
         files: vec![sec_file.id],
+        kind: rivet_core::message::PostKind::default(),
+        blocks: Vec::new(),
     })
     .await
     .unwrap();

@@ -6,6 +6,12 @@ include .env
 export COMPOSE_PROJECT_NAME RIVET_POSTGRES_PORT RIVET_REDIS_PORT DATABASE_URL REDIS_URL
 endif
 
+# Where the development server keeps uploads. It's outside the checkout, so deleting a worktree doesn't
+# delete them. They belong to the rows in a database, so each database's Compose project has a folder.
+DEV_DATA := $(or $(XDG_DATA_HOME),$(HOME)/.local/share)/rivet-dev/$(or $(COMPOSE_PROJECT_NAME),rivet)
+RIVET_FILES ?= $(DEV_DATA)/files
+export RIVET_FILES
+
 # What check/migrations compares with.
 BASE ?= origin/main
 
@@ -127,11 +133,12 @@ server/migration:
 worktree/env:
 	@scripts/worktree-env.sh "$(ISSUE)"
 
-## worktree/clean: delete this checkout's own database (worktree/env made it)
+## worktree/clean: delete this checkout's own database and uploads (worktree/env made them)
 .PHONY: worktree/clean
 worktree/clean:
 	@grep -qs '^COMPOSE_PROJECT_NAME=rivet-[0-9]' .env || { echo 'This checkout has no database of its own.' >&2; exit 1; }
 	docker compose down --volumes
+	@case "$(COMPOSE_PROJECT_NAME)" in rivet-[0-9]*) rm -rf -- "$(DEV_DATA)";; esac
 
 ## branch/rebase: rebase onto origin/main (FROM=old-parent-tip after a squash merge)
 .PHONY: branch/rebase

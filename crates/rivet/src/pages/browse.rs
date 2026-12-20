@@ -4,9 +4,7 @@
 use std::collections::HashSet;
 
 use jiff::Timestamp;
-use rivet_core::channel::{
-    Browse, BrowseEntry, BrowseOutput, ChannelKind, Create, Invite, Join, Leave, MAX_NAME, MAX_PURPOSE, Permissions, normalize_name,
-};
+use rivet_core::channel::{Browse, BrowseEntry, BrowseOutput, ChannelKind, Create, MAX_NAME, MAX_PURPOSE, Permissions, normalize_name};
 use rivet_core::workspace::Role;
 use rivet_core::{ApiError, ChannelId, MemberId};
 use rune::{El, HasPopup, Icon, Key, Mods, TextEdit, TextStyle, Tx, col, el, icon, row, text};
@@ -132,6 +130,13 @@ impl Browser {
     /// Opens the channel browser page. Follow it with [`App::search_channels`].
     pub fn find(&mut self, tx: &mut Tx) {
         self.show(Open::Find, "find", tx);
+    }
+
+    /// Opens the channel browser page without moving keyboard focus, for window actions.
+    pub(crate) fn open_page_without_focus(&mut self) {
+        let mut debounce = self.debounce;
+        debounce.cancel();
+        *self = Self { open: Some(Open::Find), asked: self.asked + 1, debounce, ..Self::default() };
     }
 
     /// Opens the form for a new channel.
@@ -324,9 +329,14 @@ impl App {
             self.search.close();
         }
         self.directory.close();
+        if self.file_browser.open {
+            self.file_browser.close();
+        }
         if let Some(home) = &mut self.home {
             home.later.open = false;
             home.later.schedule_menu = None;
+            home.activity.close();
+            home.threads_page.close();
         }
         let return_focus = self.browser.return_focus.take().or_else(|| self.default_return_focus());
         self.browser.find(tx);
@@ -384,19 +394,9 @@ impl App {
         self.browser.error = None;
 
         // Guests are not permitted to call `channels.browse`; show their joined channels from the store.
-        if self.home.as_ref().is_some_and(|home| home.store.me().role == Role::Guest) {
+        if let Some(home) = self.home.as_ref().filter(|home| home.store.me().role == Role::Guest) {
             self.browser.busy = false;
-            self.browser.found = self
-                .home
-                .as_ref()
-                .map(|home| {
-                    home.store
-                        .channels()
-                        .filter(|entry| !entry.channel.kind.is_direct())
-                        .map(|entry| BrowseEntry { channel: entry.channel.clone(), joined: true })
-                        .collect()
-                })
-                .unwrap_or_default();
+            self.browser.found = joined_channels(home);
             return;
         }
 
@@ -405,7 +405,7 @@ impl App {
         let query = self.browser.query.text.clone();
         let include_archived = self.browser.filter.include_archived();
         let filter = self.browser.filter.to_browse_filter();
-        self.backend.call(Browse { query, after: None, include_archived, filter }, move |app, answer| {
+        crate::actions::channels::dispatch_browse(self, Browse { query, after: None, include_archived, filter }, move |app, answer| {
             app.channels_found(asked, false, answer);
         });
     }
@@ -422,9 +422,13 @@ impl App {
         let query = self.browser.query.text.clone();
         let include_archived = self.browser.filter.include_archived();
         let filter = self.browser.filter.to_browse_filter();
-        self.backend.call(Browse { query, after: Some(after), include_archived, filter }, move |app, answer| {
-            app.channels_found(asked, true, answer);
-        });
+        crate::actions::channels::dispatch_browse(
+            self,
+            Browse { query, after: Some(after), include_archived, filter },
+            move |app, answer| {
+                app.channels_found(asked, true, answer);
+            },
+        );
     }
 
     /// Stores or appends search results when `asked` still matches the latest request generation.
@@ -462,7 +466,7 @@ impl App {
         if !self.browser.pending_membership.insert(channel) {
             return;
         }
-        self.backend.call(Join { channel }, move |app, answer| {
+        crate::actions::channels::dispatch_join(self, channel, move |app, answer| {
             app.browser.pending_membership.remove(&channel);
             match answer {
                 Ok(joined) => {
@@ -496,7 +500,7 @@ impl App {
         if !self.browser.pending_membership.insert(channel) {
             return;
         }
-        self.backend.call(Leave { channel }, move |app, answer| {
+        crate::actions::channels::dispatch_leave(self, channel, move |app, answer| {
             app.browser.pending_membership.remove(&channel);
             match answer {
                 Ok(_) => {
@@ -580,7 +584,7 @@ impl App {
         self.browser.busy = true;
         self.browser.error = None;
         let request = Create { name, purpose, private: self.browser.private };
-        self.backend.call(request, move |app, answer| {
+        crate::actions::channels::dispatch_create(self, request, move |app, answer| {
             let same_workspace = app.home.as_ref().map(|h| h.store.workspace().id) == workspace;
             let same_dialog = same_workspace && app.browser.asked == asked && app.browser.open == Some(Open::Create);
             if same_dialog {
@@ -630,7 +634,7 @@ impl App {
         let workspace = self.home.as_ref().map(|h| h.store.workspace().id);
         self.browser.busy = true;
         self.browser.error = None;
-        self.backend.call(Invite { channel: created.id, members }, move |app, answer| {
+        crate::actions::channels::dispatch_invite(self, created.id, members, move |app, answer| {
             let same_workspace = app.home.as_ref().map(|h| h.store.workspace().id) == workspace;
             let same_dialog = same_workspace && app.browser.asked == asked && app.browser.open == Some(Open::AddPeople);
             if same_dialog {
@@ -666,22 +670,31 @@ impl App {
     }
 }
 
+/// Lists joined channels when the browser has no server results to use.
+fn joined_channels(home: &Home) -> Vec<BrowseEntry> {
+    home.store
+        .channels()
+        .filter(|entry| !entry.channel.kind.is_direct())
+        .map(|entry| BrowseEntry { channel: entry.channel.clone(), joined: true })
+        .collect()
+}
+
 /// Computes the filtered and sorted channels visible in the channel browser, merging live store
 /// membership so joined channels and local changes stay accurate.
 #[must_use]
 pub fn visible_channels(browser: &Browser, home: &Home) -> Vec<BrowseEntry> {
-    let mut joined_ids: HashSet<ChannelId> = HashSet::new();
-    let mut combined: Vec<BrowseEntry> = browser.found.clone();
-    let mut known: HashSet<ChannelId> = combined.iter().map(|e| e.channel.id).collect();
-    for entry in home.store.channels().filter(|e| !e.channel.kind.is_direct()) {
-        joined_ids.insert(entry.channel.id);
-        // Include joined channels (including joined archived or private ones) even before the
-        // server page returns them.
-        if known.insert(entry.channel.id) && browser.found.is_empty() && !browser.busy {
-            combined.push(BrowseEntry { channel: entry.channel.clone(), joined: true });
+    let entries = if browser.found.is_empty() && !browser.busy {
+        // Only an idle, empty page falls back to all joined channels.
+        joined_channels(home)
+    } else {
+        // Only check membership for rows on this page. Keep the server's page intact for later redraws.
+        let mut entries = browser.found.clone();
+        for entry in &mut entries {
+            entry.joined = entry.joined || home.store.channel(entry.channel.id).is_some_and(|local| !local.channel.kind.is_direct());
         }
-    }
-    filter_and_sort_channels(&combined, &joined_ids, browser.filter, browser.sort, &browser.query.text)
+        entries
+    };
+    filter_and_sort_channels(entries, browser.filter, browser.sort, &browser.query.text)
 }
 
 /// Room for a list in a modal dialog, leaving other parts in view in a low window.
@@ -1451,4 +1464,36 @@ fn people(app: &App, home: &Home, ui: &Ui<'_>) -> El {
             widgets::quiet(k, "Cancel", |s: &mut App| s.browser.close()),
             row().min_h(k.text_size(32.0)).center_y().child(go),
         ))
+}
+
+/// Checks which channels appear while loading, after an empty reply and after a membership change.
+#[test]
+fn visible_channels_merge_membership_without_adding_unrelated_rows() {
+    use rivet_core::samples;
+
+    let mut boot = samples::boot();
+    let mut other = samples::channel();
+    other.id = ChannelId::new();
+    other.name = "other".into();
+    boot.channels.push(samples::channel_entry(other));
+    let home = Home::new(rivet_client::Store::new(boot).unwrap(), None);
+    let mut browser = Browser { busy: true, ..Browser::default() };
+    assert!(visible_channels(&browser, &home).is_empty());
+
+    browser.show_found(Vec::new());
+    assert_eq!(visible_channels(&browser, &home).len(), 2);
+
+    // A join can reach the store before the browser receives an older page.
+    let mut remote = samples::channel();
+    remote.id = ChannelId::new();
+    remote.name = "remote".into();
+    browser.show_found(vec![
+        BrowseEntry { channel: samples::channel(), joined: false },
+        BrowseEntry { channel: remote.clone(), joined: true },
+    ]);
+    browser.set_filter_state(ChannelFilter::Mine);
+    assert_eq!(
+        visible_channels(&browser, &home),
+        [BrowseEntry { channel: samples::channel(), joined: true }, BrowseEntry { channel: remote, joined: true }]
+    );
 }
