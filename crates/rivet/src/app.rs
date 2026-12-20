@@ -720,6 +720,7 @@ impl App {
     #[must_use]
     pub fn has_blocking_dialog(&self) -> bool {
         self.confirm.is_some()
+            || (self.account.is_some() && self.sign_in.invite.is_some())
             || self.settings_dialog_open()
             || self.invite.is_some()
             || self.preferences_open.is_some()
@@ -2673,6 +2674,10 @@ impl App {
     ///
     /// Restores keyboard focus cleanly on close. Returns `true` when something closed.
     pub fn close_top(&mut self, tx: &mut rune::Tx) -> bool {
+        if self.account.is_some() && self.sign_in.invite.is_some() {
+            self.cancel_join();
+            return true;
+        }
         if self.confirm.take().is_some() {
             return true;
         }

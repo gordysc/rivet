@@ -235,10 +235,51 @@ impl Settings {
         home.store.channel(id).map(|e| &e.channel).or_else(|| self.public_channels.iter().find(|c| c.id == id))
     }
 
+    /// Updates untouched fields and moves the comparison point for the next save.
+    fn merge_workspace(&mut self, workspace: &Workspace) {
+        let g = &mut self.general;
+        let old = &g.original;
+        if g.name.text == old.name && old.name != workspace.name {
+            g.name = TextEdit::new(&workspace.name);
+        }
+        if g.channels == old.settings.create_channels {
+            g.channels = workspace.settings.create_channels;
+        }
+        if g.invitations == old.settings.invite_members {
+            g.invitations = workspace.settings.invite_members;
+        }
+        if old.settings.allowed_domains != workspace.settings.allowed_domains && g.domains.text == old.settings.allowed_domains.join(", ") {
+            g.domains = TextEdit::new(workspace.settings.allowed_domains.join(", "));
+        }
+        if old.settings.message_retention != workspace.settings.message_retention
+            && self.data.days.text == Data::period(old.settings.message_retention).text
+        {
+            self.data.days = Data::period(workspace.settings.message_retention);
+        }
+        // The icon already follows the live store until the reader replaces or removes it.
+        g.original = workspace.clone();
+    }
+
     /// Whether a reload would lose something: a form, a question, a one-time secret or the answer
     /// to a request.
     fn in_use(&self) -> bool {
-        self.busy || self.editor.is_some() || self.question.is_some() || self.reveal.is_some()
+        let g = &self.general;
+        let old = &g.original;
+        self.busy
+            || self.editor.is_some()
+            || self.question.is_some()
+            || self.reveal.is_some()
+            || match self.section {
+                Section::General => {
+                    g.name.text != old.name
+                        || !g.icon.is_keep()
+                        || g.channels != old.settings.create_channels
+                        || g.invitations != old.settings.invite_members
+                        || g.domains.text != old.settings.allowed_domains.join(", ")
+                }
+                Section::Data => self.data.days.text != Data::period(old.settings.message_retention).text,
+                _ => false,
+            }
     }
 
     /// Whether the one-time credential dialog owns a real secret.
@@ -348,6 +389,7 @@ impl App {
             return;
         };
         if page.role == home.store.me().role && page.in_use() {
+            page.merge_workspace(home.store.workspace());
             return;
         }
         let section = page.section;
@@ -358,24 +400,21 @@ impl App {
 
     /// Store-backed lists update in place. Close drafts if the target or permission changes.
     pub(crate) fn settings_event(&mut self, event: &Event) {
-        let (Some(home), Some(page)) = (&self.home, &self.workspace_settings) else { return };
+        let (Some(home), Some(page)) = (&self.home, &mut self.workspace_settings) else { return };
         if !allowed(home, self.now) || page.role != home.store.me().role {
             self.refresh_settings_access();
             return;
         }
         match event {
-            Event::WorkspaceUpdated { .. }
-                if !page.in_use() && matches!(page.section, Section::General | Section::Data | Section::Invites) =>
-            {
-                self.select_settings(page.section)
+            Event::WorkspaceUpdated { .. } if matches!(page.section, Section::General | Section::Data) => {
+                page.merge_workspace(home.store.workspace());
             }
+            Event::WorkspaceUpdated { .. } if page.section == Section::Invites && !page.in_use() => self.select_settings(Section::Invites),
             Event::MemberRemoved { member } if page.editor == Some(Editor::Member(*member)) => self.select_settings(Section::Members),
             Event::ChannelUpdated { channel } if page.public_channels.iter().any(|c| c.id == channel.id) => {
-                if let Some(p) = &mut self.workspace_settings {
-                    p.public_channels.retain(|c| c.id != channel.id);
-                    if channel.kind == rivet_core::channel::ChannelKind::Public && !channel.archived {
-                        p.public_channels.push(channel.clone());
-                    }
+                page.public_channels.retain(|c| c.id != channel.id);
+                if channel.kind == rivet_core::channel::ChannelKind::Public && !channel.archived {
+                    page.public_channels.push(channel.clone());
                 }
             }
             // While a change is on its way, its answer closes the form and confirms it.
@@ -389,7 +428,8 @@ impl App {
                     || page.public_channels.iter().any(|c| c.id == *channel)
                     || page.data.target == Some(rivet_core::compliance::HoldTarget::Channel(*channel)) =>
             {
-                self.select_settings(page.section)
+                let section = page.section;
+                self.select_settings(section)
             }
             _ => {}
         }

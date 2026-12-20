@@ -288,3 +288,181 @@ fn cancelled_channel_override_cannot_change_the_default_target() {
     let call = rt.state.backend.take_call("workspaces.updateSettings").unwrap();
     assert_eq!(call.request["message_retention"], serde_json::json!(rivet_core::compliance::RetentionPolicy::Days(90)));
 }
+
+/// A copied link opens a prefilled join form. Only the Join button sends the code.
+#[test]
+fn issued_link_waits_for_join_and_stays_out_of_saved_state() {
+    let mut rt = window("settings-empty");
+    let request = link_request(&mut rt);
+    let code = Secret::new(uuid::Uuid::new_v4().to_string());
+    rt.update(|app, _| {
+        request.deliver(app, Ok(Invite { id: InviteId::new(), code: code.clone(), expires_at: app.now }));
+    });
+    settle(&mut rt);
+    let shown = rt.element_details("settings-secret").unwrap();
+    let link = Secret::new(shown.displayed_text().unwrap());
+    let mut signed_out = window("sign-in");
+    signed_out.update(|app, _| app.open_external_url_opt(link.expose(), None));
+    assert!(signed_out.state.sign_in.server.text == "https://chat.northwind.example/");
+    assert!(signed_out.state.backend.take_call("invites.accept").is_none());
+
+    let mut recipient = window("channel");
+    recipient.update(|app, tx| app.open_external_url(link.expose(), tx));
+    settle(&mut recipient);
+    assert!(recipient.state.backend.take_call("invites.accept").is_none());
+    assert!(!serde_json::to_string(&recipient.state.saved).unwrap().contains(code.expose()));
+    assert!(!recipient.elements().iter().any(|el| el.text.as_deref().is_some_and(|s| s.contains(code.expose()))));
+    escape(&mut recipient);
+    assert!(recipient.find("join-invite").is_none());
+    assert!(recipient.state.backend.take_call("invites.accept").is_none());
+    recipient.update(|app, _| app.open_external_url_opt(link.expose(), None));
+    press(&mut recipient, "join-invite");
+    let accept = recipient.state.backend.take_call("invites.accept").unwrap();
+    assert!(accept.request["code"].as_str() == Some(code.expose()));
+}
+
+/// An invalid link never echoes its fragment. Another server cannot receive the code.
+#[test]
+fn bad_or_wrong_server_invites_do_not_submit() {
+    let mut rt = window("channel");
+    let code = Secret::new(uuid::Uuid::new_v4().to_string());
+    for server in ["http%3A%2F%2Fother.example", "https%3A%2F%2Fother.example"] {
+        let link = Secret::new(format!("rivet://invite?server={server}#{}", code.expose()));
+        rt.update(|app, _| app.open_external_url_opt(link.expose(), None));
+        settle(&mut rt);
+        assert!(rt.find("join-invite").is_none());
+        assert!(rt.state.backend.take_call("invites.accept").is_none());
+        assert!(rt.state.toasts.iter().all(|toast| !toast.text.contains(code.expose())));
+    }
+}
+
+/// Rejection keeps both a replacement credential and an explicit removal for the next attempt.
+#[test]
+fn failed_provider_save_keeps_the_secret_choice() {
+    for replace in [true, false] {
+        let mut rt = window("settings-sign-in");
+        rt.set_viewport((1280.0, 1400.0), 1.0);
+        press(&mut rt, "provider-edit");
+        let secret = Secret::new(uuid::Uuid::new_v4().to_string());
+        if replace {
+            let clipboard = rune::clipboard::memory();
+            clipboard.set_offer(rune::ClipboardOffer::new().text(secret.expose()));
+            rt.use_clipboard(&clipboard);
+            press(&mut rt, "provider-paste");
+        } else {
+            press(&mut rt, "provider-clear");
+        }
+        for _ in 0..2 {
+            press(&mut rt, "provider-save");
+            press(&mut rt, "settings-confirm");
+            let call = rt.state.backend.take_call("sso.setProvider").unwrap();
+            let value = call.request.get("client_secret").unwrap();
+            assert!(if replace { value.as_str() == Some(secret.expose()) } else { value.is_null() });
+            rt.update(|app, _| call.deliver_err(app, ApiError::invalid("Check the client ID.")));
+        }
+        escape(&mut rt);
+        assert!(!rt.state.workspace_settings.as_ref().unwrap().has_secret());
+    }
+}
+
+/// Applies another administrator's changes through the live store.
+fn workspace_update(rt: &mut Window, change: impl FnOnce(&mut rivet_core::workspace::Workspace)) {
+    rt.update(|app, _| {
+        let store = &app.home.as_ref().expect("the scene has a workspace").store;
+        let mut workspace = store.workspace().clone();
+        change(&mut workspace);
+        app.apply(Update::Event { seq: EventSeq(store.seq().0 + 1), event: Event::WorkspaceUpdated { workspace } });
+    });
+    settle(rt);
+}
+
+/// The request includes local changes and leaves the other administrator's fields alone.
+#[test]
+fn general_merges_remote_changes_field_by_field() {
+    use rivet_core::workspace::WhoCan;
+    let mut rt = window("settings-general");
+    press(&mut rt, "Who can create channels-Owners");
+    workspace_update(&mut rt, |ws| {
+        ws.name = "Studio".into();
+        ws.settings.create_channels = WhoCan::Admins;
+        ws.settings.invite_members = WhoCan::Owners;
+        ws.settings.allowed_domains = vec!["studio.example".into()];
+    });
+    press(&mut rt, "settings-save");
+    press(&mut rt, "settings-confirm");
+    let call = rt.state.backend.take_call("workspaces.updateSettings").unwrap();
+    assert_eq!(call.request["create_channels"], serde_json::json!(WhoCan::Owners));
+    assert_eq!(call.request["allowed_domains"], serde_json::json!(["northwind.example"]));
+    assert!(call.request["name"].is_null());
+    assert!(call.request["invite_members"].is_null());
+}
+
+/// A different workspace default cannot erase an unsaved period.
+#[test]
+fn retention_keeps_unsaved_days_through_a_workspace_update() {
+    use rivet_core::compliance::RetentionPolicy;
+    let mut rt = window("settings-data");
+    workspace_update(&mut rt, |ws| ws.settings.message_retention = RetentionPolicy::Days(30));
+    press(&mut rt, "retention-save");
+    press(&mut rt, "settings-confirm");
+    let call = rt.state.backend.take_call("workspaces.updateSettings").unwrap();
+    assert_eq!(call.request["message_retention"], serde_json::json!(RetentionPolicy::Days(90)));
+}
+
+/// An unedited period follows the live default, even when a different editor is open.
+#[test]
+fn untouched_retention_follows_the_server() {
+    use rivet_core::compliance::RetentionPolicy;
+    let mut rt = window("settings-admin");
+    press(&mut rt, "retention-channel");
+    workspace_update(&mut rt, |ws| ws.settings.message_retention = RetentionPolicy::Days(30));
+    escape(&mut rt);
+    press(&mut rt, "retention-save");
+    press(&mut rt, "settings-confirm");
+    let call = rt.state.backend.take_call("workspaces.updateSettings").unwrap();
+    assert_eq!(call.request["message_retention"], serde_json::json!(RetentionPolicy::Days(30)));
+}
+
+/// Action labels and unknown codes are both visible in the history.
+#[test]
+fn audit_describes_event_and_export_actions_and_shows_unknown_codes() {
+    let mut rt = window("settings-general");
+    rt.update(|app, _| app.select_settings(Section::Audit));
+    let call = rt.state.backend.take_call("audit.list").unwrap();
+    rt.set_viewport((1280.0, 1600.0), 1.0);
+    let actions = [
+        ("app.events_configured", "configured app events"),
+        ("app.events_secret_rotated", "rotated the app event signing secret"),
+        ("app.events_tested", "tested app event delivery"),
+        ("app.events_paused", "paused app event delivery"),
+        ("app.events_resumed", "resumed app event delivery"),
+        ("app.events_removed", "removed an app event subscription"),
+        ("app.events_auto_paused", "automatically paused app event delivery"),
+        ("app.events_ended", "ended app event delivery"),
+        ("export.started", "started an export"),
+        ("export.cancelled", "cancelled an export"),
+        ("export.deleted", "deleted an export"),
+        ("export.downloaded", "downloaded an export"),
+        ("future.action", "future.action"),
+    ];
+    rt.update(|app, _| {
+        let entries = actions
+            .iter()
+            .map(|(action, _)| AuditEntry {
+                id: AuditLogId::new(),
+                actor: app.home.as_ref().unwrap().store.me().id,
+                action: (*action).into(),
+                target_kind: String::new(),
+                target_id: None,
+                details: serde_json::Value::Null,
+                created_at: app.now,
+            })
+            .collect();
+        call.deliver(app, Ok(AuditLogPage { entries, next: None }));
+    });
+    settle(&mut rt);
+    let elements = rt.elements();
+    for (action, label) in actions {
+        assert!(elements.iter().any(|el| el.text.as_deref().is_some_and(|text| text.contains(label))), "{action}");
+    }
+}

@@ -79,6 +79,15 @@ impl fmt::Debug for Api {
 }
 
 impl Api {
+    /// Checks and normalizes a server address without creating an HTTP client.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same address errors as [`Self::new`], including plain HTTP outside loopback.
+    pub fn server_address(server: Url) -> Result<Url, ClientError> {
+        validate_server(server, false)
+    }
+
     /// Connects to `server`. Plain `http://` is allowed only for loopback addresses (`localhost`,
     /// `127.0.0.0/8`, `::1`); use [`Api::new_insecure`] for plain HTTP on a private network.
     ///

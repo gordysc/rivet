@@ -1,7 +1,6 @@
 //! People, guest access and invitations. Member rows come from the live boot store.
 
 use jiff::{SignedDuration, Timestamp};
-use rivet_core::account::Secret;
 use rivet_core::admin;
 use rivet_core::member::Update;
 use rivet_core::workspace::{CreateInvite, Role};
@@ -11,6 +10,7 @@ use uuid::Uuid;
 
 use super::{Editor, Reveal, words};
 use crate::app::App;
+use crate::link::InviteLink;
 
 /// Local filters for the complete member list.
 #[derive(Default)]
@@ -222,9 +222,17 @@ impl App {
 
     /// Wraps the invite code in a link the join form accepts.
     fn create_link(&mut self, request: CreateInvite) {
-        self.settings_call(request, |app, invite| {
-            let link = Secret::new(format!("rivet://invite#{}", invite.code.expose()));
-            app.settings_saved(Some(Reveal { label: "Invite link", value: Some(link), focus: "invite-new" }));
+        let Some((server, _)) = self.cache_identity() else {
+            self.toast_error("Cannot find the server address. Sign in again.");
+            return;
+        };
+        self.settings_call(request, move |app, invite| {
+            let invite = InviteLink { server, code: invite.code };
+            let link = invite.to_secret();
+            // A long deployment path can exceed the desktop link limit. The code still works.
+            let (label, value) =
+                if link.expose().len() > crate::link::MAX_RIVET_LINK_LEN { ("Invite code", invite.code) } else { ("Invite link", link) };
+            app.settings_saved(Some(Reveal { label, value: Some(value), focus: "invite-new" }));
         });
     }
 

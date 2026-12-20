@@ -878,6 +878,22 @@ pub fn notices_scene(app: &mut App) {
     app.toast_error("You can only edit your own messages.");
 }
 
+/// A prefilled join form with a fresh, disposable code that never appears in the scene.
+pub fn join_invite_scene(app: &mut App) {
+    if let Some((server, _)) = app.cache_identity() {
+        app.open_join_form(crate::link::InviteLink { server, code: Secret::new(Uuid::new_v4().to_string()) });
+    }
+}
+
+/// An invite that requires sign-in before the reader can join.
+pub fn invite_sign_in_scene(app: &mut App) {
+    let server = app.saved.last_server.clone();
+    sign_in_scene(app);
+    if let Some(server) = server {
+        app.open_join_form(crate::link::InviteLink { server, code: Secret::new(Uuid::new_v4().to_string()) });
+    }
+}
+
 /// A new window.
 pub fn sign_in_scene(app: &mut App) {
     *app = signed_out(Backend::null());

@@ -80,6 +80,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     dialogs::invite(app, &mut ui);
     file_viewer::view(app, &mut ui);
     dialogs::confirm(app, &mut ui);
+    sign_in::join_dialog(app, &mut ui);
     toasts::view(app, &mut ui);
     rune_kit::root(body, ui.layer).chain_on_layout_tx(|s: &mut App, [_, _, width, _], tx| {
         if !s.set_window_width(width) {
