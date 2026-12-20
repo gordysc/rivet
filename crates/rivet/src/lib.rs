@@ -38,6 +38,7 @@ pub mod refine;
 pub mod saved;
 pub mod shortcuts;
 pub mod sidebar;
+mod slash;
 pub mod sound;
 pub mod status;
 pub mod theme;

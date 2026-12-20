@@ -11,13 +11,16 @@
 
 pub mod activity;
 pub mod apps;
+pub mod blocks;
 pub mod channels;
+pub mod commands;
 pub mod data;
 pub mod emoji;
 pub mod files;
 pub mod groups;
 pub mod later;
 pub mod messages;
+pub mod news;
 pub mod no_secret;
 pub mod preferences;
 pub mod profile;
@@ -50,7 +53,7 @@ const ACTION_TRANSFER_ID_BASE: u64 = 1 << 63;
 pub enum Effect {
     /// Reads data from the local store or the server without changing anything.
     Read,
-    /// Changes only what this window shows, or local preferences on this computer.
+    /// Changes only what this window shows.
     Window,
     /// Writes data for the signed-in member or workspace without messaging other people.
     Write,
@@ -58,6 +61,10 @@ pub enum Effect {
     Send,
     /// Permanently deletes, revokes, or irreversibly narrows access to workspace data.
     Destroy,
+    /// Changes the audience, membership or access rights.
+    Access,
+    /// Only a person at this window can change local controls or select files to upload.
+    Local,
 }
 
 impl Effect {
@@ -70,9 +77,14 @@ impl Effect {
             Self::Write => "write",
             Self::Send => "send",
             Self::Destroy => "destroy",
+            Self::Access => "access",
+            Self::Local => "local",
         }
     }
 }
+
+/// Fixed advice never includes a path supplied by the agent.
+pub(crate) const DOWNLOAD_FOLDER: &str = "Choose a download folder in Preferences under Agents.";
 
 /// Machine-readable reason an action did not succeed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +106,8 @@ pub enum ActionErrorCode {
     WindowClosed,
     /// The requested item does not exist in the current workspace state.
     NotFound,
+    /// The person has not chosen a folder for agent downloads.
+    DownloadFolder,
     /// A local file could not be inspected or read.
     Io,
 }
@@ -192,6 +206,11 @@ pub trait Action: Serialize + DeserializeOwned + schemars::JsonSchema + NoSecret
     /// Typed answer delivered to the caller when the action succeeds.
     type Output: Serialize + DeserializeOwned + schemars::JsonSchema + NoSecret + Send + 'static;
 
+    /// Runs a dynamic call without the cache updates that a window request can require.
+    fn execute_external(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        self.execute(app, done);
+    }
+
     /// Runs this action against `app` and passes its result or error to `done`.
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static);
 }
@@ -219,6 +238,15 @@ pub struct ActionSpec {
 }
 
 impl ActionSpec {
+    /// Sharing attachments expands the audience even on an otherwise ordinary send or schedule.
+    pub(crate) fn effect_for(&self, arguments: &serde_json::Value) -> Effect {
+        if matches!(self.effect, Effect::Send | Effect::Write) && arguments["files"].as_array().is_some_and(|ids| !ids.is_empty()) {
+            Effect::Access
+        } else {
+            self.effect
+        }
+    }
+
     /// Returns the Rust type name of this action's input struct.
     #[must_use]
     pub fn input_type(&self) -> &'static str {
@@ -265,7 +293,7 @@ fn run_typed_json<A: Action>(app: &mut App, input: serde_json::Value, done: Json
             return;
         }
     };
-    run(app, parsed, move |answer| {
+    parsed.execute_external(app, move |answer| {
         let encoded = answer
             .and_then(|out| serde_json::to_value(out).map_err(|_| ActionError::invalid("The action output couldn't be encoded as JSON.")));
         done(encoded);
@@ -478,6 +506,8 @@ impl<T: Send + 'static> Drop for Completion<T> {
 
 /// Single canonical list of every action the desktop app can run.
 pub const ACTIONS: &[ActionSpec] = &[
+    spec::<news::Location>(),
+    spec::<news::WaitForNews>(),
     // Workspaces and members
     spec::<workspaces::ListWorkspaces>(),
     spec::<workspaces::CurrentWorkspace>(),
@@ -627,6 +657,22 @@ pub const ACTIONS: &[ActionSpec] = &[
     spec::<apps::RevokeAppToken>(),
     spec::<apps::ListAppWebhooks>(),
     spec::<apps::RevokeAppWebhook>(),
+    // Interactive messages and app dialogs
+    spec::<blocks::Act>(),
+    spec::<blocks::ActModal>(),
+    spec::<blocks::SubmitModal>(),
+    spec::<blocks::CloseModal>(),
+    spec::<blocks::GetModal>(),
+    spec::<blocks::Dismiss>(),
+    spec::<commands::List>(),
+    spec::<commands::Run>(),
+    spec::<commands::OpenAppCommands>(),
+    spec::<commands::ListAppCommands>(),
+    spec::<commands::CreateCommand>(),
+    spec::<commands::UpdateCommand>(),
+    spec::<commands::DeleteCommand>(),
+    spec::<commands::GetInteractions>(),
+    spec::<commands::SetInteractions>(),
     // Window navigation
     spec::<window::OpenChannel>(),
     spec::<window::OpenThread>(),
@@ -661,7 +707,7 @@ pub fn run<A: Action>(app: &mut App, input: A, done: impl FnOnce(Result<A::Outpu
 /// Runs the action named `name` with JSON `input` on `app`, delivering the JSON output or error to
 /// `done`.
 ///
-/// Uses the same [`ACTIONS`] table and execution paths as [`run`].
+/// Uses [`Action::execute_external`] to keep background reads separate from page updates.
 pub fn run_json(
     app: &mut App,
     name: &str,
@@ -709,7 +755,7 @@ impl ReadTarget {
         };
         match self {
             Self::Window => app.backend.call(request, deliver),
-            Self::Action => app.backend.query(request, deliver),
+            Self::Action => app.backend.read(request, deliver),
         }
     }
 }
@@ -737,8 +783,12 @@ fn workspace_callback<T: Send + 'static>(
     })
 }
 
-/// Helper for workspace-scoped API calls that need a single `Backend::call` and workspace-guarded
-/// completion delivery.
+/// Shares the desktop session and access checks without applying an answer to any page.
+fn read_workspace<M: Method>(app: &mut App, request: M, done: impl FnOnce(Result<M::Output, ActionError>) + Send + 'static) {
+    call_workspace_api(app, request, |_, answer| answer.map_err(ActionError::from), done);
+}
+
+/// Checks the workspace again on delivery without calling `App::changed`.
 pub(crate) fn call_workspace_api<M, T>(
     app: &mut App,
     request: M,
@@ -756,7 +806,7 @@ pub(crate) fn call_workspace_api<M, T>(
         }
     };
     let (id, completion) = app.actions.register(Some(workspace), done);
-    app.backend.call(request, move |app, answer| {
+    app.backend.read(request, move |app, answer| {
         if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
             app.actions.finish(id);
             completion.resolve(Err(ActionError::workspace_changed()));

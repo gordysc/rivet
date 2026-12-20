@@ -200,7 +200,7 @@ impl_no_secret!(SetPreferences {
 impl Action for SetPreferences {
     const NAME: &'static str = "preferences.set";
     const DESCRIPTION: &'static str = "Update local appearance, theme, text size, accessibility, and preview preferences.";
-    const EFFECT: Effect = Effect::Window;
+    const EFFECT: Effect = Effect::Local;
     type Output = Preferences;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
@@ -406,13 +406,16 @@ impl_no_secret!(SetMcp { enabled });
 impl Action for SetMcp {
     const NAME: &'static str = "preferences.set_mcp";
     const DESCRIPTION: &'static str = "Allow or stop local access through MCP.";
-    const EFFECT: Effect = Effect::Window;
+    const EFFECT: Effect = Effect::Local;
     type Output = Preferences;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Preferences, ActionError>) + Send + 'static) {
         app.preferences.mcp = self.enabled;
         if let Some(service) = &mut app.mcp {
             service.set_enabled(self.enabled);
+        }
+        if !self.enabled {
+            crate::mcp::cancel(app);
         }
         app.save_preferences();
         done(Ok(app.preferences));

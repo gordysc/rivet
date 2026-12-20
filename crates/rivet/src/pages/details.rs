@@ -10,6 +10,7 @@ use rivet_core::channel::{
     Browse, Channel, ChannelKind, MAX_NAME, MAX_PURPOSE, MAX_TOPIC, Members, MembersOutput, Permissions, Update, normalize_name,
 };
 use rivet_core::file::{self, File};
+use rivet_core::member::Member;
 use rivet_core::message::Forwarded;
 use rivet_core::pins::Pin;
 use rivet_core::{ApiError, ChannelId, FileId, MemberId, MessageId};
@@ -23,7 +24,7 @@ use crate::link::MessageLink;
 use crate::pages::profile;
 use crate::preferences::Density;
 use crate::ui::dialogs::Confirm;
-use crate::ui::{Ui, attach, avatar, emoji, link_preview, markup, time, widgets};
+use crate::ui::{Ui, attach, avatar, emoji, link_preview, markup, people, time, widgets};
 
 /// Element key focused when editing an About field inline.
 const INLINE_EDIT_FIELD: &str = "details-inline-input";
@@ -608,6 +609,32 @@ impl App {
         tx.focus_when_shown(ADD_PEOPLE_SEARCH_FIELD, false);
     }
 
+    /// Answers Return in the "Add people" search: chooses the first match, or invites the chosen
+    /// people when nothing is typed.
+    fn submit_members_to_add(&mut self) {
+        let Some(adding) = &self.details.adding_members else { return };
+        if adding.query.text.trim().is_empty() {
+            self.invite_selected_members();
+            return;
+        }
+        let existing = &self.details.members.members;
+        let first = self.home.as_ref().and_then(|home| members_to_add(home, existing, &adding.query.text).first().map(|m| m.id));
+        if let Some(id) = first
+            && let Some(adding) = &mut self.details.adding_members
+        {
+            people::choose(&mut adding.chosen, &mut adding.query, id);
+        }
+    }
+
+    /// Takes a person out of the choice from their chip, and goes back to the search field.
+    fn remove_member_to_add(&mut self, tx: &mut Tx, member: MemberId) {
+        if let Some(adding) = &mut self.details.adding_members {
+            adding.chosen.retain(|id| *id != member);
+        }
+        // The chip that had the focus is gone, so the focus needs a new place.
+        tx.focus(ADD_PEOPLE_SEARCH_FIELD, false);
+    }
+
     /// Invites the members selected in [`DetailsUi::adding_members`] to the open channel.
     pub fn invite_selected_members(&mut self) {
         let Some(channel) = self.details.channel else { return };
@@ -681,6 +708,11 @@ impl App {
 
     /// Asks confirmation before removing `member` from `channel`, then removes them optimistically.
     pub fn ask_remove_member(&mut self, channel: ChannelId, member: MemberId) {
+        self.ask_remove_member_with(channel, member, move |app| app.remove_channel_member(channel, member));
+    }
+
+    /// Shares the confirmation for removing a member with the composer.
+    pub(crate) fn ask_remove_member_with(&mut self, channel: ChannelId, member: MemberId, confirmed: impl Fn(&mut App) + 'static) {
         let Some(home) = &self.home else { return };
         let Some(ch_name) = home.store.channel(channel).map(|e| e.channel.name.clone()) else { return };
         let who = home.member_name(member).to_owned();
@@ -688,7 +720,7 @@ impl App {
             format!("Remove {who} from #{ch_name}?"),
             "They will lose access to this channel until someone adds them back.",
             "Remove",
-            move |app| app.remove_channel_member(channel, member),
+            confirmed,
         ));
     }
 
@@ -797,16 +829,21 @@ impl App {
 
     /// Asks confirmation before leaving `channel` from the About tab.
     pub fn ask_leave_channel(&mut self, channel: ChannelId) {
+        self.ask_leave_channel_with(channel, move |app| {
+            app.details.close();
+            app.leave_channel(channel);
+        });
+    }
+
+    /// Shares the confirmation for leaving a channel with the composer.
+    pub(crate) fn ask_leave_channel_with(&mut self, channel: ChannelId, confirmed: impl Fn(&mut App) + 'static) {
         let Some(ch) = self.home.as_ref().and_then(|h| h.store.channel(channel)).map(|e| e.channel.clone()) else { return };
         let body = if ch.kind == ChannelKind::Private {
             "You won't be able to see its messages again unless someone adds you back."
         } else {
             "You can rejoin a public channel at any time."
         };
-        self.confirm = Some(Confirm::new(format!("Leave #{}?", ch.name), body, "Leave", move |app| {
-            app.details.close();
-            app.leave_channel(channel);
-        }));
+        self.confirm = Some(Confirm::new(format!("Leave #{}?", ch.name), body, "Leave", confirmed));
     }
 
     /// Asks confirmation before making `channel` private, then applies it optimistically.
@@ -834,12 +871,17 @@ impl App {
 
     /// Asks confirmation before archiving `channel`, then applies it optimistically.
     pub fn ask_archive_channel(&mut self, channel: ChannelId) {
+        self.ask_archive_channel_with(channel, move |app| app.set_channel_archived(channel, true));
+    }
+
+    /// Shares the confirmation for archiving a channel with the composer.
+    pub(crate) fn ask_archive_channel_with(&mut self, channel: ChannelId, confirmed: impl Fn(&mut App) + 'static) {
         let Some(name) = self.home.as_ref().and_then(|h| h.store.channel(channel)).map(|e| e.channel.name.clone()) else { return };
         self.confirm = Some(Confirm::new(
             format!("Archive #{name}?"),
             "Nobody will be able to post new messages or change channel settings. You can unarchive it later.",
             "Archive",
-            move |app| app.set_channel_archived(channel, true),
+            confirmed,
         ));
     }
 
@@ -1475,25 +1517,22 @@ fn members_tab(app: &App, home: &Home, channel: &Channel, perms: Permissions, k:
     col().key("details-members-view").w_full().h_full().min_h(0.0).child(top).child(el().w_full().grow(1.0).min_h(0.0).child(body))
 }
 
+/// The people who match `query` and can be added to a channel that has the `existing` members.
+fn members_to_add<'a>(home: &'a Home, existing: &[MemberId], query: &str) -> Vec<&'a Member> {
+    let me = home.store.me().id;
+    people::matching(home, query, |member| member.id != me && !existing.contains(&member.id))
+}
+
 /// Draws the "Add people" picker sub-view inside the Members tab.
 fn add_members_view(app: &App, home: &Home, channel: &Channel, adding: &AddPeopleState, k: &Kit, compact: bool) -> El {
-    let query = adding.query.text.trim().to_lowercase();
-    let existing = &app.details.members.members;
-    let me = home.store.me().id;
-    let mut candidates: Vec<_> = home
-        .store
-        .members()
-        .filter(|m| !m.deactivated && m.id != me && !existing.contains(&m.id))
-        .filter(|m| m.display_name.to_lowercase().contains(&query) || m.full_name.to_lowercase().contains(&query))
-        .collect();
-    candidates.sort_by_cached_key(|m| (m.display_name.to_lowercase(), m.id));
+    let candidates = members_to_add(home, &app.details.members.members, &adding.query.text);
 
     let search = TextInput::new(&adding.query)
         .label("Search people to add")
         .placeholder("Search people by name")
         .width(None)
         .on_edit(|s: &mut App| s.details.adding_members.as_mut().map_or(&mut s.stray, |a| &mut a.query))
-        .on_submit(|s: &mut App, _| s.invite_selected_members())
+        .on_submit(|s: &mut App, _| s.submit_members_to_add())
         .build(k)
         .key(ADD_PEOPLE_SEARCH_FIELD);
 
@@ -1529,16 +1568,11 @@ fn add_members_view(app: &App, home: &Home, channel: &Channel, adding: &AddPeopl
                     .focusable(true)
                     .checked(chosen)
                     .on_press(move |s: &mut App, tx: &mut Tx| {
-                        if !tx.focus_visible() {
+                        let Some(adding) = &mut s.details.adding_members else { return };
+                        let searched = people::toggle(&mut adding.chosen, &mut adding.query, id);
+                        // Someone who goes down the list with the keyboard stays there.
+                        if searched || !tx.focus_visible() {
                             tx.focus(ADD_PEOPLE_SEARCH_FIELD, false);
-                        }
-                        if let Some(a) = &mut s.details.adding_members {
-                            match a.chosen.iter().position(|other| *other == id) {
-                                Some(pos) => {
-                                    a.chosen.remove(pos);
-                                }
-                                None => a.chosen.push(id),
-                            }
                         }
                     })
                     .child(avatar::member(k, member, avatar_size))
@@ -1578,6 +1612,7 @@ fn add_members_view(app: &App, home: &Home, channel: &Channel, adding: &AddPeopl
                 .child(text(format!("Add people to #{}", channel.name)).font(k.ty.ui_medium).color(k.c.text_base).truncate()),
         )
         .child(row().w_full().px(20.0).pb(10.0).child(search.grow(1.0)))
+        .children(people::chips(k, home, &adding.chosen, App::remove_member_to_add))
         .child(el().w_full().grow(1.0).min_h(0.0).child(list))
         .child(
             row()
@@ -1707,8 +1742,10 @@ fn pin_card(app: &App, home: &Home, k: &Kit, pin: &Pin, can_unpin: bool, compact
     if msg.deleted {
         card = card.child(text("This message was deleted.").font(k.ty.ui).color(k.c.text_faint));
     } else {
-        if !msg.text.is_empty() {
-            card = card.child(markup::view(k, home, &msg.text));
+        if !msg.blocks.is_empty() {
+            card = card.child(crate::ui::blocks::message(app, home, k, msg));
+        } else if !msg.text.is_empty() {
+            card = card.child(markup::message(k, home, msg));
         }
         if !msg.files.is_empty() {
             card = card.child(attach::message_files(k, &msg.files, compact));
@@ -1752,7 +1789,9 @@ fn pin_forwarded(app: &App, home: &Home, k: &Kit, forwarded: &Forwarded, compact
                 .children(author_is_bot.then(|| widgets::app_badge(k)))
                 .child(text(posted).font(k.ty.small).color(k.c.text_faint).truncate()),
         );
-    if !forwarded.text.is_empty() {
+    if !forwarded.blocks.is_empty() {
+        body = body.child(crate::ui::blocks::snapshot(app, home, k, &forwarded.blocks));
+    } else if !forwarded.text.is_empty() {
         body = body.child(markup::view(k, home, &forwarded.text));
     }
     if !forwarded.files.is_empty() {

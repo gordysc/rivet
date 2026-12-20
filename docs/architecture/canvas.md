@@ -72,6 +72,10 @@ A share removal sends `CanvasAccessChanged` to the previous audience.
 Readers refresh their list because ownership or another share can still give access.
 One channel event covers its members. Public channels also reach regular members who have not joined.
 Only canvas deletion sends `CanvasDeleted`.
+On replay, the gateway leaves out each `CanvasUpdated` for a canvas that the reader cannot open now.
+
+A live edit locks its canvas and then the files it shows.
+Channel deletion uses the same order, because it also deletes the channel's canvas.
 
 ### Compaction and retries
 

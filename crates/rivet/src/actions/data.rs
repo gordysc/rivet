@@ -42,7 +42,7 @@ macro_rules! action {
                 if let Some(reply) = workspace_callback(app, done) {
                     // An owner can lose access before a pending answer reaches the window.
                     let role = app.home.as_ref().map(|h| h.store.me().role);
-                    app.backend.query(self, move |app, answer| {
+                    app.backend.read(self, move |app, answer| {
                         if permitted(app, Role::$role).is_ok() && role == app.home.as_ref().map(|h| h.store.me().role) {
                             reply(app, answer);
                         } else {

@@ -866,6 +866,17 @@ pub fn people_scene(app: &mut App) {
     app.browser.show_people(vec![member_id(DEV), member_id(LUCA)]);
 }
 
+/// Searching for one more person to write to, with the chosen people still in view.
+pub fn people_search_scene(app: &mut App) {
+    people_scene(app);
+    *app.browser.query_mut() = TextEdit::new("yu");
+}
+
+/// Writing to eight people, the most a group can have, so that their chips need a second line.
+pub fn people_many_scene(app: &mut App) {
+    app.browser.show_people([DEV, LUCA, AMARA, INGRID, NOOR, SAM, TOMAS, YUKI].map(member_id).to_vec());
+}
+
 /// An invite to send.
 pub fn invite_scene(app: &mut App) {
     let expires = now().saturating_add(SignedDuration::from_hours(24 * 14)).unwrap_or(Timestamp::MAX);
@@ -1682,7 +1693,7 @@ pub fn set_status_scene(app: &mut App) {
     app.profile.status_dialog = Some(profile::StatusDialog {
         emoji: "calendar".into(),
         text: TextEdit::new("In a meeting"),
-        start_dt: rune_kit::DateTimeFieldState::new(crate::status::default_start_datetime(app.now, &zone)),
+        start_dt: crate::ui::when::WhenState::new(crate::status::default_start_datetime(app.now, &zone)),
         clear_after: profile::ClearAfter::OneHour,
         ..profile::StatusDialog::default()
     });
@@ -2806,12 +2817,29 @@ pub fn set_status_schedule_scene(app: &mut App) {
         emoji: "palm_tree".into(),
         text: TextEdit::new("Out of office"),
         start: profile::StartAt::Later,
-        start_dt: rune_kit::DateTimeFieldState::new(crate::status::datetime_value_from_timestamp(start_ts, &zone)),
+        start_dt: crate::ui::when::WhenState::new(crate::status::datetime_value_from_timestamp(start_ts, &zone)),
         clear_after: profile::ClearAfter::Custom,
-        end_dt: rune_kit::DateTimeFieldState::new(crate::status::datetime_value_from_timestamp(end_ts, &zone)),
+        end_dt: crate::ui::when::WhenState::new(crate::status::datetime_value_from_timestamp(end_ts, &zone)),
         pause_notifications: true,
         ..profile::StatusDialog::default()
     });
+}
+
+/// "Set a status" dialog with the end date's calendar open.
+pub fn set_status_calendar_scene(app: &mut App) {
+    set_status_schedule_scene(app);
+    if let Some(dialog) = &mut app.profile.status_dialog {
+        dialog.end_dt.open_calendar(dialog.start_dt.value());
+    }
+}
+
+/// "Set a status" dialog with the list of end times open.
+pub fn set_status_times_scene(app: &mut App) {
+    set_status_schedule_scene(app);
+    let zone = app.status_zone();
+    if let Some(dialog) = &mut app.profile.status_dialog {
+        dialog.end_dt.open_times(dialog.start_dt.value(), &zone);
+    }
 }
 
 /// "Set a status" dialog showing field-level errors for a skipped DST time and an invalid end time.
@@ -2848,9 +2876,9 @@ pub fn set_status_scheduled_edit_scene(app: &mut App) {
         emoji: first.emoji.clone(),
         text: TextEdit::new(first.text.clone()),
         start: profile::StartAt::Later,
-        start_dt: rune_kit::DateTimeFieldState::new(crate::status::datetime_value_from_timestamp(first.starts_at, &zone)),
+        start_dt: crate::ui::when::WhenState::new(crate::status::datetime_value_from_timestamp(first.starts_at, &zone)),
         clear_after: profile::ClearAfter::Custom,
-        end_dt: rune_kit::DateTimeFieldState::new(first.ends_at.and_then(|ts| crate::status::datetime_value_from_timestamp(ts, &zone))),
+        end_dt: crate::ui::when::WhenState::new(first.ends_at.and_then(|ts| crate::status::datetime_value_from_timestamp(ts, &zone))),
         pause_notifications: first.pause_notifications,
         ..profile::StatusDialog::default()
     });
@@ -3050,23 +3078,7 @@ pub fn apps_webhook_form_scene(app: &mut App) {
 /// Channel showing a bot message with the shared App badge and the bot's profile pane open.
 pub fn bot_profile_scene(app: &mut App) {
     let bot_id = build_bot_member_id();
-    let bot = Member {
-        id: bot_id,
-        display_name: "Build Bot".into(),
-        full_name: "Build Bot".into(),
-        title: "Posts CI build status and release alerts to engineering channels.".into(),
-        pronouns: String::new(),
-        phone: String::new(),
-        time_zone: None,
-        status: None,
-        paused_until: None,
-        dnd_schedule: None,
-        role: Role::Member,
-        bot: true,
-        deactivated: false,
-        guest_expires_at: None,
-        joined_at: ago(60 * 24 * 24),
-    };
+    let bot = build_bot();
     let bot_msg = Message {
         id: MessageId(id(3, 99)),
         channel: channel_id(LAUNCH),
@@ -3605,4 +3617,410 @@ pub fn bookmarks_preview_scene(app: &mut App) {
         home.store.apply(EventSeq(home.store.seq().0 + 1), Event::MemberUpdated { member });
     }
     seed_bookmarks(app, 4);
+}
+
+/// A first connection requests read access.
+pub fn agent_question_scene(app: &mut App) {
+    crate::mcp::example(app, true);
+}
+
+/// An idle agent can be stopped from the conversation.
+pub fn agent_connected_scene(app: &mut App) {
+    crate::mcp::example(app, false);
+}
+
+/// Local choices include one hidden conversation.
+pub fn agent_settings_scene(app: &mut App) {
+    agent_connected_scene(app);
+    app.agents.book.download_folder = Some("/home/maya/Downloads/Rivet".into());
+    app.agents.book.channels.insert(channel_id(LAUNCH));
+    agents_scene(app);
+}
+
+/// Recent actions link to their results by ID.
+pub fn agent_activity_scene(app: &mut App) {
+    agent_settings_scene(app);
+    app.agents.history_open = true;
+    for (index, action) in ["channels.list", "messages.history", "files.list"].iter().enumerate() {
+        let mut target = crate::mcp::Target::current(app);
+        if *action == "messages.history" {
+            target.channel = Some(channel_id(LAUNCH));
+        }
+        app.agents.book.history.push_back(crate::mcp::Entry {
+            agent: 0,
+            action: (*action).into(),
+            at: app.now - jiff::SignedDuration::from_secs(index as i64 * 180),
+            target,
+        });
+    }
+}
+
+/// The workspace app behind the build and release scenes.
+fn build_bot() -> Member {
+    Member {
+        id: build_bot_member_id(),
+        display_name: "Build Bot".into(),
+        full_name: "Build Bot".into(),
+        title: "Posts CI build status and release alerts to engineering channels.".into(),
+        pronouns: String::new(),
+        phone: String::new(),
+        time_zone: None,
+        status: None,
+        paused_until: None,
+        dnd_schedule: None,
+        role: Role::Member,
+        bot: true,
+        deactivated: false,
+        guest_expires_at: None,
+        joined_at: ago(60 * 24 * 24),
+    }
+}
+
+/// Creates a labelled text field shared by the message and the form.
+fn release_field() -> rivet_core::blocks::Block {
+    use rivet_core::blocks::{Block, InputElement, PlainTextInputElement, TextObject as T};
+    Block::Input {
+        block_id: Some("tag".into()),
+        label: T::plain("Release tag"),
+        optional: false,
+        dispatch_action: false,
+        hint: Some(T::plain("Use a version from the main branch.")),
+        element: InputElement::PlainTextInput(PlainTextInputElement {
+            action_id: "version".into(),
+            initial_value: None,
+            placeholder: Some(T::plain("v2.4.0")),
+            multiline: false,
+            min_length: None,
+            max_length: None,
+        }),
+    }
+}
+
+/// The release environment picker used in both surfaces.
+fn environments() -> rivet_core::blocks::StaticSelectElement {
+    use rivet_core::blocks::{SelectOption, StaticSelectElement, TextObject as T};
+    StaticSelectElement {
+        action_id: "target".into(),
+        initial_option: Some("Staging".into()),
+        placeholder: Some(T::plain("Choose an environment")),
+        confirm: None,
+        options: ["Development", "Staging", "Production"]
+            .map(|name| SelectOption { text: T::plain(name), value: name.into(), description: None })
+            .into(),
+    }
+}
+
+/// Adds a deterministic build with every block type and optionally activates a control.
+fn build_card(app: &mut App, control: Option<(&str, &str)>) {
+    use rivet_core::blocks::{
+        ActionElement as A, Block as B, BlockImage, ButtonElement, ButtonStyle, ChannelSelectElement, CheckboxesElement, ConfirmDialog,
+        ContextElement, DatePickerElement, MemberSelectElement, OverflowElement, OverflowOption, RadioButtonsElement, SectionAccessory,
+        SelectOption, TextObject as T, TimePickerElement,
+    };
+    let path = format!("/apps/images/{}", id(31, 1));
+    let button = |name: &str, style| ButtonElement {
+        action_id: name.into(),
+        text: T::plain(name),
+        style: Some(style),
+        value: None,
+        url: None,
+        confirm: if style == ButtonStyle::Danger {
+            Some(ConfirmDialog {
+                title: T::plain("Stop this build?"),
+                text: T::plain("The release will stay on staging."),
+                deny: T::plain("Keep running"),
+                confirm: T::plain("Stop build"),
+                style: Some(style),
+            })
+        } else {
+            None
+        },
+    };
+    let options = |names: [&str; 2]| names.map(|name| SelectOption { text: T::plain(name), value: name.into(), description: None }).into();
+    let pickers = vec![
+        A::StaticSelect(environments()),
+        A::MemberSelect(MemberSelectElement {
+            action_id: "reviewer".into(),
+            initial_member: Some(member_id(AMARA)),
+            placeholder: None,
+            confirm: None,
+        }),
+        A::ChannelSelect(ChannelSelectElement {
+            action_id: "channel".into(),
+            initial_channel: Some(channel_id(LAUNCH)),
+            placeholder: None,
+            confirm: None,
+        }),
+        A::DatePicker(DatePickerElement {
+            action_id: "date".into(),
+            initial_date: Some("2026-06-12".into()),
+            placeholder: None,
+            confirm: None,
+        }),
+        A::TimePicker(TimePickerElement { action_id: "time".into(), initial_time: Some("14:30".into()), placeholder: None, confirm: None }),
+        A::Overflow(OverflowElement {
+            action_id: "more".into(),
+            options: ["View logs", "Retry build", "Mute updates"]
+                .map(|name| OverflowOption { text: T::plain(name), value: name.into(), url: None })
+                .into(),
+            confirm: None,
+        }),
+    ];
+    let message_id = MessageId(id(3, 99));
+    let mut blocks = vec![
+        B::Header { block_id: None, text: T::plain("Firmware release · v2.4") },
+        B::Section {
+            block_id: None,
+            text: Some(T::mrkdwn("*Build 418* passed all checks.")),
+            fields: vec![T::plain("Branch · main"), T::plain("Duration · 3m 22s")],
+            accessory: Some(SectionAccessory::Button(button("Review changes", ButtonStyle::Default))),
+        },
+        B::Image {
+            block_id: None,
+            title: None,
+            image: BlockImage { image: Some(path.clone()), file_id: None, image_url: None, alt_text: "Preview of the new display".into() },
+        },
+        B::Context { block_id: None, elements: vec![ContextElement::PlainText { text: "Last run 12 minutes ago".into(), emoji: false }] },
+        B::Divider { block_id: None },
+        B::Actions { block_id: Some("options".into()), elements: pickers },
+        B::Actions {
+            block_id: None,
+            elements: vec![
+                A::Checkboxes(CheckboxesElement {
+                    action_id: "alerts".into(),
+                    options: options(["Notify team", "Save logs"]),
+                    initial_options: vec!["Notify team".into()],
+                    confirm: None,
+                }),
+                A::RadioButtons(RadioButtonsElement {
+                    action_id: "speed".into(),
+                    options: options(["Gradual", "Immediate"]),
+                    initial_option: Some("Gradual".into()),
+                    confirm: None,
+                }),
+            ],
+        },
+        release_field(),
+        B::Actions {
+            block_id: Some("build".into()),
+            elements: vec![
+                A::Button(button("Deploy", ButtonStyle::Primary)),
+                A::Button(button("Reschedule", ButtonStyle::Default)),
+                A::Button(button("Stop build", ButtonStyle::Danger)),
+            ],
+        },
+    ];
+    rivet_core::blocks::normalize_block_ids(&mut blocks);
+    if let Some((block, action)) = control
+        && let Some(element) = rivet_core::blocks::find_action_element(&blocks, block, action)
+    {
+        crate::ui::blocks::preview_control(app, message_id, block, action, element);
+    }
+    if let Some(home) = &mut app.home {
+        home.link_previews.seed_ready(path, demo_card_image(DemoImage::CoastalChart));
+        home.store.apply(EventSeq(1001), Event::MemberUpdated { member: build_bot() });
+        let message =
+            Message { id: message_id, seq: EventSeq(1002), author: build_bot_member_id(), blocks, ..message(99, LAUNCH, MAYA, 0, "") };
+        home.store.apply(EventSeq(1002), Event::MessagePosted { message, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// A workspace command with a short hint and a named app.
+fn slash_draft(app: &mut App, input: &str) -> Place {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    if let Some(home) = &mut app.home {
+        home.slash.available.push(rivet_core::commands::AvailableCommand {
+            name: "build".into(),
+            description: "Start a build for a branch".into(),
+            usage_hint: "[branch]".into(),
+            source: rivet_core::commands::CommandSource::App { app_id: BotAppId(id(7, 1)), app_name: "Build Bot".into() },
+        });
+        home.slash.available.sort_by(|a, b| a.name.cmp(&b.name));
+        home.slash.loaded = true;
+        home.drafts.insert(place, TextEdit::new(input));
+        home.focus(place);
+    }
+    place
+}
+
+/// All commands, including a workspace app.
+pub fn slash_menu_scene(app: &mut App) {
+    slash_draft(app, "/");
+}
+
+/// A command menu narrowed to one app.
+pub fn slash_filtered_scene(app: &mut App) {
+    slash_draft(app, "/bu");
+}
+
+/// A command waiting for the app's answer.
+pub fn slash_running_scene(app: &mut App) {
+    let place = slash_draft(app, "/build main");
+    if let Some(home) = &mut app.home {
+        home.slash.running.insert(place);
+    }
+}
+
+/// A reminder with an uncertain time.
+pub fn slash_error_scene(app: &mut App) {
+    let place = slash_draft(app, "/remind me to check the build later");
+    app.send(place);
+}
+
+/// An action in the current channel.
+pub fn slash_action_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let mut action = message(92, LAUNCH, TOMAS, 1, "starts the final build :ship_it:");
+        action.kind = MessageKind::Action;
+        action.seq = EventSeq(1001);
+        home.store.apply(action.seq, Event::MessagePosted { message: action, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Shows all block types in a live build card.
+pub fn blocks_scene(app: &mut App) {
+    build_card(app, None);
+}
+/// Shows the same card with a compact transcript for the smallest window.
+pub fn blocks_small_scene(app: &mut App) {
+    app.preferences.density = Density::Compact;
+    build_card(app, None);
+}
+/// Shows a searchable list of environments.
+pub fn blocks_select_scene(app: &mut App) {
+    build_card(app, Some(("options", "target")));
+}
+/// Shows the searchable workspace directory.
+pub fn blocks_members_scene(app: &mut App) {
+    build_card(app, Some(("options", "reviewer")));
+}
+/// Shows the searchable list of available channels.
+pub fn blocks_channels_scene(app: &mut App) {
+    build_card(app, Some(("options", "channel")));
+}
+/// Shows a pending callback on the primary button.
+pub fn blocks_busy_scene(app: &mut App) {
+    build_card(app, Some(("build", "Deploy")));
+}
+/// Shows the question before stopping the build.
+pub fn blocks_confirm_scene(app: &mut App) {
+    build_card(app, Some(("build", "Stop build")));
+}
+/// Shows the overflow menu.
+pub fn blocks_menu_scene(app: &mut App) {
+    build_card(app, Some(("options", "more")));
+}
+/// Shows the calendar.
+pub fn blocks_date_scene(app: &mut App) {
+    build_card(app, Some(("options", "date")));
+}
+/// Shows the 24-hour time picker.
+pub fn blocks_time_scene(app: &mut App) {
+    build_card(app, Some(("options", "time")));
+}
+/// Shows an answer only the reader can see.
+pub fn private_scene(app: &mut App) {
+    let Some(home) = &mut app.home else { return };
+    home.store.apply(EventSeq(1001), Event::MemberUpdated { member: build_bot() });
+    home.store.add_ephemeral(rivet_core::commands::EphemeralMessage {
+        id: rivet_core::EphemeralMessageId(id(32, 1)),
+        channel: channel_id(LAUNCH),
+        thread: None,
+        author: build_bot_member_id(),
+        recipient: home.store.me().id,
+        text: String::new(),
+        created_at: app.now,
+        blocks: vec![rivet_core::blocks::Block::Header {
+            block_id: None,
+            text: rivet_core::blocks::TextObject::plain("Release checks complete"),
+        }],
+    });
+    app.changed();
+}
+/// Shows a block that a newer server can send.
+pub fn unknown_block_scene(app: &mut App) {
+    let Some(home) = &mut app.home else { return };
+    home.store.apply(EventSeq(1001), Event::MemberUpdated { member: build_bot() });
+    let message = Message {
+        seq: EventSeq(1002),
+        author: build_bot_member_id(),
+        blocks: vec![rivet_core::blocks::Block::Unknown],
+        ..message(99, LAUNCH, MAYA, 0, "")
+    };
+    home.store.apply(EventSeq(1002), Event::MessagePosted { message, mentions: Mentions::default(), nonce: None });
+    app.changed();
+}
+/// Shows the release form with the app name in the dialog header.
+pub fn app_dialog_scene(app: &mut App) {
+    use rivet_core::blocks::{Block, InputElement, TextObject};
+    if let Some(home) = &mut app.home {
+        home.store.apply(EventSeq(1001), Event::MemberUpdated { member: build_bot() });
+    }
+    let view = rivet_core::commands::ModalView {
+        id: rivet_core::ModalId(id(30, 1)),
+        app: BotAppId(id(29, 1)),
+        bot_member: build_bot_member_id(),
+        callback_id: "release".into(),
+        title: "Deploy firmware".into(),
+        submit: Some("Deploy".into()),
+        close: Some("Cancel".into()),
+        revision: 1,
+        expires_at: ago(-30),
+        blocks: vec![
+            release_field(),
+            Block::Input {
+                block_id: Some("environment".into()),
+                element: InputElement::StaticSelect(environments()),
+                label: TextObject::plain("Environment"),
+                hint: None,
+                optional: false,
+                dispatch_action: true,
+            },
+        ],
+    };
+    crate::ui::blocks::open(app, view);
+}
+/// Shows the correction for one input from a submission response.
+pub fn app_errors_scene(app: &mut App) {
+    app_dialog_scene(app);
+    if let Some(form) = app.home.as_mut().and_then(|h| h.blocks.dialog.as_mut()) {
+        form.errors.insert("tag".into(), "Enter a tag that starts with v.".into());
+    }
+}
+
+/// Loads the Build Bot's command settings for a snapshot.
+fn command_settings(app: &mut App, empty: bool, edit: bool) {
+    let mut apps = demo_apps();
+    apps[0].scopes = vec![BotScope::Commands, BotScope::Interactions];
+    let command = (!empty).then(|| rivet_core::commands::AppCommand {
+        id: rivet_core::AppCommandId(id(17, 1)),
+        app: apps[0].id,
+        name: "build".into(),
+        description: "Start a build for a branch".into(),
+        usage_hint: "[branch]".into(),
+        url: "https://build.example.com/commands".into(),
+        created_by: member_id(MAYA),
+        created_at: ago(15),
+        updated_at: ago(10),
+    });
+    if let Some(home) = &mut app.home {
+        home.apps.show_commands_demo(apps, command, edit);
+    }
+}
+
+/// A registered command and an interaction URL.
+pub fn apps_commands_scene(app: &mut App) {
+    command_settings(app, false, false);
+}
+
+/// An existing command open for editing.
+pub fn apps_command_form_scene(app: &mut App) {
+    command_settings(app, false, true);
+}
+
+/// An app before it has registered any commands.
+pub fn apps_commands_empty_scene(app: &mut App) {
+    command_settings(app, true, false);
 }

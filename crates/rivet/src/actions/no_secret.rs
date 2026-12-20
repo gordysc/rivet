@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use super::blocks::Dismiss;
 use jiff::Timestamp;
 use jiff::civil::Time;
 use rivet_core::activity::{
@@ -22,6 +23,7 @@ use rivet_core::blocks::{
 use rivet_core::channel::{
     BrowseEntry, BrowseFilter, BrowseOutput, Channel, ChannelEntry, ChannelKind, MembersOutput as ChannelMembersOutput, Membership,
 };
+use rivet_core::commands::{Act, ActModal, ActOutput, CloseModal, EphemeralMessage, GetModal, ModalView, SubmitModal, SubmitModalOutput};
 use rivet_core::compliance::{
     CancelExport, CreateHold, DeleteExport, ExportProgress, ExportStatus, GetExport, HoldItemsPage, HoldTarget, LegalHold, ListExports,
     ListExportsOutput, ListHoldItems, ListHolds, ListHoldsOutput, PreservationReason, PreservedFile, PreservedForwarded, PreservedMessage,
@@ -55,6 +57,7 @@ use rivet_core::{
     AccountId, BotAppId, BotTokenId, ChannelId, EmojiId, Empty, EventSeq, FileId, GroupId, InviteId, MemberId, MessageId, OrgId,
     PreviewImageId, ReminderId, ScheduledMessageId, ScheduledStatusId, SectionId, WebhookId, WorkspaceId,
 };
+use rivet_core::{EphemeralMessageId, ModalId, blocks::ActionValue};
 use rivet_core::{ExportId, ImportId, LegalHoldId, PreservedFileId, PreservedMessageId};
 use uuid::Uuid;
 
@@ -171,6 +174,8 @@ macro_rules! check_wrappers {
 }
 
 check_wrappers!(
+    EphemeralMessageId,
+    ModalId,
     AccountId,
     OrgId,
     WorkspaceId,
@@ -186,6 +191,7 @@ check_wrappers!(
     ScheduledMessageId,
     ScheduledStatusId,
     PreviewImageId,
+    AppCommandId,
     BotAppId,
     BotTokenId,
     WebhookId,
@@ -235,6 +241,19 @@ impl_no_secret!(BrowseEntry { channel, joined });
 impl_no_secret!(BrowseOutput { channels, next });
 impl_no_secret!(ChannelMembersOutput { members, next });
 
+// Private answers and form values stay in memory.
+check_enum!(ActionValue {Button {value}, StaticSelect {selected}, MemberSelect {selected}, ChannelSelect {selected}, Overflow {selected}, DatePicker {selected}, TimePicker {selected}, Checkboxes {selected}, RadioButtons {selected}, PlainTextInput {value}});
+impl_no_secret!(Act { message, block_id, action_id, value });
+impl_no_secret!(ActOutput { message, ephemeral, modal });
+impl_no_secret!(EphemeralMessage { id, channel, thread, author, recipient, text, blocks, created_at });
+impl_no_secret!(Dismiss { message });
+impl_no_secret!(ModalView { id, app, bot_member, callback_id, title, submit, close, blocks, revision, expires_at });
+impl_no_secret!(GetModal { modal });
+impl_no_secret!(CloseModal { modal });
+impl_no_secret!(ActModal { modal, revision, block_id, action_id, value });
+impl_no_secret!(SubmitModal { modal, values });
+check_enum!(SubmitModalOutput {Closed, Errors {errors}, Updated {modal}});
+
 // Blocks that apps draw in a message.
 check_enum!(TextObject { PlainText { text, emoji }, Mrkdwn { text, verbatim }, Unknown });
 check_enum!(ButtonStyle { Default, Primary, Danger, Unknown });
@@ -259,6 +278,8 @@ check_enum!(InputElement { PlainTextInput(value), StaticSelect(value), MemberSel
 check_enum!(Block { Section { block_id, text, fields, accessory }, Header { block_id, text }, Divider { block_id }, Context { block_id, elements }, Image { block_id, image, title }, Actions { block_id, elements }, Input { block_id, label, element, hint, optional, dispatch_action }, Unknown });
 
 check_enum!(Anchor { Latest, Before(value), After(value), Around(value) });
+use rivet_core::message::PostKind;
+check_enum!(PostKind { Text, Action });
 check_enum!(MessageKind { Text, Action, Joined, Left, Notice });
 impl_no_secret!(Reaction { emoji, members });
 impl_no_secret!(ThreadSummary { count, last_seq, last_at, members });
@@ -426,6 +447,29 @@ impl_no_secret!(BotTokenInfo { id, app, name, created_by, created_at, last_used_
 impl_no_secret!(TokenList { tokens });
 impl_no_secret!(WebhookInfo { id, app, channel, name, created_by, created_at, rotated_at, last_used_at, revoked_at });
 impl_no_secret!(WebhookList { webhooks });
+
+// Callback replies with signing secrets never implement NoSecret.
+use rivet_core::AppCommandId;
+use rivet_core::commands::{
+    AppCommand, AppCommandList, AvailableCommand, CommandSource, CreateCommand, DeleteCommand, GetInteractions, GetInteractionsOutput,
+    List as CommandList, ListAppCommands, ListOutput as AvailableCommands, Run, SetInteractions, UpdateCommand,
+};
+check_enum!(CommandSource { BuiltIn, App {app_id,app_name} });
+impl_no_secret!(AppCommand { id, app, name, description, usage_hint, url, created_by, created_at, updated_at });
+impl_no_secret!(AvailableCommand { name, description, usage_hint, source });
+impl_no_secret!(AvailableCommands { commands });
+impl_no_secret!(AppCommandList { commands });
+use super::commands::OpenAppCommands;
+impl_no_secret!(OpenAppCommands { app });
+impl_no_secret!(CommandList {});
+impl_no_secret!(Run { channel, thread, command, text });
+impl_no_secret!(ListAppCommands { app });
+impl_no_secret!(CreateCommand { app, name, description, usage_hint, url });
+impl_no_secret!(UpdateCommand { command, name, description, usage_hint, url });
+impl_no_secret!(DeleteCommand { command });
+impl_no_secret!(GetInteractions { app });
+impl_no_secret!(GetInteractionsOutput { app, url });
+impl_no_secret!(SetInteractions { app, url });
 
 // Non-secret desktop preference types.
 impl NoSecret for Appearance {}

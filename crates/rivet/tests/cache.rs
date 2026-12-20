@@ -188,7 +188,7 @@ fn waiting_messages_survive_restart_and_send_once_in_order() {
     app1.backend.clear_pending();
     app1.apply(Update::Offline { retry_in: Duration::from_secs(5) });
 
-    for text in ["First offline", "Second offline", "Third offline"] {
+    for text in ["First offline", "/me Second offline", "Third offline"] {
         *app1.draft(place) = TextEdit::new(text);
         app1.send(place);
     }
@@ -206,6 +206,7 @@ fn waiting_messages_survive_restart_and_send_once_in_order() {
 
     let pending_after_restart = app2.home.as_ref().unwrap().store.pending_sends();
     assert_eq!(pending_after_restart.len(), 3);
+    assert_eq!(pending_after_restart[1].kind, rivet_core::message::PostKind::Action);
     assert_eq!(
         pending_after_restart.iter().map(|p| p.nonce).collect::<Vec<_>>(),
         saved_nonces,
@@ -222,6 +223,7 @@ fn waiting_messages_survive_restart_and_send_once_in_order() {
         assert_eq!(app2.backend.pending_count(Post::NAME), 1, "only one outbox send in flight at a time");
         let call = app2.backend.take_call(Post::NAME).expect("queued send dispatched");
         assert_eq!(call.request["text"], expected_text);
+        assert_eq!(call.request["kind"], if idx == 1 { "action" } else { "text" });
         assert_eq!(call.request["nonce"], expected_nonce.to_string());
         let confirmed = make_message(300 + idx as u128, ch.channel.id, 6 + idx as i64, expected_text);
         call.deliver(&mut app2, Ok(confirmed));

@@ -105,7 +105,8 @@ pub(crate) fn page(app: &App, home: &Home, p: &Settings, ui: &Ui<'_>) -> (Toolba
         .child(widgets::scroll(k, "settings-nav-scroll", nav));
     let mut body = col().w_full().max_w(760.0).padding(if compact { 14.0 } else { 20.0 }).gap(if compact { 10.0 } else { 16.0 });
     if p.editor.is_some() {
-        body = body.child(widgets::quiet(k, &format!("‹  {name}"), App::close_settings_layer).key("settings-back"));
+        // A column stretches its children. The row keeps the link at the left edge.
+        body = body.child(row().child(widgets::quiet(k, &format!("‹  {name}"), App::close_settings_layer).key("settings-back")));
     } else {
         body = body.child(text(name).font(k.text(widgets::TITLE)).role("heading").color(k.c.text_base));
     }

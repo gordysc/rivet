@@ -1,5 +1,8 @@
 //! The MCP methods Rivet serves on standard streams and local sockets.
 
+#[path = "resources.rs"]
+mod resources;
+
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::io::{self, ErrorKind};
@@ -25,8 +28,8 @@ const REQUEST_BYTES: usize = 64 * 1024;
 const RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// A blocked reader cannot hold a slot indefinitely.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long an action can occupy one of the four slots per agent.
-const CALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// A first question can take 45 seconds before the 60-second action budget starts.
+const CALL_TIMEOUT: Duration = Duration::from_secs(105);
 /// Advice for a failed connect, a lost socket or a closed window.
 const OFFLINE: &str = "Rivet is unavailable. Open Rivet and turn on MCP in Preferences > Agents.";
 
@@ -133,6 +136,7 @@ fn answer(result: Result<Value, ActionError>) -> Value {
             ActionErrorCode::SignedOut => "Sign in to Rivet and try again.",
             ActionErrorCode::NoWorkspace | ActionErrorCode::WorkspaceChanged => "Open the correct workspace and try again.",
             ActionErrorCode::WindowClosed => OFFLINE,
+            ActionErrorCode::DownloadFolder => actions::DOWNLOAD_FOLDER,
             ActionErrorCode::Io => "Rivet is busy. Try again later.",
             _ => "Rivet could not read that item. Check access and try again.",
         }),
@@ -144,10 +148,10 @@ fn answer(result: Result<Value, ActionError>) -> Value {
 ///
 /// # Errors
 /// Returns an error when the app is unavailable or sends an invalid frame.
-async fn forward(spec: &'static ActionSpec, arguments: Value) -> io::Result<Value> {
+async fn forward(client: &str, spec: &'static ActionSpec, arguments: Value) -> io::Result<Value> {
     let mut stream = local::connect().await?;
     let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
-        "name":spec.name,"arguments":arguments,
+        "name":spec.name,"arguments":arguments,"clientInfo":{"name":client},
         "_meta":{"io.modelcontextprotocol/protocolVersion":MODERN,"io.modelcontextprotocol/clientCapabilities":{}}
     }});
     let mut bytes = serde_json::to_vec(&request)?;
@@ -177,6 +181,8 @@ async fn forward(spec: &'static ActionSpec, arguments: Value) -> io::Result<Valu
 
 /// A session owns each future directly. Removing a call drops its socket or window receiver immediately.
 struct Call {
+    /// Resource requests share the same permission and transport path.
+    resource: Option<resources::Request>,
     /// Unique among the requests in flight on this stream.
     id: Value,
     /// Whether the response requires a result discriminator.
@@ -222,6 +228,8 @@ fn progress(token: &Value, step: u8) -> Value {
 /// Tracks legacy initialization, the rate limit and at most four active calls.
 #[derive(Default)]
 struct Session {
+    /// First name on this stream. Never change it while a question waits.
+    client: Option<String>,
     /// Only legacy clients need a handshake.
     handshake: Handshake,
     /// Limits repeated requests for the entire catalog.
@@ -230,6 +238,8 @@ struct Session {
     rate: Rate,
     /// Only active calls retain their request IDs.
     calls: Vec<Call>,
+    /// Long-lived streams have a separate limit so they cannot consume all call slots.
+    streams: Vec<resources::Stream>,
 }
 
 /// MCP IDs are strings or integers. Null IDs and fractional numbers are invalid.
@@ -255,12 +265,15 @@ impl Session {
         if message.get("id").is_none() {
             match method {
                 "notifications/initialized" if self.handshake == Handshake::AwaitingAck => self.handshake = Handshake::Ready,
-                "notifications/cancelled" => self.calls.retain(|call| call.id != params["requestId"]),
+                "notifications/cancelled" => {
+                    self.calls.retain(|call| call.id != params["requestId"]);
+                    self.streams.retain(|s| s.id != params["requestId"]);
+                }
                 _ => {}
             }
             return None;
         }
-        if self.calls.iter().any(|call| call.id == *id) {
+        if self.calls.iter().any(|call| call.id == *id) || self.streams.iter().any(|s| s.id == *id) {
             return Some(error(id, -32600, "That request ID is already in use."));
         }
         let invalid = || Some(error(id, -32602, "Invalid parameters. Check the method and arguments."));
@@ -283,6 +296,25 @@ impl Session {
                 return invalid();
             }
         }
+        if self.client.is_none() && (modern || method == "initialize") {
+            let label = params["clientInfo"]["name"]
+                .as_str()
+                .or_else(|| meta["io.modelcontextprotocol/clientInfo"]["name"].as_str())
+                .unwrap_or("Unnamed agent");
+            if !super::policy::plain(label, 80) {
+                return invalid();
+            }
+            self.client = Some(label.to_owned());
+            if !matches!(method, "tools/call" | "subscriptions/listen" | "resources/read" | "resources/list" | "resources/templates/list")
+                && let Some(dispatch) = dispatch
+                && let Some(peer) = dispatch.peer(label)
+            {
+                let _ = dispatch.jobs.try_send(super::Request::Connect(peer));
+                if let Some(window) = dispatch.window.get() {
+                    window.wake();
+                }
+            }
+        }
         let server = json!({"name":"rivet","version":env!("CARGO_PKG_VERSION")});
         let result = match method {
             "initialize" if !modern && self.handshake == Handshake::New => {
@@ -295,24 +327,30 @@ impl Session {
                 }
                 self.handshake = Handshake::AwaitingAck;
                 let negotiated = if LEGACY.contains(&version) { version } else { LEGACY[0] };
-                json!({"protocolVersion":negotiated,"capabilities":{"tools":{}},"serverInfo":server})
+                json!({"protocolVersion":negotiated,"capabilities":{"tools":{},"resources":{}},"serverInfo":server})
             }
             "initialize" => return Some(error(id, -32600, "Invalid initialization request.")),
             "ping" => json!({}),
             "server/discover" if !modern => return invalid(),
             "server/discover" => json!({
-                "supportedVersions":[MODERN,LEGACY[0],LEGACY[1]], "capabilities":{"tools":{}},
+                "supportedVersions":[MODERN,LEGACY[0],LEGACY[1]], "capabilities":{"tools":{},"resources":{"subscribe":true}},
                 "ttlMs":0,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":server}
             }),
-            "tools/list" | "tools/call" if !modern && self.handshake != Handshake::Ready => {
+            "tools/list" | "tools/call" | "resources/list" | "resources/templates/list" | "resources/read"
+                if !modern && self.handshake != Handshake::Ready =>
+            {
                 return Some(error(id, -32002, "Initialize the MCP session first."));
             }
+            "resources/list" | "resources/templates/list" | "resources/read" => {
+                return self.resource(id.clone(), method, params, modern, dispatch);
+            }
+            "subscriptions/listen" if modern => return self.listen(message, dispatch.clone()),
             "tools/list" if params.get("cursor").is_some() => return invalid(),
             "tools/list" if !self.lists.admit(60) => return Some(error(id, -32000, "Too many requests. Try again later.")),
             "tools/list" => json!({"tools":&*TOOLS,"ttlMs":0,"cacheScope":"private"}),
             "tools/call" => {
                 let id = id.clone();
-                return self.call(id, message["params"].take(), modern, dispatch);
+                return self.call(id, message["params"].take(), modern, dispatch, None);
             }
             _ => return Some(error(id, -32601, "Method not found.")),
         };
@@ -320,7 +358,14 @@ impl Session {
     }
 
     /// Starts one call and acknowledges a progress token before the first poll.
-    fn call(&mut self, id: Value, mut params: Value, modern: bool, dispatch: &Option<Dispatch>) -> Option<Value> {
+    fn call(
+        &mut self,
+        id: Value,
+        mut params: Value,
+        modern: bool,
+        dispatch: &Option<Dispatch>,
+        resource: Option<resources::Request>,
+    ) -> Option<Value> {
         let invalid = || Some(error(&id, -32602, "Invalid parameters. Check the tool and arguments."));
         let Some(name) = params["name"].as_str() else { return invalid() };
         let Some(spec) = actions::find(name).filter(|spec| allowed(spec)) else {
@@ -338,16 +383,17 @@ impl Session {
         }
         let token = token.cloned();
         let arguments = params.as_object_mut()?.remove("arguments").unwrap_or_else(|| json!({}));
+        let client = self.client.clone().unwrap_or_else(|| "Unnamed agent".into());
         let target = dispatch.clone();
         let work = Box::pin(async move {
             let call = async {
                 match target {
                     Some(dispatch) => {
-                        let result = dispatch.call(spec, arguments).await;
+                        let result = dispatch.submit(&client, spec, arguments, None).await;
                         let code = result.as_ref().err().map_or_else(|| "ok".to_owned(), |error| format!("{:?}", error.code));
                         (answer(result), code)
                     }
-                    None => match forward(spec, arguments).await {
+                    None => match forward(&client, spec, arguments).await {
                         Ok(result) => (result, "forwarded".to_owned()),
                         Err(_) => (failure(OFFLINE), "offline".to_owned()),
                     },
@@ -356,7 +402,16 @@ impl Session {
             timeout(CALL_TIMEOUT, call).await.unwrap_or_else(|_| (failure("The call timed out. Try again."), "timeout".to_owned()))
         });
         let received = token.as_ref().map(|token| progress(token, 0));
-        self.calls.push(Call { id, modern, progress: token, name: spec.name, start: Instant::now(), code: "cancelled".into(), work });
+        self.calls.push(Call {
+            resource,
+            id,
+            modern,
+            progress: token,
+            name: spec.name,
+            start: Instant::now(),
+            code: "cancelled".into(),
+            work,
+        });
         received
     }
 
@@ -366,10 +421,28 @@ impl Session {
             for (index, call) in self.calls.iter_mut().enumerate() {
                 if let Poll::Ready((result, code)) = call.work.as_mut().poll(cx) {
                     call.code = code;
-                    let response = success(&call.id, result, call.modern);
+                    let response = match call.resource.take() {
+                        Some(resource) => resource.response(&call.id, result, call.modern),
+                        None => success(&call.id, result, call.modern),
+                    };
                     let finished = call.progress.as_ref().map(|token| progress(token, 1));
                     self.calls.swap_remove(index);
                     return Poll::Ready((finished, response));
+                }
+            }
+            let mut index = 0;
+            while index < self.streams.len() {
+                match self.streams[index].poll(cx) {
+                    Poll::Pending => index += 1,
+                    Poll::Ready(None) => {
+                        self.streams.swap_remove(index);
+                    }
+                    Poll::Ready(Some(frame)) => {
+                        if frame.get("id").is_some() {
+                            self.streams.swap_remove(index);
+                        }
+                        return Poll::Ready((None, frame));
+                    }
                 }
             }
             Poll::Pending
@@ -389,9 +462,10 @@ pub(super) async fn serve(read: impl AsyncRead + Unpin, mut write: impl AsyncWri
     loop {
         // read_until keeps partial bytes in line when a completion wins the select.
         let mut limited = (&mut reader).take((REQUEST_BYTES + 1 - line.len()) as u64);
+        let unidentified = session.client.is_none();
         let input = async {
             let read = limited.read_until(b'\n', &mut line);
-            if dispatch.is_some() { timeout(Duration::from_secs(120), read).await? } else { read.await }
+            if dispatch.is_some() && unidentified { timeout(Duration::from_secs(120), read).await? } else { read.await }
         };
         let response = tokio::select! {
             (finished, response) = session.completed() => {
@@ -404,6 +478,8 @@ pub(super) async fn serve(read: impl AsyncRead + Unpin, mut write: impl AsyncWri
                 if read? == 0 {
                     // A pipeline can close stdin after its last request and still read stdout.
                     if dispatch.is_none() {
+                        session.streams.clear();
+                        session.calls.retain(|c|c.name!="news.wait" || c.resource.is_some());
                         while !session.calls.is_empty() {
                             let (finished, response) = session.completed().await;
                             if let Some(notification) = finished {
@@ -469,7 +545,7 @@ mod tests {
             assert_eq!(json!(input)["type"], "object", "{}", spec.name);
             assert_eq!(json!(output)["type"], "object", "{}", spec.name);
             let tool = TOOLS.iter().find(|tool| tool["name"] == spec.name);
-            assert_eq!(tool.is_some(), spec.effect == Effect::Read);
+            assert_eq!(tool.is_some(), spec.effect == Effect::Read || spec.name == "files.download");
             if let Some(tool) = tool {
                 assert_eq!(tool["description"], spec.description);
                 assert_eq!(tool["inputSchema"], json!(input));

@@ -103,6 +103,33 @@ pub fn view(k: &Kit, names: &dyn Names, source: &str) -> El {
     blocks.iter().fold(col().w_full().min_w(0.0).gap(4.0), |body, part| body.child(block(k, names, part)))
 }
 
+/// Draws an action with the author's name in the first line.
+/// Insert the name after parsing so punctuation in it cannot create links or formatting.
+pub fn message(k: &Kit, home: &crate::app::Home, msg: &rivet_core::message::Message) -> El {
+    if msg.kind == rivet_core::message::MessageKind::Action {
+        action(k, home, home.member_name(msg.author), &msg.text)
+    } else {
+        view(k, home, &msg.text)
+    }
+}
+
+/// Draws pending and delivered actions with the same emphasis.
+pub fn action(k: &Kit, names: &dyn Names, author: &str, source: &str) -> El {
+    let mut blocks = markup::parse(source);
+    let name = Inline::Text { text: format!("{author} "), style: markup::Style { bold: true, italic: true, ..Default::default() } };
+    if let Some(Block::Paragraph(line)) = blocks.first_mut() {
+        for part in line.iter_mut() {
+            if let Inline::Text { style, .. } = part {
+                style.italic = true;
+            }
+        }
+        line.insert(0, name);
+    } else {
+        blocks.insert(0, Block::Paragraph(vec![name]));
+    }
+    blocks.iter().fold(col().w_full().min_w(0.0).gap(4.0), |body, part| body.child(block(k, names, part)))
+}
+
 /// One resolved emoji inside an emoji-only jumbo message.
 #[derive(Clone, Debug)]
 enum JumboPart {
@@ -432,7 +459,7 @@ fn hover_link(app: &mut App, id: Option<&str>, rect: Option<[f32; 4]>, _: &mut T
 }
 
 /// Goes where a pressed link leads.
-fn follow(app: &mut App, id: &str, tx: &mut Tx) {
+pub(super) fn follow(app: &mut App, id: &str, tx: &mut Tx) {
     match Target::parse(id) {
         Some(Target::Url(url)) => {
             if url.get(..SCHEME.len() + 3).is_some_and(|p| p.eq_ignore_ascii_case("rivet://")) {

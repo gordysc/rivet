@@ -162,7 +162,7 @@ impl App {
     fn progress_call<M: Method>(&mut self, method: M, apply: fn(&mut Archives, M::Output)) {
         let Some(p) = &self.workspace_settings else { return };
         let generation = p.archives.generation;
-        self.backend.query(method, move |app, result| {
+        self.backend.read(method, move |app, result| {
             let Some(p) = app.workspace_settings.as_mut().filter(|p| p.archives.generation == generation) else { return };
             p.archives.pending = p.archives.pending.saturating_sub(1);
             match result {
