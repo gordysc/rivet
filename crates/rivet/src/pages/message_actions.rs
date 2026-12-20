@@ -7,7 +7,7 @@
 
 use jiff::SignedDuration;
 use rivet_core::channel::{ChannelEntry, MarkUnread, Permissions};
-use rivet_core::message::{Anchor, Delete, Message, MessageKind, React, Reaction};
+use rivet_core::message::{Anchor, Delete, Message, React, Reaction};
 use rivet_core::pins::{self, Pin};
 use rivet_core::saved;
 use rivet_core::workspace::Role;
@@ -115,7 +115,7 @@ impl ActionContext<'_> {
     /// Whether this message can receive any message action at all.
     #[must_use]
     pub fn is_actionable(&self) -> bool {
-        !self.message.deleted && self.message.kind == MessageKind::Text
+        !self.message.deleted && self.message.kind.is_user()
     }
 }
 

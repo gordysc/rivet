@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use rivet_client::store::Item;
 use rivet_core::links::{Expand, RemovePreview, message_links};
-use rivet_core::message::{Message, MessageKind};
+use rivet_core::message::Message;
 use rivet_core::workspace::Role;
 use rivet_core::{ApiError, ChannelId, ErrorCode, MessageId};
 use rune::{ImageLimits, Pixels};
@@ -335,7 +335,7 @@ fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
 /// `rivet-server`'s `links.remove` authorization (author or admin/owner in an unarchived channel).
 #[must_use]
 pub fn can_remove_preview(home: &Home, message: &Message) -> bool {
-    if message.deleted || message.kind != MessageKind::Text {
+    if message.deleted || !message.kind.is_user() {
         return false;
     }
     let Some(entry) = home.store.channel(message.channel) else {
@@ -521,7 +521,7 @@ impl App {
         let workspace = home.store.workspace().id;
         let id = message.id;
         let needs_expand = !message.deleted
-            && message.kind == MessageKind::Text
+            && message.kind.is_user()
             && message_links(&message.text).into_iter().any(|(_, link)| link.workspace == workspace);
 
         // If a request for `id` is already in flight, bump its generation so its stale answer is

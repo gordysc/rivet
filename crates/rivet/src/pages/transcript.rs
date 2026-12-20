@@ -358,7 +358,7 @@ fn actionable_ids(timeline: &Timeline) -> Vec<MessageId> {
         .items()
         .iter()
         .filter_map(|item| match item {
-            Item::Message(message) if !message.deleted && message.kind == MessageKind::Text => Some(message.id),
+            Item::Message(message) if !message.deleted && message.kind.is_user() => Some(message.id),
             _ => None,
         })
         .collect()
@@ -374,7 +374,7 @@ fn written(item: &Item, me: MemberId) -> (MemberId, Timestamp) {
 
 /// Whether an item is words someone wrote, rather than a note about what happened.
 fn is_words(item: &Item) -> bool {
-    !matches!(item, Item::Message(message) if message.kind != MessageKind::Text)
+    !matches!(item, Item::Message(message) if !message.kind.is_user())
 }
 
 /// Flattens `items` into display [`Row`]s with day dividers, author grouping, and one `New` line.
@@ -672,7 +672,7 @@ fn open_menu_on_selected(app: &mut App, place: Place) -> bool {
         let tr = home.transcript_ref_at(place)?;
         let id = tr.selected?;
         let message = home.store.find_message(place.channel, place.thread, id)?;
-        (!message.deleted && message.kind == MessageKind::Text).then_some(id)
+        (!message.deleted && message.kind.is_user()).then_some(id)
     });
     let Some(id) = selected else {
         return false;
@@ -797,7 +797,7 @@ fn row_at(app: &App, k: &Kit, place: Place, i: usize, window_height: f32) -> El 
         }
         Some(Row::New) => divider(k, "New", k.c.text_accent, k.c.text_accent.alpha(0.5), compact),
         Some(Row::Item { index, lead }) => match items.get(*index) {
-            Some(Item::Message(message)) if message.kind != MessageKind::Text => note(app, home, k, message),
+            Some(Item::Message(message)) if !message.kind.is_user() => note(app, home, k, message),
             Some(Item::Message(message)) => {
                 view_message(app, home, transcript, k, MessageRow { place, message, lead: *lead, window_height })
             }
@@ -1131,7 +1131,7 @@ fn view_message(app: &App, home: &Home, transcript: &Transcript, k: &Kit, row_da
     let is_editing = home.editing.as_ref().is_some_and(|editing| editing.message == id);
     let pin = (!message.deleted).then(|| home.store.pin_for(message.channel, id)).flatten();
     let is_saved = !message.deleted && home.store.is_saved(id);
-    let actionable = !message.deleted && message.kind == MessageKind::Text;
+    let actionable = !message.deleted && message.kind.is_user();
 
     let mut body = col().w_full().min_w(0.0).gap(if compact { 3.0 } else { 6.0 });
     if let Some(editing) = home.editing.as_ref().filter(|editing| editing.message == id) {

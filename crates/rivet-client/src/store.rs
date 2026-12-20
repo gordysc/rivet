@@ -5498,8 +5498,7 @@ impl Store {
             }
         }
 
-        // Only text messages advance `last_seq`, count as mentions, or notify; joins, leaves and
-        // notices never make a channel unread.
+        // Text and actions advance the read cursor. Channel notices stay out of unread counts.
         if message.kind.is_user()
             && let Some(entry) = self.channels.get_mut(&message.channel)
         {
@@ -7427,9 +7426,20 @@ mod tests {
         assert!(store2.timeline(general2).is_none());
     }
 
+    /// A direct action counts as an unread message and requests a notification.
+    #[test]
+    fn action_notifies_in_direct_messages() {
+        let (mut store, _, bob, _, dm) = fixture();
+        let mut message = msg(dm, bob.id, 6, "");
+        message.kind = MessageKind::Action;
+        let applied = store.apply(EventSeq(6), Event::MessagePosted { message, mentions: Mentions::default(), nonce: None });
+        assert!(applied.notify.is_some());
+        assert_eq!(store.unread(dm), Unread { has_unread: true, mentions: 1 });
+    }
+
     /// Checks that system messages never advance unread state or trigger notifications.
     #[test]
-    fn non_text_messages_do_not_make_channel_unread_or_notify() {
+    fn system_messages_do_not_make_channel_unread_or_notify() {
         let (mut store, me, bob, general, dm) = fixture();
         for (i, kind) in [MessageKind::Joined, MessageKind::Left, MessageKind::Notice].into_iter().enumerate() {
             let seq = 6 + i as i64;

@@ -215,7 +215,7 @@ struct PreservedMessageRow {
     author_id: MemberId,
     /// Original workspace sequence number.
     seq: EventSeq,
-    /// Message kind (`text`, `joined`, `left`, or `notice`).
+    /// Message kind, including actions and channel notices.
     kind: MessageKind,
     /// Preserved body text.
     text: String,
@@ -860,7 +860,8 @@ async fn load_hold_file(app: &App, actor: &Actor, hold_id: LegalHoldId, file_id:
                   where f.workspace_id = $1
                     and f.id = $2
                     and (f.channel_id = $3
-                         or exists(select 1 from forwarded_files ff where ff.file_id = f.id and ff.channel_id = $3))",
+                         or exists(select 1 from forwarded_files ff where ff.file_id = f.id and ff.channel_id = $3)
+                         or exists(select from message_block_files where file_id = f.id and channel_id = $3))",
             )
             .bind(actor.workspace)
             .bind(file_id)
@@ -877,6 +878,8 @@ async fn load_hold_file(app: &App, actor: &Actor, hold_id: LegalHoldId, file_id:
                     and f.id = $2
                     and (f.uploaded_by = $3
                          or exists(select 1 from messages m where m.id = f.message_id and m.author_id = $3)
+                         or exists(select from message_block_files l join messages m on m.id = l.message_id
+                                    where l.file_id = f.id and m.author_id = $3)
                          or exists(
                              select 1 from forwarded_files ff
                                join messages m on m.id = ff.message_id
@@ -1134,6 +1137,28 @@ pub(crate) async fn preserve_file_on_delete(change: &mut Change, workspace: Work
         .await?;
     }
 
+    // A file deletion can remove a block link without changing the message itself.
+    sqlx::query(
+        "insert into preserved_files (
+             id, workspace_id, file_id, message_id, channel_id, author_id, uploaded_by,
+             name, size, media_type, kind, width, height, storage_key, thumbnail_key,
+             thumbnail_media_type, thumbnail_size, file_created_at, reason, captured_at
+         )
+         select uuidv7(), f.workspace_id, f.id, m.id, m.channel_id, m.author_id, f.uploaded_by,
+                f.name, f.size, f.media_type, f.kind, f.width, f.height, f.storage_key, f.thumbnail_key,
+                f.thumbnail_media_type, f.thumbnail_size, f.created_at, 'deleted', $3
+           from message_block_files l join files f on f.id = l.file_id join messages m on m.id = l.message_id
+          where f.id = $1 and l.workspace_id = $2
+            and exists (select from legal_holds h where h.workspace_id = $2 and h.released_at is null
+                         and ((h.target_kind = 'channel' and h.target_id = m.channel_id)
+                           or (h.target_kind = 'member' and h.target_id = m.author_id)))",
+    )
+    .bind(file_id)
+    .bind(workspace)
+    .bind(now_sql)
+    .execute(change.db())
+    .await?;
+
     // Also preserve for any held forwarded messages that referenced this file before deletion cascades them.
     let held_forwards: Vec<MessageId> = sqlx::query_scalar(
         "select ff.message_id
@@ -1314,7 +1339,7 @@ pub(crate) async fn preserve_channel_on_delete(change: &mut Change, channel: Cha
     Ok(())
 }
 
-/// Filters `keys` to those no longer referenced by any row in `files` or `preserved_files`.
+/// Filters out storage keys that live files, block images or preserved files still need.
 ///
 /// Call inside the write transaction before committing so `files::purge_keys` never removes bytes
 /// still needed by a live file or a legal hold.
@@ -1329,6 +1354,7 @@ pub(crate) async fn unheld_storage_keys(db: &mut PgConnection, keys: Vec<String>
     let kept: HashSet<String> = sqlx::query_scalar(
         "select k from unnest($1::text[]) as k
           where exists (select 1 from files f where f.storage_key = k or f.thumbnail_key = k)
+             or exists (select from app_block_images where storage_key = k)
              or exists (select 1 from preserved_files pf where pf.storage_key = k or pf.thumbnail_key = k)",
     )
     .bind(&keys)

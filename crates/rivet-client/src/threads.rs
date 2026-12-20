@@ -45,7 +45,7 @@ enum RecentThreadEvent {
         /// Whether the member was joined to the thread's channel when this event arrived.
         in_channel: bool,
     },
-    /// A text reply was posted in a thread.
+    /// Someone posted a text or action reply in a thread.
     ReplyPosted {
         /// Confirmed reply message.
         message: Message,
@@ -1492,7 +1492,8 @@ mod tests {
         store = Store::new(boot).unwrap();
         assert_eq!(store.unread_threads(), 0);
 
-        let reply = msg(general.id, bob.id, 6, "new reply", Some(root_id));
+        let mut reply = msg(general.id, bob.id, 6, "new reply", Some(root_id));
+        reply.kind = MessageKind::Action;
         store.apply(EventSeq(6), Event::MessagePosted { message: reply.clone(), mentions: Mentions::default(), nonce: None });
         assert_eq!(store.unread_threads(), 1);
         assert_eq!(store.thread_state(root_id).unwrap().unread, 1);
