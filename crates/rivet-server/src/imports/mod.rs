@@ -3,10 +3,8 @@
 //!
 //! Every upload, check, start, stop, continue, and delete is restricted to workspace owners,
 //! closed to bots, and recorded in the workspace audit log without secrets or message text.
-//! Heavy archive reading and file streaming run outside workspace locks; writes happen in short
-//! [`Change`] batches with atomic cursor checkpoints, and completion logs a single
-//! [`rivet_core::Event::WorkspaceImported`] event so open clients reload cleanly without flooding
-//! the event log or triggering notifications or outgoing app events.
+//! Workers read archives and prepare files outside workspace locks. Each short [`Change`] saves its own checkpoint.
+//! When a run stops, fails or completes with new data, one [`Event::WorkspaceImported`] asks clients to reload.
 
 /// Safe outbound HTTPS downloader for optional remote Slack file links.
 mod fetch;
@@ -33,7 +31,7 @@ use rivet_core::imports::{
     ListImports, ListImportsOutput, MAX_IMPORTS_PAGE, StartImport, StopImport, WorkspaceImport,
 };
 use rivet_core::workspace::Role;
-use rivet_core::{ApiError, Empty, ImportId, MemberId, WorkspaceId};
+use rivet_core::{ApiError, Empty, Event, ImportId, MemberId, WorkspaceId};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -44,7 +42,7 @@ use uuid::Uuid;
 
 use crate::admin::record_audit;
 use crate::auth::Actor;
-use crate::change::Change;
+use crate::change::{Audience, Change};
 use crate::config::Config;
 use crate::imports::slack::{CheckError, ImportCursor, ImportJob, ImportRunOutcome, ImportStop, check_archive, run_import};
 use crate::imports::zip::ArchiveLimits;
@@ -262,7 +260,7 @@ struct ImportRow {
     /// Saved dry-run check JSON, if checked.
     check_report: Option<sqlx::types::Json<Value>>,
     /// Saved resumable cursor JSON.
-    cursor_state: sqlx::types::Json<Value>,
+    cursor_state: sqlx::types::Json<ImportCursor>,
     /// Saved progress counters JSON.
     progress_state: sqlx::types::Json<Value>,
     /// Saved cumulative/final report JSON.
@@ -794,6 +792,9 @@ async fn stop(app: App, actor: Actor, req: StopImport) -> Result<WorkspaceImport
     .fetch_one(change.db())
     .await?;
 
+    if updated.cursor_state.wrote_anything {
+        change.log(Audience::Workspace, &Event::WorkspaceImported).await?;
+    }
     record_audit(
         &mut change,
         actor.workspace,
@@ -851,9 +852,11 @@ async fn continue_import(app: App, actor: Actor, req: ContinueImport) -> Result<
         .into());
     }
 
+    // Stop and failure already announced the saved batches. Only later writes need another reload.
     let updated: ImportRow = sqlx::query_as(concat!(
         "update workspace_imports
             set status = 'pending',
+                cursor_state = cursor_state - 'wrote_anything',
                 attempts = 0,
                 failure_reason = null,
                 finished_at = null,
@@ -1014,7 +1017,7 @@ async fn claim_next_import(app: &App) -> Result<Option<ImportRow>> {
         }
         let claimed: Option<ImportRow> = sqlx::query_as(concat!(
             "with target as (
-                 select i.id
+                 select i.id as import_id
                    from workspace_imports i
                   where i.id = $1
                     and (i.status = 'pending' or (i.status = 'running' and i.lease_expires_at <= $2))
@@ -1036,7 +1039,7 @@ async fn claim_next_import(app: &App) -> Result<Option<ImportRow>> {
                     attempts = i.attempts + 1,
                     updated_at = $2
                from target
-              where i.id = target.id
+              where i.id = target.import_id
              returning ",
             import_columns!()
         ))
@@ -1070,12 +1073,12 @@ async fn run_claimed_import(app: App, row: ImportRow, _permit: OwnedSemaphorePer
         };
         if row.attempts > app.imports.options.max_attempts {
             let reason = "This import stopped unexpectedly too many times. Check the archive and continue it when ready.";
-            let _ = mark_failed(&app, row.id, lease_token, reason).await;
+            let _ = mark_failed(&app, row.workspace_id, row.id, lease_token, reason).await;
             app.metrics.record_worker_run(Worker::WorkspaceImports, false);
             return;
         }
         let Some(storage_key) = row.storage_key else {
-            let _ = mark_failed(&app, row.id, lease_token, "The uploaded archive is no longer available.").await;
+            let _ = mark_failed(&app, row.workspace_id, row.id, lease_token, "The uploaded archive is no longer available.").await;
             app.metrics.record_worker_run(Worker::WorkspaceImports, false);
             return;
         };
@@ -1085,6 +1088,7 @@ async fn run_claimed_import(app: App, row: ImportRow, _permit: OwnedSemaphorePer
                 let Some(ref key) = app.secret_key else {
                     let _ = mark_failed(
                         &app,
+                        row.workspace_id,
                         row.id,
                         lease_token,
                         "RIVET_SECRET_KEY is required on the server to decrypt the stored Slack download token.",
@@ -1101,6 +1105,7 @@ async fn run_claimed_import(app: App, row: ImportRow, _permit: OwnedSemaphorePer
                         tracing::warn!(%error, import = %row.id, "couldn't decrypt stored Slack import token");
                         let _ = mark_failed(
                             &app,
+                            row.workspace_id,
                             row.id,
                             lease_token,
                             "Could not decrypt the stored Slack download token. Check RIVET_SECRET_KEY and continue the import.",
@@ -1114,7 +1119,7 @@ async fn run_claimed_import(app: App, row: ImportRow, _permit: OwnedSemaphorePer
             None => None,
         };
 
-        let cursor: ImportCursor = serde_json::from_value(row.cursor_state.0).unwrap_or_default();
+        let cursor = row.cursor_state.0;
         let progress: ImportProgress = serde_json::from_value(row.progress_state.0).unwrap_or_default();
         let report: ImportReport = serde_json::from_value(row.report_state.0).unwrap_or_default();
 
@@ -1145,20 +1150,27 @@ async fn run_claimed_import(app: App, row: ImportRow, _permit: OwnedSemaphorePer
                 app.metrics.record_worker_run(Worker::WorkspaceImports, true);
             }
             Err(ImportStop::InvalidArchive(reason)) => {
-                let _ = mark_failed(&app, job.id, lease_token, &reason).await;
+                let _ = mark_failed(&app, job.workspace, job.id, lease_token, &reason).await;
                 app.metrics.record_worker_run(Worker::WorkspaceImports, true);
             }
             Err(ImportStop::TimeLimitExceeded) => {
                 let limit = format_duration_limit(app.imports.options.max_duration);
                 let reason =
                     format!("This import reached the {limit} time limit for one run. Continue it to pick up from where it stopped.");
-                let _ = mark_failed(&app, job.id, lease_token, &reason).await;
+                let _ = mark_failed(&app, job.workspace, job.id, lease_token, &reason).await;
                 app.metrics.record_worker_run(Worker::WorkspaceImports, true);
             }
             Err(ImportStop::Internal(error)) => {
                 if !app.db.is_closed() {
                     tracing::warn!(%error, import = %job.id, "workspace import failed");
-                    let _ = mark_failed(&app, job.id, lease_token, "The import could not be completed. Continue it to try again.").await;
+                    let _ = mark_failed(
+                        &app,
+                        job.workspace,
+                        job.id,
+                        lease_token,
+                        "The import could not be completed. Continue it to try again.",
+                    )
+                    .await;
                     app.metrics.record_worker_run(Worker::WorkspaceImports, false);
                 }
             }
@@ -1168,11 +1180,12 @@ async fn run_claimed_import(app: App, row: ImportRow, _permit: OwnedSemaphorePer
     .await;
 }
 
-/// Marks a running import `failed` with a plain, user-facing `reason` and clears any stored token.
-async fn mark_failed(app: &App, import_id: ImportId, lease_token: Uuid, reason: &str) -> Result<()> {
+/// Fails the current attempt and announces only data from committed checkpoints.
+async fn mark_failed(app: &App, workspace: WorkspaceId, import_id: ImportId, lease_token: Uuid, reason: &str) -> Result<()> {
+    let mut change = Change::begin_background(app, workspace).await?;
     let now = pg_timestamp(app.now())?;
-    let now_sql = jiff_sqlx::Timestamp::from(now);
-    sqlx::query(
+    // The worker's in-memory cursor may include a batch that rolled back. Read the saved cursor instead.
+    let cursor: Option<sqlx::types::Json<ImportCursor>> = sqlx::query_scalar(
         "update workspace_imports
             set status = 'failed',
                 failure_reason = $3,
@@ -1181,15 +1194,24 @@ async fn mark_failed(app: &App, import_id: ImportId, lease_token: Uuid, reason: 
                 lease_expires_at = null,
                 finished_at = $4,
                 updated_at = $4
-          where id = $1 and status = 'running' and lease_token = $2",
+          where id = $1 and status = 'running' and lease_token = $2 and lease_expires_at > $4
+            and workspace_id = $5
+          returning cursor_state",
     )
     .bind(import_id)
     .bind(lease_token)
     .bind(reason)
-    .bind(now_sql)
-    .execute(&app.db)
+    .bind(jiff_sqlx::Timestamp::from(now))
+    .bind(workspace)
+    .fetch_optional(change.db())
     .await?;
-    Ok(())
+    let Some(cursor) = cursor else {
+        return Ok(());
+    };
+    if cursor.wrote_anything {
+        change.log(Audience::Workspace, &Event::WorkspaceImported).await?;
+    }
+    change.commit().await
 }
 
 /// Returns an interrupted import cleanly to `pending` on graceful server drain so another server
@@ -1203,7 +1225,7 @@ async fn release_to_pending(app: &App, import_id: ImportId, lease_token: Uuid) -
                 lease_expires_at = null,
                 attempts = greatest(attempts - 1, 0),
                 updated_at = $3
-          where id = $1 and status = 'running' and lease_token = $2",
+          where id = $1 and status = 'running' and lease_token = $2 and lease_expires_at > $3",
     )
     .bind(import_id)
     .bind(lease_token)

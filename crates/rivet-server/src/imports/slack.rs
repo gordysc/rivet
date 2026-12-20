@@ -76,7 +76,7 @@ pub(crate) struct ImportCursor {
     /// Next manifest pin index inside the combined manifest pin list.
     #[serde(default)]
     pub pin_index: usize,
-    /// Whether this import inserted at least one new workspace entity (triggers reload on finish).
+    /// Whether a committed batch changed workspace data since the last reload.
     #[serde(default)]
     pub wrote_anything: bool,
 }
@@ -1044,7 +1044,7 @@ async fn run_users_phase(
         let now = pg_timestamp(app.now())?;
         let now_sql = jiff_sqlx::Timestamp::from(now);
         let mut change = Change::begin_background(app, job.workspace).await?;
-        if !verify_running_lease(change.db(), job.id, job.lease_token).await? {
+        if !verify_running_lease(change.db(), app, job).await? {
             change.rollback().await;
             return Err(ImportStop::StoppedOrLost);
         }
@@ -1204,7 +1204,7 @@ async fn run_users_phase(
             state.cursor.phase = ImportPhase::Channels;
             state.progress.phase = ImportPhase::Channels;
         }
-        save_checkpoint(change.db(), app, job, state, now).await?;
+        save_checkpoint(change.db(), app, job, state).await?;
         change.commit().await?;
 
         for (k, v) in new_users {
@@ -1247,7 +1247,7 @@ async fn run_channels_phase(
         let now = pg_timestamp(app.now())?;
         let now_sql = jiff_sqlx::Timestamp::from(now);
         let mut change = Change::begin_background(app, job.workspace).await?;
-        if !verify_running_lease(change.db(), job.id, job.lease_token).await? {
+        if !verify_running_lease(change.db(), app, job).await? {
             change.rollback().await;
             return Err(ImportStop::StoppedOrLost);
         }
@@ -1269,7 +1269,7 @@ async fn run_channels_phase(
                     .fetch_one(change.db())
                     .await?;
                 if exists {
-                    if sync_imported_channel_members(
+                    state.cursor.wrote_anything |= sync_imported_channel_members(
                         change.db(),
                         job.workspace,
                         &state.cursor.slack_team_id,
@@ -1278,11 +1278,7 @@ async fn run_channels_phase(
                         &conv.members,
                         &maps.users,
                     )
-                    .await?
-                        > 0
-                    {
-                        state.cursor.wrote_anything = true;
-                    }
+                    .await?;
                     continue;
                 }
             }
@@ -1306,7 +1302,7 @@ async fn run_channels_phase(
                     .fetch_optional(change.db())
                     .await?;
                 let channel_id = if let Some(id) = existing {
-                    sync_imported_channel_members(
+                    state.cursor.wrote_anything |= sync_imported_channel_members(
                         change.db(),
                         job.workspace,
                         &state.cursor.slack_team_id,
@@ -1351,12 +1347,12 @@ async fn run_channels_phase(
                         &maps.users,
                     )
                     .await?;
+                    state.cursor.wrote_anything = true;
                     state.report.channels_created += 1;
                     id
                 };
                 upsert_mapping(change.db(), job.workspace, &state.cursor.slack_team_id, "channel", &conv.slack_id, channel_id.0).await?;
                 new_channels.push((conv.slack_id.clone(), channel_id));
-                state.cursor.wrote_anything = true;
                 continue;
             }
 
@@ -1373,7 +1369,7 @@ async fn run_channels_phase(
                 Some((existing_id, existing_kind)) if conv.kind == ChannelKind::Public && existing_kind == ChannelKind::Public => {
                     // Only public merges with public by name, keeping existing topic/purpose/archived
                     // untouched and adding only never-imported `(channel, member)` pairs.
-                    sync_imported_channel_members(
+                    state.cursor.wrote_anything |= sync_imported_channel_members(
                         change.db(),
                         job.workspace,
                         &state.cursor.slack_team_id,
@@ -1387,6 +1383,7 @@ async fn run_channels_phase(
                     existing_id
                 }
                 clash => {
+                    state.cursor.wrote_anything = true;
                     let final_name = if clash.is_some() {
                         let existing_names: Vec<String> =
                             sqlx::query_scalar("select name from channels where workspace_id = $1 and kind in ('public', 'private')")
@@ -1445,7 +1442,6 @@ async fn run_channels_phase(
             };
             upsert_mapping(change.db(), job.workspace, &state.cursor.slack_team_id, "channel", &conv.slack_id, channel_id.0).await?;
             new_channels.push((conv.slack_id.clone(), channel_id));
-            state.cursor.wrote_anything = true;
         }
 
         state.cursor.channel_index = end;
@@ -1454,7 +1450,7 @@ async fn run_channels_phase(
             state.cursor.phase = ImportPhase::Messages;
             state.progress.phase = ImportPhase::Messages;
         }
-        save_checkpoint(change.db(), app, job, state, now).await?;
+        save_checkpoint(change.db(), app, job, state).await?;
         change.commit().await?;
 
         for (k, v) in new_channels {
@@ -1556,9 +1552,8 @@ async fn run_messages_phase(
         if !parse_issues.is_empty() {
             // Broken JSON or nesting/length violation in this single day file: record clearly and
             // move on without crashing or holding back other channels.
-            let now = pg_timestamp(app.now())?;
             let mut change = Change::begin_background(app, job.workspace).await?;
-            if !verify_running_lease(change.db(), job.id, job.lease_token).await? {
+            if !verify_running_lease(change.db(), app, job).await? {
                 change.rollback().await;
                 return Err(ImportStop::StoppedOrLost);
             }
@@ -1573,7 +1568,7 @@ async fn run_messages_phase(
                 state.cursor.phase = ImportPhase::Pins;
                 state.progress.phase = ImportPhase::Pins;
             }
-            save_checkpoint(change.db(), app, job, state, now).await?;
+            save_checkpoint(change.db(), app, job, state).await?;
             change.commit().await?;
             if state.record_batch() {
                 return Ok(true);
@@ -1585,9 +1580,8 @@ async fn run_messages_phase(
         day_msgs.sort_by_key(|m| parse_slack_ts(&m.ts).unwrap_or((0, 0)));
 
         if day_msgs.is_empty() {
-            let now = pg_timestamp(app.now())?;
             let mut change = Change::begin_background(app, job.workspace).await?;
-            if !verify_running_lease(change.db(), job.id, job.lease_token).await? {
+            if !verify_running_lease(change.db(), app, job).await? {
                 change.rollback().await;
                 return Err(ImportStop::StoppedOrLost);
             }
@@ -1598,7 +1592,7 @@ async fn run_messages_phase(
                 state.cursor.phase = ImportPhase::Pins;
                 state.progress.phase = ImportPhase::Pins;
             }
-            save_checkpoint(change.db(), app, job, state, now).await?;
+            save_checkpoint(change.db(), app, job, state).await?;
             change.commit().await?;
             if state.record_batch() {
                 return Ok(true);
@@ -1662,14 +1656,12 @@ async fn run_messages_phase(
                             continue;
                         }
 
-                        // When the same Slack file is shared across multiple messages, copy the
-                        // stored object (and thumbnail) into a fresh attachment row so the second
-                        // message keeps its file and never disappears silently.
-                        let mut outcome: Option<FilePrepOutcome> = None;
-                        if !sf.id.is_empty() {
-                            if let Some(prior) = batch_prepared.get(&sf.id) {
-                                outcome = Some(copy_prepared_file(app, prior, sf, now).await);
-                            } else {
+                        let preparation = async {
+                            // Each message needs its own attachment, even when Slack reuses a file.
+                            if !sf.id.is_empty() {
+                                if let Some(prior) = batch_prepared.get(&sf.id) {
+                                    return Ok(copy_prepared_file(app, prior, sf, now).await);
+                                }
                                 let mapped_file: Option<FileId> = sqlx::query_scalar(
                                     "select rivet_id
                                        from import_mappings
@@ -1680,15 +1672,20 @@ async fn run_messages_phase(
                                 .bind(&sf.id)
                                 .fetch_optional(&app.db)
                                 .await?;
-                                if let Some(existing_file_id) = mapped_file {
-                                    outcome = copy_existing_db_file(app, job.workspace, existing_file_id, sf, now).await?;
+                                if let Some(id) = mapped_file
+                                    && let Some(copy) = copy_existing_db_file(app, job.workspace, id, sf, now).await?
+                                {
+                                    return Ok(copy);
                                 }
                             }
-                        }
-
-                        let resolved = match outcome {
-                            Some(out) => out,
-                            None => prepare_one_file(app, job, index, archive_files, sf, limits, &mut state.budget, now).await,
+                            Ok(prepare_one_file(app, job, index, archive_files, sf, limits, &mut state.budget, now).await)
+                        };
+                        let resolved = match prepare_with_lease(app, job, preparation).await {
+                            Ok(outcome) => outcome,
+                            Err(error) => {
+                                release_all_keys(app, &all_claimed_keys).await;
+                                return Err(error);
+                            }
                         };
                         match resolved {
                             FilePrepOutcome::Prepared(pf) => {
@@ -1725,7 +1722,7 @@ async fn run_messages_phase(
                     return Err(err.into());
                 }
             };
-            if !verify_running_lease(change.db(), job.id, job.lease_token).await? {
+            if !verify_running_lease(change.db(), app, job).await? {
                 change.rollback().await;
                 release_all_keys(app, &all_claimed_keys).await;
                 return Err(ImportStop::StoppedOrLost);
@@ -1774,20 +1771,6 @@ async fn run_messages_phase(
                 let edited_at =
                     msg.edited.as_ref().and_then(|e| parse_slack_ts(&e.ts)).map(|(s, u)| timestamp_from_secs_usec(s, u, created_at));
 
-                // Resolve author (human user, bot with shown name, or placeholder unknown user).
-                let author_id = resolve_message_author(
-                    change.db(),
-                    job.workspace,
-                    &state.cursor.slack_team_id,
-                    msg,
-                    maps,
-                    &mut new_users,
-                    &mut new_bots,
-                    &mut state.report,
-                    now,
-                )
-                .await?;
-
                 let (kind, mut text, deleted_at, broadcast) = convert_message_body(msg, maps);
                 if text.chars().count() > MAX_TEXT {
                     text = text.chars().take(MAX_TEXT).collect();
@@ -1812,6 +1795,20 @@ async fn run_messages_phase(
                     );
                     continue;
                 }
+
+                // A skipped message must not create a placeholder author that clients never learn about.
+                let author_id = resolve_message_author(
+                    change.db(),
+                    job.workspace,
+                    &state.cursor.slack_team_id,
+                    msg,
+                    maps,
+                    &mut new_users,
+                    &mut new_bots,
+                    &mut state.report,
+                    now,
+                )
+                .await?;
 
                 // Resolve thread root if this is a reply (`thread_ts` present and distinct from `ts`).
                 let thread_id = if let Some(ref tts) = msg.thread_ts
@@ -2078,7 +2075,11 @@ async fn run_messages_phase(
                 state.cursor.message_index = end;
             }
 
-            save_checkpoint(change.db(), app, job, state, now).await?;
+            if let Err(error) = save_checkpoint(change.db(), app, job, state).await {
+                change.rollback().await;
+                release_all_keys(app, &all_claimed_keys).await;
+                return Err(error);
+            }
             let commit_res = change.commit().await;
             if let Err(err) = commit_res {
                 release_all_keys(app, &all_claimed_keys).await;
@@ -2134,7 +2135,7 @@ async fn run_pins_phase(
 
         let now = pg_timestamp(app.now())?;
         let mut change = Change::begin_background(app, job.workspace).await?;
-        if !verify_running_lease(change.db(), job.id, job.lease_token).await? {
+        if !verify_running_lease(change.db(), app, job).await? {
             change.rollback().await;
             return Err(ImportStop::StoppedOrLost);
         }
@@ -2198,7 +2199,7 @@ async fn run_pins_phase(
             state.cursor.phase = ImportPhase::Finalize;
             state.progress.phase = ImportPhase::Finalize;
         }
-        save_checkpoint(change.db(), app, job, state, now).await?;
+        save_checkpoint(change.db(), app, job, state).await?;
         change.commit().await?;
 
         if done_phase {
@@ -2217,23 +2218,13 @@ async fn run_pins_phase(
 /// Finalizes a completed import inside one short [`Change`]: emits one [`Event::WorkspaceImported`]
 /// when new workspace data was written, marks `completed`, and wipes `encrypted_slack_token`.
 async fn finalize_import(app: &App, job: &ImportJob, state: &mut RunState) -> Result<(), ImportStop> {
-    let now = pg_timestamp(app.now())?;
-    let now_sql = jiff_sqlx::Timestamp::from(now);
     let mut change = Change::begin_background(app, job.workspace).await?;
-    if !verify_running_lease(change.db(), job.id, job.lease_token).await? {
-        change.rollback().await;
-        return Err(ImportStop::StoppedOrLost);
-    }
-
-    if state.cursor.wrote_anything {
-        change.log(Audience::Workspace, &Event::WorkspaceImported).await?;
-    }
-
     let cursor_json = serde_json::to_value(&state.cursor).map_err(|e| ImportStop::Internal(e.into()))?;
     let progress_json = serde_json::to_value(state.progress).map_err(|e| ImportStop::Internal(e.into()))?;
     let report_json = serde_json::to_value(&state.report).map_err(|e| ImportStop::Internal(e.into()))?;
 
-    sqlx::query(
+    let now_sql = jiff_sqlx::Timestamp::from(pg_timestamp(app.now())?);
+    let updated = sqlx::query(
         "update workspace_imports
             set status = 'completed',
                 slack_team_id = $3,
@@ -2245,7 +2236,7 @@ async fn finalize_import(app: &App, job: &ImportJob, state: &mut RunState) -> Re
                 lease_expires_at = null,
                 finished_at = $7,
                 updated_at = $7
-          where id = $1 and status = 'running' and lease_token = $2",
+          where id = $1 and status = 'running' and lease_token = $2 and lease_expires_at > $7",
     )
     .bind(job.id)
     .bind(job.lease_token)
@@ -2257,6 +2248,13 @@ async fn finalize_import(app: &App, job: &ImportJob, state: &mut RunState) -> Re
     .execute(change.db())
     .await?;
 
+    // Only the worker that completed the job may publish the reload.
+    if updated.rows_affected() == 0 {
+        return Err(ImportStop::StoppedOrLost);
+    }
+    if state.cursor.wrote_anything {
+        change.log(Audience::Workspace, &Event::WorkspaceImported).await?;
+    }
     change.commit().await?;
     Ok(())
 }
@@ -2265,25 +2263,65 @@ async fn finalize_import(app: &App, job: &ImportJob, state: &mut RunState) -> Re
 // Database & file helpers
 // -------------------------------------------------------------------------------------------------
 
-/// Checks that `import_id` is still running under `lease_token` inside an active transaction.
-async fn verify_running_lease(db: &mut PgConnection, import_id: ImportId, lease_token: Uuid) -> Result<bool, ImportStop> {
-    let alive: bool =
-        sqlx::query_scalar("select exists(select from workspace_imports where id = $1 and status = 'running' and lease_token = $2)")
-            .bind(import_id)
-            .bind(lease_token)
-            .fetch_one(db)
-            .await?;
+/// Checks ownership before a batch starts. Its checkpoint checks again before commit.
+async fn verify_running_lease(db: &mut PgConnection, app: &App, job: &ImportJob) -> Result<bool, ImportStop> {
+    let alive = sqlx::query_scalar(
+        "select exists(select from workspace_imports
+          where id = $1 and status = 'running' and lease_token = $2 and lease_expires_at > $3)",
+    )
+    .bind(job.id)
+    .bind(job.lease_token)
+    .bind(jiff_sqlx::Timestamp::from(pg_timestamp(app.now())?))
+    .fetch_one(db)
+    .await?;
     Ok(alive)
 }
 
+/// Keeps the same file operation in progress while renewing the lease outside the workspace lock.
+async fn prepare_with_lease(
+    app: &App,
+    job: &ImportJob,
+    preparation: impl Future<Output = Result<FilePrepOutcome, ImportStop>>,
+) -> Result<FilePrepOutcome, ImportStop> {
+    let ttl = app.imports.options.lease_ttl;
+    let interval = SignedDuration::try_from(ttl / 3).unwrap_or(SignedDuration::from_secs(20));
+    let ttl = SignedDuration::try_from(ttl).unwrap_or(SignedDuration::from_secs(60));
+    // Check before each file and every third of a lease during slow transfers.
+    // Pin once so a timer tick never restarts a download. Returning early drops the upload.
+    // The storage sweep can reclaim its key because only a committed batch keeps it.
+    tokio::pin!(preparation);
+    loop {
+        let now = pg_timestamp(app.now())?;
+        let renewed = sqlx::query(
+            "update workspace_imports
+                set lease_expires_at = $3, updated_at = $4
+              where id = $1 and status = 'running' and lease_token = $2 and lease_expires_at > $4",
+        )
+        .bind(job.id)
+        .bind(job.lease_token)
+        .bind(jiff_sqlx::Timestamp::from(now.checked_add(ttl).unwrap_or(now)))
+        .bind(jiff_sqlx::Timestamp::from(now))
+        .execute(&app.db)
+        .await?;
+        if renewed.rows_affected() == 0 {
+            return Err(ImportStop::StoppedOrLost);
+        }
+        tokio::select! {
+            result = &mut preparation => return result,
+            () = app.clock.sleep_until(now.checked_add(interval).unwrap_or(now)) => {}
+        }
+    }
+}
+
 /// Persists cursor, progress, report, and renewed lease expiry atomically inside a batch transaction.
-async fn save_checkpoint(db: &mut PgConnection, app: &App, job: &ImportJob, state: &RunState, now: Timestamp) -> Result<(), ImportStop> {
-    let lease_ttl = SignedDuration::try_from(app.imports.options.lease_ttl).unwrap_or(SignedDuration::from_secs(60));
-    let next_lease = now.checked_add(lease_ttl).unwrap_or(now);
+async fn save_checkpoint(db: &mut PgConnection, app: &App, job: &ImportJob, state: &RunState) -> Result<(), ImportStop> {
     let cursor_json = serde_json::to_value(&state.cursor).map_err(|e| ImportStop::Internal(e.into()))?;
     let progress_json = serde_json::to_value(state.progress).map_err(|e| ImportStop::Internal(e.into()))?;
     let report_json = serde_json::to_value(&state.report).map_err(|e| ImportStop::Internal(e.into()))?;
 
+    let now = pg_timestamp(app.now())?;
+    let lease_ttl = SignedDuration::try_from(app.imports.options.lease_ttl).unwrap_or(SignedDuration::from_secs(60));
+    let next_lease = now.checked_add(lease_ttl).unwrap_or(now);
     let updated = sqlx::query(
         "update workspace_imports
             set slack_team_id = $3,
@@ -2292,7 +2330,7 @@ async fn save_checkpoint(db: &mut PgConnection, app: &App, job: &ImportJob, stat
                 report_state = $6,
                 lease_expires_at = $7,
                 updated_at = $8
-          where id = $1 and status = 'running' and lease_token = $2",
+          where id = $1 and status = 'running' and lease_token = $2 and lease_expires_at > $8",
     )
     .bind(job.id)
     .bind(job.lease_token)
@@ -2359,11 +2397,8 @@ async fn insert_mapping_if_absent(
     Ok(())
 }
 
-/// Adds only `(slack_channel_id, slack_user_id)` pairs that have never been imported before into
-/// `channel_id` with `last_read` at `greatest(c.last_seq, 0)` and `joined_seq` at the workspace's
-/// position, so nothing written before the import shows as new activity. Records each pair in
-/// `import_mappings('channel_member', ...)` so people who later leave or are removed in Rivet are
-/// never added back on a repeat or newer import.
+/// Adds eligible members and returns whether anyone joined the channel.
+/// Guests keep their current memberships. Saving each pair also prevents later imports from adding people back after they leave.
 async fn sync_imported_channel_members(
     db: &mut PgConnection,
     workspace: WorkspaceId,
@@ -2372,7 +2407,7 @@ async fn sync_imported_channel_members(
     channel_id: ChannelId,
     slack_members: &[String],
     user_map: &HashMap<String, MemberId>,
-) -> Result<u64, ImportStop> {
+) -> Result<bool, ImportStop> {
     // Pair each mapped Slack user ID with its Rivet MemberId, deduplicating by Slack user ID.
     let mut pairs: Vec<(String, MemberId)> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
@@ -2385,7 +2420,7 @@ async fn sync_imported_channel_members(
         }
     }
     if pairs.is_empty() {
-        return Ok(0);
+        return Ok(false);
     }
 
     let keys: Vec<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
@@ -2414,22 +2449,24 @@ async fn sync_imported_channel_members(
         }
     }
     if fresh_pairs.is_empty() {
-        return Ok(0);
+        return Ok(false);
     }
 
     fresh_members.sort_unstable();
     fresh_members.dedup();
+    // Check the current role even for saved Slack mappings. Only an explicit invite can expand guest access.
     let added = sqlx::query(
         "insert into channel_members (channel_id, member_id, last_read, joined_seq)
-         select c.id, m, greatest(c.last_seq, 0), w.event_seq
+         select c.id, m.id, greatest(c.last_seq, 0), w.event_seq
            from channels c
            join workspaces w on w.id = c.workspace_id
-          cross join unnest($2::uuid[]) as m
-          where c.id = $1
+           join members m on m.workspace_id = c.workspace_id and m.id = any($2)
+          where c.id = $1 and c.workspace_id = $3 and m.role <> 'guest'
          on conflict (channel_id, member_id) do nothing",
     )
     .bind(channel_id)
     .bind(&fresh_members)
+    .bind(workspace)
     .execute(&mut *db)
     .await?
     .rows_affected();
@@ -2443,7 +2480,7 @@ async fn sync_imported_channel_members(
     for (map_key, member_id) in fresh_pairs {
         insert_mapping_if_absent(db, workspace, slack_team_id, "channel_member", &map_key, member_id.0).await?;
     }
-    Ok(added)
+    Ok(added > 0)
 }
 
 /// Inserts one pin if not already recorded in `import_mappings('pin', ...)` and under [`MAX_PINS`].
