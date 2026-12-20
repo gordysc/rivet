@@ -45,10 +45,14 @@ pub(super) fn transfer(k: &Kit, transfer: &Transfer) -> El {
     let verb = if transfer.export.is_some() { "Downloading" } else { "Uploading" };
     let label =
         if total == 0 { format!("{verb} ZIP…") } else { format!("{verb} ZIP · {} of {}", format_bytes(done), format_bytes(total)) };
-    stack()
-        .key("archive-transfer")
-        .child(bar(k, &label, done, total))
-        .child(line().child(caption(k, &label)).child(widgets::secondary(k, "Cancel transfer", App::cancel_archive).key("archive-cancel")))
+    stack().key("archive-transfer").child(bar(k, &label, done, total)).child(
+        line().child(caption(k, &label)).child(
+            widgets::secondary(k, "Cancel transfer", |app: &mut App| {
+                let _ = crate::actions::data::dispatch_cancel_transfer(app);
+            })
+            .key("archive-cancel"),
+        ),
+    )
 }
 
 /// Shows local date and time together so two requests on the same day are distinguishable.
@@ -165,7 +169,7 @@ fn export_row(app: &App, home: &Home, k: &Kit, job: &WorkspaceExport) -> El {
                         "Rivet discards the unfinished ZIP. You can request another export.",
                         "Cancel export",
                         format!("export-cancel-{export}"),
-                        move |app| app.save_settings(CancelExport { export }),
+                        move |app| app.save_data(CancelExport { export }),
                     );
                 }
             })
@@ -186,7 +190,7 @@ fn export_row(app: &App, home: &Home, k: &Kit, job: &WorkspaceExport) -> El {
             widgets::quiet(k, "Delete", move |app: &mut App| {
                 if let Some(p) = &mut app.workspace_settings {
                     p.ask("Delete export?".into(), detail.clone(), "Delete export", format!("export-delete-{export}"), move |app| {
-                        app.save_settings(DeleteExport { export })
+                        app.save_data(DeleteExport { export })
                     });
                 }
             })
