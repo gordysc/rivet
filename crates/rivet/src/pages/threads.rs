@@ -429,13 +429,10 @@ fn message_snippet(app: &App, home: &Home, message: &Message, is_root: bool, is_
     };
     let when = time::ago(message.created_at, app.now, &app.zone);
 
-    let mut head = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .flex_wrap()
-        .child(text(author_name.to_owned()).font(k.ty.ui_medium).color(k.c.text_base).truncate());
+    let mut head = row().w_full().min_w(0.0).gap(6.0).center_y().flex_wrap().children(
+        (message.deleted || message.kind != rivet_core::message::MessageKind::Action)
+            .then(|| text(author_name.to_owned()).font(k.ty.ui_medium).color(k.c.text_base).truncate()),
+    );
     if is_bot {
         head = head.child(widgets::app_badge(k));
     }
@@ -449,7 +446,7 @@ fn message_snippet(app: &App, home: &Home, message: &Message, is_root: bool, is_
         body = body.child(text("This message was deleted.").font(k.ty.ui).color(k.c.text_muted));
     } else {
         if !message.text.is_empty() {
-            body = body.child(markup::view(k, home, &message.text));
+            body = body.child(markup::message(k, home, message));
         }
         if !message.files.is_empty() {
             let count = message.files.len();

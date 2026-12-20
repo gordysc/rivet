@@ -681,6 +681,11 @@ impl App {
 
     /// Asks confirmation before removing `member` from `channel`, then removes them optimistically.
     pub fn ask_remove_member(&mut self, channel: ChannelId, member: MemberId) {
+        self.ask_remove_member_with(channel, member, move |app| app.remove_channel_member(channel, member));
+    }
+
+    /// Shares the confirmation for removing a member with the composer.
+    pub(crate) fn ask_remove_member_with(&mut self, channel: ChannelId, member: MemberId, confirmed: impl Fn(&mut App) + 'static) {
         let Some(home) = &self.home else { return };
         let Some(ch_name) = home.store.channel(channel).map(|e| e.channel.name.clone()) else { return };
         let who = home.member_name(member).to_owned();
@@ -688,7 +693,7 @@ impl App {
             format!("Remove {who} from #{ch_name}?"),
             "They will lose access to this channel until someone adds them back.",
             "Remove",
-            move |app| app.remove_channel_member(channel, member),
+            confirmed,
         ));
     }
 
@@ -797,16 +802,21 @@ impl App {
 
     /// Asks confirmation before leaving `channel` from the About tab.
     pub fn ask_leave_channel(&mut self, channel: ChannelId) {
+        self.ask_leave_channel_with(channel, move |app| {
+            app.details.close();
+            app.leave_channel(channel);
+        });
+    }
+
+    /// Shares the confirmation for leaving a channel with the composer.
+    pub(crate) fn ask_leave_channel_with(&mut self, channel: ChannelId, confirmed: impl Fn(&mut App) + 'static) {
         let Some(ch) = self.home.as_ref().and_then(|h| h.store.channel(channel)).map(|e| e.channel.clone()) else { return };
         let body = if ch.kind == ChannelKind::Private {
             "You won't be able to see its messages again unless someone adds you back."
         } else {
             "You can rejoin a public channel at any time."
         };
-        self.confirm = Some(Confirm::new(format!("Leave #{}?", ch.name), body, "Leave", move |app| {
-            app.details.close();
-            app.leave_channel(channel);
-        }));
+        self.confirm = Some(Confirm::new(format!("Leave #{}?", ch.name), body, "Leave", confirmed));
     }
 
     /// Asks confirmation before making `channel` private, then applies it optimistically.
@@ -834,12 +844,17 @@ impl App {
 
     /// Asks confirmation before archiving `channel`, then applies it optimistically.
     pub fn ask_archive_channel(&mut self, channel: ChannelId) {
+        self.ask_archive_channel_with(channel, move |app| app.set_channel_archived(channel, true));
+    }
+
+    /// Shares the confirmation for archiving a channel with the composer.
+    pub(crate) fn ask_archive_channel_with(&mut self, channel: ChannelId, confirmed: impl Fn(&mut App) + 'static) {
         let Some(name) = self.home.as_ref().and_then(|h| h.store.channel(channel)).map(|e| e.channel.name.clone()) else { return };
         self.confirm = Some(Confirm::new(
             format!("Archive #{name}?"),
             "Nobody will be able to post new messages or change channel settings. You can unarchive it later.",
             "Archive",
-            move |app| app.set_channel_archived(channel, true),
+            confirmed,
         ));
     }
 
@@ -1677,7 +1692,7 @@ fn pin_card(app: &App, home: &Home, k: &Kit, pin: &Pin, can_unpin: bool, compact
         card = card.child(text("This message was deleted.").font(k.ty.ui).color(k.c.text_faint));
     } else {
         if !msg.text.is_empty() {
-            card = card.child(markup::view(k, home, &msg.text));
+            card = card.child(markup::message(k, home, msg));
         }
         if !msg.files.is_empty() {
             card = card.child(attach::message_files(k, &msg.files, compact));

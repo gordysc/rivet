@@ -379,7 +379,10 @@ pub fn format_notice(home: &Home, message: &Message, reason: NotifyReason, show_
     };
 
     let body = if show_preview {
-        let plain = home.plain(&message.text);
+        let mut plain = home.plain(&message.text);
+        if message.kind == rivet_core::message::MessageKind::Action {
+            plain = format!("{author} {plain}");
+        }
         let compact: String = plain.split_whitespace().collect::<Vec<_>>().join(" ");
         if compact.is_empty() {
             match message.files.len() {

@@ -16,7 +16,7 @@ use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::group::Group;
 use rivet_core::links::{LinkPreview, MessageExpansion, message_links};
 use rivet_core::member::{self, DndSchedule, Member, ScheduledStatus, Status};
-use rivet_core::message::{Anchor, Forwarded, History, HistoryOutput, Message, Post, Reaction};
+use rivet_core::message::{Anchor, Forwarded, History, HistoryOutput, Message, Post, PostKind, Reaction};
 use rivet_core::notify;
 use rivet_core::pins::{self, Pin};
 use rivet_core::reminders::{self, Reminder};
@@ -186,6 +186,8 @@ pub struct PendingSendRecord {
     pub thread: Option<MessageId>,
     /// Whether a thread reply is also posted to the main channel timeline.
     pub broadcast: bool,
+    /// How to display the message before and after delivery.
+    pub kind: PostKind,
     /// Raw markup text originally submitted.
     pub text: String,
     /// Uploaded file IDs attached to this send, in tile order.
@@ -230,6 +232,8 @@ pub struct PendingSend {
     pub thread: Option<MessageId>,
     /// Whether a thread reply is also posted to the main channel timeline.
     pub broadcast: bool,
+    /// How to display the message before and after delivery.
+    pub kind: PostKind,
     /// Raw markup text originally submitted.
     pub text: String,
     /// Uploaded file IDs attached to this send, in tile order.
@@ -1041,6 +1045,8 @@ struct PendingPost {
     thread: Option<MessageId>,
     /// Whether this thread reply is also posted to the main channel timeline.
     broadcast: bool,
+    /// Kept across retries and workspace reloads.
+    kind: PostKind,
     /// Raw text the person typed.
     text: String,
     /// Uploaded file IDs attached to this send, in tile order.
@@ -2051,6 +2057,7 @@ impl Store {
             channel: post.channel,
             thread: post.thread,
             broadcast: post.broadcast,
+            kind: post.kind,
             text: post.text.clone(),
             files: post.files.clone(),
         })
@@ -3343,6 +3350,7 @@ impl Store {
                 channel: post.channel,
                 thread: post.thread,
                 broadcast,
+                kind: post.kind,
                 text: post.text.clone(),
                 files: post.files.clone(),
                 missing_files: false,
@@ -3630,6 +3638,7 @@ impl Store {
                 channel: post.channel,
                 thread: post.thread,
                 broadcast: post.broadcast,
+                kind: post.kind,
                 text: post.text.clone(),
                 files: post.files.clone(),
                 missing_files: post.missing_files,
@@ -3652,6 +3661,7 @@ impl Store {
             channel: post.channel,
             thread: post.thread,
             broadcast: post.broadcast,
+            kind: post.kind,
             text: post.text.clone(),
             files: post.files.clone(),
             missing_files: post.missing_files,
@@ -3693,6 +3703,7 @@ impl Store {
                 channel: post.channel,
                 thread: post.thread,
                 broadcast,
+                kind: post.kind,
                 text: post.text.clone(),
                 files: post.files.clone(),
                 missing_files,
@@ -6292,7 +6303,7 @@ impl Store {
     /// confirmed messages from the current member within `(started_seq, carried_until]` whose
     /// channel, thread, and text match. Live events and HTTP replies still settle by nonce.
     fn reconcile_carried_pending(&mut self, timeline: &Timeline, channel: ChannelId, thread: Option<MessageId>) {
-        let mut candidates: Vec<(u64, Uuid, Option<MessageId>, EventSeq, EventSeq, String, Vec<FileId>)> = self
+        let mut candidates: Vec<_> = self
             .pending
             .iter()
             .filter_map(|(&nonce, p)| {
@@ -6302,7 +6313,7 @@ impl Store {
                         None => p.thread.is_none() || p.broadcast,
                         Some(root) => p.thread == Some(root),
                     };
-                belongs.then(|| (p.order, nonce, p.thread, p.started_seq, until, p.text.clone(), p.files.clone()))
+                belongs.then_some((p.order, nonce, p, until))
             })
             .collect();
         if candidates.is_empty() {
@@ -6312,17 +6323,17 @@ impl Store {
         // Track matched message IDs so two identical pending sends cannot both consume one server message.
         let mut matched_ids = HashSet::new();
         let mut resolved = Vec::new();
-        for (_, nonce, post_thread, started_seq, until, text, files) in candidates {
+        for (_, nonce, post, until) in candidates {
             let found = timeline.confirmed_messages().find(|msg| {
                 !matched_ids.contains(&msg.id)
                     && msg.author == self.me.id
-                    && msg.kind.is_user()
+                    && msg.kind == post.kind.into()
                     && msg.channel == channel
-                    && msg.thread == post_thread
-                    && msg.seq > started_seq
+                    && msg.thread == post.thread
+                    && msg.seq > post.started_seq
                     && msg.seq <= until
-                    && msg.text == text
-                    && msg.files.iter().map(|f| f.id).eq(files.iter().copied())
+                    && msg.text == post.text
+                    && msg.files.iter().map(|f| f.id).eq(post.files.iter().copied())
             });
             if let Some(msg) = found {
                 matched_ids.insert(msg.id);

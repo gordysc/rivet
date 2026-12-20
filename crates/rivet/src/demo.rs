@@ -3394,3 +3394,91 @@ pub fn later_sent_scene(app: &mut App) {
         home.later.sent_hits = hits;
     }
 }
+
+/// A workspace command with a short hint and a named app.
+fn slash_draft(app: &mut App, input: &str) -> Place {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    if let Some(home) = &mut app.home {
+        home.slash.available.push(rivet_core::commands::AvailableCommand {
+            name: "build".into(),
+            description: "Start a build for a branch".into(),
+            usage_hint: "[branch]".into(),
+            source: rivet_core::commands::CommandSource::App { app_id: BotAppId(id(7, 1)), app_name: "Build Bot".into() },
+        });
+        home.slash.available.sort_by(|a, b| a.name.cmp(&b.name));
+        home.slash.loaded = true;
+        home.drafts.insert(place, TextEdit::new(input));
+        home.focus(place);
+    }
+    place
+}
+
+/// All commands, including a workspace app.
+pub fn slash_menu_scene(app: &mut App) {
+    slash_draft(app, "/");
+}
+
+/// A command menu narrowed to one app.
+pub fn slash_filtered_scene(app: &mut App) {
+    slash_draft(app, "/bu");
+}
+
+/// A command waiting for the app's answer.
+pub fn slash_running_scene(app: &mut App) {
+    let place = slash_draft(app, "/build main");
+    if let Some(home) = &mut app.home {
+        home.slash.running.insert(place);
+    }
+}
+
+/// A reminder with an uncertain time.
+pub fn slash_error_scene(app: &mut App) {
+    let place = slash_draft(app, "/remind me to check the build later");
+    app.send(place);
+}
+
+/// An action in the current channel.
+pub fn slash_action_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let mut action = message(92, LAUNCH, TOMAS, 1, "starts the final build :ship_it:");
+        action.kind = MessageKind::Action;
+        action.seq = EventSeq(1001);
+        home.store.apply(action.seq, Event::MessagePosted { message: action, mentions: Mentions::default(), nonce: None });
+    }
+    app.changed();
+}
+
+/// Loads the Build Bot's command settings for a snapshot.
+fn command_settings(app: &mut App, empty: bool, edit: bool) {
+    let mut apps = demo_apps();
+    apps[0].scopes = vec![BotScope::Commands, BotScope::Interactions];
+    let command = (!empty).then(|| rivet_core::commands::AppCommand {
+        id: rivet_core::AppCommandId(id(17, 1)),
+        app: apps[0].id,
+        name: "build".into(),
+        description: "Start a build for a branch".into(),
+        usage_hint: "[branch]".into(),
+        url: "https://build.example.com/commands".into(),
+        created_by: member_id(MAYA),
+        created_at: ago(15),
+        updated_at: ago(10),
+    });
+    if let Some(home) = &mut app.home {
+        home.apps.show_commands_demo(apps, command, edit);
+    }
+}
+
+/// A registered command and an interaction URL.
+pub fn apps_commands_scene(app: &mut App) {
+    command_settings(app, false, false);
+}
+
+/// An existing command open for editing.
+pub fn apps_command_form_scene(app: &mut App) {
+    command_settings(app, false, true);
+}
+
+/// An app before it has registered any commands.
+pub fn apps_commands_empty_scene(app: &mut App) {
+    command_settings(app, true, false);
+}

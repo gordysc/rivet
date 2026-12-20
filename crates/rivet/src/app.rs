@@ -182,6 +182,8 @@ pub struct Home {
     pub drafts: HashMap<Place, TextEdit>,
     /// Per-place suggestion popup and inline link form state.
     pub composers: HashMap<Place, ComposerState>,
+    /// Available commands and pending requests belong to this workspace.
+    pub(crate) slash: crate::slash::Commands,
     /// Staged composer file attachments, drop-hover state, and pending-send files.
     pub attach: AttachState,
     /// Bounded workspace file preview caches, active downloads, origin index, and file viewer.
@@ -222,7 +224,7 @@ pub struct Home {
     /// Pending jump from a `rivet://` link waiting for `messages.history` to load around the message.
     pub(crate) pending_jump: Option<JumpTarget>,
     /// When the server was last told that the reader is writing, and where.
-    typing_told: Option<(Place, Timestamp)>,
+    pub(crate) typing_told: Option<(Place, Timestamp)>,
     /// Reads sent and not yet confirmed, so that each is sent once.
     pub(crate) read_told: HashMap<ChannelId, EventSeq>,
     /// Exponential backoff per channel after failed `channels.markRead` calls.
@@ -263,6 +265,7 @@ impl Home {
             thread: None,
             drafts: HashMap::new(),
             composers: HashMap::new(),
+            slash: Default::default(),
             attach: AttachState::default(),
             files: FilesState::new(),
             link_previews: PreviewImageCache::new(),
@@ -1058,6 +1061,7 @@ impl App {
                 self.cache_boot(false);
                 self.load_if_empty();
                 self.on_gateway_online();
+                self.refresh_commands();
                 self.flush_outbox();
                 if self.workspaces.is_empty() && self.account.is_some() {
                     self.refresh_account_silently();
@@ -1158,6 +1162,7 @@ impl App {
                 self.on_gateway_event_status(seq, &notify_event);
                 if apps_may_have_changed {
                     self.on_apps_workspace_event();
+                    self.refresh_commands();
                 }
             }
             Update::Reload => self.reload_workspace(),
@@ -1991,12 +1996,25 @@ impl App {
     /// the composer as waiting and sends automatically once they finish. If any upload failed,
     /// nothing is sent and nothing is lost.
     pub fn send(&mut self, place: Place) {
+        let Some(home) = &self.home else { return };
+        if home.later.is_scheduling(place) || home.slash.running.contains(&place) {
+            return;
+        }
+        if home.drafts.get(&place).is_some_and(|d| d.text.starts_with('/')) {
+            self.run_slash(place);
+        } else {
+            self.send_as(place, None);
+        }
+    }
+
+    /// Queues the current draft, optionally replacing its text with a command's result.
+    pub(crate) fn send_as(&mut self, place: Place, replacement: Option<(rivet_core::message::PostKind, String)>) {
         let now = self.now;
         let Some(home) = &mut self.home else { return };
         if home.later.is_scheduling(place) {
             return;
         }
-        let raw = compose::to_markup(home.draft(place));
+        let (kind, raw) = replacement.unwrap_or_else(|| (Default::default(), compose::to_markup(home.draft(place))));
         let text = raw.trim().to_owned();
         let has_files = home.attach.has_files(place);
         if text.is_empty() && !has_files {
@@ -2045,16 +2063,7 @@ impl App {
             home.manual_unread.remove(&place.channel);
         }
         let nonce = Uuid::new_v4();
-        let post = Post {
-            channel: place.channel,
-            text,
-            thread: place.thread,
-            broadcast,
-            nonce,
-            files: file_ids,
-            kind: Default::default(),
-            blocks: Vec::new(),
-        };
+        let post = Post { channel: place.channel, text, thread: place.thread, broadcast, nonce, files: file_ids, kind, blocks: Vec::new() };
         home.attach.record_pending(nonce, files);
         home.store.post_started(&post, now);
         if let Some(transcript) = home.transcript_at(place) {
