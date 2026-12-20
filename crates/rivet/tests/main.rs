@@ -38,6 +38,7 @@ register_test_modules!(
     groups,
     later,
     link_previews,
+    lists,
     mcp,
     message_actions,
     notifications,

@@ -10,15 +10,15 @@ use rivet_core::lists::{Field, FieldValue, ListAccess, ListComment, ListDetail, 
 use rivet_core::{ChannelId, EventSeq, ListCommentId, ListId, ListItemId, OptionId};
 
 /// Maximum list metadata records retained in memory; older untouched entries are evicted LRU.
-pub const MAX_CACHED_LISTS: usize = 200;
+pub const MAX_CACHED_LISTS: usize = rivet_core::lists::MAX_LISTS_PER_WORKSPACE;
 /// Maximum full list bodies (fields, views, items, comments) kept open in memory at once.
 pub const MAX_OPEN_LIST_BODIES: usize = 8;
-/// Maximum items cached inside one open list body; excess items are evicted LRU.
+/// Maximum rows per background list. The foreground list can hold every row the server permits.
 pub const MAX_CACHED_ITEMS_PER_LIST: usize = 500;
 /// Maximum item comment threads cached inside one open list body.
 pub const MAX_COMMENT_THREADS_PER_LIST: usize = 16;
 /// Maximum comments retained per cached item thread, keeping the newest tail.
-pub const MAX_CACHED_COMMENTS_PER_ITEM: usize = 100;
+pub const MAX_CACHED_COMMENTS_PER_ITEM: usize = rivet_core::lists::MAX_COMMENTS_PER_ITEM;
 /// Maximum list-removal tombstones retained to block stale HTTP snapshots from reviving deleted lists.
 pub const MAX_REMOVED_LIST_TOMBSTONES: usize = 256;
 
@@ -64,6 +64,8 @@ struct CachedComments {
 /// Full cached body (schema, views, items and comments) for one open list.
 #[derive(Clone, Debug)]
 struct ListBody {
+    /// The foreground list keeps every loaded page while the reader scrolls back.
+    foreground: bool,
     /// Fields in display order.
     fields: Vec<Field>,
     /// Saved views in display order.
@@ -98,6 +100,18 @@ pub(crate) struct ListStore {
 }
 
 impl ListStore {
+    /// Give just the visible list space for all its rows. Drop excess background bodies in one pass.
+    pub(crate) fn focus(&mut self, list: Option<ListId>) {
+        self.bodies.retain(|id, body| {
+            body.foreground = Some(*id) == list;
+            body.foreground || body.items.len() <= MAX_CACHED_ITEMS_PER_LIST
+        });
+        if let Some(id) = list {
+            let tick = self.next_tick();
+            self.open_body(id, tick).foreground = true;
+        }
+    }
+
     /// Advances and returns the monotonic LRU counter.
     fn next_tick(&mut self) -> u64 {
         self.tick = self.tick.saturating_add(1);
@@ -379,11 +393,12 @@ impl ListStore {
     fn open_body(&mut self, list: ListId, touched: u64) -> &mut ListBody {
         if self.bodies.len() >= MAX_OPEN_LIST_BODIES
             && !self.bodies.contains_key(&list)
-            && let Some((&oldest, _)) = self.bodies.iter().min_by_key(|(_, body)| body.touched)
+            && let Some((&oldest, _)) = self.bodies.iter().filter(|(_, body)| !body.foreground).min_by_key(|(_, body)| body.touched)
         {
             self.bodies.remove(&oldest);
         }
         self.bodies.entry(list).or_insert_with(|| ListBody {
+            foreground: false,
             fields: Vec::new(),
             views: Vec::new(),
             fields_seq: EventSeq::ZERO,
@@ -442,6 +457,11 @@ impl ListStore {
         let mut out: Vec<&WorkList> = self.lists.values().map(|c| &c.list).collect();
         out.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
         out
+    }
+
+    /// Returns whether `id` was removed by a gateway event and not restored since.
+    pub(crate) fn is_removed(&self, id: ListId) -> bool {
+        self.removed_at.contains_key(&id)
     }
 
     /// Looks up one cached [`WorkList`] by ID.
@@ -511,9 +531,10 @@ fn reconcile_values(item: &mut ListItem, fields: &[Field]) {
     });
 }
 
-/// Evicts least-recently-touched items inside `body` while over [`MAX_CACHED_ITEMS_PER_LIST`].
+/// Evicts the least recently touched rows over the current foreground or background limit.
 fn enforce_item_cap(body: &mut ListBody) {
-    while body.items.len() > MAX_CACHED_ITEMS_PER_LIST {
+    let limit = if body.foreground { rivet_core::lists::MAX_ITEMS_PER_LIST } else { MAX_CACHED_ITEMS_PER_LIST };
+    while body.items.len() > limit {
         let oldest = body.items.iter().min_by_key(|(_, c)| c.touched).map(|(&id, _)| id);
         if let Some(evict) = oldest {
             body.items.remove(&evict);

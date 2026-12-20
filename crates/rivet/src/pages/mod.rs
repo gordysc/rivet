@@ -16,6 +16,7 @@ pub mod files;
 pub mod forward;
 pub mod groups;
 pub mod later;
+pub(crate) mod lists;
 pub mod message_actions;
 pub mod notifications;
 pub mod preferences;

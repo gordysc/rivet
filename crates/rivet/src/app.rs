@@ -503,6 +503,8 @@ impl Names for Home {
 
 /// The whole app.
 pub struct App {
+    /// Workspace list navigation and drafts, separate from live server values.
+    pub(crate) lists: crate::pages::lists::Lists,
     /// Where calls go.
     pub backend: Backend,
     /// What's kept between runs.
@@ -641,6 +643,7 @@ impl App {
             directory: DirectoryState::default(),
             file_browser: FileBrowserState::default(),
             workspace_settings: None,
+            lists: Default::default(),
             inspector_over_utility: false,
             sidebar: PaneState::new(304.0).range(240.0, 420.0),
             pane: PaneState::new(400.0).range(320.0, 640.0),
@@ -725,6 +728,11 @@ impl App {
     /// people directory, file browser, Activity, Threads, or Later) instead of a conversation.
     #[must_use]
     pub fn showing_utility_page(&self) -> bool {
+        self.lists.open || self.other_utility_page()
+    }
+
+    /// Another destination takes the place of Lists.
+    fn other_utility_page(&self) -> bool {
         self.search.is_page()
             || self.browser.is_page()
             || self.directory.open
@@ -744,6 +752,7 @@ impl App {
     pub fn has_blocking_dialog(&self) -> bool {
         self.confirm.is_some()
             || (self.account.is_some() && self.sign_in.invite.is_some())
+            || self.lists.blocking()
             || self.settings_dialog_open()
             || self.invite.is_some()
             || self.preferences_open.is_some()
@@ -778,6 +787,9 @@ impl App {
     /// Brings what pages derive up to date, and marks what's been seen as read. Call it last in any
     /// handler that changed something; it's cheap when nothing did.
     pub fn changed(&mut self) {
+        if self.lists.open && self.other_utility_page() {
+            self.leave_lists();
+        }
         if let Some(home) = &mut self.home
             && home.archive.as_ref().is_some_and(|t| t.role != home.store.me().role || !crate::workspace_settings::allowed(home, self.now))
         {
@@ -1093,6 +1105,9 @@ impl App {
             self.on_workspace_reloaded_status();
             self.on_workspace_reloaded_files();
             self.refresh_settings_access();
+            if self.lists.open {
+                self.refresh_lists();
+            }
         }
         if had_cache {
             // A fresh `workspaces.boot` may have jumped over missed events; clear stale cached
@@ -1160,6 +1175,7 @@ impl App {
                 if threads_open {
                     self.refresh_threads();
                 }
+                self.reconnect_lists();
             }
             Update::Offline { .. } => {
                 home.connection = Connection::Offline;
@@ -1240,6 +1256,9 @@ impl App {
                 self.react_to(applied.clone());
                 self.sync_bookmarks();
                 self.settings_event(&notify_event);
+                if applied.applied {
+                    self.lists_event(&notify_event);
+                }
                 self.on_files_gateway_event(&notify_event, prev_message_files);
                 // An access change can cancel the first search before the tab has any results.
                 if sent_loading
@@ -1367,6 +1386,7 @@ impl App {
     ///
     /// Call this before another workspace takes its place, so none of it stays on screen there.
     pub(crate) fn close_workspace_pages(&mut self) {
+        self.leave_lists();
         if let Some(home) = &mut self.home {
             home.reset_bookmarks();
         }
@@ -1618,6 +1638,8 @@ impl App {
             return;
         };
         let last_read = entry.membership.last_read;
+        self.lists = Default::default();
+        home.store.focus_list(None);
         home.later.open = false;
         home.later.schedule_menu = None;
         home.activity.close();
@@ -1719,6 +1741,8 @@ impl App {
         home.editing = None;
         home.message_menu = None;
         home.emoji_picker = None;
+        self.lists = Default::default();
+        home.store.focus_list(None);
         home.later.open = false;
         home.later.schedule_menu = None;
         home.activity.close();
@@ -1874,6 +1898,8 @@ impl App {
             self.flush_draft(prev);
         }
         if let Some(home) = &mut self.home {
+            self.lists = Default::default();
+            home.store.focus_list(None);
             home.later.open = false;
             home.later.schedule_menu = None;
             home.activity.close();
@@ -2840,6 +2866,9 @@ impl App {
         if self.close_groups_manager_top(tx) {
             return true;
         }
+        if self.lists.blocking() {
+            return self.close_list_layer(tx);
+        }
         if self.home.as_mut().is_some_and(|home| home.later.close_top_dialog()) {
             return true;
         }
@@ -2900,6 +2929,9 @@ impl App {
         if self.workspace_settings.is_some() && !self.inspector_visible() {
             self.close_settings_layer(tx);
             return true;
+        }
+        if self.lists.open && !self.inspector_visible() {
+            return self.close_list_layer(tx);
         }
         if self.close_composer_overlays(tx) {
             return true;

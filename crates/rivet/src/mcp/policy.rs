@@ -1,10 +1,10 @@
 //! Local decisions, the single effect check, and the view of Rivet that agents may see.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use rivet_core::{AccountId, ChannelId, MessageId, WorkspaceId};
+use rivet_core::{AccountId, ChannelId, ListId, MessageId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -121,6 +121,14 @@ impl Target {
         }
     }
 
+    /// Whether this fresh target is the one that a call started with.
+    ///
+    /// Another answer can name the channel of a document while the call runs. The channel is then
+    /// new here, but the destination is the same. [`Book::target`] has checked that channel.
+    pub(super) fn continues(self, start: Self) -> bool {
+        self == start || (start.channel.is_none() && Self { channel: None, ..self } == start)
+    }
+
     /// Prefer the actual result, including the first matching message in a page.
     pub(super) fn result(mut self, data: &Value) -> Self {
         self.member = field(&data["member"], "id");
@@ -161,6 +169,7 @@ impl Target {
             &data["post"],
             &data["pins"][0]["message"],
             &data["shares"][0],
+            &data["list"],
             data,
         ]
         .into_iter()
@@ -174,6 +183,13 @@ impl Target {
         self
     }
 }
+
+/// Arguments that name a document with contents of its own.
+const DOCUMENTS: [&str; 1] = ["list"];
+/// Reads whose answer names the document's channel, so the answer itself can be checked.
+const DOCUMENT_READS: [&str; 1] = ["lists.get"];
+/// Most documents to remember. After that, an agent must read a document again first.
+const MAX_OWNERS: usize = 4096;
 
 /// Local settings and the last 100 successful actions. No tool serializes this type.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -189,6 +205,10 @@ pub(crate) struct Book {
     pub download_folder: Option<PathBuf>,
     /// Newest first.
     pub history: VecDeque<Entry>,
+    /// The channel of each document that an agent was shown, or `None` for one outside a channel.
+    /// Requests for the contents of a document name only the document.
+    #[serde(skip)]
+    owners: HashMap<Uuid, Option<ChannelId>>,
 }
 
 impl Book {
@@ -208,6 +228,32 @@ impl Book {
             || field::<WorkspaceId>(args, "workspace").is_some_and(|w| self.workspaces.contains(&w))
         {
             return None;
+        }
+        if let Some(document) = DOCUMENTS.iter().find_map(|key| field::<Uuid>(args, key)) {
+            let home = app.home.as_ref()?;
+            if home.store.is_list_removed(ListId(document)) {
+                return None;
+            }
+            match self.owner(app, document) {
+                Some(Some(channel)) => {
+                    // Bind the owning channel to the target and check current access even when no
+                    // channel is excluded, so losing the channel blocks in-flight reads.
+                    if self.channels.contains(&channel)
+                        || home.store.channel(channel).is_none()
+                        || !super::visible(app, target.workspace, Some(channel))
+                    {
+                        return None;
+                    }
+                    target.channel.get_or_insert(channel);
+                }
+                Some(None) => {}
+                None if DOCUMENT_READS.contains(&spec.name) => {}
+                // Refuse unknown documents when channels are excluded because item and comment
+                // replies do not include the owning channel. Allow direct reads by ID when nothing
+                // is excluded so normal agent workflows do not require an extra `lists.get` first.
+                None if !self.channels.is_empty() => return None,
+                None => {}
+            }
         }
         if spec.name == "messages.link" {
             // The action can construct a URL for any ID. Unknown and excluded IDs must both fail.
@@ -264,6 +310,30 @@ impl Book {
             return None;
         }
         Some(target)
+    }
+
+    /// The channel of a document, or `None` if neither the window nor an agent has seen it.
+    fn owner(&self, app: &App, document: Uuid) -> Option<Option<ChannelId>> {
+        let shown = app.home.as_ref().and_then(|home| home.store.list(ListId(document))).map(|list| list.channel);
+        shown.or_else(|| self.owners.get(&document).copied())
+    }
+
+    /// Remembers the channels of the documents in an answer, before hidden ones are removed.
+    pub(super) fn learn(&mut self, data: &Value) {
+        let mut note = |row: &Value| {
+            if let Some(id) = field::<Uuid>(row, "id") {
+                if self.owners.len() >= MAX_OWNERS {
+                    self.owners.clear();
+                }
+                self.owners.insert(id, field(row, "channel"));
+            }
+        };
+        for key in DOCUMENTS {
+            note(&data[key]);
+        }
+        for row in data["lists"].as_array().into_iter().flatten() {
+            note(&row["list"]);
+        }
     }
 
     /// Omit hidden records as a unit so their sibling fields cannot identify the conversation.

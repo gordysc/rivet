@@ -465,7 +465,7 @@ fn finish(app: &mut App, mut pending: Pending) {
     if !app.preferences.mcp
         || !live(job)
         || grant.map(|(_, level)| level) != Some(pending.level)
-        || app.agents.book.target(app, job.spec, &job.arguments) != Some(pending.target)
+        || !app.agents.book.target(app, job.spec, &job.arguments).is_some_and(|now| now.continues(pending.target))
     {
         if let Some(id) = pending.id {
             if let Some(transfer) = app.actions.cancel(id) {
@@ -488,10 +488,17 @@ fn finish(app: &mut App, mut pending: Pending) {
         }
         Err(_) => return,
     };
+    if let Ok(value) = &result {
+        app.agents.book.learn(value);
+    }
     let result = result.and_then(|value| {
+        // Re-check the target after learning any document owner from the answer so a first-use
+        // `lists.get` cannot release a list whose channel was excluded or lost in flight.
+        let resolved = app.agents.book.target(app, job.spec, &job.arguments).ok_or_else(missing)?;
+        pending.target = resolved;
         let mut data = app.agents.book.visible(value)?;
         if job.spec.effect == Effect::Read {
-            pending.page.present(app, pending.target, job.spec.name, &mut data)?;
+            pending.page.present(app, resolved, job.spec.name, &mut data)?;
         }
         app.agents.book.visible(data)
     });

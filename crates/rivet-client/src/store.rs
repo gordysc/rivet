@@ -1576,6 +1576,11 @@ impl Store {
         self.emoji_version
     }
 
+    /// Keeps all loaded pages for one foreground list. Pass `None` when the reader leaves it.
+    pub fn focus_list(&mut self, list: Option<ListId>) {
+        self.lists.focus(list);
+    }
+
     /// Cached work-tracking lists ordered newest first.
     #[must_use]
     pub fn lists(&self) -> Vec<&WorkList> {
@@ -1586,6 +1591,12 @@ impl Store {
     #[must_use]
     pub fn list(&self, id: ListId) -> Option<&WorkList> {
         self.lists.list(id)
+    }
+
+    /// Returns whether a gateway event removed `id` and no newer update restored it.
+    #[must_use]
+    pub fn is_list_removed(&self, id: ListId) -> bool {
+        self.lists.is_removed(id)
     }
 
     /// Returns the caller's last-known [`ListAccess`] for `id`, if loaded.

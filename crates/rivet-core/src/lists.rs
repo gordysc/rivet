@@ -134,6 +134,7 @@ const fn default_comment_page() -> u32 {
 // ---------------------------------------------------------------------------
 
 /// Metadata for a work-tracking list, independent of who views it.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkList {
     /// The list's ID.
@@ -155,12 +156,15 @@ pub struct WorkList {
     #[serde(default)]
     pub archived: bool,
     /// When the list was created.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When the list metadata last changed.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
 }
 
 /// Effective permission level a caller holds on a list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ListAccess {
@@ -173,6 +177,7 @@ pub enum ListAccess {
 }
 
 /// Permission level granted by a share on a standalone list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -184,6 +189,7 @@ pub enum ShareAccess {
 }
 
 /// Who a standalone list share grants access to.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum ShareTarget {
@@ -194,6 +200,7 @@ pub enum ShareTarget {
 }
 
 /// One share record on a standalone list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListShare {
     /// The list being shared.
@@ -205,12 +212,15 @@ pub struct ListShare {
     /// Who granted or last updated the share.
     pub shared_by: MemberId,
     /// When the share was created.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When the share last changed.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
 }
 
 /// Summary row returned by `lists.list`, pairing a [`WorkList`] with the caller's access level.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListSummary {
     /// The list metadata.
@@ -220,6 +230,7 @@ pub struct ListSummary {
 }
 
 /// Full metadata, fields and saved views for one list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ListDetail {
     /// The list metadata.
@@ -235,6 +246,7 @@ pub struct ListDetail {
 }
 
 /// The fixed type of a column on a list. Cannot change after creation.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -262,6 +274,7 @@ pub enum FieldKind {
 }
 
 /// Named colour palette for choice options.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -290,6 +303,7 @@ pub enum OptionColor {
 }
 
 /// One selectable option on a [`FieldKind::SingleChoice`] or [`FieldKind::MultiChoice`] field.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChoiceOption {
     /// The option's ID.
@@ -303,6 +317,7 @@ pub struct ChoiceOption {
 }
 
 /// Input specification for creating one choice option alongside a new choice field.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewOption {
     /// Display label, up to [`MAX_OPTION_NAME`] characters.
@@ -313,6 +328,7 @@ pub struct NewOption {
 }
 
 /// One typed column on a list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Field {
     /// The field's ID.
@@ -334,6 +350,7 @@ pub struct Field {
 }
 
 /// A validated link cell value containing an `http`/`https` URL and an optional label.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkValue {
     /// Target `http://` or `https://` URL.
@@ -344,6 +361,7 @@ pub struct LinkValue {
 }
 
 /// One typed cell value stored on a [`ListItem`] for a [`Field`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum FieldValue {
@@ -356,7 +374,7 @@ pub enum FieldValue {
     /// Boolean value for [`FieldKind::Checkbox`].
     Checkbox(bool),
     /// Calendar date value for [`FieldKind::Date`].
-    Date(Date),
+    Date(#[cfg_attr(feature = "schema", schemars(with = "String"))] Date),
     /// Assigned workspace member IDs for [`FieldKind::Person`].
     Person(Vec<MemberId>),
     /// Selected option ID for [`FieldKind::SingleChoice`].
@@ -389,6 +407,7 @@ impl FieldValue {
 }
 
 /// One row or subitem in a work-tracking list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ListItem {
     /// The item's ID.
@@ -407,6 +426,7 @@ pub struct ListItem {
     pub completed: bool,
     /// When the item was marked completed, if it is completed.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub completed_at: Option<Timestamp>,
     /// Who marked the item completed, if known.
     #[serde(default)]
@@ -423,12 +443,15 @@ pub struct ListItem {
     /// Who created this item.
     pub created_by: MemberId,
     /// When this item was created.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When this item or any of its field values last changed.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
 }
 
 /// One comment in an item's discussion thread.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListComment {
     /// The comment's ID.
@@ -444,13 +467,16 @@ pub struct ListComment {
     /// Comment body text.
     pub text: String,
     /// When the comment was posted.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When the comment was last edited, if ever.
     #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub edited_at: Option<Timestamp>,
 }
 
 /// Layout style of a saved view.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -463,6 +489,7 @@ pub enum ViewKind {
 }
 
 /// One filter condition saved on a view or passed directly to `lists.listItems`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ItemFilter {
@@ -509,9 +536,11 @@ pub enum ItemFilter {
         field: FieldId,
         /// Optional inclusive start date.
         #[serde(default)]
+        #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
         from: Option<Date>,
         /// Optional inclusive end date.
         #[serde(default)]
+        #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
         to: Option<Date>,
     },
     /// Match items whose `person` field includes `member`.
@@ -531,6 +560,7 @@ pub enum ItemFilter {
 }
 
 /// What a list's items are sorted by.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SortTarget {
@@ -553,6 +583,7 @@ pub enum SortTarget {
 }
 
 /// Sort direction for [`ItemSort`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SortDirection {
@@ -564,6 +595,7 @@ pub enum SortDirection {
 }
 
 /// Sort specification saved on a view or passed to `lists.listItems`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ItemSort {
     /// Built-in column or typed field to sort by.
@@ -575,6 +607,7 @@ pub struct ItemSort {
 }
 
 /// Board column filter for paging one column of a board view.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GroupFilter {
@@ -593,6 +626,7 @@ pub enum GroupFilter {
 }
 
 /// A saved table or board view on a list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ListView {
     /// The view's ID.
@@ -620,12 +654,15 @@ pub struct ListView {
     /// Who created the view.
     pub created_by: MemberId,
     /// When the view was created.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When the view last changed.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
 }
 
 /// How [`UpdateView`] changes an optional field such as `group_by` or `sort`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", content = "value", rename_all = "snake_case")]
 pub enum OptionalChange<T> {
@@ -639,6 +676,7 @@ pub enum OptionalChange<T> {
 }
 
 /// How [`MoveItem`] changes an item's parent relationship.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", content = "parent", rename_all = "snake_case")]
 pub enum ParentChange {
@@ -656,6 +694,7 @@ pub enum ParentChange {
 // ---------------------------------------------------------------------------
 
 /// Built-in starter templates for creating new lists.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ListTemplateKind {
@@ -668,6 +707,7 @@ pub enum ListTemplateKind {
 }
 
 /// One field definition inside a built-in [`ListTemplate`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateField {
     /// Column name.
@@ -683,6 +723,7 @@ pub struct TemplateField {
 }
 
 /// One default view definition inside a built-in [`ListTemplate`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TemplateView {
     /// View tab name.
@@ -695,6 +736,7 @@ pub struct TemplateView {
 }
 
 /// Description and schema blueprint for one built-in list template.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListTemplate {
     /// Template identifier to pass in [`Create::template`].
@@ -1292,11 +1334,13 @@ pub fn even_ranks(count: usize) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 /// Lists the built-in starter templates available when creating a list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ListTemplates {}
 method!(ListTemplates, "lists.listTemplates" => ListTemplatesOutput);
 
 /// Built-in templates returned by `lists.listTemplates`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListTemplatesOutput {
     /// Starter templates in display order.
@@ -1304,6 +1348,7 @@ pub struct ListTemplatesOutput {
 }
 
 /// Creates a new standalone or channel-owned list, optionally seeded from a built-in template.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Create {
     /// Display name. When empty and `template` is set, the template's default name is used.
@@ -1325,6 +1370,7 @@ pub struct Create {
 method!(Create, "lists.create" => ListDetail);
 
 /// Fetches one list's metadata, caller access level, fields and saved views.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Get {
     /// The list to load.
@@ -1333,6 +1379,7 @@ pub struct Get {
 method!(Get, "lists.get" => ListDetail);
 
 /// Lists one page of work-tracking lists visible to the caller, newest first.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct List {
     /// Optional channel filter. When set, returns only lists owned by or shared with that channel.
@@ -1351,6 +1398,7 @@ pub struct List {
 method!(List, "lists.list" => ListOutput);
 
 /// One page of lists visible to the caller.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListOutput {
     /// Lists matching the query, newest first.
@@ -1362,6 +1410,7 @@ pub struct ListOutput {
 }
 
 /// Updates a list's name, emoji or description. `None` leaves a field unchanged.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Update {
     /// The list to change.
@@ -1379,6 +1428,7 @@ pub struct Update {
 method!(Update, "lists.update" => WorkList);
 
 /// Archives a list, making it read-only until unarchived.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Archive {
     /// The list to archive.
@@ -1387,6 +1437,7 @@ pub struct Archive {
 method!(Archive, "lists.archive" => WorkList);
 
 /// Reopens an archived list for editing.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Unarchive {
     /// The list to unarchive.
@@ -1395,6 +1446,7 @@ pub struct Unarchive {
 method!(Unarchive, "lists.unarchive" => WorkList);
 
 /// Permanently deletes a list and all of its fields, views, items and comments.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Delete {
     /// The list to delete.
@@ -1403,6 +1455,7 @@ pub struct Delete {
 method!(Delete, "lists.delete" => Empty);
 
 /// Duplicates a readable list's fields, options, views and optionally its items into a new list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Duplicate {
     /// Source list to copy from.
@@ -1420,6 +1473,7 @@ pub struct Duplicate {
 method!(Duplicate, "lists.duplicate" => ListDetail);
 
 /// Shares a standalone list with a workspace member or channel, or updates an existing share.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Share {
     /// Standalone list to share.
@@ -1432,6 +1486,7 @@ pub struct Share {
 method!(Share, "lists.share" => ListShare);
 
 /// Removes a member or channel share from a standalone list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Unshare {
     /// Standalone list to unshare.
@@ -1442,6 +1497,7 @@ pub struct Unshare {
 method!(Unshare, "lists.unshare" => Empty);
 
 /// Lists every share currently configured on a standalone list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ListShares {
     /// Standalone list to inspect.
@@ -1450,6 +1506,7 @@ pub struct ListShares {
 method!(ListShares, "lists.listShares" => ListSharesOutput);
 
 /// All shares configured on a standalone list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListSharesOutput {
     /// Shares ordered by creation time.
@@ -1457,6 +1514,7 @@ pub struct ListSharesOutput {
 }
 
 /// Adds a new typed field to a list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AddField {
     /// The list to add the field to.
@@ -1475,6 +1533,7 @@ pub struct AddField {
 method!(AddField, "lists.addField" => Field);
 
 /// Renames an existing field on a list. A field's type never changes.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UpdateField {
     /// The list owning the field.
@@ -1487,6 +1546,7 @@ pub struct UpdateField {
 method!(UpdateField, "lists.updateField" => Field);
 
 /// Reorders every field on a list. `order` must contain every [`FieldId`] on the list exactly once.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReorderFields {
     /// The list whose fields are reordered.
@@ -1497,6 +1557,7 @@ pub struct ReorderFields {
 method!(ReorderFields, "lists.reorderFields" => Vec<Field>);
 
 /// Deletes a field, clearing its values from all items and stripping it from saved views.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeleteField {
     /// The list owning the field.
@@ -1507,6 +1568,7 @@ pub struct DeleteField {
 method!(DeleteField, "lists.deleteField" => Empty);
 
 /// Adds one choice option to a `single_choice` or `multi_choice` field.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AddOption {
     /// The list owning the field.
@@ -1522,6 +1584,7 @@ pub struct AddOption {
 method!(AddOption, "lists.addOption" => ChoiceOption);
 
 /// Renames or recolours one choice option without altering item values.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UpdateOption {
     /// The list owning the field.
@@ -1540,6 +1603,7 @@ pub struct UpdateOption {
 method!(UpdateOption, "lists.updateOption" => ChoiceOption);
 
 /// Reorders every option of a choice field. `order` must contain every [`OptionId`] exactly once.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReorderOptions {
     /// The list owning the field.
@@ -1552,6 +1616,7 @@ pub struct ReorderOptions {
 method!(ReorderOptions, "lists.reorderOptions" => Vec<ChoiceOption>);
 
 /// Deletes a choice option, safely clearing or trimming item values and saved view filters.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeleteOption {
     /// The list owning the field.
@@ -1564,6 +1629,7 @@ pub struct DeleteOption {
 method!(DeleteOption, "lists.deleteOption" => Empty);
 
 /// Creates a saved table or board view on a list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateView {
     /// The list to add the view to.
@@ -1589,6 +1655,7 @@ pub struct CreateView {
 method!(CreateView, "lists.createView" => ListView);
 
 /// Updates an existing saved view on a list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UpdateView {
     /// The list owning the view.
@@ -1617,6 +1684,7 @@ pub struct UpdateView {
 method!(UpdateView, "lists.updateView" => ListView);
 
 /// Deletes a saved view from a list.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeleteView {
     /// The list owning the view.
@@ -1627,6 +1695,7 @@ pub struct DeleteView {
 method!(DeleteView, "lists.deleteView" => Empty);
 
 /// Creates a new item or subitem (one level deep) with optional initial field values and placement.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CreateItem {
     /// The list to add the item to.
@@ -1649,6 +1718,7 @@ pub struct CreateItem {
 method!(CreateItem, "lists.createItem" => ListItem);
 
 /// Fetches one item with its field values and counts.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GetItem {
     /// The list owning the item.
@@ -1663,6 +1733,7 @@ method!(GetItem, "lists.getItem" => ListItem);
 /// Only fields present in [`Self::values`] are written (`Some(v)` sets the cell, `None` clears
 /// it), so two people editing different fields of the same item both win while edits to the same
 /// field take the last write.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UpdateItem {
     /// The list owning the item.
@@ -1682,6 +1753,7 @@ pub struct UpdateItem {
 method!(UpdateItem, "lists.updateItem" => ListItem);
 
 /// Moves an item to a new position (and optionally a new parent group) without renumbering siblings.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MoveItem {
     /// The list owning the item.
@@ -1701,6 +1773,7 @@ pub struct MoveItem {
 method!(MoveItem, "lists.moveItem" => ListItem);
 
 /// Deletes an item and any of its subitems and comments.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeleteItem {
     /// The list owning the item.
@@ -1711,6 +1784,7 @@ pub struct DeleteItem {
 method!(DeleteItem, "lists.deleteItem" => Empty);
 
 /// Lists one keyset-paged slice of items in a list with server-side filtering and sorting.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ListItems {
     /// The list to query.
@@ -1740,6 +1814,7 @@ pub struct ListItems {
 method!(ListItems, "lists.listItems" => ListItemsOutput);
 
 /// One page of filtered, sorted list items.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ListItemsOutput {
     /// Items in the requested sort order.
@@ -1751,6 +1826,7 @@ pub struct ListItemsOutput {
 }
 
 /// Adds a comment to an item's discussion thread.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AddComment {
     /// The list owning the item.
@@ -1763,6 +1839,7 @@ pub struct AddComment {
 method!(AddComment, "lists.addComment" => ListComment);
 
 /// Edits the text of one of the caller's own item comments.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EditComment {
     /// The list owning the item.
@@ -1777,6 +1854,7 @@ pub struct EditComment {
 method!(EditComment, "lists.editComment" => ListComment);
 
 /// Deletes a comment from an item's discussion thread.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeleteComment {
     /// The list owning the item.
@@ -1789,6 +1867,7 @@ pub struct DeleteComment {
 method!(DeleteComment, "lists.deleteComment" => Empty);
 
 /// Lists one keyset-paged slice of comments on an item, oldest first.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ListComments {
     /// The list owning the item.
@@ -1805,6 +1884,7 @@ pub struct ListComments {
 method!(ListComments, "lists.listComments" => ListCommentsOutput);
 
 /// One page of comments on an item.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListCommentsOutput {
     /// Comments ordered by creation sequence, oldest first.
