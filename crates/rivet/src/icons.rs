@@ -83,6 +83,9 @@ icons! {
     PAPERCLIP = "i-paperclip", r#"<path d="m16 6-8.4 8.4a2.1 2.1 0 0 0 3 3l8.4-8.4a4.2 4.2 0 0 0-6-6l-8.4 8.4a6.4 6.4 0 0 0 9 9L19.5 14"/>"#;
     FILE = "i-file", r#"<path d="M15 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/>"#;
     FILE_TEXT = "i-file-text", r#"<path d="M15 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/><path d="M8 13h8"/><path d="M8 17h5"/>"#;
+    SHEET = "i-sheet", r#"<rect x="3.5" y="4" width="17" height="16" rx="2"/><path d="M3.5 9.5h17"/><path d="M3.5 14.8h17"/><path d="M9.5 9.5V20"/>"#;
+    SLIDES = "i-slides", r#"<path d="M2.5 4h19"/><path d="M4 4v10.5a1.5 1.5 0 0 0 1.5 1.5h13a1.5 1.5 0 0 0 1.5-1.5V4"/><path d="m8 20.5 4-4.5 4 4.5"/>"#;
+    GRID = "i-grid", r#"<rect x="4" y="4" width="6.5" height="6.5" rx="1.2"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.2"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.2"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.2"/>"#;
     IMAGE = "i-image", r#"<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="9.5" r="1.5"/><path d="m21 15-4.5-4.5a2 2 0 0 0-2.8 0L6 18.2"/>"#;
     FILM = "i-film", r#"<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16"/><path d="M17 4v16"/><path d="M3 9h4"/><path d="M3 15h4"/><path d="M17 9h4"/><path d="M17 15h4"/>"#;
     MUSIC = "i-music", r#"<path d="M9 18V6l11-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/>"#;

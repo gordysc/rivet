@@ -248,6 +248,15 @@ pub fn tokens(k: &Kit) -> Tokens {
     *k.ext::<Tokens>()
 }
 
+/// Ink for something told apart by `hue` (in `OKLCH` degrees), such as a kind of file.
+///
+/// Every hue has the same lightness, so no kind stands out more than another. Draw it as an icon or
+/// on a faint tint of itself, not as small text.
+#[must_use]
+pub fn hue_ink(k: &Kit, hue: f32) -> Color {
+    if k.dark { oklch(0.76, 0.11, hue) } else { oklch(0.50, 0.13, hue) }
+}
+
 /// A steady colour for a person or workspace, the same everywhere it's shown.
 #[must_use]
 pub fn person_colour(k: &Kit, id: Uuid) -> Color {
