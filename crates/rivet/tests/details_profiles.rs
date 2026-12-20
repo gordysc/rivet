@@ -446,6 +446,23 @@ fn own_profile_offers_to_add_what_is_missing() {
     assert!(runtime.find("profile-status").is_none());
 }
 
+/// Each button that adds a missing fact opens the editor with the keyboard on that fact.
+#[test]
+fn own_profile_adds_a_fact_where_the_keyboard_is() {
+    for (add, field) in [
+        ("profile-add-title", "profile-field-title"),
+        ("profile-add-pronouns", "profile-field-pronouns"),
+        ("profile-add-time-zone", "profile-field-time-zone-value-trigger"),
+        ("profile-add-phone", "profile-field-phone"),
+    ] {
+        let mut runtime = window("self-profile-new", DEFAULT_SIZE);
+        press(&mut runtime, add);
+        // A text field's focus is on an element inside it. Its path names everything around it.
+        let focused = runtime.elements().into_iter().find(|el| el.focused).map(|el| el.path).expect("something has focus");
+        assert!(focused.contains(field), "{add} focuses {focused}");
+    }
+}
+
 /// The status on the reader's own profile opens its editor when pressed, and clears in one press.
 #[test]
 fn own_profile_status_edits_and_clears() {
@@ -1246,4 +1263,144 @@ fn members_tab_refreshes_on_membership_events_without_burst_spam() {
 
     press(&mut runtime, "details-tab-members");
     assert!(runtime.state.backend.take_call(Members::NAME).is_some(), "switching back to Members triggers refresh");
+}
+
+/// Returns the open profile editor's state.
+fn editor(runtime: &Runtime<rivet::app::App>) -> &profile::EditProfileDialog {
+    runtime.state.profile.edit_dialog.as_ref().expect("the profile editor is open")
+}
+
+/// Checks that choosing a time zone and pronouns sends only those two, and that the choice is the
+/// IANA name the server wants.
+#[test]
+fn profile_editor_sends_only_what_changed() {
+    let mut runtime = window("edit-profile", DEFAULT_SIZE);
+    runtime.state.backend.clear_pending();
+    press(&mut runtime, "profile-edit-save");
+    assert!(runtime.state.backend.take_call(UpdateProfile::NAME).is_none(), "there's nothing to save yet");
+
+    press(&mut runtime, "profile-field-time-zone-trigger");
+    assert!(editor(&runtime).zone_picker.is_open());
+    runtime.update(|s, _| {
+        let picker = &mut s.profile.edit_dialog.as_mut().expect("open").zone_picker;
+        *picker.search_mut() = TextEdit::new("india");
+        picker.search_mut().focused = true;
+        picker.step(rune_kit::ComboboxEvent::Edited);
+    });
+    settle(&mut runtime);
+    key(&mut runtime, Key::Enter);
+    assert!(!editor(&runtime).zone_picker.is_open());
+    assert_eq!(editor(&runtime).time_zone.as_deref(), Some("Asia/Kolkata"));
+
+    press(&mut runtime, "profile-pronouns-they/them");
+    press(&mut runtime, "profile-edit-save");
+    assert!(runtime.state.profile.edit_dialog.is_none());
+    let call = runtime.state.backend.take_call(UpdateProfile::NAME).expect("members.updateProfile called");
+    assert_eq!(call.request["time_zone"], "Asia/Kolkata");
+    assert_eq!(call.request["pronouns"], "they/them");
+    for field in ["display_name", "full_name", "title", "phone"] {
+        assert!(call.request.get(field).is_none_or(serde_json::Value::is_null), "{field} didn't change");
+    }
+}
+
+/// Checks that a save with no display name sends nothing, and that fixing the name lets it through.
+#[test]
+fn profile_editor_keeps_a_bad_name_from_saving() {
+    let mut runtime = window("edit-profile", DEFAULT_SIZE);
+    runtime.state.backend.clear_pending();
+    let name = |runtime: &mut Runtime<rivet::app::App>, value: &str| {
+        let edit = TextEdit::new(value);
+        runtime.update(|s, _| s.profile.edit_dialog.as_mut().expect("open").display_name = edit);
+        settle(runtime);
+    };
+    name(&mut runtime, "  ");
+    press(&mut runtime, "profile-edit-save");
+    assert!(editor(&runtime).tried);
+    assert!(runtime.state.backend.take_call(UpdateProfile::NAME).is_none());
+
+    name(&mut runtime, "Mo");
+    press(&mut runtime, "profile-edit-save");
+    let call = runtime.state.backend.take_call(UpdateProfile::NAME).expect("members.updateProfile called");
+    assert_eq!(call.request["display_name"], "Mo");
+}
+
+/// Checks that Escape closes the picker, then asks about unsaved edits, then takes the question
+/// back, and that only "Discard" loses the edits.
+#[test]
+fn profile_editor_asks_before_it_loses_edits() {
+    let mut runtime = window("edit-profile", DEFAULT_SIZE);
+    runtime.state.backend.clear_pending();
+    press(&mut runtime, "profile-pronouns-he/him");
+    press(&mut runtime, "profile-field-time-zone-trigger");
+    key(&mut runtime, Key::Escape);
+    assert!(!editor(&runtime).zone_picker.is_open());
+    assert!(!editor(&runtime).confirm_discard, "one press closes one layer");
+
+    key(&mut runtime, Key::Escape);
+    assert!(editor(&runtime).confirm_discard);
+    key(&mut runtime, Key::Escape);
+    assert!(!editor(&runtime).confirm_discard);
+    assert_eq!(editor(&runtime).pronouns.text, "he/him");
+
+    key(&mut runtime, Key::Escape);
+    press(&mut runtime, "profile-discard-confirm");
+    assert!(runtime.state.profile.edit_dialog.is_none());
+    assert!(runtime.state.backend.take_call(UpdateProfile::NAME).is_none());
+
+    // Nothing to lose, so one press is enough.
+    let mut untouched = window("edit-profile", DEFAULT_SIZE);
+    key(&mut untouched, Key::Escape);
+    assert!(untouched.state.profile.edit_dialog.is_none());
+}
+
+/// Checks that nothing from outside the form loses edits or saves them: each event below, in each
+/// state of the profile editor, leaves the edit in place and sends no request.
+#[test]
+fn profile_editor_transient_state_matrix() {
+    /// Something that happens while the editor is open, with a name for a failure's message.
+    type Trigger = (&'static str, fn(&mut Runtime<rivet::app::App>));
+    let triggers: [Trigger; 5] = [
+        // Too narrow for the preview, so the form is laid out again.
+        ("the window shrinks", |rt| rt.set_viewport((640.0, 520.0), 1.0)),
+        ("the window loses focus", |rt| {
+            rt.window_focus(false);
+        }),
+        ("a press lands outside", |rt| {
+            rt.pointer_move(4.0, 4.0);
+            rt.pointer_down(4.0, 4.0);
+            rt.pointer_up(4.0, 4.0);
+        }),
+        ("the profile changes elsewhere", |rt| {
+            let mut me = rt.state.home.as_ref().expect("signed in").store.me().clone();
+            me.title = "Changed elsewhere".into();
+            deliver_event(rt, Event::MemberUpdated { member: me });
+        }),
+        ("Escape is pressed", |rt| key(rt, Key::Escape)),
+    ];
+    for state in ["editing", "choosing a time zone", "asking about edits"] {
+        for (name, trigger) in triggers {
+            let mut runtime = window("edit-profile", DEFAULT_SIZE);
+            runtime.state.backend.clear_pending();
+            press(&mut runtime, "profile-pronouns-he/him");
+            match state {
+                "choosing a time zone" => press(&mut runtime, "profile-field-time-zone-trigger"),
+                "asking about edits" => key(&mut runtime, Key::Escape),
+                _ => {}
+            }
+            trigger(&mut runtime);
+            settle(&mut runtime);
+            let case = format!("{name} while {state}");
+            let dialog = runtime.state.profile.edit_dialog.as_ref().unwrap_or_else(|| panic!("{case}: the editor closed"));
+            assert_eq!(dialog.pronouns.text, "he/him", "{case}");
+            assert_eq!(dialog.time_zone.as_deref(), Some("Europe/London"), "{case}");
+            assert!(runtime.state.backend.take_call(UpdateProfile::NAME).is_none(), "{case}: nothing was saved");
+
+            // A save afterwards sends the edit alone, so it can't undo a change made elsewhere.
+            runtime.update(|s, tx| s.save_profile(tx));
+            settle(&mut runtime);
+            let call = runtime.state.backend.take_call(UpdateProfile::NAME).unwrap_or_else(|| panic!("{case}: the edit is saved"));
+            assert_eq!(call.request["pronouns"], "he/him", "{case}");
+            assert!(call.request.get("title").is_none_or(serde_json::Value::is_null), "{case}: the title didn't change here");
+        }
+    }
 }

@@ -47,6 +47,11 @@ Agents can [query the live session over MCP](docs/diagnostics.md#connect-an-agen
 On Linux, install the headers for libxkbcommon and Wayland first. On Debian and Ubuntu, the packages are
 `libxkbcommon-dev` and `libwayland-dev`.
 
+On macOS, the keychain asks for your password after each rebuild. To stop this, create an Apple
+Development certificate in Xcode, in **Settings > Accounts > Manage Certificates**. A free Apple ID is
+enough. The `make` commands that run the app then sign each build. When macOS asks again, select
+**Always Allow**.
+
 `make` without a target lists all the commands.
 
 ## How it works
