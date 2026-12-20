@@ -132,6 +132,8 @@ pub struct Applied {
     pub scheduled_statuses: bool,
     /// One of the current member's drafts changed.
     pub drafts: bool,
+    /// A canvas's metadata or visibility changed.
+    pub canvases: bool,
     /// A message that calls for the current member in an unmuted channel.
     pub notify: Option<Notify>,
     /// A personal reminder or saved item whose due time just fired.
@@ -2965,6 +2967,9 @@ impl Store {
                 self.confirmed_emoji.remove(&emoji);
                 self.reconcile_emoji();
                 applied.emoji = true;
+            }
+            Event::CanvasUpdated { .. } | Event::CanvasDeleted { .. } => {
+                applied.canvases = true;
             }
             Event::Unknown => {
                 // We couldn't decode this event, so buffered history before it may be incomplete.

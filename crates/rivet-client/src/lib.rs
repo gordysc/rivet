@@ -7,6 +7,7 @@
 //! - [`upload`] streams files to `/files` with progress updates and cancellation.
 
 pub mod api;
+pub mod canvas;
 pub mod gateway;
 pub mod sections;
 pub mod session;
@@ -15,6 +16,7 @@ mod threads;
 pub mod upload;
 
 pub use api::{Api, ClientError};
+pub use canvas::{CanvasBatch, CanvasDocument, RenderedBlock, TextRange, TextRangeKind};
 pub use gateway::{GatewayHandle, Update};
 pub use sections::SectionStore;
 pub use store::{

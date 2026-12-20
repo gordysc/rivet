@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::bookmarks::Bookmark;
+use crate::canvas::CanvasSummary;
 use crate::channel::{Channel, ChannelEntry, Membership};
 use crate::drafts::Draft;
 use crate::emoji::CustomEmoji;
@@ -25,8 +26,8 @@ use crate::sections::{BuiltInSection, SectionMeta};
 use crate::thread::ThreadState;
 use crate::workspace::{Member, Workspace};
 use crate::{
-    ApiError, BookmarkId, ChannelId, EmojiId, EventSeq, GroupId, MemberId, MessageId, ReminderId, ScheduledMessageId, ScheduledStatusId,
-    SectionId,
+    ApiError, BookmarkId, CanvasId, ChannelId, EmojiId, EventSeq, GroupId, MemberId, MessageId, ReminderId, ScheduledMessageId,
+    ScheduledStatusId, SectionId,
 };
 
 /// Something that changed for good. It's in the workspace's log, at one position.
@@ -294,6 +295,16 @@ pub enum Event {
         emoji: EmojiId,
         /// The short name that was removed.
         name: String,
+    },
+    /// A canvas was created, renamed, or shared with the receiver.
+    CanvasUpdated {
+        /// Canvas metadata as it is now.
+        canvas: CanvasSummary,
+    },
+    /// A canvas was deleted or the receiver lost access to it.
+    CanvasDeleted {
+        /// The canvas to remove from local lists.
+        canvas: CanvasId,
     },
     /// From a newer server. The position still counts.
     #[serde(other)]

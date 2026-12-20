@@ -8,8 +8,9 @@ use std::time::Duration;
 use futures_util::StreamExt as _;
 use redis::AsyncCommands as _;
 use redis::aio::ConnectionManager;
+use rivet_core::canvas::CanvasCursor;
 use rivet_core::event::Signal;
-use rivet_core::{BotAppId, BotTokenId, ChannelId, MemberId, SessionId, WorkspaceId};
+use rivet_core::{BotAppId, BotTokenId, CanvasId, ChannelId, MemberId, SessionId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -37,6 +38,18 @@ pub enum SignalAudience {
         /// The channels that member is in, so a guest in any of them sees it too.
         channels: Vec<ChannelId>,
     },
+}
+
+/// Kind of ephemeral viewer presence notice for a live canvas session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanvasViewerNotice {
+    /// A connection opened the canvas; other servers reply with [`Self::Present`] for local viewers.
+    Join,
+    /// Heartbeat or reply announcing that a connection is currently viewing the canvas.
+    Present,
+    /// A connection closed the canvas.
+    Leave,
 }
 
 /// Something for every server to know.
@@ -88,6 +101,69 @@ pub enum Notice {
     BotAppUpdated {
         /// The updated app ID.
         app: BotAppId,
+    },
+    /// A canvas's per-canvas operation log grew; wake live canvas feeds on every server.
+    CanvasGrew {
+        /// Owning workspace.
+        workspace: WorkspaceId,
+        /// Canvas whose log grew.
+        canvas: CanvasId,
+    },
+    /// Ephemeral collaborator cursor movement on an open canvas. Never stored.
+    CanvasCursor {
+        /// Owning workspace.
+        workspace: WorkspaceId,
+        /// Target canvas.
+        canvas: CanvasId,
+        /// Collaborator who moved their cursor.
+        member: MemberId,
+        /// Sending socket ID, skipped so the sender does not receive its own cursor back.
+        skip_connection: Uuid,
+        /// New cursor position, or `None` when cleared.
+        cursor: Option<CanvasCursor>,
+    },
+    /// Ephemeral viewer arrival, heartbeat, or departure on an open canvas. Never stored.
+    CanvasViewer {
+        /// Owning workspace.
+        workspace: WorkspaceId,
+        /// Target canvas.
+        canvas: CanvasId,
+        /// Viewing member.
+        member: MemberId,
+        /// Socket identifier so multiple tabs from one member track cleanly.
+        connection: Uuid,
+        /// Arrival, heartbeat/reply, or departure.
+        kind: CanvasViewerNotice,
+    },
+    /// A canvas was deleted or its shares changed; live sockets must re-verify access at once.
+    CanvasAccessChanged {
+        /// Owning workspace.
+        workspace: WorkspaceId,
+        /// Affected canvas.
+        canvas: CanvasId,
+    },
+    /// A channel's membership, privacy, archive state, or existence changed; live canvas sockets
+    /// in that workspace must re-verify access at once.
+    CanvasChannelChanged {
+        /// Owning workspace.
+        workspace: WorkspaceId,
+        /// Affected channel.
+        channel: ChannelId,
+    },
+    /// A member's workspace role or guest expiry changed; live canvas sockets for that member must
+    /// re-verify access at once.
+    CanvasMemberAccessChanged {
+        /// Owning workspace.
+        workspace: WorkspaceId,
+        /// Affected member.
+        member: MemberId,
+    },
+    /// Comments on a canvas were added or updated.
+    CanvasCommentsChanged {
+        /// Owning workspace.
+        workspace: WorkspaceId,
+        /// Affected canvas.
+        canvas: CanvasId,
     },
 }
 

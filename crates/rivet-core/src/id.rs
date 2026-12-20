@@ -88,6 +88,14 @@ ids! {
     ScheduledStatusId,
     /// An organisation's OpenID Connect identity provider.
     SsoProviderId,
+    /// A collaborative document belonging to a channel or standing alone.
+    CanvasId,
+    /// A block inside a canvas, stable across edits and moves.
+    CanvasBlockId,
+    /// A saved historical snapshot of a canvas.
+    CanvasVersionId,
+    /// A comment or reply attached to a block in a canvas.
+    CanvasCommentId,
 }
 
 /// A position in a workspace's event log.
@@ -106,6 +114,26 @@ impl EventSeq {
 }
 
 impl fmt::Display for EventSeq {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A position in one canvas's operation log.
+///
+/// Each collaborative edit batch applied to a canvas takes the next number in that canvas's log,
+/// independent of the workspace's [`EventSeq`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+#[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(transparent))]
+pub struct CanvasSeq(pub i64);
+
+impl CanvasSeq {
+    /// Before any edit operation on the canvas.
+    pub const ZERO: Self = Self(0);
+}
+
+impl fmt::Display for CanvasSeq {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }

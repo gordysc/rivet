@@ -82,7 +82,7 @@ impl Drop for Hub {
 }
 
 /// Watches whether a session has been ended, and cleans up the hub entry when dropped.
-struct SessionWatch {
+pub(crate) struct SessionWatch {
     /// Owning hub whose `sessions` map this guard cleans up on drop.
     hub: Arc<Hub>,
     /// The session ID being watched.
@@ -93,7 +93,7 @@ struct SessionWatch {
 
 impl SessionWatch {
     /// Resolves once the session has ended.
-    async fn wait_ended(&mut self) {
+    pub(crate) async fn wait_ended(&mut self) {
         if self.ended.wait_for(|ended| *ended).await.is_err() {
             // Only possible if the sender was dropped without ending the session.
             std::future::pending::<()>().await;
@@ -112,7 +112,7 @@ impl Drop for SessionWatch {
 }
 
 /// Watches whether a member lost access to one workspace, cleaning up the hub entry on drop.
-struct MemberWatch {
+pub(crate) struct MemberWatch {
     /// Owning hub whose `members` map this guard cleans up on drop.
     hub: Arc<Hub>,
     /// The `(workspace, member)` pair being watched.
@@ -123,7 +123,7 @@ struct MemberWatch {
 
 impl MemberWatch {
     /// Resolves once the member has been deactivated or left this workspace.
-    async fn wait_ended(&mut self) {
+    pub(crate) async fn wait_ended(&mut self) {
         if self.ended.wait_for(|ended| *ended).await.is_err() {
             std::future::pending::<()>().await;
         }
@@ -306,7 +306,7 @@ impl Hub {
     }
 
     /// Registers a gateway connection for `session` so it wakes if that session is ended.
-    fn watch_session(self: &Arc<Self>, session: SessionId) -> SessionWatch {
+    pub(crate) fn watch_session(self: &Arc<Self>, session: SessionId) -> SessionWatch {
         let mut sessions = self.sessions.lock().expect("the sessions lock is never poisoned");
         let ended = sessions.entry(session).or_insert_with(|| watch::channel(false).0).subscribe();
         SessionWatch { hub: Arc::clone(self), session, ended }
@@ -324,7 +324,7 @@ impl Hub {
 
     /// Registers a gateway connection for `(workspace, member)` so it wakes if that member loses
     /// workspace access.
-    fn watch_member(self: &Arc<Self>, workspace: WorkspaceId, member: MemberId) -> MemberWatch {
+    pub(crate) fn watch_member(self: &Arc<Self>, workspace: WorkspaceId, member: MemberId) -> MemberWatch {
         let key = (workspace, member);
         let mut members = self.members.lock().expect("the members lock is never poisoned");
         let ended = members.entry(key).or_insert_with(|| watch::channel(false).0).subscribe();
@@ -472,6 +472,16 @@ async fn listen_weak(bus: Bus, hub: Weak<Hub>) {
                 let Some(hub) = hub.upgrade() else { return };
                 hub.update_bot_app(app);
             }
+            // Canvas live-sync notices are consumed by `canvases::live::CanvasHub`.
+            Ok(
+                Notice::CanvasGrew { .. }
+                | Notice::CanvasCursor { .. }
+                | Notice::CanvasViewer { .. }
+                | Notice::CanvasAccessChanged { .. }
+                | Notice::CanvasChannelChanged { .. }
+                | Notice::CanvasMemberAccessChanged { .. }
+                | Notice::CanvasCommentsChanged { .. },
+            ) => {}
             // Each feed looks at its log by itself before long.
             Err(broadcast::error::RecvError::Lagged(missed)) => tracing::warn!(missed, "fell behind the bus"),
             Err(broadcast::error::RecvError::Closed) => return,

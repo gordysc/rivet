@@ -13,6 +13,21 @@
 //!
 //! Use [`Change::db`] for every query in between, never `app.db`. Taking a second connection while
 //! holding one can leave every request waiting for a connection that only another could give back.
+//!
+//! # Exceptions
+//!
+//! Four subsystems write outside [`Change`]:
+//! - **Presence** (`presence.rs`): live connection heartbeats and idle updates write directly
+//!   without locking the workspace (manual `away` via `presence.set` still uses [`Change`]).
+//! - **File sweep** (`files.rs`): removes expired unshared uploads across workspaces with per-row
+//!   locks; nobody sees an unshared upload expire.
+//! - **Link preview worker** (`links/`): manages its private fetch queue, cache, and images with
+//!   row leases; attaching a finished preview to a message still uses [`Change`].
+//! - **Live canvas edits** (`canvases/`): high-frequency CRDT keystrokes, history checkpoints,
+//!   version restores, and block comments lock only that canvas's own row (`select ... from
+//!   canvases where id = $1 for no key update`) and append to the per-canvas `canvas_ops` log so
+//!   collaborative typing never stalls the workspace lock or floods the workspace `events` log.
+//!   Canvas metadata changes (create, rename, duplicate, share, delete) still use [`Change`].
 
 use std::sync::Arc;
 

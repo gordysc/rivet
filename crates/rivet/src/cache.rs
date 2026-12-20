@@ -587,6 +587,10 @@ impl App {
                 });
                 self.cache_boot(false);
             }
+            Event::CanvasUpdated { .. } | Event::CanvasDeleted { .. } => {
+                // Only advance the saved sequence; canvas content lives on the server.
+                self.cache_boot(false);
+            }
             Event::Unknown => {
                 // An unknown event from a newer server may have altered cached messages; clear
                 // cached timelines so saved content never lags behind the saved `seq`.

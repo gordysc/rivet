@@ -54,13 +54,16 @@ changing how the parts fit.
   an event for whoever should know, `commit`. Inside one, never use `app.db` and never do anything
   slow. `change.rs` says why. Events in the log are kept, so a field added to anything inside one
   needs `#[serde(default)]`. When an event changes shape, add a sample in
-  `crates/rivet-core/tests/events/` and never edit old ones. There are three exceptions.
+  `crates/rivet-core/tests/events/` and never edit old ones. There are four exceptions.
   Presence (`presence.rs`) is a partial one: live connections, heartbeats and idle updates aren't in
   the event log and write directly without locking the workspace, while `presence.set` (manual
   `away`) does use a `Change`. The sweep in `files.rs`, which removes uploads that nobody shared, is
   another: no one sees it, and it locks each row. The preview worker in `links/` is the third: no one
   sees its queue, cache and images, and a lease or a row lock protects each row. Attaching a preview
-  to a message does use a `Change`.
+  to a message does use a `Change`. Live canvas edits (`canvases/`) are the fourth: keystrokes,
+  history checkpoints, restores and block comments lock only that canvas's row and write to the
+  per-canvas `canvas_ops` log so editing never stalls the workspace lock or floods `events`, while
+  canvas metadata changes (create, rename, duplicate, share, delete) still use a `Change`.
 - **Every read and write is limited** to `actor.workspace`, and to channels that `channels::access` or
   `channels::writable` allows. Answer "not found" for what the caller may not know exists. A read that
   checks access and queries in separate statements uses `app.snapshot()` so both see one moment.

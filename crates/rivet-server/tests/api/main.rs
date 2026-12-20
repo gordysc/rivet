@@ -8,6 +8,7 @@ mod accounts;
 mod admin;
 mod apps;
 mod bookmarks;
+mod canvases;
 mod channels;
 mod drafts;
 mod emoji;

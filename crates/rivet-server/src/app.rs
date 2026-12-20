@@ -16,6 +16,7 @@ use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::compression::CompressionLayer;
 
 use crate::bus::Bus;
+use crate::canvases::live::CanvasHub;
 use crate::config::Config;
 use crate::gateway::{self, Hub};
 use crate::limits::{LimitRules, Limiter};
@@ -29,8 +30,8 @@ use crate::sso::{SsoOptions, SsoRuntime};
 use crate::storage::Storage;
 use crate::totp::SecretKey;
 use crate::{
-    accounts, admin, apps, bookmarks, channels, drafts, emoji, files, groups, invites, links, members, messages, metrics, notify, ops,
-    pins, presence, reminders, saved, scheduled, search, sections, sso, threads, workspaces,
+    accounts, admin, apps, bookmarks, canvases, channels, drafts, emoji, files, groups, invites, links, members, messages, metrics, notify,
+    ops, pins, presence, reminders, saved, scheduled, search, sections, sso, threads, workspaces,
 };
 
 /// Maximum single sleep slice inside [`Clock::sleep_until`], avoiding Tokio timer-wheel caps on
@@ -197,6 +198,8 @@ pub struct App {
     pub bus: Bus,
     /// The clients connected to this one.
     pub hub: Arc<Hub>,
+    /// Live collaborative canvas feeds and ephemeral viewer presence on this server.
+    pub canvases: Arc<CanvasHub>,
     /// Tracks who is here and announces presence changes.
     pub presence: Arc<Presence>,
     /// Rate limits, shared through Redis when configured.
@@ -281,6 +284,8 @@ impl App {
         let drain = Arc::new(Drain::new(options.drain));
         let hub = Arc::new(Hub::new(db.clone()));
         hub.attach(bus.clone());
+        let canvases = Arc::new(CanvasHub::new(db.clone()));
+        canvases.attach(bus.clone());
         let presence =
             Arc::new(Presence::start_with_ops(db.clone(), bus.clone(), options.presence, Arc::clone(&metrics), Arc::clone(&drain)));
         let limits = Limiter::with_prefix(bus.redis_connection(), options.limit_prefix, options.clock.clone(), options.limits);
@@ -290,6 +295,7 @@ impl App {
             db,
             bus,
             hub,
+            canvases,
             presence,
             limits,
             mailer: options.mailer,
@@ -360,6 +366,7 @@ impl App {
         let rpc = members::routes(rpc);
         let rpc = groups::routes(rpc);
         let rpc = channels::routes(rpc);
+        let rpc = canvases::routes(rpc);
         let rpc = messages::routes(rpc);
         let rpc = notify::routes(rpc);
         let rpc = presence::routes(rpc);
@@ -393,6 +400,7 @@ impl App {
             // Keep gzip off `/files`, `/links/images`, and `/emoji` so streamed downloads and byte ranges keep exact lengths.
             .merge(rpc.into_router().layer(CompressionLayer::new()))
             .merge(apps::http_routes())
+            .merge(canvases::http_routes())
             .merge(files::http_routes())
             .merge(links::http_routes())
             .merge(emoji::http_routes())

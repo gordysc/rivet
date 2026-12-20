@@ -127,9 +127,9 @@ impl From<FileRow> for File {
 
 /// A file row with its storage keys and sharing state.
 #[derive(Debug, sqlx::FromRow)]
-struct StoredFile {
+pub(crate) struct StoredFile {
     /// File identifier.
-    id: FileId,
+    pub(crate) id: FileId,
     /// Member who uploaded the file.
     uploaded_by: MemberId,
     /// Message that carries this file, or `None` while unshared.
@@ -528,7 +528,7 @@ async fn load_readable(app: &App, actor: Actor, id: FileId) -> Result<StoredFile
 /// Loads a file on an existing connection or transaction if `actor` may read it: shared in a
 /// channel they can read, shown in a forwarded message in a channel they can read, or their own
 /// unshared upload. Anything else is "not found".
-async fn load_readable_in(db: &mut PgConnection, actor: &Actor, id: FileId) -> Result<StoredFile> {
+pub(crate) async fn load_readable_in(db: &mut PgConnection, actor: &Actor, id: FileId) -> Result<StoredFile> {
     let gone = || ApiError::not_found("That file doesn't exist.");
     let row: Option<StoredFile> = sqlx::query_as(
         "select id, uploaded_by, message_id, channel_id, name, size, media_type,

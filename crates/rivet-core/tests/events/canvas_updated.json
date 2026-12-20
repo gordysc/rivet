@@ -1,0 +1,13 @@
+{
+  "type": "canvas_updated",
+  "canvas": {
+    "id": "01951234-5678-7abc-8def-0123456789aa",
+    "channel": "01951234-5678-7abc-8def-0123456789ab",
+    "owner": "01951234-5678-7abc-8def-0123456789ac",
+    "title": "Launch checklist",
+    "seq": 4,
+    "created_at": "2026-12-19T12:00:00Z",
+    "updated_at": "2026-12-19T12:05:00Z",
+    "updated_by": "01951234-5678-7abc-8def-0123456789ac"
+  }
+}

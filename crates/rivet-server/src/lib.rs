@@ -16,6 +16,7 @@ pub mod apps;
 pub mod auth;
 pub mod bookmarks;
 pub mod bus;
+pub mod canvases;
 pub mod change;
 pub mod channels;
 pub mod config;

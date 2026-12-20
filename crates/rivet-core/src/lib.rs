@@ -11,6 +11,8 @@ pub mod account;
 pub mod admin;
 pub mod apps;
 pub mod bookmarks;
+pub mod canvas;
+pub mod canvas_crdt;
 pub mod channel;
 pub mod drafts;
 pub mod emoji;
@@ -41,7 +43,8 @@ pub mod workspace;
 pub use error::{ApiError, ErrorCode};
 pub use event::Event;
 pub use id::{
-    AccountId, AuditLogId, BookmarkId, BotAppId, BotTokenId, ChannelId, EmojiId, EventSeq, FileId, GroupId, InviteId, MemberId, MessageId,
-    OrgId, PreviewImageId, ReminderId, ScheduledMessageId, ScheduledStatusId, SectionId, SessionId, SsoProviderId, WebhookId, WorkspaceId,
+    AccountId, AuditLogId, BookmarkId, BotAppId, BotTokenId, CanvasBlockId, CanvasCommentId, CanvasId, CanvasSeq, CanvasVersionId,
+    ChannelId, EmojiId, EventSeq, FileId, GroupId, InviteId, MemberId, MessageId, OrgId, PreviewImageId, ReminderId, ScheduledMessageId,
+    ScheduledStatusId, SectionId, SessionId, SsoProviderId, WebhookId, WorkspaceId,
 };
 pub use method::{Empty, Method};
