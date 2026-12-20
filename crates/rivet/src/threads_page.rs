@@ -4,6 +4,8 @@ use rivet_core::thread::{DEFAULT_PAGE, Get, List, MarkRead, Unfollow};
 use rivet_core::{ChannelId, EventSeq, MessageId};
 use rune::Tx;
 
+use crate::actions::ReadTarget;
+use crate::actions::threads::{dispatch_get, dispatch_list, dispatch_state, dispatch_unfollow};
 use crate::app::{App, Place};
 
 /// Workspace-scoped state for the Threads page.
@@ -45,6 +47,14 @@ impl App {
     /// Opens the Threads page, closing any other full-page view, flushing open drafts, and
     /// fetching followed threads.
     pub fn open_threads(&mut self, tx: &mut Tx) {
+        if self.home.is_some() {
+            self.open_threads_page();
+            tx.focus_when_shown(crate::pages::threads::LIST_KEY, false);
+        }
+    }
+
+    /// Opens the Threads page from the window or an action without a Rune focus request.
+    pub(crate) fn open_threads_page(&mut self) {
         let open_places: Vec<Place> = self
             .home
             .as_ref()
@@ -66,7 +76,6 @@ impl App {
         home.emoji_picker = None;
         home.later.schedule_menu = None;
         self.load_threads();
-        tx.focus_when_shown(crate::pages::threads::LIST_KEY, false);
         self.changed();
     }
 
@@ -84,7 +93,6 @@ impl App {
     pub fn load_threads(&mut self) {
         let Some(home) = &mut self.home else { return };
         home.threads_page.request_gen = home.threads_page.request_gen.wrapping_add(1);
-        let generation = home.threads_page.request_gen;
         home.threads_page.loading = true;
         home.threads_page.refreshing = false;
         home.threads_page.pending_refresh = false;
@@ -93,12 +101,9 @@ impl App {
         home.threads_page.more_error = None;
 
         let request = List { cursor: None, limit: Some(DEFAULT_PAGE) };
-        self.backend.call(request.clone(), move |app, answer| {
+        dispatch_list(self, request.clone(), ReadTarget::Window, move |app, answer| {
             let follow_up = {
                 let Some(home) = &mut app.home else { return };
-                if home.threads_page.request_gen != generation {
-                    return;
-                }
                 home.threads_page.loading = false;
                 match answer {
                     Ok(page) => {
@@ -141,17 +146,13 @@ impl App {
             home.threads_page.pending_refresh = true;
             return;
         }
-        let generation = home.threads_page.request_gen;
         home.threads_page.refreshing = true;
         home.threads_page.pending_refresh = false;
 
         let request = List { cursor: None, limit: Some(DEFAULT_PAGE) };
-        self.backend.call(request.clone(), move |app, answer| {
+        dispatch_list(self, request.clone(), ReadTarget::Window, move |app, answer| {
             let follow_up = {
                 let Some(home) = &mut app.home else { return };
-                if home.threads_page.request_gen != generation {
-                    return;
-                }
                 home.threads_page.refreshing = false;
                 match answer {
                     Ok(page) => {
@@ -206,15 +207,11 @@ impl App {
             return;
         }
         let Some(cursor) = home.store.threads_next().map(str::to_owned) else { return };
-        let generation = home.threads_page.request_gen;
         home.threads_page.loading_more = true;
 
         let request = List { cursor: Some(cursor), limit: Some(DEFAULT_PAGE) };
-        self.backend.call(request.clone(), move |app, answer| {
+        dispatch_list(self, request.clone(), ReadTarget::Window, move |app, answer| {
             let Some(home) = &mut app.home else { return };
-            if home.threads_page.request_gen != generation {
-                return;
-            }
             home.threads_page.loading_more = false;
             match answer {
                 Ok(page) => {
@@ -241,7 +238,7 @@ impl App {
         if self.home.is_none() {
             return;
         }
-        self.backend.call(Get { channel, thread }, move |app, answer| {
+        dispatch_get(self, Get { channel, thread }, ReadTarget::Window, move |app, answer| {
             if let Ok(output) = answer
                 && let Some(home) = &mut app.home
             {
@@ -255,7 +252,7 @@ impl App {
         if self.home.is_none() {
             return;
         }
-        self.backend.call(MarkRead { channel, thread, seq }, move |app, answer| {
+        dispatch_state(self, MarkRead { channel, thread, seq }, |app, answer| {
             if let Err(error) = answer {
                 app.toast_error(error.message);
             }
@@ -267,15 +264,10 @@ impl App {
         if self.home.is_none() {
             return;
         }
-        self.backend.call(Unfollow { channel, thread }, move |app, answer| match answer {
-            Ok(_) => {
-                if let Some(home) = &mut app.home
-                    && home.threads_page.selected == Some(thread)
-                {
-                    home.threads_page.selected = None;
-                }
+        dispatch_unfollow(self, Unfollow { channel, thread }, |app, answer| {
+            if let Err(error) = answer {
+                app.toast_error(error.message);
             }
-            Err(error) => app.toast_error(error.message),
         });
     }
 

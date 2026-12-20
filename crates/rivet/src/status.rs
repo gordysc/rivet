@@ -8,22 +8,23 @@ use std::collections::HashMap;
 use jiff::civil::{DateTime, Time};
 use jiff::tz::{AmbiguousOffset, TimeZone};
 use jiff::{SignedDuration, Timestamp};
-use rivet_client::store::{MemberPatch, Store};
+use rivet_client::store::Store;
 use rivet_core::event::Event;
 use rivet_core::member::{
-    CancelScheduledStatus, EditScheduledStatus, ListScheduledStatuses, MAX_SCHEDULED_STATUS_AHEAD_DAYS, MAX_STATUS_TEXT, Member,
-    ScheduleStatus, ScheduledStatus, SetStatus, Status, Update,
+    EditScheduledStatus, MAX_SCHEDULED_STATUS_AHEAD_DAYS, MAX_STATUS_TEXT, Member, ScheduleStatus, ScheduledStatus, Status, Update,
 };
 use rivet_core::{ApiError, EventSeq, ScheduledStatusId};
 use rune::{TextEdit, Tx};
 use rune_kit::{DateTimeFieldState, DateTimeValue, DateValue, TimeValue};
 
 use crate::app::App;
-use crate::pages::profile::apply_member_answer;
 use crate::ui::{emoji, time};
 
 /// Element key focused when the status compose form opens.
 pub const STATUS_FIELD: &str = "status-text";
+
+/// Element key of the button that opens the emoji picker in the status compose form.
+pub const STATUS_EMOJI_BUTTON: &str = "status-emoji-btn";
 
 /// Common status presets offered inside the "Set a status" dialog.
 pub(crate) const STATUS_PRESETS: [StatusPreset; 5] = [
@@ -32,22 +33,6 @@ pub(crate) const STATUS_PRESETS: [StatusPreset; 5] = [
     StatusPreset { emoji: "face_with_thermometer", text: "Out sick", clear: ClearAfter::Today },
     StatusPreset { emoji: "palm_tree", text: "Vacationing", clear: ClearAfter::Never },
     StatusPreset { emoji: "house_with_garden", text: "Working remotely", clear: ClearAfter::Today },
-];
-
-/// Emoji shortcodes offered in the status dialog's quick emoji picker.
-pub(crate) const STATUS_EMOJIS: [&str; 12] = [
-    "calendar",
-    "bus",
-    "face_with_thermometer",
-    "palm_tree",
-    "house_with_garden",
-    "headphones",
-    "coffee",
-    "speech_balloon",
-    "airplane",
-    "books",
-    "sparkles",
-    "tada",
 ];
 
 /// One quick-pick status suggestion.
@@ -215,8 +200,6 @@ pub struct StatusDialog {
     pub(crate) end_dt_edited: bool,
     /// Whether the status pauses notifications while active.
     pub pause_notifications: bool,
-    /// Whether the inline quick-emoji picker grid is currently expanded.
-    pub emoji_picker: bool,
     /// Scheduled status awaiting inline cancellation confirmation on the Scheduled tab.
     pub confirm_cancel: Option<ScheduledStatusId>,
     /// Whether a `members.scheduleStatus` or `members.editScheduledStatus` call is in flight.
@@ -271,9 +254,11 @@ impl StatusDialog {
     /// Order:
     /// 1. Start date-time calendar popover
     /// 2. End date-time calendar popover
-    /// 3. Inline emoji picker grid
-    /// 4. Inline cancel confirmation on the Scheduled tab
-    /// 5. Editing an existing scheduled status (returns to the Scheduled list)
+    /// 3. Inline cancel confirmation on the Scheduled tab
+    /// 4. Editing an existing scheduled status (returns to the Scheduled list)
+    ///
+    /// [`App::close_top`] closes the emoji picker before it calls this, because the picker belongs to
+    /// [`Home`](crate::app::Home).
     ///
     /// Returns `true` when an inner layer consumed Escape.
     pub fn close_inner_escape(&mut self, tx: &mut Tx) -> bool {
@@ -285,11 +270,6 @@ impl StatusDialog {
         if self.end_dt.is_picker_open() {
             self.end_dt.close_picker();
             tx.focus("status-end-dt-picker", false);
-            return true;
-        }
-        if self.emoji_picker {
-            self.emoji_picker = false;
-            tx.focus("status-emoji-btn", false);
             return true;
         }
         if let Some(id) = self.confirm_cancel.take() {
@@ -309,14 +289,18 @@ impl StatusDialog {
         false
     }
 
+    /// Whether the dialog shows the form for a status, rather than the list of scheduled ones.
+    #[must_use]
+    pub fn shows_form(&self) -> bool {
+        self.editing.is_some() || self.tab == StatusTab::Compose
+    }
+
     /// Whether any inner layer is open that must consume Escape before the dialog itself closes.
+    ///
+    /// The emoji picker isn't counted: see [`App::status_emoji_picker_open`].
     #[must_use]
     pub fn has_inner_layer(&self) -> bool {
-        self.start_dt.is_picker_open()
-            || self.end_dt.is_picker_open()
-            || self.emoji_picker
-            || self.confirm_cancel.is_some()
-            || self.editing.is_some()
+        self.start_dt.is_picker_open() || self.end_dt.is_picker_open() || self.confirm_cancel.is_some() || self.editing.is_some()
     }
 }
 
@@ -363,7 +347,7 @@ pub struct ScheduledStatusesState {
     load_gen: u64,
     /// Monotonic generation incremented on each workspace reload so pre-reload create, edit, and
     /// cancel replies never write stale overlays over the fresh reloaded snapshot.
-    reload_gen: u64,
+    pub(crate) reload_gen: u64,
     /// Monotonic counter assigning a unique session ID to each status editor open or switch.
     next_session: u64,
     /// Monotonic counter assigning a unique ID to each optimistic schedule/edit/cancel request.
@@ -804,26 +788,26 @@ impl App {
         self.profile.scheduled.load_gen = self.profile.scheduled.load_gen.saturating_add(1);
         let generation = self.profile.scheduled.load_gen;
         self.profile.scheduled.load = ScheduledLoadState::Loading;
-        self.backend.call(ListScheduledStatuses::default(), move |app, answer| {
-            if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
-                return;
-            }
-            if app.profile.scheduled.load_gen != generation {
-                return;
-            }
-            match answer {
-                Ok(output) => {
-                    if let Some(home) = &mut app.home {
-                        // `set_scheduled_statuses` ignores snapshots older than newer events or loads.
-                        let _ = home.store.set_scheduled_statuses(output);
+        crate::actions::profile::dispatch_list_scheduled_statuses(
+            self,
+            move |app| app.profile.scheduled.load_gen == generation,
+            move |app, answer| {
+                if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
+                    return;
+                }
+                if app.profile.scheduled.load_gen != generation {
+                    return;
+                }
+                match answer {
+                    Ok(_) => {
+                        app.profile.scheduled.load = ScheduledLoadState::Loaded;
                     }
-                    app.profile.scheduled.load = ScheduledLoadState::Loaded;
+                    Err(error) => {
+                        app.profile.scheduled.load = ScheduledLoadState::Failed(error.message);
+                    }
                 }
-                Err(error) => {
-                    app.profile.scheduled.load = ScheduledLoadState::Failed(error.message);
-                }
-            }
-        });
+            },
+        );
     }
 
     /// Reconciles local scheduled-status overlays when a gateway event arrives.
@@ -875,7 +859,6 @@ impl App {
                 preserved_end: None,
                 end_dt_edited: false,
                 pause_notifications: status.pause_notifications,
-                emoji_picker: false,
                 confirm_cancel: None,
                 saving: false,
                 text_error: None,
@@ -910,6 +893,7 @@ impl App {
 
     /// Switches the open status dialog to the Compose tab with Start set to Later.
     pub fn open_schedule_status_compose(&mut self, tx: &mut Tx) {
+        self.close_status_emoji_picker();
         let now = self.now;
         let zone = self.status_zone();
         let session = self.profile.scheduled.next_editor_session();
@@ -928,7 +912,6 @@ impl App {
             dialog.preserved_end = None;
             dialog.end_dt_edited = false;
             dialog.pause_notifications = false;
-            dialog.emoji_picker = false;
             dialog.confirm_cancel = None;
             dialog.saving = false;
             dialog.clear_errors();
@@ -938,6 +921,7 @@ impl App {
 
     /// Switches between the `Status` and `Scheduled` tabs inside the status dialog.
     pub fn select_status_tab(&mut self, tab: StatusTab, tx: &mut Tx) {
+        self.close_status_emoji_picker();
         let session = self.profile.scheduled.next_editor_session();
         if let Some(dialog) = &mut self.profile.status_dialog {
             if dialog.tab == tab && dialog.editing.is_none() {
@@ -949,7 +933,6 @@ impl App {
             dialog.preserved_start = None;
             dialog.preserved_end = None;
             dialog.end_dt_edited = false;
-            dialog.emoji_picker = false;
             dialog.confirm_cancel = None;
             dialog.saving = false;
             dialog.clear_errors();
@@ -966,6 +949,7 @@ impl App {
         let Some(existing) = self.scheduled_statuses_view().into_iter().find(|item| item.id == id) else {
             return;
         };
+        self.close_status_emoji_picker();
         let zone = self.status_zone();
         let session = self.profile.scheduled.next_editor_session();
         let start_dt = datetime_value_from_timestamp(existing.starts_at, &zone);
@@ -990,7 +974,6 @@ impl App {
             dialog.preserved_end = preserved_end;
             dialog.end_dt_edited = end_dt_edited;
             dialog.pause_notifications = existing.pause_notifications;
-            dialog.emoji_picker = false;
             dialog.confirm_cancel = None;
             dialog.saving = false;
             dialog.clear_errors();
@@ -1000,6 +983,7 @@ impl App {
 
     /// Leaves the scheduled-status edit view and returns to the Scheduled list tab.
     pub fn cancel_edit_scheduled_status(&mut self, tx: &mut Tx) {
+        self.close_status_emoji_picker();
         let session = self.profile.scheduled.next_editor_session();
         let edited = if let Some(dialog) = &mut self.profile.status_dialog {
             let id = dialog.editing.take();
@@ -1008,7 +992,6 @@ impl App {
             dialog.preserved_start = None;
             dialog.preserved_end = None;
             dialog.end_dt_edited = false;
-            dialog.emoji_picker = false;
             dialog.saving = false;
             dialog.clear_errors();
             id
@@ -1190,36 +1173,40 @@ impl App {
         let op_id = self.profile.scheduled.next_op_id();
         let reload_gen = self.profile.scheduled.reload_gen;
 
-        self.backend.call(ScheduleStatus { emoji, text, starts_at, ends_at, pause_notifications }, move |app, answer| {
-            if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
-                return;
-            }
-            let same_editor = app.profile.status_dialog.as_ref().is_some_and(|d| d.session == session);
-            let pre_reload = app.profile.scheduled.reload_gen != reload_gen;
-            match answer {
-                Ok(created) => {
-                    // After a workspace reload, let the fresh reloaded snapshot and post-reload
-                    // gateway events win rather than inserting a pre-reload overlay.
-                    if !pre_reload && !app.profile.scheduled.superseded_by_event(created.id, since) {
-                        app.profile.scheduled.local_upserts.insert(created.id, LocalUpsert { op_id, since, status: created.clone() });
-                    }
-                    if same_editor {
-                        app.profile.status_dialog = None;
-                    }
-                    let zone = app.status_zone();
-                    let when = format_when(created.starts_at, app.now, &zone, &app.zone);
-                    app.toast(format!("Status scheduled for {when}."));
+        crate::actions::profile::dispatch_schedule_status(
+            self,
+            ScheduleStatus { emoji, text, starts_at, ends_at, pause_notifications },
+            move |app, answer| {
+                if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
+                    return;
                 }
-                Err(error) => {
-                    if same_editor && let Some(dialog) = &mut app.profile.status_dialog {
-                        dialog.saving = false;
-                        apply_dialog_server_error(dialog, error);
-                    } else {
-                        app.toast_error(error.message);
+                let same_editor = app.profile.status_dialog.as_ref().is_some_and(|d| d.session == session);
+                let pre_reload = app.profile.scheduled.reload_gen != reload_gen;
+                match answer {
+                    Ok(created) => {
+                        // After a workspace reload, let the fresh reloaded snapshot and post-reload
+                        // gateway events win rather than inserting a pre-reload overlay.
+                        if !pre_reload && !app.profile.scheduled.superseded_by_event(created.id, since) {
+                            app.profile.scheduled.local_upserts.insert(created.id, LocalUpsert { op_id, since, status: created.clone() });
+                        }
+                        if same_editor {
+                            app.profile.status_dialog = None;
+                        }
+                        let zone = app.status_zone();
+                        let when = format_when(created.starts_at, app.now, &zone, &app.zone);
+                        app.toast(format!("Status scheduled for {when}."));
+                    }
+                    Err(error) => {
+                        if same_editor && let Some(dialog) = &mut app.profile.status_dialog {
+                            dialog.saving = false;
+                            apply_dialog_server_error(dialog, error);
+                        } else {
+                            app.toast_error(error.message);
+                        }
                     }
                 }
-            }
-        });
+            },
+        );
     }
 
     /// Sends `members.editScheduledStatus` with optimistic list update and rollback on refusal.
@@ -1302,7 +1289,7 @@ impl App {
             self.profile.scheduled.local_upserts.insert(id, LocalUpsert { op_id, since, status: optimistic });
         }
 
-        self.backend.call(request, move |app, answer| {
+        crate::actions::profile::dispatch_edit_scheduled_status(self, request, move |app, answer| {
             if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
                 return;
             }
@@ -1364,7 +1351,7 @@ impl App {
         let reload_gen = self.profile.scheduled.reload_gen;
         self.profile.scheduled.pending_cancels.insert(id, PendingCancel { op_id, since });
 
-        self.backend.call(CancelScheduledStatus { scheduled: id }, move |app, answer| {
+        crate::actions::profile::dispatch_cancel_scheduled_status(self, id, move |app, answer| {
             if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
                 return;
             }
@@ -1396,17 +1383,14 @@ impl App {
 
     /// Optimistically applies `status` to the reader and sends `members.setStatus`.
     fn send_status(&mut self, status: Option<Status>) {
-        let Some(home) = &mut self.home else { return };
-        let workspace = home.store.workspace().id;
-        let me = home.store.me().id;
-        let Some(pending_id) = home.store.begin_member_update(me, MemberPatch { status: Some(status.clone()), ..MemberPatch::default() })
-        else {
-            return;
-        };
-        self.backend.call(SetStatus { status }, move |app, answer| {
-            apply_member_answer(app, workspace, pending_id, answer);
+        let Some(workspace) = self.home.as_ref().map(|home| home.store.workspace().id) else { return };
+        crate::actions::profile::dispatch_set_status(self, status, move |app, answer| {
+            if let Err(error) = answer
+                && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+            {
+                app.toast_error(error.message);
+            }
         });
-        self.changed();
     }
 }
 

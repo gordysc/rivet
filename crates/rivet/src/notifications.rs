@@ -9,12 +9,12 @@ use std::collections::{HashMap, HashSet};
 use jiff::civil::Time;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
-use rivet_client::store::{Applied, MemberPatch, NotifyCheck, PendingId};
+use rivet_client::store::{Applied, MemberPatch, NotifyCheck};
 use rivet_core::channel::{ChannelEntry, ChannelKind};
 use rivet_core::event::{Event, Mentions};
-use rivet_core::member::{DndSchedule, Member, SetDnd, Update, UpdateProfile, Weekday};
+use rivet_core::member::{DndSchedule, Member, Update, UpdateProfile, Weekday};
 use rivet_core::message::{Message, Post};
-use rivet_core::notify::{self, ChannelLevel, Decision, Level, NotifyReason, Set, SetChannel, Viewing};
+use rivet_core::notify::{self, ChannelLevel, Decision, Level, NotifyReason, Set, Viewing};
 use rivet_core::{ChannelId, EventSeq, MessageId, WorkspaceId};
 use rune::{El, TextEdit, TextStyle, Tx, icon, row, text};
 use rune_kit::{Kit, MenuEntry, MenuItem};
@@ -829,14 +829,9 @@ impl App {
             {
                 home.store.post_started(&post, now);
             }
-            self.backend.call(post, move |app, answer| {
-                let Some(home) = &mut app.home else { return };
-                match answer {
-                    Ok(message) => home.store.post_finished(nonce, message),
-                    Err(error) => {
-                        home.store.post_failed(nonce, error.clone());
-                        app.toast_error(error.message);
-                    }
+            crate::actions::messages::dispatch_post(self, post, move |app, answer| {
+                if let Err(error) = answer {
+                    app.toast_error(error.message);
                 }
             });
             self.changed();
@@ -984,54 +979,78 @@ impl App {
     /// Changes the workspace-wide default notification [`Level`] optimistically and syncs it via
     /// `notifications.set`, rolling back on server refusal.
     pub fn set_notification_level(&mut self, level: Level) {
-        let Some(home) = &mut self.home else { return };
+        let Some(home) = &self.home else { return };
         if home.store.notifications().level == level {
             return;
         }
         let workspace = home.store.workspace().id;
-        let pending_id = home.store.begin_notifications_level(level);
-        self.backend.call(Set { level: Some(level), ..Set::default() }, move |app, answer| {
-            apply_notifications_answer(app, workspace, pending_id, answer);
+        crate::actions::preferences::dispatch_set_notifications(self, Set { level: Some(level), ..Set::default() }, move |app, answer| {
+            if let Err(error) = answer
+                && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+            {
+                app.toast_error(error.message);
+            }
         });
     }
 
     /// Toggles followed-thread reply notifications optimistically and syncs via `notifications.set`.
     pub fn set_notification_thread_replies(&mut self, enabled: bool) {
-        let Some(home) = &mut self.home else { return };
+        let Some(home) = &self.home else { return };
         if home.store.notifications().thread_replies == enabled {
             return;
         }
         let workspace = home.store.workspace().id;
-        let pending_id = home.store.begin_notifications_thread_replies(enabled);
-        self.backend.call(Set { thread_replies: Some(enabled), ..Set::default() }, move |app, answer| {
-            apply_notifications_answer(app, workspace, pending_id, answer);
-        });
+        crate::actions::preferences::dispatch_set_notifications(
+            self,
+            Set { thread_replies: Some(enabled), ..Set::default() },
+            move |app, answer| {
+                if let Err(error) = answer
+                    && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+                {
+                    app.toast_error(error.message);
+                }
+            },
+        );
     }
 
     /// Toggles message previews in desktop notifications optimistically and syncs via `notifications.set`.
     pub fn set_notification_show_preview(&mut self, enabled: bool) {
-        let Some(home) = &mut self.home else { return };
+        let Some(home) = &self.home else { return };
         if home.store.notifications().show_preview == enabled {
             return;
         }
         let workspace = home.store.workspace().id;
-        let pending_id = home.store.begin_notifications_show_preview(enabled);
-        self.backend.call(Set { show_preview: Some(enabled), ..Set::default() }, move |app, answer| {
-            apply_notifications_answer(app, workspace, pending_id, answer);
-        });
+        crate::actions::preferences::dispatch_set_notifications(
+            self,
+            Set { show_preview: Some(enabled), ..Set::default() },
+            move |app, answer| {
+                if let Err(error) = answer
+                    && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+                {
+                    app.toast_error(error.message);
+                }
+            },
+        );
     }
 
     /// Toggles the notification chime optimistically and syncs via `notifications.set`.
     pub fn set_notification_sound(&mut self, enabled: bool) {
-        let Some(home) = &mut self.home else { return };
+        let Some(home) = &self.home else { return };
         if home.store.notifications().sound == enabled {
             return;
         }
         let workspace = home.store.workspace().id;
-        let pending_id = home.store.begin_notifications_sound(enabled);
-        self.backend.call(Set { sound: Some(enabled), ..Set::default() }, move |app, answer| {
-            apply_notifications_answer(app, workspace, pending_id, answer);
-        });
+        crate::actions::preferences::dispatch_set_notifications(
+            self,
+            Set { sound: Some(enabled), ..Set::default() },
+            move |app, answer| {
+                if let Err(error) = answer
+                    && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+                {
+                    app.toast_error(error.message);
+                }
+            },
+        );
     }
 
     /// Plays the notification chime once when the person tests it in Preferences.
@@ -1080,39 +1099,33 @@ impl App {
 
     /// Commits a replacement keyword list optimistically via `notifications.set`.
     fn save_notification_keywords(&mut self, keywords: Vec<String>) {
-        let Some(home) = &mut self.home else { return };
-        let workspace = home.store.workspace().id;
-        let pending_id = home.store.begin_notifications_keywords(keywords.clone());
-        self.backend.call(Set { keywords: Some(keywords), ..Set::default() }, move |app, answer| {
-            apply_notifications_answer(app, workspace, pending_id, answer);
-        });
+        let Some(workspace) = self.home.as_ref().map(|home| home.store.workspace().id) else { return };
+        crate::actions::preferences::dispatch_set_notifications(
+            self,
+            Set { keywords: Some(keywords), ..Set::default() },
+            move |app, answer| {
+                if let Err(error) = answer
+                    && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+                {
+                    app.toast_error(error.message);
+                }
+            },
+        );
     }
 
     /// Changes `channel`'s per-channel notification [`ChannelLevel`] optimistically via
     /// `channels.setNotifications`, rolling back on server refusal.
     pub fn set_channel_notification_level(&mut self, channel: ChannelId, level: ChannelLevel) {
-        let Some(home) = &mut self.home else { return };
+        let Some(home) = &self.home else { return };
         if home.store.channel(channel).is_none_or(|e| e.membership.notifications.level == level) {
             return;
         }
         let workspace = home.store.workspace().id;
-        let Some(pending_id) = home.store.begin_channel_notification_level(channel, level) else { return };
-        self.backend.call(SetChannel { channel, level: Some(level), mention_everyone: None }, move |app, answer| {
-            if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
-                return;
-            }
-            match answer {
-                Ok(_) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.finish_channel_notification_level(pending_id);
-                    }
-                }
-                Err(error) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.fail_pending(pending_id);
-                    }
-                    app.toast_error(error.message);
-                }
+        crate::actions::preferences::dispatch_set_channel_notifications(self, channel, Some(level), None, move |app, answer| {
+            if let Err(error) = answer
+                && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+            {
+                app.toast_error(error.message);
             }
         });
     }
@@ -1120,28 +1133,16 @@ impl App {
     /// Changes whether `@channel` and `@here` notify in `channel` optimistically via
     /// `channels.setNotifications`, rolling back on server refusal.
     pub fn set_channel_mention_everyone(&mut self, channel: ChannelId, mention_everyone: bool) {
-        let Some(home) = &mut self.home else { return };
+        let Some(home) = &self.home else { return };
         if home.store.channel(channel).is_none_or(|e| e.membership.notifications.mention_everyone == mention_everyone) {
             return;
         }
         let workspace = home.store.workspace().id;
-        let Some(pending_id) = home.store.begin_channel_mention_everyone(channel, mention_everyone) else { return };
-        self.backend.call(SetChannel { channel, level: None, mention_everyone: Some(mention_everyone) }, move |app, answer| {
-            if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
-                return;
-            }
-            match answer {
-                Ok(_) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.finish_channel_mention_everyone(pending_id);
-                    }
-                }
-                Err(error) => {
-                    if let Some(home) = &mut app.home {
-                        home.store.fail_pending(pending_id);
-                    }
-                    app.toast_error(error.message);
-                }
+        crate::actions::preferences::dispatch_set_channel_notifications(self, channel, None, Some(mention_everyone), move |app, answer| {
+            if let Err(error) = answer
+                && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
+            {
+                app.toast_error(error.message);
             }
         });
     }
@@ -1276,60 +1277,29 @@ impl App {
         let workspace = home.store.workspace().id;
         let me = home.store.me().id;
         let need_tz = schedule.is_some() && home.store.me().time_zone.is_none();
-        let tz_pending = if need_tz && let Some(tz_name) = iana {
-            home.store
-                .begin_member_update(me, MemberPatch { time_zone: Some(Some(tz_name.clone())), ..MemberPatch::default() })
-                .map(|id| (id, tz_name))
-        } else {
-            None
-        };
-
-        let Some(pending_id) =
-            home.store.begin_member_update(me, MemberPatch { dnd_schedule: Some(schedule.clone()), ..MemberPatch::default() })
-        else {
-            if let Some((tz_id, _)) = tz_pending {
-                home.store.fail_pending(tz_id);
-            }
-            return;
-        };
         self.notifications.schedule_synced = Some((workspace, schedule.clone()));
 
-        if let Some((tz_id, tz_name)) = tz_pending {
-            self.backend.call(UpdateProfile { time_zone: Some(tz_name), ..UpdateProfile::default() }, move |app, answer| {
-                if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
-                    return;
-                }
-                match answer {
-                    Ok(member) => {
-                        if let Some(home) = &mut app.home {
-                            home.store.finish_member_update(tz_id, member);
-                        }
-                    }
-                    Err(_) => {
-                        if let Some(home) = &mut app.home {
-                            home.store.fail_pending(tz_id);
-                        }
-                    }
-                }
-            });
+        if need_tz && let Some(tz_name) = iana {
+            let patch = MemberPatch { time_zone: Some(Some(tz_name.clone())), ..MemberPatch::default() };
+            let request = UpdateProfile { time_zone: Some(tz_name), ..UpdateProfile::default() };
+            crate::actions::profile::dispatch_update_profile(self, me, request, patch, |_, _| {});
         }
 
         let update = match schedule {
             Some(s) => Update::Set(s),
             None => Update::Clear,
         };
-        self.backend.call(SetDnd { pause_until: Update::Keep, schedule: update }, move |app, answer| {
-            let failed = answer.is_err();
-            profile::apply_member_answer(app, workspace, pending_id, answer);
-            if failed
-                && let Some(home) = &app.home
-                && home.store.workspace().id == workspace
+        crate::actions::profile::dispatch_dnd(self, Update::Keep, update, move |app, answer| {
+            if let Err(error) = answer
+                && app.home.as_ref().is_some_and(|home| home.store.workspace().id == workspace)
             {
-                let confirmed = home.store.me().dnd_schedule.clone();
-                app.notifications.sync_schedule_editor(workspace, confirmed.as_ref());
+                app.toast_error(error.message);
+                if let Some(home) = &app.home {
+                    let confirmed = home.store.me().dnd_schedule.clone();
+                    app.notifications.sync_schedule_editor(workspace, confirmed.as_ref());
+                }
             }
         });
-        self.changed();
     }
 
     /// Opens the operating system's notification settings page when supported, or shows a notice.
@@ -1357,32 +1327,6 @@ impl App {
     /// Mutable access to the daily schedule end-time input in Preferences > Notifications.
     pub fn dnd_schedule_end(&mut self) -> &mut TextEdit {
         &mut self.notifications.schedule_end
-    }
-}
-
-/// Settles an optimistic `notifications.set` mutation on `workspace`, rolling back with a toast
-/// when the server refuses.
-fn apply_notifications_answer(
-    app: &mut App,
-    workspace: WorkspaceId,
-    pending_id: PendingId,
-    answer: Result<notify::Preferences, rivet_core::ApiError>,
-) {
-    if app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
-        return;
-    }
-    match answer {
-        Ok(_) => {
-            if let Some(home) = &mut app.home {
-                home.store.finish_notifications(pending_id);
-            }
-        }
-        Err(error) => {
-            if let Some(home) = &mut app.home {
-                home.store.fail_pending(pending_id);
-            }
-            app.toast_error(error.message);
-        }
     }
 }
 

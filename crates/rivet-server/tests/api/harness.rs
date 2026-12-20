@@ -436,7 +436,20 @@ impl Gateway {
     }
 
     /// The next event, skipping anything else.
+    ///
+    /// It also skips [`Event::ActivityUpdated`], which follows most things that concern the person.
+    /// Use [`Self::any_event`] to see it.
     pub async fn event(&mut self) -> (EventSeq, Event) {
+        loop {
+            let (seq, event) = self.any_event().await;
+            if !matches!(event, Event::ActivityUpdated { .. }) {
+                return (seq, event);
+            }
+        }
+    }
+
+    /// The next event of any kind, [`Event::ActivityUpdated`] included.
+    pub async fn any_event(&mut self) -> (EventSeq, Event) {
         loop {
             if let ServerFrame::Event { seq, event } = self.next().await {
                 return (seq, event);
@@ -455,6 +468,8 @@ impl Gateway {
 
     /// Waits until this connection's feed has passed the current log position, failing if any
     /// unexpected frame arrives before then.
+    ///
+    /// It allows [`Event::ActivityUpdated`], as [`Self::event`] does.
     ///
     /// Use this, and not a ping, to show that no event comes. The gateway answers a ping at once,
     /// so an event that is still on its way can arrive after the pong.
@@ -483,6 +498,7 @@ impl Gateway {
                 ServerFrame::Event { seq, event: Event::MembershipUpdated { channel, .. } } if channel == dm && seq > before => return,
                 ServerFrame::Event { event: Event::ChannelJoined { entry }, .. } if entry.channel.id == dm => {}
                 ServerFrame::Event { event: Event::ChannelUpdated { channel }, .. } if channel.id == dm => {}
+                ServerFrame::Event { event: Event::ActivityUpdated { .. }, .. } => {}
                 other if allowed(&other) => {}
                 other => panic!("expected no events, got {other:?}"),
             }

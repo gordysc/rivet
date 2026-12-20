@@ -143,17 +143,37 @@ def sha256_and_size(path: pathlib.Path) -> tuple[str, int]:
 
 
 def cmd_keygen(args: argparse.Namespace) -> None:
+    """Publish a fresh owner-only file without opening an existing destination for writing."""
     out_path = pathlib.Path(args.out).expanduser()
-    refuse_path_inside_repo(out_path)
-    if out_path.exists() and not args.force:
-        sys.exit(f"Key file already exists: {out_path} (pass --force to replace).")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    pem = run_openssl(["genpkey", "-algorithm", "ED25519"])
-    fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, stat.S_IRUSR | stat.S_IWUSR)
+    if not hasattr(os, "fchmod"):
+        sys.exit("Key generation needs owner-only file permissions. Run it on a Unix system.")
     try:
-        os.write(fd, pem)
+        mode = out_path.lstat().st_mode
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(mode):
+            sys.exit("Choose a regular file for the private key. Rivet refuses links and special files.")
+        if not args.force:
+            sys.exit("The key file already exists. Pass --force to replace it.")
+    refuse_path_inside_repo(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    # A new inode avoids inherited permissions, hard links and existing open file handles.
+    fd, temporary = tempfile.mkstemp(dir=out_path.parent)
+    try:
+        with os.fdopen(fd, "wb") as tmp:
+            os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+            if stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+                sys.exit("This folder cannot protect the key. Choose a folder with Unix permissions.")
+            tmp.write(run_openssl(["genpkey", "-algorithm", "ED25519"]))
+        if args.force:
+            # Replace the directory entry itself, even if a symlink appeared after lstat.
+            os.replace(temporary, out_path)
+        else:
+            # Link fails atomically if another process created the destination first.
+            os.link(temporary, out_path)
     finally:
-        os.close(fd)
+        pathlib.Path(temporary).unlink(missing_ok=True)
     pub_b64 = base64.b64encode(extract_raw_pubkey(out_path)).decode("ascii")
     print(f"Wrote private key to {out_path} (mode 0600).")
     print(f"Public key entry for RIVET_UPDATE_PUBLIC_KEYS:\n{args.key_id}:{pub_b64}")

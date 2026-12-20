@@ -22,6 +22,7 @@ use rivet_core::pins::{self, Pin};
 use rivet_core::reminders::{self, Reminder};
 use rivet_core::saved::{self, SavedEntry, SavedState};
 use rivet_core::scheduled::{self, ScheduledMessage};
+use rivet_core::search::MessageHit;
 use rivet_core::thread::{GetOutput as ThreadGetOutput, List as ThreadList, ListOutput as ThreadListOutput, ThreadEntry, ThreadState};
 use rivet_core::workspace::{BootOutput, Role, Workspace, WorkspaceSettings};
 use rivet_core::{
@@ -2342,6 +2343,59 @@ impl Store {
         self.activity.is_item_unread(item_ref, item_seq)
     }
 
+    /// Returns the last edit or removal for each message changed after a request started.
+    /// The returned messages borrow the event buffer until the caller finishes merging the page.
+    fn message_changes_since(&self, since: EventSeq) -> HashMap<MessageId, Option<&Message>> {
+        let mut changes = HashMap::new();
+        for (seq, event) in self.recent_events.iter().rev() {
+            if *seq <= since {
+                break;
+            }
+            // The newest event wins, including a purge after an edit.
+            match event {
+                RecentEvent::Updated { message } => {
+                    changes.entry(message.id).or_insert((!message.deleted).then_some(message));
+                }
+                RecentEvent::MessagesPurged { messages, .. } => {
+                    for &id in messages {
+                        changes.entry(id).or_insert(None);
+                    }
+                }
+                _ => {}
+            }
+        }
+        changes
+    }
+
+    /// Applies edits and removals to Sent results, even outside loaded timelines.
+    /// Returns false when the event buffer no longer covers the request. Fetch that page again.
+    pub fn sync_sent_hits(&self, since: EventSeq, hits: &mut Vec<MessageHit>) -> bool {
+        if since < self.recent_floor {
+            hits.clear();
+            return false;
+        }
+        let changes = self.message_changes_since(since);
+        hits.retain_mut(|hit| {
+            match changes.get(&hit.message.id) {
+                Some(None) => return false,
+                Some(Some(message)) => {
+                    hit.message.clone_from(message);
+                    hit.excerpt.text.clone_from(&message.text);
+                    hit.excerpt.highlights.clear();
+                }
+                None => {}
+            }
+            true
+        });
+        true
+    }
+
+    /// Returns one Activity row after applying edits, removals and access changes.
+    #[must_use]
+    pub fn activity_item(&self, key: ActivityItemRef) -> Option<&ActivityItem> {
+        self.activity.item(key)
+    }
+
     /// Cached activity items ordered newest first.
     #[must_use]
     pub fn activity_items(&self) -> Vec<&ActivityItem> {
@@ -2349,9 +2403,25 @@ impl Store {
     }
 
     /// Merges one `activity.list` page into the store without reviving lost channels or rolling
-    /// back newer live unread state.
+    /// back newer live unread state. Returns false when the event buffer no longer covers this page.
     pub fn add_activity_page(&mut self, output: &ActivityListOutput, replace: bool) -> bool {
-        self.activity.add_page(self.me.role == Role::Guest, &self.channels, output, replace)
+        if output.seq < self.recent_floor {
+            return false;
+        }
+        let changes = self.message_changes_since(output.seq);
+        // Copy the page only if events arrived while the request was in flight.
+        let mut page = std::borrow::Cow::Borrowed(output);
+        if !changes.is_empty() {
+            page.to_mut().items.retain_mut(|item| match changes.get(&item.message) {
+                Some(None) => false,
+                Some(Some(message)) => {
+                    crate::activity::update_excerpt(item, message);
+                    true
+                }
+                None => true,
+            });
+        }
+        self.activity.add_page(self.me.role == Role::Guest, &self.channels, &page, replace)
     }
 
     /// Applies an immediate `activity.markRead` answer before its matching gateway event arrives.

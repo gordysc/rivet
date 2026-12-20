@@ -3,9 +3,9 @@
 use std::collections::{HashMap, HashSet};
 
 use rivet_core::channel::{Browse, BrowseOutput, Channel, ChannelKind};
-use rivet_core::group::{Create, Disable, Enable, Group, Members, MembersOutput, SetMembers, Update, normalize_handle};
+use rivet_core::group::{Create, Group, Members, MembersOutput, SetMembers, Update, normalize_handle};
 use rivet_core::workspace::{Role, WhoCan};
-use rivet_core::{ApiError, ChannelId, EventSeq, GroupId, MemberId};
+use rivet_core::{ApiError, ChannelId, GroupId, MemberId};
 use rune::{El, Key, Mods, TextEdit, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Dialog, Kit, TextInput};
 
@@ -473,7 +473,7 @@ impl App {
     /// Fetches one page of members for the open [`GroupCard`].
     fn fetch_card_members(&mut self, group: GroupId, request: u64, after: Option<String>) {
         let append = after.is_some();
-        self.backend.call(Members { group, query: String::new(), after }, move |app, answer| {
+        crate::actions::groups::dispatch_members(self, Members { group, query: String::new(), after }, move |app, answer| {
             app.apply_card_members(request, append, answer);
         });
     }
@@ -576,7 +576,7 @@ impl App {
     /// picker, ignoring answers that arrive after a newer search started.
     fn fetch_form_public_channels(&mut self, browse_request: u64, query: String, after: Option<String>) {
         let append = after.is_some();
-        self.backend.call(Browse { query, after, ..Browse::default() }, move |app, answer| {
+        crate::actions::channels::dispatch_browse(self, Browse { query, after, ..Browse::default() }, move |app, answer| {
             app.apply_form_public_channels(browse_request, append, answer);
         });
     }
@@ -641,7 +641,7 @@ impl App {
 
     /// Walks pages of `channels.browse` until every ID in `missing` is resolved or no pages remain.
     fn fetch_missing_channel_names(&mut self, mut missing: HashSet<ChannelId>, request: u64, after: Option<String>) {
-        self.backend.call(Browse { after, ..Browse::default() }, move |app, answer| {
+        crate::actions::channels::dispatch_browse(self, Browse { after, ..Browse::default() }, move |app, answer| {
             let next = {
                 let Some(home) = &mut app.home else { return };
                 let Ok(output) = answer else { return };
@@ -659,7 +659,7 @@ impl App {
 
     /// Fetches every page of members for the open [`MembersEditor`].
     fn fetch_editor_members(&mut self, group: GroupId, request: u64, after: Option<String>) {
-        self.backend.call(Members { group, query: String::new(), after }, move |app, answer| {
+        crate::actions::groups::dispatch_members(self, Members { group, query: String::new(), after }, move |app, answer| {
             app.apply_editor_members(group, request, answer);
         });
     }
@@ -774,27 +774,29 @@ impl App {
 
         match call {
             Call::Create(req) => {
-                self.backend.call(req, move |app, answer| app.finish_group_form(editor_id, true, since, answer));
+                crate::actions::groups::dispatch_create(self, req, since, move |app, answer| {
+                    app.finish_group_form(editor_id, true, answer);
+                });
             }
             Call::Update(req) => {
-                self.backend.call(req, move |app, answer| app.finish_group_form(editor_id, false, since, answer));
+                crate::actions::groups::dispatch_update(self, req, since, move |app, answer| {
+                    app.finish_group_form(editor_id, false, answer);
+                });
             }
         }
     }
 
     /// Handles the server answer for `groups.create` or `groups.update`, touching the open form
     /// only when its `editor_id` still matches.
-    fn finish_group_form(&mut self, editor_id: u64, created: bool, since: EventSeq, answer: Result<Group, ApiError>) {
+    fn finish_group_form(&mut self, editor_id: u64, created: bool, answer: Result<Group, ApiError>) {
         match answer {
             Ok(group) => {
                 let handle = group.handle.clone();
-                if let Some(home) = &mut self.home {
-                    home.store.upsert_group(group, since);
-                    if let Some(manager) = &mut home.groups.manager
-                        && matches!(&manager.mode, ManagerMode::Form(form) if form.editor_id == editor_id)
-                    {
-                        manager.mode = ManagerMode::List;
-                    }
+                if let Some(home) = &mut self.home
+                    && let Some(manager) = &mut home.groups.manager
+                    && matches!(&manager.mode, ManagerMode::Form(form) if form.editor_id == editor_id)
+                {
+                    manager.mode = ManagerMode::List;
                 }
                 let notice = if created { format!("Created @{handle}.") } else { format!("Saved @{handle}.") };
                 self.toast(notice);
@@ -829,26 +831,18 @@ impl App {
         };
         let group_id = req.group;
         let saved_members = req.members.clone();
-        self.backend.call(req, move |app, answer| {
-            app.finish_group_members(editor_id, group_id, saved_members, since, answer);
+        crate::actions::groups::dispatch_set_members(self, req, since, move |app, answer| {
+            app.finish_group_members(editor_id, group_id, saved_members, answer);
         });
     }
 
     /// Handles the server answer for `groups.setMembers`, touching the open editor only when its
     /// `editor_id` still matches.
-    fn finish_group_members(
-        &mut self,
-        editor_id: u64,
-        group_id: GroupId,
-        saved_members: Vec<MemberId>,
-        since: EventSeq,
-        answer: Result<Group, ApiError>,
-    ) {
+    fn finish_group_members(&mut self, editor_id: u64, group_id: GroupId, saved_members: Vec<MemberId>, answer: Result<Group, ApiError>) {
         match answer {
             Ok(group) => {
                 let handle = group.handle.clone();
                 if let Some(home) = &mut self.home {
-                    home.store.upsert_group(group, since);
                     if let Some(card) = &mut home.groups.card
                         && card.group == group_id
                     {
@@ -881,44 +875,17 @@ impl App {
     /// back with [`Store::fail_pending`](rivet_client::store::Store::fail_pending) if the server
     /// refuses.
     pub fn set_group_disabled(&mut self, group_id: GroupId, disabled: bool) {
-        let pending = {
-            let Some(home) = &mut self.home else { return };
-            if !home.store.can_manage_groups() {
-                return;
-            }
-            home.store.begin_group_disabled(group_id, disabled)
-        };
-        let Some(pending) = pending else { return };
-        if disabled {
-            self.backend.call(Disable { group: group_id }, move |app, answer| {
-                app.finish_group_disabled_call(pending, true, answer);
-            });
-        } else {
-            self.backend.call(Enable { group: group_id }, move |app, answer| {
-                app.finish_group_disabled_call(pending, false, answer);
-            });
+        if self.home.as_ref().is_none_or(|home| !home.store.can_manage_groups() || home.store.group(group_id).is_none()) {
+            return;
         }
-    }
-
-    /// Settles or rolls back an optimistic disable/enable request.
-    fn finish_group_disabled_call(&mut self, pending: rivet_client::store::PendingId, disabled: bool, answer: Result<Group, ApiError>) {
-        match answer {
+        crate::actions::groups::dispatch_set_disabled(self, group_id, disabled, move |app, answer| match answer {
             Ok(group) => {
-                let handle = group.handle.clone();
-                if let Some(home) = &mut self.home {
-                    home.store.finish_group_disabled(pending, group);
-                }
-                let notice = if disabled { format!("Disabled @{handle}.") } else { format!("Enabled @{handle}.") };
-                self.toast(notice);
-                self.changed();
+                let notice = if disabled { format!("Disabled @{}.", group.handle) } else { format!("Enabled @{}.", group.handle) };
+                app.toast(notice);
+                app.changed();
             }
-            Err(error) => {
-                if let Some(home) = &mut self.home {
-                    home.store.fail_pending(pending);
-                }
-                self.toast_error(error.message);
-            }
-        }
+            Err(error) => app.toast_error(error.message),
+        });
     }
 
     /// Mutable access to the groups manager search field.

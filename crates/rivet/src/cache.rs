@@ -13,7 +13,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use rivet_cache::{
     CacheDb, CacheKey, CacheLimits, CacheOp, CacheWriter, CachedPendingSend, CachedWorkspace, DEFAULT_DEBOUNCE, account_cache_dir,
-    cache_path, flush_all_in, list_cached_workspaces, remove_cache_files, wipe_dir, wipe_path,
+    cache_path, list_cached_workspaces, remove_cache_files, wipe_dir, wipe_path,
 };
 use rivet_client::api::Api;
 use rivet_client::store::{Applied, PendingSendRecord, Store};
@@ -369,7 +369,9 @@ impl App {
             return false;
         };
         let seq = store.seq();
-        self.backend.set_workspace(Some(workspace));
+        self.set_workspace(Some(workspace));
+        // Finish this switch before a queued link can start another one.
+        self.settle_switch();
         if let Some(account) = self.saved_account_mut() {
             account.last_workspace = Some(workspace);
         }
@@ -401,17 +403,26 @@ impl App {
         if let Some(place) = home.transcript.place() {
             home.focus(place);
         }
+        if self.home.as_ref().is_some_and(|old| old.store.workspace().id != workspace) {
+            for transfer_id in self.actions.fail_workspace_actions(crate::actions::ActionError::workspace_changed()) {
+                self.backend.cancel_download(transfer_id);
+            }
+        }
         self.home = Some(home);
         // A clicked notice can open its conversation from the saved copy, before the server answers.
         self.on_workspace_shown_notifications();
         self.changed();
+        self.resolve_pending_link(None);
     }
 
     /// Calls `accounts.me` in the background to refresh the workspace list and enforce workspace
     /// removal without disturbing an offline cached workspace.
     pub(crate) fn refresh_account_silently(&mut self) {
         self.backend.call(Me {}, |app, answer: Result<MeOutput, ApiError>| match answer {
-            Ok(me) => app.reconcile_account(me),
+            Ok(me) => {
+                app.reconcile_account(me);
+                app.resolve_pending_link(None);
+            }
             Err(error) if error.code == ErrorCode::Unauthenticated => {
                 app.forget();
                 app.sign_in.error = Some(error.message);
@@ -726,36 +737,10 @@ impl App {
         self.dispatch_post(next);
     }
 
-    /// Dispatches one `messages.post` call and advances the ordered outbox when it finishes.
+    /// Dispatches one `messages.post` call through the shared action helper and advances the
+    /// ordered outbox when it finishes.
     pub(crate) fn dispatch_post(&mut self, post: Post) {
-        let nonce = post.nonce;
-        self.backend.call(post, move |app, answer| {
-            let Some(home) = &mut app.home else { return };
-            if home.outbox_in_flight == Some(nonce) {
-                home.outbox_in_flight = None;
-            }
-            match answer {
-                Ok(message) => {
-                    home.attach.finish_pending(nonce);
-                    home.store.post_finished(nonce, message);
-                    app.cache_remove_pending(nonce);
-                    app.flush_outbox();
-                }
-                Err(error) => {
-                    // When a send hits a transport error while offline or reconnecting, keep it
-                    // waiting in the outbox so it goes out automatically once online again.
-                    if error.code == ErrorCode::Unreachable && home.connection != Connection::Online {
-                        return;
-                    }
-                    home.store.post_failed(nonce, error);
-                    app.cache_pending_send(nonce);
-                    // A server refusal on one message must not block later waiting messages.
-                    if app.home.as_ref().is_some_and(|home| home.connection == Connection::Online) {
-                        app.flush_outbox();
-                    }
-                }
-            }
-        });
+        crate::actions::messages::dispatch_post_outbox(self, post);
     }
 
     /// Handles removal from `workspace`: leaves it if open, clears saved workspace entries, and
@@ -844,16 +829,5 @@ impl App {
             },
             |_, ()| {},
         );
-    }
-
-    /// Flushes the open workspace's cache writer and any recently detached writers under the
-    /// configured cache directory before quitting.
-    pub(crate) fn flush_cache(&self) {
-        if let Some(writer) = self.home.as_ref().and_then(|home| home.cache.as_ref()) {
-            writer.flush();
-        }
-        if let Some(store_cfg) = &self.cache_store {
-            flush_all_in(&store_cfg.dir);
-        }
     }
 }

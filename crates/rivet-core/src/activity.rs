@@ -140,6 +140,10 @@ pub struct ActivityItem {
     pub kind: ActivityKind,
     /// Workspace event position that orders this item and determines read state.
     pub seq: EventSeq,
+    /// Position of the target message. A reaction can come much later than its target.
+    /// Older servers omit this field, so clients fall back to the activity position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_seq: Option<EventSeq>,
     /// Channel where the activity occurred.
     pub channel: Channel,
     /// Target message to open when pressed (the message, reply, reacted message, or invite notice).

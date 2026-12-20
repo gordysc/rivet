@@ -28,7 +28,7 @@ fn autostart_block(app: &App, k: &Kit) -> El {
     let description = match status {
         LoginStartStatus::Checking => "Checking your system startup settings…".to_owned(),
         LoginStartStatus::Enabled | LoginStartStatus::Disabled => {
-            "Starts Rivet in the background when you sign in to this computer.".to_owned()
+            "Starts only this Rivet profile when you sign in to this computer.".to_owned()
         }
         LoginStartStatus::NeedsApproval => "Turned off in your system's startup settings. Allow Rivet there to start at login.".to_owned(),
         LoginStartStatus::Unavailable(reason) => reason.clone(),
@@ -123,7 +123,7 @@ fn update_status_card(app: &App, k: &Kit) -> El {
         None => "Not checked yet.".to_owned(),
     };
 
-    let busy = matches!(app.updates.status, UpdateStatus::Checking | UpdateStatus::Downloading { .. });
+    let busy = matches!(app.updates.status, UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Installing { .. });
     let mut card =
         col().key("pref-update-card").w_full().padding(14.0).gap(10.0).radius(k.radius.lg).fill(k.c.layer_01).border(1.0, k.c.border_weak);
 
@@ -170,6 +170,9 @@ fn update_status_card(app: &App, k: &Kit) -> El {
                         .label(format!("Downloading Rivet {version}"))
                         .key("pref-update-progress"),
                 );
+        }
+        UpdateStatus::Installing { version } => {
+            card = card.child(widgets::busy(k, &format!("Installing Rivet {version}…")).key("pref-update-installing"));
         }
         UpdateStatus::ReadyToInstall { version, .. } => {
             card = card.child(status_line(
@@ -253,7 +256,7 @@ fn status_line(k: &Kit, glyph: &'static rune::Icon, color: rune::Color, message:
         .child(text(message.to_owned()).font(k.ty.ui).color(k.c.text_base).wrap().grow(1.0).min_w(0.0))
 }
 
-/// Draws the quiet sidebar footer notice when an update is downloading, ready, or failed.
+/// Shows update progress, available releases, and errors in the sidebar footer.
 ///
 /// Returns `None` when updates are off, up to date, idle, or dismissed.
 #[must_use]
@@ -312,6 +315,9 @@ pub fn sidebar_notice(app: &App, k: &Kit) -> Option<El> {
                         .key("update-notice-progress"),
                 ),
             )
+        }
+        UpdateStatus::Installing { version } => {
+            Some(card.child(widgets::busy(k, &format!("Installing {version}…")).key("update-notice-installing")))
         }
         UpdateStatus::ReadyToInstall { version, .. } => Some(
             card.child(

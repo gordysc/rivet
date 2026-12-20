@@ -14,7 +14,7 @@ use rivet_core::emoji::MAX_IMAGE_BYTES;
 use rivet_core::event::ClientFrame;
 use rivet_core::file::File;
 use rivet_core::{ApiError, EmojiId, EventSeq, FileId, Method, WorkspaceId};
-use rune::{AppHandle, Pixels, Tx};
+use rune::{AppHandle, ColorScheme, Pixels, Tx};
 use serde::Serialize;
 use tokio::runtime::Handle;
 
@@ -68,7 +68,6 @@ impl PendingCall {
         }
         let json = answer.map(|value| serde_json::to_value(value).expect("API outputs always serialize to JSON"));
         (self.deliver)(app, json);
-        app.changed();
     }
 
     /// Delivers `error` to `app` when the session that started this call is still current.
@@ -394,6 +393,8 @@ impl PendingDownload {
 pub struct Null {
     /// What was called, oldest first.
     pub called: Vec<&'static str>,
+    /// The last window colour scheme requested outside a Rune event handler.
+    pub color_scheme: Option<ColorScheme>,
     /// Monotonic session generation bumped whenever account or workspace credentials change.
     session: u64,
     /// Workspace currently targeted by [`Backend::call`].
@@ -483,6 +484,18 @@ impl Backend {
         })
     }
 
+    /// Updates the window frame when an action runs outside a Rune event handler.
+    pub(crate) fn set_color_scheme(&mut self, scheme: ColorScheme) {
+        match self {
+            Self::Null(null) => null.color_scheme = Some(scheme),
+            Self::Live(live) => {
+                if let Some(window) = live.window.get() {
+                    window.set_color_scheme(scheme);
+                }
+            }
+        }
+    }
+
     /// Makes later calls with `api`: a server, an account and a workspace. `None` after signing out.
     ///
     /// Advances the session generation and cancels any running uploads and downloads so answers
@@ -550,7 +563,12 @@ impl Backend {
     /// `done` is `FnOnce` because it runs once per response, and `Send + 'static` because it
     /// moves into a spawned background task before returning to the UI thread.
     pub fn call<M: Method>(&mut self, request: M, done: impl FnOnce(&mut App, Result<M::Output, ApiError>) + Send + 'static) {
-        self.call_with(None, request, done);
+        self.call_with(None, request, true, done);
+    }
+
+    /// Delivers a background query without a window update that could mark the visible channel read.
+    pub(crate) fn query<M: Method>(&mut self, request: M, done: impl FnOnce(&mut App, Result<M::Output, ApiError>) + Send + 'static) {
+        self.call_with(None, request, false, done);
     }
 
     /// Calls a method targeting `workspace` without switching the active workspace or gateway.
@@ -564,7 +582,7 @@ impl Backend {
         request: M,
         done: impl FnOnce(&mut App, Result<M::Output, ApiError>) + Send + 'static,
     ) {
-        self.call_with(Some(workspace), request, done);
+        self.call_with(Some(workspace), request, true, done);
     }
 
     /// Shared implementation for [`Self::call`] and [`Self::call_in`].
@@ -572,8 +590,16 @@ impl Backend {
         &mut self,
         workspace_override: Option<WorkspaceId>,
         request: M,
+        refresh_window: bool,
         done: impl FnOnce(&mut App, Result<M::Output, ApiError>) + Send + 'static,
     ) {
+        // Both backends run this closure only after the session check.
+        let deliver = move |app: &mut App, answer| {
+            done(app, answer);
+            if refresh_window {
+                app.changed();
+            }
+        };
         match self {
             Self::Null(null) => {
                 let request_json = serde_json::to_value(&request).expect("API requests always serialize to JSON");
@@ -588,7 +614,7 @@ impl Backend {
                     deliver: Box::new(move |app, answer| {
                         let typed =
                             answer.map(|value| serde_json::from_value::<M::Output>(value).expect("test answer matches method Output"));
-                        done(app, typed);
+                        deliver(app, typed);
                     }),
                 });
             }
@@ -605,8 +631,7 @@ impl Backend {
                     if let Some(window) = window.get() {
                         window.update(move |app, tx| {
                             if app.backend.is_session(session) {
-                                done(app, answer);
-                                app.changed();
+                                deliver(app, answer);
                                 app.sync_title(tx);
                             }
                         });

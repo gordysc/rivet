@@ -217,7 +217,7 @@ async fn expired_messages_leave_activity_and_its_unread_count(db: PgPool) {
     assert_eq!(report.tombstoned_roots, 1);
 
     let unread = loop {
-        if let (_, Event::ActivityUpdated { unread_activity, .. }) = gateway.event().await {
+        if let (_, Event::ActivityUpdated { unread_activity, .. }) = gateway.any_event().await {
             break unread_activity;
         }
     };

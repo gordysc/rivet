@@ -1081,6 +1081,8 @@ struct CandidateRow {
 /// Minimal message fields hydrated in bulk for one page of activity items.
 #[derive(Debug, sqlx::FromRow)]
 struct MessageSummaryRow {
+    /// Position of the original post in channel or thread history.
+    seq: EventSeq,
     /// Message ID.
     id: MessageId,
     /// Message text in mrkdwn.
@@ -1460,6 +1462,7 @@ async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
     };
     let messages: HashMap<MessageId, MessageSummaryRow> = sqlx::query_as(
         "select m.id,
+                m.seq,
                 m.text,
                 (select count(*) from files f where f.message_id = m.id) as file_count
            from messages m
@@ -1548,6 +1551,7 @@ async fn list(app: App, actor: Actor, req: List) -> Result<ListOutput> {
         items.push(ActivityItem {
             kind: row.kind,
             seq: row.seq,
+            message_seq: Some(msg.seq),
             channel,
             message: row.message_id,
             thread: row.thread_id,

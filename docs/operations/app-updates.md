@@ -31,7 +31,9 @@ python3 scripts/sign-update.py keygen \
 2. Record the printed `<key-id>:<base64>` public key for `RIVET_UPDATE_PUBLIC_KEYS`.
 3. Back up the private key file in encrypted storage with restricted access.
 
-The script refuses to write or read a private key inside the Git repository. It sets file mode `0600` on the new key file.
+Generate keys on a system that supports Unix file permissions. The script refuses private key paths inside the Git repository.
+It creates a new file with mode `0600` before it writes any key data.
+Use `--force` to replace an existing regular file. The script rejects symbolic links and special files.
 
 ## Sign a release manifest
 
@@ -105,6 +107,9 @@ If a private key leaks, remove its public key from `RIVET_UPDATE_PUBLIC_KEYS` im
 
 Rivet downloads verified updates in the background and installs them only after the user presses **Restart to update**.
 
-- **Linux AppImage or user-owned binary:** Rivet verifies the SHA-256 hash, writes a sibling file in the same folder, swaps the binary atomically, and starts the new copy. If replacement fails, Rivet keeps the old binary.
+- **Linux AppImage or user-owned binary:** Rivet verifies the SHA-256 hash and prepares the update in the app folder.
+  Rivet requires a hard link to the old binary before it replaces the app.
+  If the file system cannot create that link, install the update manually.
+  Rivet starts the new copy with the same profile. If startup fails, Rivet tries to restore the old binary.
 - **Linux system package (`.deb` or `/usr/bin`):** Rivet does not modify system-owned paths. It tells the user to update through the system package manager.
 - **macOS and Windows:** Linux CI cannot verify live macOS bundle signing or Windows in-use binary replacement. On those systems, Rivet verifies the signed manifest and offers the verified download page instead.

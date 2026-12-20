@@ -203,11 +203,8 @@ fn dispatch(app: &mut App, id: ShortcutId, handler: Handler, tx: &mut Tx) -> boo
     }
     match id {
         ShortcutId::OpenPreferences => {
-            if app.preferences_open.is_some() {
-                app.close_preferences();
-            } else {
-                app.open_preferences(Section::Appearance);
-            }
+            let section = if app.preferences_open.is_some() { None } else { Some(Section::Appearance) };
+            crate::actions::run(app, crate::actions::window::OpenPreferences { section }, |_| {});
             true
         }
         ShortcutId::TextLarger => {
@@ -269,24 +266,23 @@ fn dispatch(app: &mut App, id: ShortcutId, handler: Handler, tx: &mut Tx) -> boo
             true
         }
         ShortcutId::ToggleSidebar => {
-            app.sidebar.toggle();
-            app.changed();
+            crate::actions::run(app, crate::actions::window::ToggleSidebar { open: None }, |_| {});
             true
         }
         ShortcutId::PreviousChannel => {
-            app.step_channel(false, false);
+            crate::actions::run(app, crate::actions::window::StepChannel { forward: false, unread_only: false }, |_| {});
             true
         }
         ShortcutId::NextChannel => {
-            app.step_channel(true, false);
+            crate::actions::run(app, crate::actions::window::StepChannel { forward: true, unread_only: false }, |_| {});
             true
         }
         ShortcutId::PreviousUnread => {
-            app.step_channel(false, true);
+            crate::actions::run(app, crate::actions::window::StepChannel { forward: false, unread_only: true }, |_| {});
             true
         }
         ShortcutId::NextUnread => {
-            app.step_channel(true, true);
+            crate::actions::run(app, crate::actions::window::StepChannel { forward: true, unread_only: true }, |_| {});
             true
         }
         ShortcutId::AttachFiles => {

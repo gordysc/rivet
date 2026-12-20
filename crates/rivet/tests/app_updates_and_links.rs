@@ -23,12 +23,12 @@ use rivet::link::{MessageLink, RivetLink};
 use rivet::preferences::Section;
 use rivet::updater::{
     InstallKind, ManifestArtifact, ManifestDecision, ManifestPayload, ManifestSignature, SignedManifestEnvelope, TrustedKey, UpdateChannel,
-    UpdateConfig, UpdateError, VerifiedArtifact, VerifyContext, Version, apply_staged_update, classify_linux_install, decode_sha256_hex,
-    download_artifact, verify_manifest,
+    UpdateConfig, UpdateError, UpdateStatus, VerifiedArtifact, VerifyContext, Version, apply_staged_update, classify_linux_install,
+    decode_sha256_hex, download_artifact, verify_manifest,
 };
 use rivet_client::session::SavedState;
-use rivet_client::store::Item;
 use rivet_core::channel::Join;
+use rivet_core::message::Edit;
 use rivet_core::workspace::{Boot, BootOutput};
 use rivet_core::{ChannelId, EventSeq, MessageId, Method, WorkspaceId, samples};
 use rune::{App, Env};
@@ -195,25 +195,50 @@ fn links_close_open_dialogs_and_reject_hostile_urls() {
     assert!(app.confirm.is_none());
     assert_eq!(app.profile.open, Some(member));
 
-    // A link leaves the Activity page for its target, and keeps a message edit that is in progress.
-    let home = app.home.as_ref().unwrap();
-    let place = home.transcript.place().expect("a channel is open");
-    let newest = home.store.timeline(place.channel).and_then(|timeline| {
-        timeline.items().iter().rev().find_map(|item| if let Item::Message(message) = item { Some(message.clone()) } else { None })
-    });
-    let message = newest.expect("the channel has messages");
-    app.start_editing(place, &message);
-    app.home.as_mut().unwrap().activity.open = true;
-    app.open_external_url_opt(&RivetLink::Channel { workspace: ws, channel: firmware }.to_url_string(), None);
-    let home = app.home.as_ref().unwrap();
-    assert!(!home.activity.open, "the link's target must be visible");
-    assert!(home.editing.is_some(), "a link from outside must not throw away an edit");
-
     // Hostile URLs show a plain error and do not navigate or sign out.
     let before_channel = app.home.as_ref().unwrap().transcript.place().map(|p| p.channel);
     app.open_external_url_opt("rivet://sso/callback?code=steal-me", None);
     assert_eq!(app.home.as_ref().unwrap().transcript.place().map(|p| p.channel), before_channel);
     assert!(app.toasts.iter().any(|t| t.error && t.text.contains("isn't valid")));
+}
+
+/// Links wait for the current edit, even if a workspace request was already in flight.
+#[test]
+fn links_preserve_unsaved_edits_until_save_succeeds() {
+    let mut app = demo::app(Backend::null());
+    let workspace = app.home.as_ref().unwrap().store.workspace().id;
+    let other = app.workspaces.iter().find(|w| w.workspace.id != workspace).unwrap().workspace.id;
+    let other_boot = boot_output_for(&app, other);
+    app.open_rivet_link_opt(RivetLink::Workspace { workspace: other }, None);
+    let late = app.backend.take_call(Boot::NAME).unwrap();
+    demo::failed_edit_scene(&mut app);
+    let home = app.home.as_ref().unwrap();
+    let edit = home.editing.as_ref().unwrap();
+    let text = edit.edit.text.clone();
+    let channel = edit.place.channel;
+    let firmware = home.store.channels().find(|e| e.channel.name == "firmware").unwrap().channel.id;
+    let mut message = home.store.find_message(channel, None, edit.message).unwrap().clone();
+    late.deliver(&mut app, Ok(other_boot));
+
+    app.home.as_mut().unwrap().activity.open = true;
+    for link in [
+        RivetLink::Channel { workspace, channel },
+        RivetLink::Channel { workspace, channel: firmware },
+        RivetLink::Message(MessageLink::for_message(workspace, &message)),
+        RivetLink::Thread { workspace, channel, root: message.id, seq: Some(message.seq) },
+        RivetLink::Workspace { workspace: other },
+    ] {
+        app.open_external_url_opt(&link.to_url_string(), None);
+        let home = app.home.as_ref().unwrap();
+        assert!(!home.activity.open);
+        assert!(home.editing.as_ref().is_some_and(|edit| edit.edit.text == text));
+        assert_eq!(app.backend.pending_count(Boot::NAME), 0);
+    }
+    app.finish_editing();
+    assert_eq!(app.backend.pending_count(Boot::NAME), 0);
+    message.text = text;
+    app.backend.take_call(Edit::NAME).unwrap().deliver(&mut app, Ok(message));
+    assert_eq!(app.backend.take_call(Boot::NAME).unwrap().workspace, Some(other));
 }
 
 // -----------------------------------------------------------------------------
@@ -426,6 +451,13 @@ fn replacement_is_atomic_keeps_old_on_failure_and_classifies_linux_installs() {
     assert_eq!(apply_staged_update(&staged, &wrong_hash, &target).unwrap_err(), UpdateError::WrongHash);
     assert_eq!(fs::read(&target).unwrap(), b"old-binary-v0.1.0");
 
+    // A blocked backup path must stop the swap before the installed file changes.
+    let backup = dir.path().join(format!(".rivet-update-{}.bak", std::process::id()));
+    fs::create_dir(&backup).unwrap();
+    assert!(apply_staged_update(&staged, &new_hash, &target).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"old-binary-v0.1.0");
+    fs::remove_dir(backup).unwrap();
+
     // Valid hash swaps `target` atomically, and rollback restores the old binary cleanly.
     let applied = apply_staged_update(&staged, &new_hash, &target).expect("atomic swap succeeds");
     assert_eq!(fs::read(&target).unwrap(), b"new-binary-v0.2.0");
@@ -532,4 +564,23 @@ fn unconfigured_build_hides_update_switch_and_configured_build_shows_controls() 
     assert!(UpdateConfig::parse("http://updates.example.com/stable.json", &key_b64, None).is_none());
     assert!(UpdateConfig::parse("https://updates.example.com/stable.json", "not-base64", None).is_none());
     assert!(UpdateConfig::parse("https://updates.example.com/rivet/{channel}.json", &key_b64, None).is_some());
+}
+
+/// The window queues one install and shows progress until the worker reports failure.
+#[test]
+fn installing_is_asynchronous_and_ignores_repeated_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = rivet::app::App::new(Backend::null(), SavedState::new(), Timestamp::UNIX_EPOCH, jiff::tz::TimeZone::UTC);
+    demo::update_ready_scene(&mut app);
+    app.updates.install_kind = InstallKind::UserBinary(dir.path().join("app"));
+    app.updates.status = UpdateStatus::ReadyToInstall { version: "0.2.0".into(), staged_path: dir.path().join("missing"), sha256: [0; 32] };
+    app.dismiss_update_notice();
+    app.restart_to_update();
+    app.restart_to_update();
+    app.check_for_updates(true);
+    assert!(matches!(app.updates.status, UpdateStatus::Installing { .. }));
+    assert!(app.updates.shows_sidebar_notice());
+    assert_eq!(app.backend.background_count(), 1);
+    app.backend.take_background().unwrap()(&mut app);
+    assert!(matches!(app.updates.status, UpdateStatus::Failed { .. }));
 }

@@ -46,7 +46,19 @@ impl App {
             self.pending_link = Some(link);
             return;
         }
+        // A later link supersedes any destination still waiting for the account or editor.
+        if self.pending_link.take().is_some() {
+            self.cancel_switch();
+        }
         self.apply_rivet_link(link, tx);
+    }
+
+    /// Stops a link from replacing the workspace if the person starts an edit during loading.
+    pub(crate) fn pause_link_for_edit(&mut self) {
+        if self.pending_link.is_some() && self.cancel_switch() {
+            // Both cache and network callbacks check the switch number before replacing Home.
+            self.toast("Rivet will open the link when you finish editing.");
+        }
     }
 
     /// Finishes any queued [`Self::pending_link`] once a workspace finishes loading or startup
@@ -54,6 +66,9 @@ impl App {
     pub(crate) fn resolve_pending_link(&mut self, tx: Option<&mut Tx>) {
         let Some(link) = self.pending_link else { return };
         if !self.saved_loaded || (self.home.is_none() && (self.sign_in.busy || self.switching.is_some())) {
+            return;
+        }
+        if self.home.as_ref().is_some_and(|home| home.editing.is_some()) {
             return;
         }
         // If we are still booting the target workspace, keep waiting until `show` lands.
@@ -118,7 +133,27 @@ impl App {
 
         let target_ws = link.workspace();
         let current_ws = self.home.as_ref().map(|home| home.store.workspace().id);
+        if let Some(home) = &self.home
+            && home.editing.is_some()
+        {
+            // Reopening even the same channel resets its editor. Reveal it in place instead.
+            let already_open = current_ws == Some(target_ws)
+                && (matches!(link, RivetLink::Workspace { .. })
+                    || matches!(link, RivetLink::Channel { channel, .. }
+                        if home.transcript.place().is_some_and(|place| place.channel == channel)));
+            self.close_overlays_for_link(tx);
+            if !already_open {
+                self.pending_link = Some(link);
+                self.toast("Rivet will open the link when you finish editing.");
+            }
+            return;
+        }
         if current_ws != Some(target_ws) {
+            // The gateway may come online before accounts.me returns the other workspaces.
+            if current_ws.is_some() && self.workspaces.is_empty() {
+                self.pending_link = Some(link);
+                return;
+            }
             if self.workspaces.iter().any(|entry| entry.workspace.id == target_ws) {
                 self.close_overlays_for_link(tx);
                 self.pending_link = Some(link);
