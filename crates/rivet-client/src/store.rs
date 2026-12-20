@@ -1593,6 +1593,12 @@ impl Store {
         self.lists.list(id)
     }
 
+    /// Returns whether a gateway event removed `id` and no newer update restored it.
+    #[must_use]
+    pub fn is_list_removed(&self, id: ListId) -> bool {
+        self.lists.is_removed(id)
+    }
+
     /// Returns the caller's last-known [`ListAccess`] for `id`, if loaded.
     #[must_use]
     pub fn list_access(&self, id: ListId) -> Option<ListAccess> {
