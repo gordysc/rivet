@@ -707,8 +707,8 @@ async fn database_error_during_channel_access_is_not_masked_as_not_found(db: PgP
     let file = ada.upload("readme.txt", b"hello".to_vec()).await;
     ada.call(post_with_files(general, "hi", vec![file.id])).await.unwrap();
 
-    // Break `channel_view` so `channels::access` fails with a database error after `files` lookup.
-    sqlx::query("drop view channel_view").execute(&db).await.unwrap();
+    // Take away a table that only the file access query reads, so that query fails and sign-in doesn't.
+    sqlx::query("alter table message_block_files rename to message_block_files_gone").execute(&db).await.unwrap();
     let response = ada.get_file(file.id, false, &[]).await;
     assert_eq!(response.status(), 500);
     let err: ApiError = response.json().await.unwrap();
