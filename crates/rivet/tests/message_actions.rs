@@ -94,7 +94,7 @@ fn action_table_enforces_server_permissions_and_message_kinds() {
     let me = app.home.as_ref().unwrap().store.me().id;
 
     // Deleted messages and notices expose zero actions.
-    let notice = all.iter().find(|m| m.kind != MessageKind::Text).expect("demo has a joined notice").clone();
+    let notice = all.iter().find(|m| !m.kind.is_user()).expect("demo has a joined notice").clone();
     let mut deleted = all.iter().find(|m| m.kind == MessageKind::Text).expect("text message").clone();
     deleted.deleted = true;
     {
@@ -115,6 +115,11 @@ fn action_table_enforces_server_permissions_and_message_kinds() {
         assert!(ids.contains(&ActionId::TogglePin));
         assert!(ids.contains(&ActionId::ToggleSave));
         assert!(ids.contains(&ActionId::MarkUnread));
+
+        let mut action = other_msg.clone();
+        action.kind = MessageKind::Action;
+        let action_ids: Vec<_> = available_actions(&ActionContext { home, place, message: &action }).map(|s| s.id).collect();
+        assert_eq!(action_ids, ids);
     }
 
     // Regular member on another member's message: cannot edit and cannot delete.

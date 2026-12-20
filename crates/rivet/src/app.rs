@@ -2168,9 +2168,7 @@ impl App {
             let me = home.store.me().id;
             let timeline = place.thread.map_or_else(|| home.store.timeline(place.channel), |t| home.store.thread(t))?;
             timeline.items().iter().rev().find_map(|item| match item {
-                Item::Message(message) if message.author == me && !message.deleted && message.kind == MessageKind::Text => {
-                    Some(message.clone())
-                }
+                Item::Message(message) if message.author == me && !message.deleted && message.kind.is_user() => Some(message.clone()),
                 _ => None,
             })
         });

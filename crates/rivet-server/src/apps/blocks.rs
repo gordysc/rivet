@@ -288,6 +288,8 @@ async fn verify_workspace_image_file(
 ) -> Result<Option<VerifiedFile>> {
     #[derive(sqlx::FromRow)]
     struct Row {
+        /// An edit may keep a file after its original channel disappears.
+        already_linked: bool,
         /// File uploader.
         uploaded_by: MemberId,
         /// Owning channel if shared.
@@ -305,14 +307,20 @@ async fn verify_workspace_image_file(
         /// Image height.
         height: Option<i32>,
     }
+    let existing = match target {
+        BlockTarget::ChannelMessage { existing_message, .. } => existing_message,
+        BlockTarget::Private { .. } => None,
+    };
     let row: Option<Row> = sqlx::query_as(
-        "select f.uploaded_by, f.channel_id, c.kind as channel_kind, f.kind, f.media_type, f.storage_key, f.width, f.height
+        "select exists(select from message_block_files l where l.file_id = f.id and l.message_id = $3 and not l.forwarded) as already_linked,
+                f.uploaded_by, f.channel_id, c.kind as channel_kind, f.kind, f.media_type, f.storage_key, f.width, f.height
            from files f
            left join channels c on c.id = f.channel_id
           where f.id = $1 and f.workspace_id = $2",
     )
     .bind(file_id)
     .bind(workspace)
+    .bind(existing)
     .fetch_optional(&app.db)
     .await?;
     let Some(row) = row else {
@@ -322,8 +330,8 @@ async fn verify_workspace_image_file(
         return Ok(None);
     }
     let allowed = match (row.channel_id, row.channel_kind) {
-        // An unshared file must have been uploaded by the app's own bot.
-        (None, _) => row.uploaded_by == bot_member,
+        // Detached files can still belong to a live message through a block link.
+        (None, _) => row.uploaded_by == bot_member || row.already_linked,
         // Public channel files can be embedded in any channel or modal in the workspace.
         (Some(_), Some(ChannelKind::Public)) => true,
         // Private/DM channel files may only be embedded back into the same channel.
@@ -343,28 +351,26 @@ async fn verify_workspace_image_file(
 
 /// Checks that an existing `/apps/images/{id}` path belongs to `workspace` and matches `target`.
 async fn verify_existing_block_image(app: &App, workspace: WorkspaceId, target: BlockTarget, id: AppBlockImageId) -> Result<bool> {
-    let now = app.now();
-    let row: Option<(Option<MessageId>, Option<MemberId>, Option<jiff_sqlx::Timestamp>)> = sqlx::query_as(
-        "select message_id, recipient_id, expires_at
-           from app_block_images
-          where id = $1 and workspace_id = $2",
+    let (message, recipient) = match target {
+        BlockTarget::ChannelMessage { existing_message, .. } => (existing_message, None),
+        BlockTarget::Private { recipient, .. } => (None, Some(recipient)),
+    };
+    Ok(sqlx::query_scalar(
+        "select exists(
+             select from app_block_images i where i.id = $1 and i.workspace_id = $2
+                and (i.expires_at is null or i.expires_at > $3)
+                and (i.recipient_id = $4 or exists (
+                    select from message_block_images where image_id = i.id and message_id = $5 and not forwarded
+                ))
+         )",
     )
     .bind(id)
     .bind(workspace)
-    .fetch_optional(&app.db)
-    .await?;
-    let Some((msg_id, recipient_id, expires_at)) = row else {
-        return Ok(false);
-    };
-    if expires_at.is_some_and(|exp| exp.to_jiff() <= now) {
-        return Ok(false);
-    }
-    let ok = match target {
-        BlockTarget::ChannelMessage { existing_message: Some(existing), .. } => msg_id == Some(existing),
-        BlockTarget::ChannelMessage { existing_message: None, .. } => false,
-        BlockTarget::Private { recipient, .. } => recipient_id == Some(recipient),
-    };
-    Ok(ok)
+    .bind(jiff_sqlx::Timestamp::from(app.now()))
+    .bind(recipient)
+    .bind(message)
+    .fetch_one(&app.db)
+    .await?)
 }
 
 /// Writes a re-encoded PNG/JPEG block image into object storage and inserts its `app_block_images`
@@ -432,9 +438,12 @@ pub(crate) async fn bind_to_message(
 ) -> Result<()> {
     if !resolved.new_image_ids.is_empty() {
         sqlx::query(
-            "update app_block_images
-                set message_id = $2, expires_at = null
-              where id = any($1) and workspace_id = $3 and message_id is null",
+            "with bound as (
+                 update app_block_images set expires_at = null
+                  where id = any($1) and workspace_id = $3 and recipient_id is null
+                 returning id
+             )
+             insert into message_block_images (message_id, image_id) select $2, id from bound",
         )
         .bind(&resolved.new_image_ids)
         .bind(message_id)
@@ -443,21 +452,17 @@ pub(crate) async fn bind_to_message(
         .await?;
     }
 
-    // Delete any previously bound block images no longer referenced by this message.
-    let mut keep: Vec<AppBlockImageId> = Vec::with_capacity(resolved.new_image_ids.len() + resolved.kept_image_ids.len());
-    keep.extend_from_slice(&resolved.new_image_ids);
-    keep.extend_from_slice(&resolved.kept_image_ids);
-    if keep.is_empty() {
-        sqlx::query("delete from app_block_images where message_id = $1").bind(message_id).execute(&mut *db).await?;
-    } else {
-        sqlx::query("delete from app_block_images where message_id = $1 and not (id = any($2))")
-            .bind(message_id)
-            .bind(&keep)
-            .execute(&mut *db)
-            .await?;
-    }
+    // Removing the last link releases the proxy. Keep unchanged links through the edit.
+    sqlx::query(
+        "delete from message_block_images where message_id = $1 and not forwarded and not (image_id = any($2) or image_id = any($3))",
+    )
+    .bind(message_id)
+    .bind(&resolved.new_image_ids)
+    .bind(&resolved.kept_image_ids)
+    .execute(&mut *db)
+    .await?;
 
-    sqlx::query("delete from message_block_files where message_id = $1").bind(message_id).execute(&mut *db).await?;
+    sqlx::query("delete from message_block_files where message_id = $1 and not forwarded").bind(message_id).execute(&mut *db).await?;
     for &fid in &resolved.file_ids {
         sqlx::query(
             "insert into message_block_files (workspace_id, message_id, channel_id, file_id)
@@ -474,7 +479,41 @@ pub(crate) async fn bind_to_message(
     Ok(())
 }
 
-/// Removes all `app_block_images` and `message_block_files` rows for `message_ids` during message
+/// Copies the links from the visible source, which may itself be a forward.
+///
+/// # Errors
+///
+/// Returns an error if the database cannot link the images.
+pub(crate) async fn forward_images(
+    db: &mut PgConnection,
+    source: MessageId,
+    destination: MessageId,
+    channel: ChannelId,
+    from_forward: bool,
+) -> Result<()> {
+    sqlx::query(
+        "insert into message_block_images (message_id, image_id, forwarded)
+         select $2, image_id, true from message_block_images where message_id = $1 and forwarded = $3",
+    )
+    .bind(source)
+    .bind(destination)
+    .bind(from_forward)
+    .execute(&mut *db)
+    .await?;
+    sqlx::query(
+        "insert into message_block_files (workspace_id, message_id, channel_id, file_id, forwarded)
+         select workspace_id, $2, $3, file_id, true from message_block_files where message_id = $1 and forwarded = $4",
+    )
+    .bind(source)
+    .bind(destination)
+    .bind(channel)
+    .bind(from_forward)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Removes all proxy and file links for `message_ids` during message
 /// deletion or retention purging, returning any workspace file IDs whose block links were removed.
 ///
 /// # Errors
@@ -484,7 +523,7 @@ pub(crate) async fn clear_for_messages(db: &mut PgConnection, message_ids: &[Mes
     if message_ids.is_empty() {
         return Ok(Vec::new());
     }
-    sqlx::query("delete from app_block_images where message_id = any($1)").bind(message_ids).execute(&mut *db).await?;
+    sqlx::query("delete from message_block_images where message_id = any($1)").bind(message_ids).execute(&mut *db).await?;
     let released: Vec<FileId> = sqlx::query_scalar("delete from message_block_files where message_id = any($1) returning file_id")
         .bind(message_ids)
         .fetch_all(&mut *db)
@@ -523,13 +562,12 @@ async fn serve_image(State(app): State<App>, mut actor: Actor, Path(id): Path<Ap
             and (img.expires_at is null or img.expires_at > $5)
             and (
                 img.recipient_id = $3
-                or (
-                    img.message_id is not null
-                    and exists (
+                or exists (
                         select 1
-                          from messages m
+                          from message_block_images l
+                          join messages m on m.id = l.message_id
                           join channels c on c.id = m.channel_id
-                         where m.id = img.message_id
+                         where l.image_id = img.id
                            and m.workspace_id = img.workspace_id
                            and m.deleted_at is null
                            and (
@@ -537,7 +575,6 @@ async fn serve_image(State(app): State<App>, mut actor: Actor, Path(id): Path<Ap
                                or (c.kind = 'public' and $4)
                            )
                     )
-                )
             )",
     )
     .bind(id)

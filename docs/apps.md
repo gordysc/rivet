@@ -141,7 +141,7 @@ Every API method is closed to bot tokens by default. A bot can call a method onl
 | `files:read` | `files.list`, `search.files`, `GET /files/{id}`, `GET /files/{id}/thumbnail`. |
 | `files:write` | `POST /files`, `files.rename` (own files), `files.delete` (own files). |
 | `commands` | Register and receive workspace slash commands. |
-| `interactions` | Receive `block_actions`, `view_submission`, and `view_closed` callbacks, and call `views.open` and `views.update`. |
+| `interactions` | Receive `block_actions`, `view_actions`, `view_submission`, and `view_closed` callbacks, and call `views.open` and `views.update`. |
 
 Account methods, sessions, workspace administration, audit logs, app management, invites, custom emoji management, reminders, scheduled messages, drafts, saved items, sidebar sections, and personal preferences are never open to bot tokens. A bot never sees a private channel unless someone adds it to that channel.
 

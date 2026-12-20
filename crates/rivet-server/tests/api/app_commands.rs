@@ -29,7 +29,7 @@ use rivet_core::blocks::{
 };
 use rivet_core::channel::{Archive, Create as CreateChannel, Invite as InviteToChannel, Join};
 use rivet_core::commands::{
-    Act, AppCommandRequest, AppInteractionRequest, CloseModal, CommandResponse, CommandSource, CreateCommand, DeleteCommand,
+    Act, ActModal, AppCommandRequest, AppInteractionRequest, CloseModal, CommandResponse, CommandSource, CreateCommand, DeleteCommand,
     GetInteractions, GetModal, InteractionResponse, List as ListCommands, ListAppCommands, MAX_COMMANDS_PER_APP, ModalViewInput, OpenModal,
     ResponseType, ResponseUrlPayload, Run as RunCommand, SetInteractions, SubmitModal, SubmitModalOutput, UpdateCommand, UpdateModal,
     ViewSubmissionResponse,
@@ -65,6 +65,19 @@ const TINY_PNG: &[u8] = &[
     0x42, 0x60, 0x82,
 ];
 
+/// Reads an image through the same authenticated route as a workspace client.
+async fn download(person: &Person, path: &str) -> StatusCode {
+    person
+        .http
+        .get(format!("http://{}{path}", person.address))
+        .bearer_auth(person.token.as_ref().unwrap().expose())
+        .header(WORKSPACE_HEADER, person.workspace.as_ref().unwrap().workspace.id.to_string())
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
 /// One HTTP request recorded by [`LocalReceiver`].
 #[derive(Clone, Debug)]
 struct CapturedCallback {
@@ -88,6 +101,8 @@ enum ScriptedReply {
     Plain(StatusCode, String),
     /// Wait until `release` is notified before answering (used to test the ~3s deadline cleanly).
     Hold(Arc<Notify>),
+    /// Signals arrival and waits for permission to return a JSON answer.
+    Paused(Arc<Notify>, Arc<Notify>, String),
 }
 
 /// Shared state behind [`LocalReceiver`].
@@ -147,6 +162,18 @@ impl LocalReceiver {
         self.state.replies.lock().unwrap().push_back(ScriptedReply::Hold(release));
     }
 
+    /// Stops the next callback between receipt and reply so the test can change workspace state.
+    fn pause(&self, answer: &impl serde::Serialize) -> (Arc<Notify>, Arc<Notify>) {
+        let arrived = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        self.state.replies.lock().unwrap().push_back(ScriptedReply::Paused(
+            arrived.clone(),
+            release.clone(),
+            serde_json::to_string(answer).unwrap(),
+        ));
+        (arrived, release)
+    }
+
     /// Returns a snapshot of every captured callback.
     fn captured(&self) -> Vec<CapturedCallback> {
         self.state.captured.lock().unwrap().clone()
@@ -187,6 +214,11 @@ async fn record_and_reply(path: &str, state: &ReceiverState, headers: HeaderMap,
     match next {
         Some(ScriptedReply::Json(status, body)) => (status, [(CONTENT_TYPE, "application/json")], body).into_response(),
         Some(ScriptedReply::Plain(status, body)) => (status, [(CONTENT_TYPE, "text/plain")], body).into_response(),
+        Some(ScriptedReply::Paused(arrived, release, body)) => {
+            arrived.notify_one();
+            release.notified().await;
+            ([(CONTENT_TYPE, "application/json")], body).into_response()
+        }
         Some(ScriptedReply::Hold(release)) => {
             release.notified().await;
             StatusCode::OK.into_response()
@@ -610,6 +642,24 @@ async fn delayed_response_url_and_limits(db: PgPool) {
     let full_url = format!("http://{addr}{}", req.response_url);
     let http = reqwest::Client::new();
 
+    // Losing the command scope invalidates a pending response without consuming a use.
+    let set_scope = |scope| rivet_core::apps::Update { app: app_id, name: None, description: None, scopes: Some(vec![scope]) };
+    owner.call(set_scope(BotScope::MessagesWrite)).await.unwrap();
+    let denied = http
+        .post(&full_url)
+        .json(&ResponseUrlPayload {
+            response_type: ResponseType::InChannel,
+            text: Uuid::new_v4().to_string(),
+            blocks: vec![],
+            replace_original: false,
+            delete_original: false,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    owner.call(set_scope(BotScope::Commands)).await.unwrap();
+
     // Use 1: post an in_channel update.
     let r1 = http
         .post(&full_url)
@@ -888,6 +938,89 @@ async fn blocks_validation_and_safe_images(db: PgPool) {
         .await
         .unwrap();
     assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+
+    let mut blocks = posted.blocks.clone();
+    blocks[0] = Block::Divider { block_id: None };
+    bot.call(EditMessage { message: posted.id, text: posted.text.clone(), blocks: Some(blocks.clone()) }).await.unwrap();
+    let Block::Image { image, .. } = &mut blocks[2] else { panic!("expected file image") };
+    image.image = Some(format!("/files/{}", rivet_core::FileId::new()));
+    assert_eq!(bot.refused(EditMessage { message: posted.id, text: posted.text.clone(), blocks: Some(blocks) }).await, ErrorCode::Invalid);
+
+    let reader = owner.invite("Bea", Role::Member).await;
+    assert_eq!(download(&reader, internal_path).await, StatusCode::NOT_FOUND);
+    assert_eq!(reader.get_file(uploaded.id, false, &[]).await.status(), StatusCode::NOT_FOUND);
+    let forward =
+        |message| Forward { message, channel: general, thread: None, broadcast: false, text: String::new(), nonce: Uuid::new_v4() };
+    let first = owner.call(forward(posted.id)).await.unwrap();
+    assert_eq!(download(&reader, internal_path).await, StatusCode::OK);
+    assert_eq!(reader.get_file(uploaded.id, false, &[]).await.status(), StatusCode::OK);
+    bot.call(EditMessage { message: posted.id, text: posted.text.clone(), blocks: Some(vec![]) }).await.unwrap();
+    bot.call(DeleteMessage { message: posted.id }).await.unwrap();
+    let second = reader.call(forward(first.id)).await.unwrap();
+    owner.call(DeleteMessage { message: first.id }).await.unwrap();
+    assert_eq!(download(&reader, internal_path).await, StatusCode::OK);
+    assert_eq!(reader.get_file(uploaded.id, false, &[]).await.status(), StatusCode::OK);
+    reader.call(DeleteMessage { message: second.id }).await.unwrap();
+    assert_eq!(download(&reader, internal_path).await, StatusCode::NOT_FOUND);
+    assert_eq!(reader.get_file(uploaded.id, false, &[]).await.status(), StatusCode::NOT_FOUND);
+
+    // Deleting the attachment channel must leave the block in another channel readable.
+    let source = owner.call(CreateChannel { name: "charts".into(), purpose: String::new(), private: false }).await.unwrap().channel.id;
+    let file = owner.upload("chart.png", TINY_PNG.to_vec()).await;
+    let mut post = Post {
+        channel: source,
+        text: String::new(),
+        thread: None,
+        broadcast: false,
+        nonce: Uuid::new_v4(),
+        files: vec![file.id],
+        kind: PostKind::Text,
+        blocks: vec![],
+    };
+    owner.call(post.clone()).await.unwrap();
+    post.files.clear();
+    post.channel = general;
+    post.nonce = Uuid::new_v4();
+    post.blocks = vec![Block::Image {
+        block_id: None,
+        title: None,
+        image: BlockImage { image_url: None, file_id: Some(file.id), image: None, alt_text: file.name },
+    }];
+    let saved = bot.call(post).await.unwrap();
+    owner.call(rivet_core::channel::Delete { channel: source }).await.unwrap();
+    assert_eq!(reader.get_file(file.id, false, &[]).await.status(), StatusCode::OK);
+    bot.call(EditMessage { message: saved.id, text: Uuid::new_v4().to_string(), blocks: Some(saved.blocks) }).await.unwrap();
+}
+
+/// Disabling a command during its callback prevents the pending channel post.
+#[sqlx::test]
+async fn disabled_command_cannot_post(db: PgPool) {
+    let receiver = LocalReceiver::start().await;
+    let (addr, _) = start_server(db, &receiver, AppEventsOptions::default()).await;
+    let owner = Person::founder(&addr, "Ada").await;
+    let channel = owner.channel("general").await;
+    let (app, bot, _) = create_bot_person(&owner, vec![BotScope::Commands], "ShipBot").await;
+    owner
+        .call(CreateCommand {
+            app,
+            name: "ship".into(),
+            description: "Ship".into(),
+            usage_hint: String::new(),
+            url: receiver.url("/command"),
+        })
+        .await
+        .unwrap();
+    let (arrived, release) =
+        receiver.pause(&CommandResponse { response_type: ResponseType::InChannel, text: Uuid::new_v4().to_string(), blocks: vec![] });
+    let (disabled, ()) =
+        tokio::join!(owner.refused(RunCommand { command: "ship".into(), text: String::new(), channel, thread: None }), async {
+            tokio::time::timeout(PATIENCE, arrived.notified()).await.unwrap();
+            owner.call(rivet_core::apps::SetEnabled { app, enabled: false }).await.unwrap();
+            release.notify_one();
+        });
+    assert_eq!(disabled, ErrorCode::Forbidden);
+    let history = owner.call(History { channel, thread: None, from: Anchor::Latest, limit: 20 }).await.unwrap();
+    assert!(!history.messages.iter().any(|m| m.author == bot && m.kind.is_user()));
 }
 
 /// Interactive message actions (`interactions.act`), stale action after edit, invalid option
@@ -1010,6 +1143,18 @@ async fn interactions_and_modals_lifecycle(db: PgPool) {
         ErrorCode::NotFound
     );
 
+    let button = Act {
+        message: msg.id,
+        block_id: "act".into(),
+        action_id: "open_form".into(),
+        value: ActionValue::Button { value: Some("cfg_1".into()) },
+    };
+    receiver.push_json(
+        StatusCode::OK,
+        &InteractionResponse::UpdateMessage { text: Some("x".repeat(rivet_core::message::MAX_TEXT + 1)), blocks: None },
+    );
+    assert_eq!(owner.refused(button.clone()).await, ErrorCode::Invalid);
+
     // 3. Connect gateways for Ada (acting user) and Bob (bystander) to verify private modal signals.
     let mut ada_gw = owner.listen().await;
     let mut bob_gw = bob.listen().await;
@@ -1071,13 +1216,95 @@ async fn interactions_and_modals_lifecycle(db: PgPool) {
     assert_eq!(opened.id, modal.id);
     bob_gw.assert_no_events().await;
 
+    let input = ActModal {
+        modal: modal.id,
+        revision: 1,
+        block_id: "version_blk".into(),
+        action_id: "version_in".into(),
+        value: ActionValue::PlainTextInput { value: "v2".into() },
+    };
+    assert_eq!(owner.refused(input.clone()).await, ErrorCode::NotFound);
+
     // Bot updates the modal (`views.update`) and Ada can fetch it after reconnect (`modals.get`).
     let mut updated_view = view_input.clone();
+    if let Block::Input { dispatch_action, .. } = &mut updated_view.blocks[0] {
+        *dispatch_action = true;
+    }
+    updated_view.blocks.extend(msg.blocks.clone());
     updated_view.title = "Deploy settings v2".into();
     let updated_modal = bot.call(UpdateModal { modal: modal.id, expected_revision: Some(1), view: updated_view }).await.unwrap();
     assert_eq!(updated_modal.revision, 2);
     assert_eq!(owner.call(GetModal { modal: modal.id }).await.unwrap().title, "Deploy settings v2");
     assert_eq!(bob.refused(GetModal { modal: modal.id }).await, ErrorCode::NotFound);
+
+    assert_eq!(owner.refused(input.clone()).await, ErrorCode::Conflict);
+    let mut input = ActModal { revision: 2, ..input };
+    assert_eq!(bob.refused(input.clone()).await, ErrorCode::NotFound);
+    owner.call(input.clone()).await.unwrap();
+    let cap = receiver.captured().pop().unwrap();
+    assert!(verify_hmac(&secret, cap.timestamp.as_deref().unwrap(), &cap.raw_body, cap.signature.as_deref().unwrap()));
+    let AppInteractionRequest::ViewActions { modal_id, revision, action, .. } = serde_json::from_slice(&cap.raw_body).unwrap() else {
+        panic!("expected modal action")
+    };
+    assert_eq!((modal_id, revision), (modal.id, 2));
+    assert_eq!(action.action_id, input.action_id);
+    input.value = ActionValue::Button { value: None };
+    assert_eq!(owner.refused(input).await, ErrorCode::Invalid);
+    owner
+        .call(ActModal {
+            modal: modal.id,
+            revision: 2,
+            block_id: button.block_id.clone(),
+            action_id: button.action_id.clone(),
+            value: button.value.clone(),
+        })
+        .await
+        .unwrap();
+    owner
+        .call(ActModal {
+            modal: modal.id,
+            revision: 2,
+            block_id: "sec".into(),
+            action_id: "env".into(),
+            value: ActionValue::StaticSelect { selected: "prod".into() },
+        })
+        .await
+        .unwrap();
+
+    let submission = SubmitModal {
+        modal: modal.id,
+        values: BTreeMap::from([(
+            "version_blk".into(),
+            BTreeMap::from([("version_in".into(), ActionValue::PlainTextInput { value: "v2".into() })]),
+        )]),
+    };
+    receiver.push_plain(StatusCode::BAD_GATEWAY, "");
+    assert_eq!(owner.refused(submission.clone()).await, ErrorCode::Invalid);
+    let before = receiver.captured().len();
+    let (arrived, release) = receiver.pause(&ViewSubmissionResponse::Update { view: view_input.clone() });
+    let (late, ()) = tokio::join!(owner.refused(submission.clone()), async {
+        tokio::time::timeout(PATIENCE, arrived.notified()).await.unwrap();
+        assert_eq!(owner.refused(submission.clone()).await, ErrorCode::Conflict);
+        bot.call(UpdateModal { modal: modal.id, expected_revision: Some(2), view: view_input.clone() }).await.unwrap();
+        release.notify_one();
+    });
+    assert_eq!(late, ErrorCode::Conflict);
+    assert_eq!(receiver.captured().len(), before + 1);
+    assert_eq!(owner.call(GetModal { modal: modal.id }).await.unwrap().revision, 3);
+
+    let (arrived, release) = receiver.pause(&ViewSubmissionResponse::Clear);
+    let (disabled, ()) = tokio::join!(owner.refused(submission.clone()), async {
+        tokio::time::timeout(PATIENCE, arrived.notified()).await.unwrap();
+        owner.call(rivet_core::apps::SetEnabled { app: app_id, enabled: false }).await.unwrap();
+        release.notify_one();
+    });
+    assert_eq!(disabled, ErrorCode::Forbidden);
+    owner.call(rivet_core::apps::SetEnabled { app: app_id, enabled: true }).await.unwrap();
+
+    // A successful retry can replace the view and return its new revision.
+    receiver.push_json(StatusCode::OK, &ViewSubmissionResponse::Update { view: view_input.clone() });
+    let next = owner.call(submission).await.unwrap();
+    assert!(matches!(next, SubmitModalOutput::Updated { modal } if modal.revision == 4));
 
     // Submit with app returning per-field errors keeps the modal open.
     receiver.push_json(
@@ -1156,6 +1383,17 @@ async fn interactions_and_modals_lifecycle(db: PgPool) {
     };
     clock.advance(Duration::from_secs(31));
     assert_eq!(bot.refused(OpenModal { trigger_id: expired_trigger, view: view_input }).await, ErrorCode::Conflict);
+
+    let (arrived, release) = receiver.pause(&InteractionResponse::UpdateMessage { text: Some(Uuid::new_v4().to_string()), blocks: None });
+    let (disabled, ()) = tokio::join!(owner.refused(button), async {
+        tokio::time::timeout(PATIENCE, arrived.notified()).await.unwrap();
+        owner
+            .call(rivet_core::apps::Update { app: app_id, name: None, description: None, scopes: Some(vec![BotScope::MessagesWrite]) })
+            .await
+            .unwrap();
+        release.notify_one();
+    });
+    assert_eq!(disabled, ErrorCode::Forbidden);
 
     ada_gw.close().await;
     bob_gw.close().await;
@@ -1265,10 +1503,34 @@ async fn blocks_deletion_retention_legal_holds_forwards_and_me_actions(db: PgPoo
     owner.call(SetChannelRetention { channel: purge_ch, retention: Some(RetentionPolicy::Days(1)) }).await.unwrap();
     owner.call(SetChannelRetention { channel: held_ch, retention: Some(RetentionPolicy::Days(1)) }).await.unwrap();
 
-    let (_, bot_member, bot) = create_bot_person(&owner, vec![BotScope::MessagesWrite, BotScope::MessagesRead], "CardBot").await;
+    let (_, bot_member, bot) = create_bot_person(
+        &owner,
+        vec![BotScope::MessagesWrite, BotScope::MessagesRead, BotScope::FilesWrite, BotScope::FilesRead],
+        "CardBot",
+    )
+    .await;
     for ch in [general, held_ch, purge_ch] {
         owner.call(InviteToChannel { channel: ch, members: vec![bot_member] }).await.unwrap();
     }
+
+    let reader = owner.invite("Bea", Role::Member).await;
+    let dm = owner.call(rivet_core::channel::OpenDirect { members: vec![reader.member()] }).await.unwrap().channel.id;
+    let direct = owner
+        .call(Post {
+            channel: dm,
+            text: Uuid::new_v4().to_string(),
+            thread: None,
+            broadcast: false,
+            nonce: Uuid::new_v4(),
+            files: vec![],
+            kind: PostKind::Action,
+            blocks: vec![],
+        })
+        .await
+        .unwrap();
+    let entry = reader.boot().await.channels.into_iter().find(|e| e.channel.id == dm).unwrap();
+    assert_eq!(entry.channel.last_seq, direct.seq);
+    assert_eq!(entry.membership.mentions, 1);
 
     // 1. `/me` action message works with post, edit, forward, and search.
     let action_msg = owner
@@ -1322,13 +1584,13 @@ async fn blocks_deletion_retention_legal_holds_forwards_and_me_actions(db: PgPoo
         .unwrap();
     assert_eq!(fwd.forwarded.as_ref().unwrap().blocks.len(), 2);
 
-    // Deleting `orig` removes its blocks, scrubs its events, and deletes its `app_block_images`.
+    // Deleting `orig` removes its blocks, scrubs its events, and releases its image links.
     bot.call(DeleteMessage { message: orig.id }).await.unwrap();
     let orig_db_blocks: serde_json::Value =
         sqlx::query_scalar("select blocks from messages where id = $1").bind(orig.id).fetch_one(&db).await.unwrap();
     assert_eq!(orig_db_blocks, serde_json::json!([]));
     let orig_imgs: i64 =
-        sqlx::query_scalar("select count(*) from app_block_images where message_id = $1").bind(orig.id).fetch_one(&db).await.unwrap();
+        sqlx::query_scalar("select count(*) from message_block_images where message_id = $1").bind(orig.id).fetch_one(&db).await.unwrap();
     assert_eq!(orig_imgs, 0);
     let orig_events: i64 =
         sqlx::query_scalar("select count(*) from events where message_id = $1 and payload::text like '%BlockV1SecretToken%'")
@@ -1347,6 +1609,45 @@ async fn blocks_deletion_retention_legal_holds_forwards_and_me_actions(db: PgPoo
     let hold =
         owner.call(CreateHold { name: "Audit".into(), reason: "Keep blocks".into(), target: HoldTarget::Channel(held_ch) }).await.unwrap();
 
+    // A held forward can expire or be deleted while another channel still uses the image.
+    let held_forward =
+        || Forward { message: fwd.id, channel: held_ch, thread: None, broadcast: false, text: String::new(), nonce: Uuid::new_v4() };
+    let deleted = owner.call(held_forward()).await.unwrap();
+    owner.call(DeleteMessage { message: deleted.id }).await.unwrap();
+    let expired = owner.call(held_forward()).await.unwrap();
+    let Block::Image { image, .. } = &orig.blocks[1] else { panic!("expected proxy") };
+    let live_path = image.image.as_deref().unwrap();
+    let live_id = live_path.strip_prefix("/apps/images/").unwrap().parse::<rivet_core::FileId>().unwrap();
+
+    let upload = bot.upload("held.png", TINY_PNG.to_vec()).await;
+    let mut held_blocks = card_v1.clone();
+    held_blocks[0] = Block::Header { block_id: Some("h".into()), text: TextObject::plain("HeldBeforeEdit") };
+    held_blocks.push(Block::Image {
+        block_id: None,
+        title: None,
+        image: BlockImage { image_url: None, file_id: Some(upload.id), image: None, alt_text: upload.name },
+    });
+    // Explicitly deleting an embedded file also keeps the held bytes.
+    let removed = bot.upload("removed.png", TINY_PNG.to_vec()).await;
+    let removed_post = bot
+        .call(Post {
+            channel: held_ch,
+            text: String::new(),
+            nonce: Uuid::new_v4(),
+            thread: None,
+            broadcast: false,
+            files: vec![],
+            kind: PostKind::Text,
+            blocks: vec![Block::Image {
+                block_id: None,
+                title: None,
+                image: BlockImage { image_url: None, file_id: Some(removed.id), image: None, alt_text: removed.name },
+            }],
+        })
+        .await
+        .unwrap();
+    bot.call(rivet_core::file::Delete { file: removed.id }).await.unwrap();
+
     let held_msg = bot
         .call(Post {
             channel: held_ch,
@@ -1356,10 +1657,13 @@ async fn blocks_deletion_retention_legal_holds_forwards_and_me_actions(db: PgPoo
             nonce: Uuid::new_v4(),
             files: vec![],
             kind: PostKind::Text,
-            blocks: vec![Block::Header { block_id: Some("h".into()), text: TextObject::plain("HeldBeforeEdit") }],
+            blocks: held_blocks,
         })
         .await
         .unwrap();
+    let Block::Image { image, .. } = &held_msg.blocks[1] else { panic!("expected proxy") };
+    let path = image.image.as_deref().unwrap();
+    let proxy_id = path.strip_prefix("/apps/images/").unwrap().parse::<rivet_core::FileId>().unwrap();
     bot.call(EditMessage {
         message: held_msg.id,
         text: "held v2".into(),
@@ -1398,8 +1702,10 @@ async fn blocks_deletion_retention_legal_holds_forwards_and_me_actions(db: PgPoo
     let purge_remaining: i64 =
         sqlx::query_scalar("select count(*) from messages where id = $1").bind(purge_msg.id).fetch_one(&db).await.unwrap();
     assert_eq!(purge_remaining, 0);
+    let Block::Image { image, .. } = &purge_msg.blocks[1] else { panic!("expected proxy") };
+    let purge_id = image.image.as_deref().unwrap().strip_prefix("/apps/images/").unwrap().parse::<Uuid>().unwrap();
     let purge_imgs: i64 =
-        sqlx::query_scalar("select count(*) from app_block_images where message_id = $1").bind(purge_msg.id).fetch_one(&db).await.unwrap();
+        sqlx::query_scalar("select count(*) from app_block_images where id = $1").bind(purge_id).fetch_one(&db).await.unwrap();
     assert_eq!(purge_imgs, 0);
     let purge_events: i64 =
         sqlx::query_scalar("select count(*) from events where payload::text like '%PurgeBlockToken%'").fetch_one(&db).await.unwrap();
@@ -1407,6 +1713,19 @@ async fn blocks_deletion_retention_legal_holds_forwards_and_me_actions(db: PgPoo
 
     // Legal hold preserved BOTH the pre-edit block version and the expired post-edit block version!
     let held_items = owner.call(ListHoldItems { hold: hold.id, after_message: None, after_file: None, limit: Some(20) }).await.unwrap();
+    rivet_server::files::sweep_once(&db, &app.storage, Duration::ZERO).await.unwrap();
+    assert_eq!(download(&owner, path).await, StatusCode::NOT_FOUND);
+    for id in [deleted.id, expired.id] {
+        assert!(held_items.files.iter().any(|f| f.file == live_id && f.message == Some(id)));
+    }
+    assert!(held_items.files.iter().any(|f| f.file == removed.id && f.message == Some(removed_post.id)));
+    assert_eq!(download(&owner, &rivet_core::compliance::hold_file_path(hold.id, removed.id)).await, StatusCode::OK);
+    for id in [upload.id, proxy_id] {
+        assert!(held_items.files.iter().any(|f| f.file == id && f.message == Some(held_msg.id)));
+        let url = rivet_core::compliance::hold_file_path(hold.id, id);
+        assert_eq!(download(&owner, &url).await, StatusCode::OK);
+        assert_eq!(download(&reader, &url).await, StatusCode::FORBIDDEN);
+    }
     let preserved_headers: Vec<&str> = held_items
         .messages
         .iter()
@@ -1416,6 +1735,11 @@ async fn blocks_deletion_retention_legal_holds_forwards_and_me_actions(db: PgPoo
             _ => None,
         })
         .collect();
-    assert!(preserved_headers.contains(&"HeldBeforeEdit"), "got: {preserved_headers:?}");
-    assert!(preserved_headers.contains(&"HeldAfterEdit"), "got: {preserved_headers:?}");
+    assert!(preserved_headers.contains(&"HeldBeforeEdit"));
+    assert!(preserved_headers.contains(&"HeldAfterEdit"));
+
+    owner.call(rivet_core::compliance::ReleaseHold { hold: hold.id }).await.unwrap();
+    rivet_server::files::sweep_once(&db, &app.storage, Duration::ZERO).await.unwrap();
+    assert_eq!(download(&reader, live_path).await, StatusCode::OK);
+    assert_eq!(download(&owner, &rivet_core::compliance::hold_file_path(hold.id, proxy_id)).await, StatusCode::NOT_FOUND);
 }

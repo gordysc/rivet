@@ -980,6 +980,9 @@ fn validate_image(img: &BlockImage, loc: &str) -> Result<(), ApiError> {
     match (&img.image_url, img.file_id, &img.image) {
         (Some(url), None, None) => validate_action_url(url, loc),
         (None, Some(_), None) => Ok(()),
+        // A client can send a resolved file back unchanged. The server checks access again.
+        (None, Some(id), Some(path)) if *path == format!("/files/{id}") => Ok(()),
+        (None, Some(_), Some(_)) => Err(ApiError::invalid(format!("{loc} must use the path for its file ID."))),
         (None, None, Some(path)) if path.starts_with("/apps/images/") || path.starts_with("/files/") => {
             if path.chars().any(char::is_control) || path.len() > 256 {
                 return Err(ApiError::invalid(format!("{loc} has an invalid internal image path.")));
