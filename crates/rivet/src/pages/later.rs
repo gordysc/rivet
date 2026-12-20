@@ -157,7 +157,7 @@ pub fn view(app: &App, home: &Home, ui: &Ui<'_>) -> El {
 
 /// Explicit segmented-tab palette so the selected tab stands out clearly on `bg_base` in both
 /// light and dark themes (recessed track groove with a raised active pill).
-fn later_tabs_look(k: &Kit) -> SegmentedLook {
+pub(crate) fn later_tabs_look(k: &Kit) -> SegmentedLook {
     SegmentedLook {
         track_fill: if k.dark { k.c.bg_deep } else { k.c.layer_01 },
         track_border_width: 1.0,

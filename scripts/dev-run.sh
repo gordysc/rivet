@@ -28,6 +28,8 @@ refuse_busy_address
 # script starts the programs without Cargo.
 export DATABASE_URL=${DATABASE_URL:-postgres://rivet:rivet@127.0.0.1:54329/rivet}
 export REDIS_URL=${REDIS_URL:-redis://127.0.0.1:63799}
+# The Makefile sets this too, and says why it isn't in the checkout.
+export RIVET_FILES=${RIVET_FILES:-${XDG_DATA_HOME:-$HOME/.local/share}/rivet-dev/${COMPOSE_PROJECT_NAME:-rivet}/files}
 
 # Build both first, so that the app opens as soon as the server is ready. Two builds give each package
 # the same features as `make server/run` and `make app/dev` do, so they all share their work.

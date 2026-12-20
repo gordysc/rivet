@@ -50,6 +50,9 @@ pub const MAX_SIGNATURES: usize = 8;
 /// Maximum update package size accepted for download, in bytes (200 MiB).
 pub const MAX_UPDATE_BYTES: u64 = 200 * 1024 * 1024;
 
+/// Error text for a redirect to plain HTTP, which [`classify_reqwest_error`] looks for.
+const REFUSED_REDIRECT: &str = "refused redirect to plain http";
+
 /// Maximum number of HTTPS redirects followed while fetching a manifest or package.
 pub const MAX_REDIRECTS: usize = 5;
 
@@ -779,7 +782,7 @@ pub fn build_http_client(https_only: bool, total_timeout: Duration) -> Result<re
         }
         // Always refuse any redirect to non-HTTPS so an attacker cannot downgrade a download.
         if attempt.url().scheme() != "https" {
-            return attempt.error("refused redirect to plain http");
+            return attempt.error(REFUSED_REDIRECT);
         }
         attempt.follow()
     });
@@ -919,12 +922,10 @@ pub async fn download_artifact(
 /// Maps a [`reqwest::Error`] into [`UpdateError::InsecureUrl`] when the custom redirect policy
 /// refused plain HTTP, or [`UpdateError::Network`] otherwise.
 fn classify_reqwest_error(error: reqwest::Error) -> UpdateError {
-    let text = error.to_string();
-    if text.contains("refused redirect to plain http") || text.contains("URL scheme is not allowed") {
-        UpdateError::InsecureUrl
-    } else {
-        UpdateError::Network("request failed".into())
-    }
+    // reqwest's own text only says what failed. The reason is in the errors that it wraps.
+    let causes = std::iter::successors(Some(&error as &dyn std::error::Error), |cause| cause.source());
+    let refused = causes.map(ToString::to_string).any(|text| text.contains(REFUSED_REDIRECT) || text.contains("URL scheme is not allowed"));
+    if refused { UpdateError::InsecureUrl } else { UpdateError::Network("request failed".into()) }
 }
 
 /// Record of an atomic executable replacement that can be rolled back if relaunching fails.
