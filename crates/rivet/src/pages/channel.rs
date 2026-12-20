@@ -110,12 +110,16 @@ pub fn actions(app: &App, home: &Home, ui: &mut Ui<'_>) -> Vec<El> {
         };
         out.push(people);
     }
+    // Public previews have no details dialog. Admins can still add the first bookmark.
+    if home.is_previewing() && home.can_manage_bookmarks() && home.links().is_empty() {
+        out.push(super::bookmarks::add_button(k, "preview-add-bookmark"));
+    }
     out.push(profile::self_menu(app, home, ui));
     out
 }
 
 /// The conversation and its composer (or a preview bar when inspecting an unjoined public channel).
-pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
+pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &rune::Cx<App>) -> El {
     let mut page = col()
         .key("channel")
         .w_full()
@@ -124,6 +128,10 @@ pub fn view(app: &App, home: &Home, ui: &mut Ui<'_>) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], ui.k.c.border_weak)
         // Re-check read state when the channel mounts or changes size (for example after closing a sidebar).
         .on_layout(|s: &mut App, _| s.changed());
+    if !home.links().is_empty() {
+        let width = cx.layout_size("channel").map_or(ui.width, |size| size[0]);
+        page = page.child(super::bookmarks::bar(home, ui, width));
+    }
     if let Some(notice) = cache::offline_status_line(home, app.now, &app.zone) {
         page = page.child(offline_banner(ui, notice));
     }

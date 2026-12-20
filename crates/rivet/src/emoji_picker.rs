@@ -1,6 +1,6 @@
 //! Unified emoji picker state, catalog indexing, keyboard navigation, and recent-emoji history.
 //!
-//! One picker serves message reactions, the message composer, and the status dialog. Built-in emoji
+//! One picker serves reactions, the message composer, the status dialog and bookmarks. Built-in emoji
 //! metadata is indexed once in a [`OnceLock`] so opening and searching stay fast, and the view splits entries
 //! into fixed-width [`PickerRow`]s so only visible rows are constructed on each frame.
 
@@ -47,6 +47,8 @@ pub const DEFAULT_RECENT: [&str; 16] = [
 /// What receives the emoji chosen in [`EmojiPicker`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickerTarget {
+    /// Set the optional icon on the open bookmark form.
+    Bookmark,
     /// Toggle a reaction on a specific message in `place`.
     Reaction {
         /// Channel or thread showing the message.
@@ -672,7 +674,7 @@ impl EmojiPicker {
     pub const fn reaction_target(&self) -> Option<(Place, MessageId)> {
         match self.target {
             PickerTarget::Reaction { place, message } => Some((place, message)),
-            PickerTarget::Composer(_) | PickerTarget::Status { .. } => None,
+            PickerTarget::Composer(_) | PickerTarget::Status { .. } | PickerTarget::Bookmark => None,
         }
     }
 
@@ -799,7 +801,7 @@ impl App {
 
     /// Opens the unified emoji picker for `target`, closing any open message menu or floating card,
     /// clearing composer focus, and focusing the picker's search field so typing works immediately.
-    fn open_emoji_picker(&mut self, target: PickerTarget, anchor_key: String, tx: &mut Tx) {
+    pub(crate) fn open_emoji_picker(&mut self, target: PickerTarget, anchor_key: String, tx: &mut Tx) {
         self.profile.close_hover_card();
         self.close_group_card();
         let recent = self.recent_emoji().to_vec();
@@ -837,7 +839,7 @@ impl App {
                 self.composer_edit_mut(composer_target).focused = true;
                 tx.focus(ui_composer::field_key(composer_target), false);
             }
-            PickerTarget::Reaction { .. } | PickerTarget::Status { .. } => {
+            PickerTarget::Reaction { .. } | PickerTarget::Status { .. } | PickerTarget::Bookmark => {
                 tx.focus(picker.anchor_key, false);
             }
         }
@@ -1024,6 +1026,11 @@ impl App {
         let Some(target) = target else { return };
         self.record_recent_emoji(shortcode);
         match target {
+            PickerTarget::Bookmark => {
+                self.set_bookmark_emoji(shortcode);
+                self.close_emoji_picker_with_focus(tx);
+                self.changed();
+            }
             PickerTarget::Reaction { place, message } => {
                 let msg = self.home.as_ref().and_then(|home| home.store.find_message(place.channel, place.thread, message)).cloned();
                 self.close_emoji_picker_with_focus(tx);

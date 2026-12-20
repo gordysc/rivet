@@ -2,6 +2,7 @@
 
 pub mod activity;
 pub mod apps;
+pub(crate) mod bookmarks;
 pub mod browse;
 pub mod channel;
 pub mod composer;

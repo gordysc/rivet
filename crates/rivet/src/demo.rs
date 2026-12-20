@@ -3609,3 +3609,113 @@ pub fn later_sent_scene(app: &mut App) {
         home.later.sent_hits = hits;
     }
 }
+
+/// Seeds links of different widths, with built-in emoji, a workspace image and plain links.
+fn seed_bookmarks(app: &mut App, count: usize) {
+    let Some(home) = &mut app.home else { return };
+    let Some(channel) = home.channel().map(|ch| ch.id) else { return };
+    let bookmarks = [
+        ("Launch plan", "rocket"),
+        ("Design files", ""),
+        ("Brand kit", "northwind"),
+        ("Field notes", "notebook"),
+        ("Production checklist for the first shipment", ""),
+        ("Test results", "bar_chart"),
+        ("Release notes", ""),
+        ("Assembly guide", "wrench"),
+        ("Warehouse map", ""),
+        ("Customer support", "speech_balloon"),
+        ("Schedule", "calendar"),
+        ("Photos", "camera"),
+    ]
+    .into_iter()
+    .take(count)
+    .zip(0_u32..)
+    .map(|((title, emoji), position)| rivet_core::bookmarks::Bookmark {
+        id: rivet_core::BookmarkId(id(44, position.into())),
+        channel,
+        position,
+        title: title.into(),
+        url: format!("https://northwind.example/launch/{}", title.to_lowercase().replace(' ', "-")),
+        emoji: (!emoji.is_empty()).then(|| emoji.into()),
+        created_by: home.store.me().id,
+        created_at: ago(60),
+        updated_at: ago(60),
+    })
+    .collect();
+    home.store.set_bookmarks(channel, rivet_core::bookmarks::ListOutput { bookmarks, seq: home.store.seq() });
+    app.changed();
+}
+
+/// The bookmark bar in the launch channel.
+pub fn bookmarks_scene(app: &mut App) {
+    seed_bookmarks(app, 4);
+}
+
+/// The scrollable list of bookmarks beyond the right edge.
+pub fn bookmarks_overflow_scene(app: &mut App) {
+    seed_bookmarks(app, 12);
+    if let Some(home) = &mut app.home {
+        home.bookmarks.menu = Some(crate::app::bookmarks::Menu::More);
+    }
+}
+
+/// Actions and the address for one bookmark.
+pub fn bookmarks_menu_scene(app: &mut App) {
+    bookmarks_scene(app);
+    if let Some(home) = &mut app.home {
+        home.bookmarks.menu = Some(crate::app::bookmarks::Menu::Item(rivet_core::BookmarkId(id(44, 1))));
+    }
+}
+
+/// The bookmark editor.
+pub fn bookmarks_dialog_scene(app: &mut App) {
+    bookmarks_scene(app);
+    let bookmark = rivet_core::BookmarkId(id(44, 0));
+    app.open_bookmark_form(Some(bookmark), false, format!("bookmark-options-{bookmark}"), &mut Tx::default());
+}
+
+/// Confirmation before a bookmark disappears for everyone.
+pub fn bookmarks_remove_scene(app: &mut App) {
+    bookmarks_scene(app);
+    let bookmark = rivet_core::BookmarkId(id(44, 0));
+    app.open_bookmark_form(Some(bookmark), true, format!("bookmark-options-{bookmark}"), &mut Tx::default());
+}
+
+/// The workspace emoji picker above the editor.
+pub fn bookmarks_picker_scene(app: &mut App) {
+    bookmarks_dialog_scene(app);
+    app.open_emoji_picker(crate::emoji_picker::PickerTarget::Bookmark, "bookmark-emoji".into(), &mut Tx::default());
+}
+
+/// A compact direct message at the largest text size.
+pub fn bookmarks_large_scene(app: &mut App) {
+    direct_scene(app);
+    compact_scene(app);
+    large_text_scene(app);
+    seed_bookmarks(app, 12);
+}
+
+/// A saved copy still permits the reader to open links.
+pub fn bookmarks_offline_scene(app: &mut App) {
+    offline_cached_scene(app);
+    seed_bookmarks(app, 4);
+}
+
+/// The first bookmark starts in channel details, with space for both field errors.
+pub fn bookmarks_add_scene(app: &mut App) {
+    details_about_scene(app);
+    app.open_bookmark_form(None, false, "details-add-bookmark".into(), &mut Tx::default());
+    app.submit_bookmark(&mut Tx::default());
+}
+
+/// A public channel preview permits an ordinary member to read links.
+pub fn bookmarks_preview_scene(app: &mut App) {
+    channel_preview_scene(app);
+    if let Some(home) = &mut app.home {
+        let mut member = home.store.me().clone();
+        member.role = Role::Member;
+        home.store.apply(EventSeq(home.store.seq().0 + 1), Event::MemberUpdated { member });
+    }
+    seed_bookmarks(app, 4);
+}

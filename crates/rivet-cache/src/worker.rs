@@ -463,6 +463,7 @@ fn compact_batch(ops: Vec<CacheOp>) -> Vec<CacheOp> {
             && matches!(
                 op,
                 CacheOp::SaveBoot { .. }
+                    | CacheOp::SaveBookmarks { .. }
                     | CacheOp::SaveTimeline { .. }
                     | CacheOp::SaveThread { .. }
                     | CacheOp::UpsertMessage { .. }

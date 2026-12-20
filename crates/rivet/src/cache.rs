@@ -219,6 +219,11 @@ pub(crate) fn hydrate_store(cached: CachedWorkspace) -> Option<(Store, Timestamp
     let boot_seq = boot.seq;
     let mut store = Store::new(boot).ok()?;
     for timeline in cached.timelines {
+        if let Some(mut snapshot) = timeline.bookmarks {
+            // The cache commits gateway changes with the boot record. An API reply can be further ahead.
+            snapshot.seq = snapshot.seq.max(boot_seq);
+            store.set_bookmarks(timeline.channel, snapshot);
+        }
         let request = History { channel: timeline.channel, thread: None, from: Anchor::Latest, limit: MAX_PAGE };
         let output = HistoryOutput {
             messages: timeline.messages,
@@ -496,6 +501,7 @@ impl App {
         for channel in home.store.loaded_timelines() {
             if let Some((messages, more_before, tail_seq)) = home.store.confirmed_timeline(channel, None) {
                 writer.push(CacheOp::SaveTimeline { channel, messages, more_before, tail_seq, touched_at: now });
+                self.cache_bookmarks(channel);
             }
         }
         for (channel, root) in home.store.loaded_threads() {
@@ -530,8 +536,23 @@ impl App {
         };
         let touched_at = self.now;
         match place.thread {
-            None => writer.push(CacheOp::SaveTimeline { channel: place.channel, messages, more_before, tail_seq, touched_at }),
+            None => {
+                writer.push(CacheOp::SaveTimeline { channel: place.channel, messages, more_before, tail_seq, touched_at });
+                // The bookmark request can finish before the first history page.
+                self.cache_bookmarks(place.channel);
+            }
             Some(root) => writer.push(CacheOp::SaveThread { channel: place.channel, root, messages, more_before, tail_seq, touched_at }),
+        }
+    }
+
+    /// Saves the confirmed list with its timeline. A public preview never enters the cache.
+    pub(crate) fn cache_bookmarks(&self, channel: rivet_core::ChannelId) {
+        if let Some(home) = &self.home
+            && let Some(writer) = &home.cache
+            && home.store.channel(channel).is_some()
+            && let Some(snapshot) = home.store.bookmark_snapshot(channel)
+        {
+            writer.push(CacheOp::SaveBookmarks { channel, snapshot });
         }
     }
 
@@ -548,6 +569,15 @@ impl App {
         let Some(writer) = &home.cache else { return };
         let now = self.now;
         match event {
+            Event::BookmarkAdded { .. }
+            | Event::BookmarkUpdated { .. }
+            | Event::BookmarkRemoved { .. }
+            | Event::BookmarksReordered { .. } => {
+                if let Some(channel) = applied.channel {
+                    self.cache_bookmarks(channel);
+                }
+                self.cache_boot(false);
+            }
             Event::ChannelLeft { channel } | Event::ChannelDeleted { channel } => {
                 writer.push(CacheOp::RemoveChannel { channel: *channel });
                 self.cache_boot(false);

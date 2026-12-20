@@ -2117,6 +2117,22 @@ impl Store {
         self.bookmarks.get(&channel).map(Vec::as_slice)
     }
 
+    /// Copies the current list and its event position for the encrypted workspace cache.
+    ///
+    /// A list or move reply can already include events that the gateway has yet to deliver.
+    #[must_use]
+    pub fn bookmark_snapshot(&self, channel: ChannelId) -> Option<bookmarks::ListOutput> {
+        Some(bookmarks::ListOutput { bookmarks: self.bookmarks(channel)?.to_vec(), seq: *self.bookmarks_seq.get(&channel)? })
+    }
+
+    /// Discards a public preview when the reader leaves it. Only joined channels receive all later events.
+    pub fn forget_preview_bookmarks(&mut self, channel: ChannelId) {
+        if !self.channels.contains_key(&channel) {
+            self.bookmarks.remove(&channel);
+            self.bookmarks_seq.remove(&channel);
+        }
+    }
+
     /// Stores the loaded bookmarks for `channel` from `bookmarks.list` or `bookmarks.move`,
     /// replaying any newer buffered events on top.
     ///
@@ -2817,6 +2833,8 @@ impl Store {
                 if self.activity.on_channel_updated(&entry.channel) {
                     applied.activity = true;
                 }
+                // The gateway may have skipped changes while this was only a public preview.
+                self.forget_preview_bookmarks(id);
                 self.confirmed_channels.remove(&id);
                 self.channels.insert(id, entry);
                 self.channel_seq.insert(id, seq);
@@ -2952,19 +2970,19 @@ impl Store {
             }
             Event::BookmarkAdded { bookmark } => {
                 self.record_recent(seq, RecentEvent::BookmarkAdded { bookmark: bookmark.clone() });
-                self.apply_bookmark_added(seq, bookmark, &mut applied);
+                self.change_bookmarks(seq, bookmark.channel, &mut applied, |list| apply_bookmark_added_to(list, bookmark));
             }
             Event::BookmarkUpdated { bookmark } => {
                 self.record_recent(seq, RecentEvent::BookmarkUpdated { bookmark: bookmark.clone() });
-                self.apply_bookmark_updated(seq, bookmark, &mut applied);
+                self.change_bookmarks(seq, bookmark.channel, &mut applied, |list| apply_bookmark_updated_to(list, bookmark));
             }
             Event::BookmarkRemoved { channel, bookmark } => {
                 self.record_recent(seq, RecentEvent::BookmarkRemoved { channel, bookmark });
-                self.apply_bookmark_removed(seq, channel, bookmark, &mut applied);
+                self.change_bookmarks(seq, channel, &mut applied, |list| apply_bookmark_removed_to(list, bookmark));
             }
             Event::BookmarksReordered { channel, order } => {
                 self.record_recent(seq, RecentEvent::BookmarksReordered { channel, order: order.clone() });
-                self.apply_bookmarks_reordered(seq, channel, &order, &mut applied);
+                self.change_bookmarks(seq, channel, &mut applied, |list| apply_bookmarks_reordered_to(list, &order));
             }
             Event::SavedItemUpdated { item } => self.apply_saved_updated(seq, item, &mut applied),
             Event::SavedItemRemoved { message } => self.apply_saved_removed(seq, message, &mut applied),
@@ -5754,42 +5772,20 @@ impl Store {
         applied.channel = Some(channel);
     }
 
-    /// Adds a bookmark to `bookmark.channel`'s loaded bookmark list, keeping position order.
-    fn apply_bookmark_added(&mut self, seq: EventSeq, bookmark: Bookmark, applied: &mut Applied) {
-        let channel = bookmark.channel;
+    /// Applies an event only if the latest list or move reply does not already include it.
+    fn change_bookmarks(&mut self, seq: EventSeq, channel: ChannelId, applied: &mut Applied, change: impl FnOnce(&mut Vec<Bookmark>)) {
+        if self.bookmarks_seq.get(&channel).is_some_and(|&known| seq <= known) {
+            return;
+        }
         if let Some(list) = self.bookmarks.get_mut(&channel) {
-            apply_bookmark_added_to(list, bookmark);
+            change(list);
             self.bookmarks_seq.insert(channel, seq);
         }
-        applied.channel = Some(channel);
-    }
-
-    /// Replaces a bookmark in `bookmark.channel`'s loaded bookmark list.
-    fn apply_bookmark_updated(&mut self, seq: EventSeq, bookmark: Bookmark, applied: &mut Applied) {
-        let channel = bookmark.channel;
-        if let Some(list) = self.bookmarks.get_mut(&channel) {
-            apply_bookmark_updated_to(list, bookmark);
-            self.bookmarks_seq.insert(channel, seq);
+        // The app uses a missing membership on a changed channel to detect that the reader left.
+        // A public preview has no membership to begin with.
+        if self.channels.contains_key(&channel) {
+            applied.channel = Some(channel);
         }
-        applied.channel = Some(channel);
-    }
-
-    /// Removes `bookmark` from `channel`'s loaded bookmark list and compacts remaining positions.
-    fn apply_bookmark_removed(&mut self, seq: EventSeq, channel: ChannelId, bookmark: BookmarkId, applied: &mut Applied) {
-        if let Some(list) = self.bookmarks.get_mut(&channel) {
-            apply_bookmark_removed_to(list, bookmark);
-            self.bookmarks_seq.insert(channel, seq);
-        }
-        applied.channel = Some(channel);
-    }
-
-    /// Reorders `channel`'s loaded bookmarks to match `order` and updates each bookmark's position.
-    fn apply_bookmarks_reordered(&mut self, seq: EventSeq, channel: ChannelId, order: &[BookmarkId], applied: &mut Applied) {
-        if let Some(list) = self.bookmarks.get_mut(&channel) {
-            apply_bookmarks_reordered_to(list, order);
-            self.bookmarks_seq.insert(channel, seq);
-        }
-        applied.channel = Some(channel);
     }
 
     /// Updates or inserts a saved item entry, reusing any locally cached confirmed message body.
@@ -8010,6 +8006,50 @@ mod tests {
         // Leaving or deleting a channel drops its cached pins.
         store.apply(EventSeq(12), Event::ChannelDeleted { channel: general });
         assert!(store.pins(general).is_none());
+    }
+
+    /// A move answer can reach the client before older gateway events for the same channel.
+    #[test]
+    fn bookmark_snapshot_stays_ahead_of_gateway_catch_up() {
+        let (mut store, me, _, channel, _) = fixture();
+        let bookmark = Bookmark {
+            id: BookmarkId::new(),
+            channel,
+            title: "Guide".into(),
+            url: "https://example.org".into(),
+            emoji: None,
+            position: 0,
+            created_by: me.id,
+            created_at: ts(1),
+            updated_at: ts(1),
+        };
+        let snapshot = bookmarks::ListOutput { bookmarks: vec![bookmark.clone()], seq: EventSeq(9) };
+        assert!(store.set_bookmarks(channel, snapshot.clone()));
+        store.apply(EventSeq(6), Event::BookmarkAdded { bookmark: Bookmark { id: BookmarkId::new(), ..bookmark.clone() } });
+        store.apply(EventSeq(7), Event::BookmarkUpdated { bookmark: Bookmark { title: "Old".into(), ..bookmark.clone() } });
+        store.apply(EventSeq(8), Event::BookmarksReordered { channel, order: vec![] });
+        store.apply(EventSeq(9), Event::BookmarkRemoved { channel, bookmark: BookmarkId::new() });
+        assert_eq!(store.bookmark_snapshot(channel), Some(snapshot));
+        store.apply(EventSeq(10), Event::BookmarkRemoved { channel, bookmark: bookmark.id });
+        assert_eq!(store.bookmarks(channel), Some([].as_slice()));
+    }
+
+    /// Closing a preview or joining it drops its snapshot. Switching between joined channels keeps theirs.
+    #[test]
+    fn preview_bookmarks_expire_without_eviction_of_joined_channels() {
+        let (mut store, _, _, channel, _) = fixture();
+        let entry = channel_entry(ChannelKind::Public, "paper", 1, 1, 0, false);
+        let preview = entry.channel.id;
+        let list = bookmarks::ListOutput { bookmarks: vec![], seq: store.seq() };
+        assert!(store.set_bookmarks(channel, list.clone()));
+        assert!(store.set_bookmarks(preview, list.clone()));
+        store.forget_preview_bookmarks(channel);
+        store.forget_preview_bookmarks(preview);
+        assert!(store.bookmarks(channel).is_some());
+        assert!(store.bookmarks(preview).is_none());
+        assert!(store.set_bookmarks(preview, list));
+        store.apply(EventSeq(6), Event::ChannelJoined { entry });
+        assert!(store.bookmarks(preview).is_none());
     }
 
     /// Bookmarks stay ordered across add, update, reorder, remove and channel deletion events.

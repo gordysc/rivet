@@ -4,6 +4,8 @@
 //! page derives from the workspace up to date. Handlers that change something call it last; answers
 //! and updates from the server do so in [`crate::backend`].
 
+pub(crate) mod bookmarks;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -165,6 +167,8 @@ impl ManualUnread {
 
 /// A workspace being shown.
 pub struct Home {
+    /// Bookmark controls and requests for the current channel.
+    pub(crate) bookmarks: bookmarks::Bookmarks,
     /// What the server has told us.
     pub store: Store,
     /// Whether what's shown is live.
@@ -256,6 +260,7 @@ impl Home {
         let recent_channels = channel.map(|(id, _)| vec![id]).unwrap_or_default();
         Self {
             store,
+            bookmarks: bookmarks::Bookmarks::default(),
             connection: Connection::Connecting,
             showing_cached: false,
             synced_at: None,
@@ -729,7 +734,8 @@ impl App {
             || self.details.is_open()
             || self.profile.has_dialog()
             || self.home.as_ref().is_some_and(|home| {
-                home.sidebar.dialog.is_some()
+                home.bookmarks.form.is_some()
+                    || home.sidebar.dialog.is_some()
                     || home.groups.manager.is_some()
                     || home.files.viewer.is_some()
                     || home.apps.is_open()
@@ -776,6 +782,7 @@ impl App {
                 transcript.sync(&home.store, &zone);
             }
         }
+        self.sync_bookmarks();
         self.load_if_empty();
         self.mark_read();
         self.request_preview_images();
@@ -806,6 +813,7 @@ impl App {
         if read_due {
             self.mark_read();
         }
+        self.sync_bookmarks();
         let pins_due = self.home.as_ref().and_then(|home| {
             let channel = home.transcript.place()?.channel;
             (!home.store.pins_loaded(channel) && home.pins_retry.get(&channel).is_some_and(|retry| retry.ready(now))).then_some(channel)
@@ -952,6 +960,7 @@ impl App {
         let retry = home.reload.get_or_insert_with(Retry::in_flight);
         retry.next_at = None;
         home.connection = Connection::Connecting;
+        home.reset_bookmarks();
         self.backend.call(Boot {}, |app, answer| match answer.and_then(Store::new) {
             Ok(store) => {
                 let seq = store.seq();
@@ -1070,7 +1079,10 @@ impl App {
         let now = self.now;
         let Some(home) = &mut self.home else { return };
         match update {
-            Update::Connecting => home.connection = Connection::Connecting,
+            Update::Connecting => {
+                home.connection = Connection::Connecting;
+                self.sync_bookmarks();
+            }
             Update::Online { active } => {
                 home.connection = Connection::Online;
                 home.showing_cached = false;
@@ -1097,6 +1109,7 @@ impl App {
                 let threads_open = home.threads_page.open;
                 self.cache_boot(false);
                 self.load_if_empty();
+                self.sync_bookmarks();
                 self.on_gateway_online();
                 self.flush_outbox();
                 if self.workspaces.is_empty() && self.account.is_some() {
@@ -1113,7 +1126,10 @@ impl App {
                     self.refresh_threads();
                 }
             }
-            Update::Offline { .. } => home.connection = Connection::Offline,
+            Update::Offline { .. } => {
+                home.connection = Connection::Offline;
+                self.sync_bookmarks();
+            }
             Update::Signal(signal) => home.store.signal(signal, now),
             Update::Event { seq, event } => {
                 let during_catch_up = home.connection != Connection::Online;
@@ -1160,6 +1176,13 @@ impl App {
                 let was_guest = home.store.me().role == Role::Guest;
                 let applied = home.store.apply(seq, event);
                 if applied.applied {
+                    // An admin can edit a public preview. Respect a change to its archive or access status.
+                    if let rivet_core::Event::ChannelUpdated { channel } = &notify_event
+                        && home.is_previewing()
+                        && home.channel().is_some_and(|shown| shown.id == channel.id)
+                    {
+                        home.previewing = Some(channel.clone());
+                    }
                     home.synced_at = Some(now);
                     if !was_guest && home.store.me().role == Role::Guest {
                         home.later.invalidate_sent_requests();
@@ -1175,6 +1198,7 @@ impl App {
                     self.cache_event(seq, &event, &applied);
                 }
                 self.react_to(applied.clone());
+                self.sync_bookmarks();
                 self.settings_event(&notify_event);
                 self.on_files_gateway_event(&notify_event, prev_message_files);
                 // An access change can cancel the first search before the tab has any results.
@@ -1299,6 +1323,9 @@ impl App {
     ///
     /// Call this before another workspace takes its place, so none of it stays on screen there.
     pub(crate) fn close_workspace_pages(&mut self) {
+        if let Some(home) = &mut self.home {
+            home.reset_bookmarks();
+        }
         self.browser.close();
         self.details.close();
         self.profile.reset();
@@ -2657,7 +2684,7 @@ impl App {
     /// 7. Preferences dialog (`preferences_open`)
     /// 8. Quick switcher (`quick_switcher`)
     /// 9. Create-channel, add-people, or direct-message dialog (`browser` dialogs)
-    /// 10. Channel details inner editor or add-people picker (`details` inner)
+    /// 10. Bookmark picker, form or menu, then the channel details editor or the people picker
     /// 11. Channel details dialog (`details`)
     /// 12. Workspace settings confirmation or one-time secret, then user groups dialog, or a group card opened over it (`home.groups.manager`)
     /// 13. Forward, Remind, Schedule, or Edit-scheduled dialog (`home.later` dialogs)
@@ -2739,6 +2766,9 @@ impl App {
         }
         if self.browser.is_dialog_open() {
             self.browser.close_dialog_with_focus(tx);
+            return true;
+        }
+        if self.close_bookmark_layer(tx) {
             return true;
         }
         if self.details.close_inner_escape(tx) {

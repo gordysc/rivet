@@ -73,6 +73,10 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     profile::hover_card(app, &mut ui);
     groups::standalone_card_view(app, &mut ui);
     details::view(app, &mut ui);
+    if let Some(home) = &app.home {
+        crate::pages::bookmarks::dialog(home, &mut ui);
+        emoji_picker::overlay(app, home, &mut ui);
+    }
     quick_switcher::view(app, &mut ui);
     browse::view(app, &mut ui);
     groups::manager_view(app, &mut ui);
@@ -117,7 +121,7 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
         // `fold` threads each trailing action through `Toolbar::trailing` without a mutable binding.
         let toolbar =
             channel::actions(app, home, ui).into_iter().fold(Toolbar::new().leading(channel::title(app, home, ui)), Toolbar::trailing);
-        (toolbar, channel::view(app, home, ui))
+        (toolbar, channel::view(app, home, ui, cx))
     };
 
     // Beside a thread or profile, the main view may be left too narrow to read. The pane then takes
@@ -161,7 +165,6 @@ fn workspace(app: &App, home: &Home, ui: &mut Ui<'_>, cx: &Cx<App>) -> El {
     schedule::overlay(app, home, ui);
     forward::overlay(app, home, ui);
     remind::overlay(app, home, ui);
-    emoji_picker::overlay(app, home, ui);
     // `on_key_preview` runs before focused text fields consume Alt+Arrow or global chords, while
     // leaving Escape, plain arrows, Enter, Tab, and formatting chords to open composer popups,
     // link editors, and inline editors. Stops at modal boundaries so dialogs still own their keys.

@@ -789,6 +789,42 @@ fn waiting_send_with_unuploaded_file_is_kept_not_sent_and_never_sent_without_fil
     assert!(app2.toasts.iter().any(|toast| toast.error));
 }
 
+/// A gateway edit survives a restart even when no later history request touches the channel.
+#[test]
+fn cached_bookmarks_follow_events_and_open_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = CacheStore::custom(dir.path().to_owned(), KeyProvider::memory(), CacheLimits::default(), Duration::ZERO);
+    let mut app = signed_in_app(cfg.clone(), ts(0));
+    let boot = samples::boot();
+    let ws = boot.workspace.id;
+    let channel = samples::channel().id;
+    let mut bookmark = rivet_core::bookmarks::Bookmark {
+        id: rivet_core::BookmarkId::new(),
+        channel,
+        title: "Handbook".into(),
+        url: "https://example.org".into(),
+        emoji: None,
+        position: 0,
+        created_by: boot.me,
+        created_at: ts(0),
+        updated_at: ts(0),
+    };
+    boot_and_cache(&mut app, boot, vec![samples::message("")]);
+    let call = app.backend.take_call(rivet_core::bookmarks::List::NAME).unwrap();
+    call.deliver(&mut app, Ok(rivet_core::bookmarks::ListOutput { bookmarks: vec![bookmark.clone()], seq: EventSeq(1) }));
+    bookmark.emoji = Some("book".into());
+    app.apply(Update::Event { seq: EventSeq(2), event: Event::BookmarkUpdated { bookmark: bookmark.clone() } });
+    app.flush_save();
+    drop(app);
+
+    let mut offline = signed_in_app(cfg, ts(60));
+    offline.open_workspace(ws);
+    drain_background(&mut offline);
+    let home = offline.home.as_ref().unwrap();
+    assert!(home.showing_cached);
+    assert!(home.store.bookmarks(channel).is_some_and(|list| list == [bookmark]));
+}
+
 /// A queued channel link wins over the initial channel as soon as the cache opens.
 #[test]
 fn cached_workspace_resolves_a_link_before_the_gateway_connects() {

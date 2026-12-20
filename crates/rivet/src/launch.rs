@@ -29,6 +29,16 @@ const FONTS: &[&[u8]] = &[include_bytes!("../assets/fonts/Geist.ttf"), include_b
 /// States worth a snapshot, for `--scene` and the tests.
 pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("channel", demo::channel_scene),
+    ("bookmarks", demo::bookmarks_scene),
+    ("bookmarks-add", demo::bookmarks_add_scene),
+    ("bookmarks-preview", demo::bookmarks_preview_scene),
+    ("bookmarks-overflow", demo::bookmarks_overflow_scene),
+    ("bookmarks-menu", demo::bookmarks_menu_scene),
+    ("bookmarks-dialog", demo::bookmarks_dialog_scene),
+    ("bookmarks-remove", demo::bookmarks_remove_scene),
+    ("bookmarks-picker", demo::bookmarks_picker_scene),
+    ("bookmarks-large", demo::bookmarks_large_scene),
+    ("bookmarks-offline", demo::bookmarks_offline_scene),
     ("thread", demo::thread_scene),
     ("direct", demo::direct_scene),
     ("loading", demo::loading_scene),

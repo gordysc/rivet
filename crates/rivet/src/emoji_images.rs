@@ -457,6 +457,18 @@ fn collect_needed_ids(app: &App, home: &Home) -> Vec<EmojiId> {
         }
     }
 
+    // The bar can be the only place that uses a workspace emoji.
+    if let Some(form) = &home.bookmarks.form
+        && !set.push_name(&form.emoji)
+    {
+        return set.ids;
+    }
+    for name in home.links().iter().filter_map(|link| link.emoji.as_deref()) {
+        if !set.push_name(name) {
+            return set.ids;
+        }
+    }
+
     // 2. Open custom emoji management dialog: prioritize visible scrolled filtered rows first,
     // then fan outward so scrolling past `MAX_PREFETCH_EMOJI` loads later rows.
     if home.emoji_manager.is_open() {

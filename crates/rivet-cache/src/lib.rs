@@ -82,6 +82,8 @@ impl Default for CacheLimits {
 /// One cached channel timeline loaded from disk.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CachedTimeline {
+    /// The last bookmark list, if the reader opened this channel with bookmark support.
+    pub bookmarks: Option<rivet_core::bookmarks::ListOutput>,
     /// The channel this timeline belongs to.
     pub channel: ChannelId,
     /// Confirmed messages ordered oldest first by [`EventSeq`].
@@ -242,6 +244,13 @@ pub enum CacheOp {
         /// `true` to clear cached message timelines on a fresh boot after a gap.
         clear_timelines: bool,
     },
+    /// Updates only the bookmarks of a channel that still has a cached timeline.
+    SaveBookmarks {
+        /// The channel whose timeline owns the list.
+        channel: ChannelId,
+        /// The complete list and its event position.
+        snapshot: rivet_core::bookmarks::ListOutput,
+    },
     /// Replaces one channel's cached messages and metadata, trimmed to the per-channel cap.
     SaveTimeline {
         /// Channel whose timeline is being saved.
@@ -374,6 +383,7 @@ impl fmt::Debug for CacheOp {
                 .field("saved_at", saved_at)
                 .field("clear_timelines", clear_timelines)
                 .finish(),
+            Self::SaveBookmarks { channel, .. } => f.debug_struct("SaveBookmarks").field("channel", channel).finish_non_exhaustive(),
             Self::SaveTimeline { channel, messages, more_before, tail_seq, .. } => f
                 .debug_struct("SaveTimeline")
                 .field("channel", channel)

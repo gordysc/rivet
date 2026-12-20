@@ -28,6 +28,7 @@ register_test_modules!(
     app_updates_and_links,
     apps,
     attach,
+    bookmarks,
     cache,
     details_profiles,
     emoji,
