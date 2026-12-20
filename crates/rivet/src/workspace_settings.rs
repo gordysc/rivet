@@ -235,6 +235,12 @@ impl Settings {
         home.store.channel(id).map(|e| &e.channel).or_else(|| self.public_channels.iter().find(|c| c.id == id))
     }
 
+    /// Whether a reload would lose something: a form, a question, a one-time secret or the answer
+    /// to a request.
+    fn in_use(&self) -> bool {
+        self.busy || self.editor.is_some() || self.question.is_some() || self.reveal.is_some()
+    }
+
     /// Whether the one-time credential dialog owns a real secret.
     #[must_use]
     pub fn has_secret(&self) -> bool {
@@ -281,6 +287,8 @@ impl App {
         let Some(home) = self.home.as_mut().filter(|h| allowed(h, self.now)) else { return };
         home.later.open = false;
         home.later.schedule_menu = None;
+        home.activity.close();
+        home.threads_page.close();
         let focus = if self.quick_switcher.open { self.quick_switcher.return_focus.take() } else { Some("workspace".into()) };
         self.workspace_settings = Some(Settings::new(home, focus));
         self.workspace_menu = false;
@@ -330,14 +338,22 @@ impl App {
     }
 
     /// Checks the role again after a fresh boot or gateway update.
+    ///
+    /// The same role keeps a form, a question or a one-time secret that is open. Otherwise the
+    /// section loads again, because the lists may have changed while the app was offline.
     pub(crate) fn refresh_settings_access(&mut self) {
         let Some(page) = &mut self.workspace_settings else { return };
         let Some(home) = self.home.as_ref().filter(|h| allowed(h, self.now) && h.store.workspace().id == page.workspace) else {
             self.workspace_settings = None;
             return;
         };
+        if page.role == home.store.me().role && page.in_use() {
+            return;
+        }
+        let section = page.section;
         self.workspace_settings = Some(Settings::new(home, page.return_to.take()));
         self.probe_provider();
+        self.select_settings(section);
     }
 
     /// Store-backed lists update in place. Close drafts if the target or permission changes.
@@ -348,7 +364,9 @@ impl App {
             return;
         }
         match event {
-            Event::WorkspaceUpdated { .. } if matches!(page.section, Section::General | Section::Data | Section::Invites) => {
+            Event::WorkspaceUpdated { .. }
+                if !page.in_use() && matches!(page.section, Section::General | Section::Data | Section::Invites) =>
+            {
                 self.select_settings(page.section)
             }
             Event::MemberRemoved { member } if page.editor == Some(Editor::Member(*member)) => self.select_settings(Section::Members),
@@ -360,12 +378,11 @@ impl App {
                     }
                 }
             }
-            Event::MemberUpdated { member } if page.editor == Some(Editor::Member(member.id)) => self.select_settings(Section::Members),
-            Event::MemberUpdated { .. }
-                if page.section == Section::Invites && page.editor.is_none() && !self.settings_dialog_open() && !page.busy =>
-            {
-                self.select_settings(Section::Invites)
+            // While a change is on its way, its answer closes the form and confirms it.
+            Event::MemberUpdated { member } if page.editor == Some(Editor::Member(member.id)) && !page.busy => {
+                self.select_settings(Section::Members)
             }
+            Event::MemberUpdated { .. } if page.section == Section::Invites && !page.in_use() => self.select_settings(Section::Invites),
             Event::ChannelLeft { channel } | Event::ChannelDeleted { channel }
                 if page.data.channel == Some(*channel)
                     || page.access.channels.contains(channel)

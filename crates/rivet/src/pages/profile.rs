@@ -233,6 +233,10 @@ impl App {
             tx.focus_when_shown(crate::pages::directory::INPUT_KEY, false);
         } else if self.browser.is_page() {
             tx.focus_when_shown(crate::pages::browse::FIRST_FIELD, false);
+        } else if self.home.as_ref().is_some_and(|home| home.activity.open) {
+            tx.focus_when_shown(crate::pages::activity::LIST_KEY, false);
+        } else if self.home.as_ref().is_some_and(|home| home.threads_page.open) {
+            tx.focus_when_shown(crate::pages::threads::LIST_KEY, false);
         } else if let Some(place) = place {
             tx.focus(transcript::focus_key(place), false);
         }
@@ -830,13 +834,20 @@ pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
                 .key("profile-manage-apps"),
             );
         }
-        actions = actions.child(
-            widgets::secondary(k, "Copy name", move |s: &mut App, tx: &mut Tx| {
-                tx.copy(&copy_value);
-                s.toast("App name copied.");
-            })
-            .key("profile-copy-name"),
-        );
+        actions = actions
+            .child(
+                widgets::secondary(k, "Copy link", move |s: &mut App, tx: &mut Tx| {
+                    s.copy_member_link(target, tx);
+                })
+                .key("profile-copy-link"),
+            )
+            .child(
+                widgets::secondary(k, "Copy name", move |s: &mut App, tx: &mut Tx| {
+                    tx.copy(&copy_value);
+                    s.toast("App name copied.");
+                })
+                .key("profile-copy-name"),
+            );
     } else {
         if is_me {
             actions = actions
@@ -861,13 +872,20 @@ pub fn pane(app: &App, home: &Home, ui: &Ui<'_>) -> Option<El> {
         } else if !member.deactivated {
             actions = actions.child(widgets::primary(k, "Message", move |s: &mut App| s.open_direct(vec![target])).key("profile-message"));
         }
-        actions = actions.child(
-            widgets::secondary(k, "Copy name", move |s: &mut App, tx: &mut Tx| {
-                tx.copy(&copy_value);
-                s.toast("Display name copied.");
-            })
-            .key("profile-copy-name"),
-        );
+        actions = actions
+            .child(
+                widgets::secondary(k, "Copy link", move |s: &mut App, tx: &mut Tx| {
+                    s.copy_member_link(target, tx);
+                })
+                .key("profile-copy-link"),
+            )
+            .child(
+                widgets::secondary(k, "Copy name", move |s: &mut App, tx: &mut Tx| {
+                    tx.copy(&copy_value);
+                    s.toast("Display name copied.");
+                })
+                .key("profile-copy-name"),
+            );
     }
     body = body.child(actions);
 

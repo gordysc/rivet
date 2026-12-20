@@ -11,7 +11,7 @@ use crate::auth::{Actor, SignedIn};
 use crate::change::Change;
 use crate::members::{MemberRow, member_columns};
 use crate::rpc::Rpc;
-use crate::{App, Result, channels, emoji, groups, members, notify, scim, sections, threads};
+use crate::{App, Result, activity, channels, emoji, groups, members, notify, scim, sections, threads};
 
 /// The channels every workspace starts with, and what they're for.
 const FIRST_CHANNELS: [(&str, &str); 2] =
@@ -279,15 +279,17 @@ pub(crate) async fn add_member_with_guest(
     let first_name = account.name.split_whitespace().next().unwrap_or(&account.name);
     let expires_sql = (role == Role::Guest).then_some(guest_expires_at).flatten().map(jiff_sqlx::Timestamp::from);
     let now_sql = jiff_sqlx::Timestamp::from(now);
+    let activity_last_read = change.position();
     let added: sqlx::Result<Option<MemberRow>> = sqlx::query_as(concat!(
-        "insert into members (id, workspace_id, account_id, role, display_name, full_name, guest_expires_at)
-         values ($1, $2, $3, $4, $5, $6, $7)
+        "insert into members (id, workspace_id, account_id, role, display_name, full_name, guest_expires_at, activity_last_read)
+         values ($1, $2, $3, $4, $5, $6, $7, $9)
          on conflict (workspace_id, account_id) do update
             set deactivated_at = null,
                 deactivated_by = null,
                 left_voluntarily = false,
                 role = excluded.role,
-                guest_expires_at = excluded.guest_expires_at
+                guest_expires_at = excluded.guest_expires_at,
+                activity_last_read = greatest(members.activity_last_read, excluded.activity_last_read)
           where members.deactivated_at is not null
              or (members.role = 'guest' and members.guest_expires_at is not null and members.guest_expires_at <= $8)
          returning ",
@@ -301,11 +303,12 @@ pub(crate) async fn add_member_with_guest(
     .bind(&account.name)
     .bind(expires_sql)
     .bind(now_sql)
+    .bind(activity_last_read)
     .fetch_optional(change.db())
     .await;
     let member = added?.ok_or_else(|| ApiError::conflict("You're already in that workspace."))?.into_member(now);
     let id = member.id;
-    members::announce(change, member).await?;
+    members::announce_tagged(change, member, Some("member.joined_workspace")).await?;
 
     if role > Role::Guest {
         join_default_channels(change, workspace, id, now).await?;
@@ -437,6 +440,8 @@ async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
     let groups = groups::boot_groups(&mut tx, &actor).await?;
     let followed_threads = threads::boot_followed(&mut tx, actor.workspace, actor.member, actor.can_read_public_channels()).await?;
     let unread_threads = i64::try_from(followed_threads.iter().filter(|t| t.unread > 0).count()).unwrap_or(i64::MAX);
+    let (activity_last_read, unread_activity) =
+        activity::boot_state(&mut tx, actor.workspace, actor.member, actor.can_read_public_channels()).await?;
     let sections = sections::load(&mut tx, actor.workspace, actor.member).await?;
     let emoji = emoji::list_in(&mut tx, actor.workspace).await?;
     let notifications = notify::fetch(&mut tx, actor.workspace, actor.member).await?;
@@ -450,6 +455,8 @@ async fn boot(app: App, actor: Actor, _: Boot) -> Result<BootOutput> {
         groups,
         unread_threads,
         followed_threads,
+        unread_activity,
+        activity_last_read,
         sections,
         emoji,
         notifications,

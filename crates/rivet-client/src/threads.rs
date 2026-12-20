@@ -107,6 +107,9 @@ pub(crate) struct ThreadStore {
     stale_threads: HashMap<MessageId, (ChannelId, EventSeq)>,
     /// Cursor for the next `threads.list` page, if known.
     next_cursor: Option<String>,
+    /// `true` once a subsequent page (`cursor.is_some()`) has been loaded, so a silent first-page
+    /// refresh does not regress `next_cursor` back to page 1's boundary.
+    paged_past_first: bool,
     /// Event position of the newest first page (or subsequent page) that set `next_cursor`.
     list_seq: EventSeq,
     /// Event positions at which channels became unreadable, blocking stale list or get answers
@@ -146,6 +149,7 @@ impl ThreadStore {
             channels,
             stale_threads: HashMap::new(),
             next_cursor: None,
+            paged_past_first: false,
             list_seq: EventSeq::ZERO,
             lost_channels: HashMap::new(),
             recent: VecDeque::new(),
@@ -542,9 +546,15 @@ impl ThreadStore {
 
         if request.cursor.is_none() {
             self.list_seq = output.seq;
+            if output.next.is_none() {
+                self.next_cursor = None;
+                self.paged_past_first = false;
+            } else if !self.paged_past_first {
+                self.next_cursor = output.next;
+            }
+        } else if output.seq >= self.list_seq || self.next_cursor.as_deref() == request.cursor.as_deref() {
             self.next_cursor = output.next;
-        } else if output.seq >= self.list_seq {
-            self.next_cursor = output.next;
+            self.paged_past_first = true;
         }
 
         // Adopt the server's total (allowing it to clear hidden/stale badges) only when this
@@ -1655,6 +1665,60 @@ mod tests {
         assert!(left.threads);
         assert!(store.followed_thread(gen_root.id).is_none());
         assert_eq!(store.unread_threads(), 0);
+    }
+
+    /// Checks that refreshing page 1 after scrolling into page 2 keeps page 2's threads and
+    /// preserves the further-along pagination cursor.
+    #[test]
+    fn first_page_refresh_preserves_later_pages_and_cursor() {
+        let (mut store, me, bob, general, _) = fixture(Role::Member, 2);
+        let root1 = msg(general.id, me.id, 1, "page 2 older", None);
+        let r1 = msg(general.id, bob.id, 2, "reply 1", Some(root1.id));
+        let root2 = msg(general.id, me.id, 3, "page 1 newer", None);
+        let r2 = msg(general.id, bob.id, 4, "reply 2", Some(root2.id));
+        let root3 = msg(general.id, me.id, 6, "brand new thread", None);
+        let r3 = msg(general.id, bob.id, 7, "reply 3", Some(root3.id));
+
+        // Load page 1, then page 2 (leaving cursor at `cur2`).
+        assert!(store.add_threads_page(
+            List::default(),
+            ListOutput {
+                threads: vec![thread_entry(&general, root2.clone(), vec![r2.clone()], 3, 1, false)],
+                next: Some("cur1".into()),
+                unread_threads: 2,
+                seq: EventSeq(5),
+            },
+        ));
+        assert!(store.add_threads_page(
+            List { cursor: Some("cur1".into()), limit: None },
+            ListOutput {
+                threads: vec![thread_entry(&general, root1.clone(), vec![r1], 1, 1, false)],
+                next: Some("cur2".into()),
+                unread_threads: 2,
+                seq: EventSeq(5),
+            },
+        ));
+        assert_eq!(store.threads_next(), Some("cur2"));
+        assert_eq!(store.followed_threads().len(), 2);
+
+        // Silent refresh of page 1 at seq 8 returns root3 + root2 with `next: Some("cur1_new")`.
+        // Store must keep root1 (from page 2) and keep `cur2` instead of regressing to `cur1_new`.
+        assert!(store.add_threads_page(
+            List::default(),
+            ListOutput {
+                threads: vec![
+                    thread_entry(&general, root3.clone(), vec![r3], 6, 1, false),
+                    thread_entry(&general, root2, vec![r2], 3, 1, false),
+                ],
+                next: Some("cur1_new".into()),
+                unread_threads: 3,
+                seq: EventSeq(8),
+            },
+        ));
+        assert_eq!(store.threads_next(), Some("cur2"));
+        assert_eq!(store.followed_threads().len(), 3);
+        assert!(store.followed_thread(root1.id).is_some());
+        assert!(store.followed_thread(root3.id).is_some());
     }
 
     /// Checks that an unjoined public `ThreadUpdated` (even with zero unread) immediately drops

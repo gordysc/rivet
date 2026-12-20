@@ -6,6 +6,7 @@ use rivet_client::store::SavedRecord;
 use rivet_core::reminders::Reminder;
 use rivet_core::saved::{self, DueChange, SavedState};
 use rivet_core::scheduled::{ScheduledMessage, ScheduledStatus};
+use rivet_core::search::{DEFAULT_PAGE as SEARCH_DEFAULT_PAGE, MessageHit, Messages as SearchMessages, Sort as SearchSort};
 use rune::{El, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::shell::SidebarRow;
 use rune_kit::{Button, ButtonVariant, Checkbox, ControlSize, Kit, ScrollBar, SegmentedControl, SegmentedLook};
@@ -101,9 +102,9 @@ pub fn view(app: &App, home: &Home, ui: &Ui<'_>) -> El {
     let reminders_count = home.store.reminders().into_iter().filter(|r| r.completed_at.is_none()).count();
     let scheduled_count = home.store.scheduled_messages().into_iter().filter(|m| m.status != ScheduledStatus::Sent).count();
     let drafts_count = later::active_draft_places(home).len();
-    let counts = [saved_count, reminders_count, scheduled_count, drafts_count];
+    let counts = [saved_count, reminders_count, scheduled_count, drafts_count, 0];
 
-    let labels: [&str; 4] = LaterTab::ALL.map(LaterTab::label);
+    let labels: [&str; 5] = LaterTab::ALL.map(LaterTab::label);
     let mut tabs = SegmentedControl::new(&labels, Some(home.later.tab.index()))
         .key("later-tabs")
         .label("Later sections")
@@ -140,6 +141,7 @@ pub fn view(app: &App, home: &Home, ui: &Ui<'_>) -> El {
         LaterTab::Reminders => reminders_tab(app, home, k),
         LaterTab::Scheduled => scheduled_tab(app, home, k),
         LaterTab::Drafts => drafts_tab(app, home, k),
+        LaterTab::Sent => sent_tab(app, home, k),
     };
 
     col()
@@ -647,6 +649,121 @@ fn draft_card(app: &App, home: &Home, k: &Kit, draft: DraftRow) -> El {
     card_shell(k, format!("draft-card-{slug}"), header, body, actions)
 }
 
+/// Draws the Sent tab listing messages authored by the signed-in member, newest first, with
+/// scroll pagination.
+fn sent_tab(app: &App, home: &Home, k: &Kit) -> El {
+    let state = &home.later;
+    if let Some(error) = &state.sent_error
+        && state.sent_hits.is_empty()
+    {
+        let retry = widgets::secondary(k, "Try again", |s: &mut App| s.load_sent()).key("sent-retry");
+        return widgets::empty(k, &icons::UNPLUG, "Couldn't load sent messages", error, Some(retry));
+    }
+    if state.sent_loading && state.sent_hits.is_empty() {
+        return col().key("sent-loading").w_full().h_full().center().child(widgets::busy(k, "Loading sent messages…"));
+    }
+    if state.sent_hits.is_empty() {
+        return widgets::empty(k, &icons::SEND, "No sent messages yet", "Messages you send appear here.", None);
+    }
+
+    let mut cards = col().w_full().max_w(820.0).gap(10.0).pb(20.0).role("list").label("Sent messages");
+    for hit in &state.sent_hits {
+        cards = cards.child(sent_card(app, home, k, hit));
+    }
+
+    if state.sent_loading_more {
+        cards = cards.child(row().key("sent-more-busy").w_full().py(10.0).center().child(widgets::busy(k, "Loading more…")));
+    } else if let Some(error) = &state.sent_more_error {
+        cards = cards.child(
+            row()
+                .key("sent-more-error")
+                .w_full()
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(widgets::problem(k, error).grow(1.0).min_w(0.0))
+                .child(widgets::secondary(k, "Try again", |s: &mut App| s.retry_more_sent()).key("sent-more-retry")),
+        );
+    } else if state.sent_next.is_some() {
+        cards = cards.child(
+            row()
+                .key("sent-more-tail")
+                .w_full()
+                .py(8.0)
+                .center()
+                .child(widgets::secondary(k, "Show more", |s: &mut App| s.load_more_sent()).key("sent-load-more")),
+        );
+    }
+
+    let scroller = col()
+        .key("later-sent-scroll")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .scroll(ScrollSpec { stick_bottom: false })
+        .on_scroll_tail_gap_if(160.0, |s: &mut App, away| {
+            if !away {
+                s.load_more_sent();
+            }
+            false
+        })
+        .child(col().w_full().px(20.0).pt(16.0).child(cards));
+    ScrollBar::scroll_bar(scroller, k)
+}
+
+/// Draws one sent-message card on the Sent tab of the Later page.
+fn sent_card(app: &App, home: &Home, k: &Kit, hit: &MessageHit) -> El {
+    let msg = &hit.message;
+    let id = msg.id;
+    let channel = hit.channel.clone();
+    let label = if hit.channel.kind.is_direct() {
+        let base = home.channel_title(&hit.channel);
+        if msg.thread.is_some() { format!("{base} · Thread") } else { base }
+    } else if msg.thread.is_some() {
+        format!("{} · Thread", hit.channel.name)
+    } else {
+        hit.channel.name.clone()
+    };
+    let when = later::format_when(msg.created_at, app.now, &app.zone);
+
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .flex_wrap()
+        .center_y()
+        .child(channel_badge(k, home, hit.channel.id, &label))
+        .child(text(when).font(k.ty.small).color(k.c.text_faint));
+    if msg.edited_at.is_some() {
+        header = header.child(text("(edited)").font(k.ty.small).color(k.c.text_faint));
+    }
+
+    let mut body = col().w_full().min_w(0.0).gap(6.0);
+    if !msg.text.is_empty() {
+        body = body.child(markup::view(k, home, &msg.text));
+    }
+    if let Some(forwarded) = &msg.forwarded {
+        body = body.child(forward::card(app, home, k, forwarded, false));
+    }
+    if !msg.files.is_empty() {
+        body = body.child(file_count_note(k, msg.files.len()));
+    }
+
+    let thread = msg.thread;
+    let seq = msg.seq;
+    let actions = row().w_full().gap(6.0).flex_wrap().center_y().child(
+        small_action(k, "Open", &icons::EXTERNAL, move |s: &mut App, tx: &mut Tx| {
+            if let Some(home) = &mut s.home {
+                home.later.open = false;
+            }
+            s.open_result_message(&channel, id, thread, Some(seq), tx);
+        })
+        .key(format!("sent-open-{id}")),
+    );
+
+    card_shell(k, format!("sent-card-{id}"), header, body, actions)
+}
+
 /// Left-aligned vertical scroll container for Later item lists so card edges align cleanly with
 /// the page heading and tab bar.
 fn later_scroll(k: &Kit, key: &str, body: El) -> El {
@@ -742,6 +859,8 @@ impl App {
         }
         let return_focus = self.home.as_ref().and_then(|h| h.later.return_focus.clone()).or_else(|| self.default_return_focus());
         let Some(home) = &mut self.home else { return };
+        home.activity.close();
+        home.threads_page.close();
         home.later.open = true;
         home.later.return_focus = return_focus;
         if let Some(tab) = tab {
@@ -758,6 +877,7 @@ impl App {
             LaterTab::Reminders => self.load_reminders(show_completed),
             LaterTab::Scheduled => self.load_scheduled(),
             LaterTab::Drafts => self.load_drafts(),
+            LaterTab::Sent => self.load_sent(),
             LaterTab::Saved => {}
         }
         self.changed();
@@ -785,8 +905,105 @@ impl App {
             LaterTab::Reminders => self.load_reminders(show_completed),
             LaterTab::Scheduled => self.load_scheduled(),
             LaterTab::Drafts => self.load_drafts(),
+            LaterTab::Sent => self.load_sent(),
             LaterTab::Saved => {}
         }
+    }
+
+    /// Fetches the first page of messages sent by the signed-in member via `search.messages`
+    /// (`from:me`, newest first).
+    pub fn load_sent(&mut self) {
+        let zone = self.zone.iana_name().map(str::to_owned);
+        let Some(home) = &mut self.home else { return };
+        home.later.sent_gen = home.later.sent_gen.wrapping_add(1);
+        let generation = home.later.sent_gen;
+        home.later.sent_loading = true;
+        home.later.sent_loading_more = false;
+        home.later.sent_error = None;
+        home.later.sent_more_error = None;
+
+        self.backend.call(
+            SearchMessages { query: "from:me".into(), zone, sort: SearchSort::Newest, after: None, limit: Some(SEARCH_DEFAULT_PAGE) },
+            move |app, answer| {
+                let Some(home) = &mut app.home else { return };
+                if home.later.sent_gen != generation {
+                    return;
+                }
+                home.later.sent_loading = false;
+                match answer {
+                    Ok(page) => {
+                        for hit in &page.hits {
+                            home.files.record_message_origins(&hit.message);
+                        }
+                        home.later.sent_hits = page.hits;
+                        home.later.sent_next = page.next;
+                        home.later.sent_error = None;
+                    }
+                    Err(error) => {
+                        home.later.sent_hits.clear();
+                        home.later.sent_next = None;
+                        home.later.sent_error = Some(error.message);
+                    }
+                }
+            },
+        );
+    }
+
+    /// Loads the next page of sent messages on scroll or "Show more".
+    pub fn load_more_sent(&mut self) {
+        let zone = self.zone.iana_name().map(str::to_owned);
+        let Some(home) = &mut self.home else { return };
+        if !home.later.open
+            || home.later.tab != LaterTab::Sent
+            || home.later.sent_loading
+            || home.later.sent_loading_more
+            || home.later.sent_more_error.is_some()
+        {
+            return;
+        }
+        let Some(after) = home.later.sent_next.clone() else { return };
+        let generation = home.later.sent_gen;
+        home.later.sent_loading_more = true;
+
+        self.backend.call(
+            SearchMessages {
+                query: "from:me".into(),
+                zone,
+                sort: SearchSort::Newest,
+                after: Some(after),
+                limit: Some(SEARCH_DEFAULT_PAGE),
+            },
+            move |app, answer| {
+                let Some(home) = &mut app.home else { return };
+                if home.later.sent_gen != generation {
+                    return;
+                }
+                home.later.sent_loading_more = false;
+                match answer {
+                    Ok(page) => {
+                        for hit in page.hits {
+                            home.files.record_message_origins(&hit.message);
+                            if home.later.sent_hits.iter().all(|old| old.message.id != hit.message.id) {
+                                home.later.sent_hits.push(hit);
+                            }
+                        }
+                        home.later.sent_next = page.next;
+                        home.later.sent_more_error = None;
+                    }
+                    Err(error) => {
+                        home.later.sent_more_error = Some(error.message);
+                    }
+                }
+            },
+        );
+    }
+
+    /// Retries loading the next page of sent messages after a pagination failure.
+    pub fn retry_more_sent(&mut self) {
+        if let Some(home) = &mut self.home {
+            home.later.sent_more_error = None;
+        }
+        self.load_more_sent();
     }
 
     /// Switches the Saved tab's filter (`InProgress`, `Archived`, `Completed`) and loads that

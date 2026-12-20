@@ -179,6 +179,27 @@ fn credentials_end_with_their_dialog_workspace_or_session() {
     assert!(rt.state.settings_dialog_open());
 }
 
+/// Another admin's change and a reconnect must not discard a code that the server never repeats.
+#[test]
+fn a_one_time_link_survives_updates_from_other_people() {
+    let mut rt = window("settings-empty");
+    let request = link_request(&mut rt);
+    let rename = |rt: &mut Window| {
+        rt.update(|app, _| {
+            let store = &app.home.as_ref().expect("the scene has an open workspace").store;
+            let seq = EventSeq(store.seq().0 + 1);
+            let workspace = store.workspace().clone();
+            app.apply(Update::Event { seq, event: Event::WorkspaceUpdated { workspace } });
+        });
+        settle(rt);
+    };
+    rename(&mut rt);
+    deliver_link(&mut rt, request);
+    assert!(rt.state.workspace_settings.as_ref().unwrap().has_secret());
+    rename(&mut rt);
+    assert!(rt.state.workspace_settings.as_ref().unwrap().has_secret());
+}
+
 /// The same account can open settings in a second workspace before the first request finishes.
 #[test]
 fn late_invite_cannot_appear_in_another_workspace() {

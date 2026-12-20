@@ -331,6 +331,8 @@ impl App {
         if let Some(home) = &mut self.home {
             home.later.open = false;
             home.later.schedule_menu = None;
+            home.activity.close();
+            home.threads_page.close();
         }
         let return_focus = self.browser.return_focus.take().or_else(|| self.default_return_focus());
         self.browser.find(tx);

@@ -8,6 +8,7 @@ use rune::ColorScheme;
 use serde::{Deserialize, Serialize};
 
 use crate::providers::Provider;
+use crate::updater::UpdateChannel;
 
 /// The current format version of [`Preferences`].
 pub const VERSION: u32 = 1;
@@ -197,11 +198,13 @@ pub enum Section {
     Shortcuts,
     /// Who refines drafts, and what that needs.
     Writing,
+    /// Start at login, app version, and signed updates.
+    General,
 }
 
 impl Section {
     /// Every section in navigation order.
-    pub const ALL: [Self; 5] = [Self::Appearance, Self::Notifications, Self::Accessibility, Self::Shortcuts, Self::Writing];
+    pub const ALL: [Self; 6] = [Self::Appearance, Self::Notifications, Self::Accessibility, Self::Shortcuts, Self::Writing, Self::General];
 
     /// Plain label shown in the Preferences sidebar and tabs.
     #[must_use]
@@ -212,6 +215,7 @@ impl Section {
             Self::Accessibility => "Accessibility",
             Self::Shortcuts => "Keyboard shortcuts",
             Self::Writing => "Writing help",
+            Self::General => "General",
         }
     }
 
@@ -224,6 +228,7 @@ impl Section {
             Self::Accessibility => "accessibility",
             Self::Shortcuts => "shortcuts",
             Self::Writing => "writing",
+            Self::General => "general",
         }
     }
 }
@@ -375,6 +380,12 @@ pub struct Preferences {
     /// Preferred skin tone for emoji in the picker and suggestions.
     #[serde(default)]
     pub emoji_skin_tone: EmojiSkinTone,
+    /// Check for signed updates automatically when this build has update settings configured.
+    #[serde(default = "default_true")]
+    pub auto_updates: bool,
+    /// Release track checked for signed updates (`Stable` or `Beta`).
+    #[serde(default)]
+    pub update_channel: UpdateChannel,
 }
 
 /// Returns [`VERSION`] for serde default initialization.
@@ -414,6 +425,8 @@ impl Preferences {
             show_link_previews: true,
             show_link_preview_images: true,
             emoji_skin_tone: EmojiSkinTone::Default,
+            auto_updates: true,
+            update_channel: UpdateChannel::Stable,
         }
     }
 
@@ -528,6 +541,8 @@ mod tests {
             show_link_previews: false,
             show_link_preview_images: false,
             emoji_skin_tone: EmojiSkinTone::Medium,
+            auto_updates: false,
+            update_channel: UpdateChannel::Beta,
         };
         let bytes = serde_json::to_vec(&prefs).unwrap();
         assert_eq!(Preferences::from_json(&bytes), Some(prefs));

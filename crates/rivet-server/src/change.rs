@@ -237,7 +237,18 @@ impl Change {
     /// When the database does.
     pub async fn log(&mut self, audience: Audience, event: &Event) -> Result<()> {
         let seq = self.reserve();
-        self.log_at(seq, audience, event).await
+        self.log_at_tagged(seq, audience, event, None).await
+    }
+
+    /// Logs an event at the next position with an optional outgoing app event tag (such as
+    /// `"message.edited"` or `"channel.renamed"`), disambiguating overloaded internal events.
+    ///
+    /// # Errors
+    ///
+    /// When the database does.
+    pub async fn log_tagged(&mut self, audience: Audience, event: &Event, app_event_kind: Option<&str>) -> Result<()> {
+        let seq = self.reserve();
+        self.log_at_tagged(seq, audience, event, app_event_kind).await
     }
 
     /// Logs an event at a position taken with [`reserve`](Self::reserve).
@@ -246,11 +257,20 @@ impl Change {
     ///
     /// When the database does.
     pub async fn log_at(&mut self, seq: EventSeq, audience: Audience, event: &Event) -> Result<()> {
+        self.log_at_tagged(seq, audience, event, None).await
+    }
+
+    /// Logs an event at a reserved position with an optional outgoing app event tag.
+    ///
+    /// # Errors
+    ///
+    /// When the database does.
+    async fn log_at_tagged(&mut self, seq: EventSeq, audience: Audience, event: &Event, app_event_kind: Option<&str>) -> Result<()> {
         let payload = serde_json::to_string(event).context("couldn't write an event as JSON")?;
         let (kind, id) = audience.columns();
         sqlx::query(
-            "insert into events (workspace_id, seq, audience, audience_id, payload, created_at, message_id)
-             values ($1, $2, $3, $4, $5::json, $6, $7)",
+            "insert into events (workspace_id, seq, audience, audience_id, payload, created_at, message_id, app_event_kind)
+             values ($1, $2, $3, $4, $5::json, $6, $7, $8)",
         )
         .bind(self.workspace)
         .bind(seq)
@@ -259,6 +279,49 @@ impl Change {
         .bind(payload)
         .bind(jiff_sqlx::Timestamp::from(self.now))
         .bind(event.message_id())
+        .bind(app_event_kind)
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Logs several events in order in a single `INSERT` statement, reserving consecutive positions.
+    ///
+    /// # Errors
+    ///
+    /// When event serialization or the database fails.
+    pub async fn log_many(&mut self, entries: &[(Audience, Event)]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut seqs = Vec::with_capacity(entries.len());
+        let mut kinds = Vec::with_capacity(entries.len());
+        let mut ids = Vec::with_capacity(entries.len());
+        let mut payloads = Vec::with_capacity(entries.len());
+        // Retention finds and scrubs the events of an expired message by this ID.
+        let mut message_ids = Vec::with_capacity(entries.len());
+        for (audience, event) in entries {
+            let payload = serde_json::to_string(event).context("couldn't write an event as JSON")?;
+            let (kind, id) = audience.columns();
+            seqs.push(self.reserve());
+            kinds.push(kind);
+            ids.push(id);
+            payloads.push(payload);
+            message_ids.push(event.message_id());
+        }
+        sqlx::query(
+            "insert into events (workspace_id, seq, audience, audience_id, payload, created_at, message_id)
+             select $1, t.seq, t.audience, t.audience_id, t.payload::json, $7, t.message_id
+               from unnest($2::bigint[], $3::text[], $4::uuid[], $5::text[], $6::uuid[])
+                 as t(seq, audience, audience_id, payload, message_id)",
+        )
+        .bind(self.workspace)
+        .bind(&seqs)
+        .bind(&kinds)
+        .bind(&ids)
+        .bind(&payloads)
+        .bind(&message_ids)
+        .bind(jiff_sqlx::Timestamp::from(self.now))
         .execute(&mut *self.tx)
         .await?;
         Ok(())

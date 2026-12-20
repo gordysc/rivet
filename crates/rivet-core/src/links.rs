@@ -1,14 +1,21 @@
-//! External link previews, links to messages, and what a message link shows.
+//! External link previews, internal `rivet://` links, and what a message link shows.
 //!
-//! A link to a message looks like this:
+//! Supported `rivet://` links navigate within a workspace the person is already signed in to:
 //!
 //! ```text
+//! rivet://workspaces/{workspace}
+//! rivet://workspaces/{workspace}/channels/{channel}
 //! rivet://workspaces/{workspace}/channels/{channel}/messages/{message}?seq={seq}&thread={root}
+//! rivet://workspaces/{workspace}/channels/{channel}/threads/{root}?seq={seq}
+//! rivet://workspaces/{workspace}/members/{member}
 //! ```
 //!
-//! `seq` is the message's positive [`EventSeq`]. The app uses it to load the history around an
-//! older message. `thread` is the root of the thread, when the message is a reply. Both are
-//! optional.
+//! `seq` is a positive [`EventSeq`]. The app uses it to load history around an older message or
+//! thread root. `thread` is the root of the thread when the target message is a reply. Both query
+//! parameters are optional.
+//!
+//! Single sign-on callbacks intentionally do not use `rivet://`; see [`crate::sso`] for why the
+//! desktop app uses an RFC 8252 loopback redirect instead.
 
 use std::ops::Range;
 
@@ -80,8 +87,239 @@ pub fn preview_image_path(id: PreviewImageId) -> String {
 /// URI scheme for internal Rivet links.
 pub const SCHEME: &str = "rivet";
 
+/// Longest raw `rivet://` link accepted by [`RivetLink::parse`], in bytes.
+///
+/// A full message link with `seq` and `thread` is around 210 bytes; 512 bytes leaves room for
+/// valid links while refusing oversized inputs before URL parsing.
+pub const MAX_RIVET_LINK_LEN: usize = 512;
+
 /// Prefix that starts every `rivet://` link in message text.
 const PREFIX: &str = "rivet://";
+
+/// A strictly validated `rivet://` navigation link.
+///
+/// Links come from untrusted sources such as browsers and external apps, so every variant names
+/// only a read-only navigation target inside a workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RivetLink {
+    /// Opens a workspace that the person is already signed in to.
+    Workspace {
+        /// Target workspace ID.
+        workspace: WorkspaceId,
+    },
+    /// Opens a channel or direct message inside a workspace.
+    Channel {
+        /// Workspace that owns the channel.
+        workspace: WorkspaceId,
+        /// Target channel ID.
+        channel: ChannelId,
+    },
+    /// Opens a channel (and thread if set), scrolling to and highlighting one message.
+    Message(MessageLink),
+    /// Opens a thread pane rooted at `root` inside `channel`.
+    Thread {
+        /// Workspace that owns the channel.
+        workspace: WorkspaceId,
+        /// Channel that holds the thread.
+        channel: ChannelId,
+        /// Root message ID of the thread.
+        root: MessageId,
+        /// Optional event sequence number of `root`, used to load history around it.
+        seq: Option<EventSeq>,
+    },
+    /// Opens a member's profile pane inside a workspace.
+    Member {
+        /// Workspace that the member belongs to.
+        workspace: WorkspaceId,
+        /// Target member ID.
+        member: MemberId,
+    },
+}
+
+impl RivetLink {
+    /// Returns the workspace targeted by this link.
+    #[must_use]
+    pub const fn workspace(self) -> WorkspaceId {
+        match self {
+            Self::Workspace { workspace }
+            | Self::Channel { workspace, .. }
+            | Self::Thread { workspace, .. }
+            | Self::Member { workspace, .. } => workspace,
+            Self::Message(link) => link.workspace,
+        }
+    }
+
+    /// Formats this link as a canonical `rivet://` URL string that [`Self::parse`] accepts.
+    #[must_use]
+    pub fn to_url_string(self) -> String {
+        match self {
+            Self::Workspace { workspace } => format!("{SCHEME}://workspaces/{workspace}"),
+            Self::Channel { workspace, channel } => format!("{SCHEME}://workspaces/{workspace}/channels/{channel}"),
+            Self::Message(link) => link.to_url_string(),
+            Self::Thread { workspace, channel, root, seq } => {
+                let mut out = format!("{SCHEME}://workspaces/{workspace}/channels/{channel}/threads/{root}");
+                if let Some(seq) = seq {
+                    out.push_str(&format!("?seq={seq}"));
+                }
+                out
+            }
+            Self::Member { workspace, member } => format!("{SCHEME}://workspaces/{workspace}/members/{member}"),
+        }
+    }
+
+    /// Strictly parses a `rivet://` link, returning `None` for any malformed or hostile input.
+    ///
+    /// Enforces [`MAX_RIVET_LINK_LEN`], rejects control characters, whitespace, non-ASCII bytes,
+    /// backslashes, percent-encoding, userinfo, ports, fragments, trailing slashes, dot segments,
+    /// non-canonical UUIDs, duplicate query keys, unknown query keys, and non-positive `seq`.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.is_empty() || raw.len() > MAX_RIVET_LINK_LEN || !raw.is_ascii() {
+            return None;
+        }
+        // Reject whitespace, control bytes, percent-encoding, backslashes, userinfo, and fragments
+        // before `Url::parse` can normalize or decode them.
+        if raw.bytes().any(|b| b <= 0x20 || b >= 0x7f || matches!(b, b'%' | b'\\' | b'@' | b'#')) {
+            return None;
+        }
+        // Require the `rivet://` scheme prefix (case-insensitive per RFC 3986).
+        let after_scheme = raw.get(..PREFIX.len()).filter(|p| p.eq_ignore_ascii_case(PREFIX)).map(|_| &raw[PREFIX.len()..])?;
+        let (authority_and_path, raw_query) = match after_scheme.split_once('?') {
+            Some((head, query)) => {
+                // Reject empty `?` or nested `?` characters in the query string.
+                if query.is_empty() || query.contains('?') {
+                    return None;
+                }
+                (head, Some(query))
+            }
+            None => (after_scheme, None),
+        };
+        let (host, raw_path) = authority_and_path.split_once('/')?;
+        // Only the exact `workspaces` authority is valid; reject ports, empty hosts, and SSO/auth paths.
+        if !host.eq_ignore_ascii_case("workspaces") || raw_path.is_empty() || raw_path.ends_with('/') {
+            return None;
+        }
+
+        // Verify the URL also parses cleanly with `url::Url` with no port, credentials, or fragment.
+        let url = Url::parse(raw).ok()?;
+        if url.scheme() != SCHEME
+            || url.host_str() != Some("workspaces")
+            || url.port().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+
+        let segments: Vec<&str> = raw_path.split('/').collect();
+        // Every segment must be non-empty and never a dot segment.
+        if segments.iter().any(|seg| seg.is_empty() || matches!(*seg, "." | "..")) {
+            return None;
+        }
+
+        match segments.as_slice() {
+            [ws] => {
+                if raw_query.is_some() {
+                    return None;
+                }
+                let workspace = parse_strict_id::<WorkspaceId>(ws)?;
+                Some(Self::Workspace { workspace })
+            }
+            [ws, "channels", ch] => {
+                if raw_query.is_some() {
+                    return None;
+                }
+                let workspace = parse_strict_id::<WorkspaceId>(ws)?;
+                let channel = parse_strict_id::<ChannelId>(ch)?;
+                Some(Self::Channel { workspace, channel })
+            }
+            [ws, "channels", ch, "messages", msg] => {
+                let workspace = parse_strict_id::<WorkspaceId>(ws)?;
+                let channel = parse_strict_id::<ChannelId>(ch)?;
+                let message = parse_strict_id::<MessageId>(msg)?;
+                let (seq, thread) = parse_message_query(raw_query, true)?;
+                Some(Self::Message(MessageLink { workspace, channel, message, thread, seq }))
+            }
+            [ws, "channels", ch, "threads", root] => {
+                let workspace = parse_strict_id::<WorkspaceId>(ws)?;
+                let channel = parse_strict_id::<ChannelId>(ch)?;
+                let root = parse_strict_id::<MessageId>(root)?;
+                let (seq, _) = parse_message_query(raw_query, false)?;
+                Some(Self::Thread { workspace, channel, root, seq })
+            }
+            [ws, "members", member] => {
+                if raw_query.is_some() {
+                    return None;
+                }
+                let workspace = parse_strict_id::<WorkspaceId>(ws)?;
+                let member = parse_strict_id::<MemberId>(member)?;
+                Some(Self::Member { workspace, member })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Parses a canonical 36-character hyphenated UUID into a typed ID (`WorkspaceId`, `ChannelId`,
+/// `MessageId`, or `MemberId`).
+///
+/// Rejects non-canonical UUID encodings such as braces, URNs, and unhyphenated 32-char hex.
+fn parse_strict_id<T: std::str::FromStr>(raw: &str) -> Option<T> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 36 {
+        return None;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        let is_dash_pos = matches!(idx, 8 | 13 | 18 | 23);
+        if is_dash_pos {
+            if b != b'-' {
+                return None;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return None;
+        }
+    }
+    raw.parse().ok()
+}
+
+/// Strictly parses optional `seq` (and, when `allow_thread` is `true`, `thread`) query parameters.
+///
+/// Rejects empty pairs, unknown keys, duplicate keys, non-positive `seq`, leading zeros or `+`,
+/// and non-canonical thread UUIDs.
+fn parse_message_query(raw_query: Option<&str>, allow_thread: bool) -> Option<(Option<EventSeq>, Option<MessageId>)> {
+    let Some(query) = raw_query else {
+        return Some((None, None));
+    };
+    let mut seq = None;
+    let mut thread = None;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        if value.is_empty() {
+            return None;
+        }
+        match key {
+            "seq" => {
+                if seq.is_some() || value.starts_with('0') || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let parsed: i64 = value.parse().ok()?;
+                if parsed <= 0 {
+                    return None;
+                }
+                seq = Some(EventSeq(parsed));
+            }
+            "thread" if allow_thread => {
+                if thread.is_some() {
+                    return None;
+                }
+                thread = Some(parse_strict_id::<MessageId>(value)?);
+            }
+            _ => return None,
+        }
+    }
+    Some((seq, thread))
+}
 
 /// A parsed `rivet://` link pointing to one message in a workspace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -126,56 +364,24 @@ impl MessageLink {
         out
     }
 
-    /// Parses a `rivet://` message link, returning `None` if the scheme, path, or IDs are invalid.
+    /// Parses a `rivet://` message link using the canonical strict [`RivetLink::parse`] rules.
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
-        let url = Url::parse(raw.trim()).ok()?;
-        if url.scheme() != SCHEME || url.host_str() != Some("workspaces") {
-            return None;
+        match RivetLink::parse(raw.trim()) {
+            Some(RivetLink::Message(link)) => Some(link),
+            _ => None,
         }
-        let mut segments = url.path_segments()?;
-        let workspace: WorkspaceId = segments.next()?.parse().ok()?;
-        if segments.next()? != "channels" {
-            return None;
-        }
-        let channel: ChannelId = segments.next()?.parse().ok()?;
-        if segments.next()? != "messages" {
-            return None;
-        }
-        let message: MessageId = segments.next()?.parse().ok()?;
-        // Reject trailing extra path segments so malformed URLs do not match silently.
-        if segments.next().is_some() {
-            return None;
-        }
-
-        let mut seq = None;
-        let mut thread = None;
-        for (key, value) in url.query_pairs() {
-            match key.as_ref() {
-                "seq" => {
-                    let parsed: i64 = value.parse().ok()?;
-                    if parsed <= 0 {
-                        return None;
-                    }
-                    seq = Some(EventSeq(parsed));
-                }
-                "thread" => {
-                    thread = Some(value.parse().ok()?);
-                }
-                _ => {}
-            }
-        }
-        Some(Self { workspace, channel, message, thread, seq })
     }
 }
 
-/// Finds every valid bare `rivet://` message link inside plain message `text`.
+/// Finds every valid bare `rivet://` link (workspace, channel, message, thread, or member) inside
+/// plain message `text`.
 ///
 /// Returns each match as `(byte_range, parsed_link)` in ascending order. Trailing sentence
 /// punctuation such as `.`, `,`, `)`, or `?` is trimmed before parsing so links work inside
 /// prose sentences.
 #[must_use]
-pub fn find_in_text(text: &str) -> Vec<(Range<usize>, MessageLink)> {
+pub fn find_links_in_text(text: &str) -> Vec<(Range<usize>, RivetLink)> {
     let mut matches = Vec::new();
     let mut cursor = 0;
     while let Some(offset) = text[cursor..].find(PREFIX) {
@@ -192,7 +398,7 @@ pub fn find_in_text(text: &str) -> Vec<(Range<usize>, MessageLink)> {
             end -= 1;
         }
         let candidate = &rest[..end];
-        if let Some(parsed) = MessageLink::parse(candidate) {
+        if let Some(parsed) = RivetLink::parse(candidate) {
             matches.push((start..start + end, parsed));
             cursor = start + end;
         } else {
@@ -200,6 +406,22 @@ pub fn find_in_text(text: &str) -> Vec<(Range<usize>, MessageLink)> {
         }
     }
     matches
+}
+
+/// Finds every valid bare `rivet://` message link inside plain message `text`.
+///
+/// Returns each match as `(byte_range, parsed_link)` in ascending order. Trailing sentence
+/// punctuation such as `.`, `,`, `)`, or `?` is trimmed before parsing so links work inside
+/// prose sentences.
+#[must_use]
+pub fn find_in_text(text: &str) -> Vec<(Range<usize>, MessageLink)> {
+    find_links_in_text(text)
+        .into_iter()
+        .filter_map(|(range, link)| match link {
+            RivetLink::Message(message) => Some((range, message)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Finds the unique message links in a message's [`markup`], in order, each as it is written.
@@ -361,5 +583,102 @@ mod tests {
         let written = |link: MessageLink| markup::escape(&link.to_url_string());
         let text = format!("See {0} and *{1}*, then {0} again. `{2}`\n```\n{2}\n```", written(first), written(second), written(hidden));
         assert_eq!(message_links(&text), [(first.to_url_string(), first), (second.to_url_string(), second)]);
+    }
+
+    /// Checks that all five `RivetLink` kinds format and parse cleanly.
+    #[test]
+    fn all_rivet_link_kinds_round_trip() {
+        let ws = WorkspaceId::new();
+        let ch = ChannelId::new();
+        let msg = MessageId::new();
+        let root = MessageId::new();
+        let member = MemberId::new();
+
+        let links = [
+            RivetLink::Workspace { workspace: ws },
+            RivetLink::Channel { workspace: ws, channel: ch },
+            RivetLink::Message(MessageLink { workspace: ws, channel: ch, message: msg, thread: None, seq: None }),
+            RivetLink::Message(MessageLink { workspace: ws, channel: ch, message: msg, thread: Some(root), seq: Some(EventSeq(77)) }),
+            RivetLink::Thread { workspace: ws, channel: ch, root, seq: None },
+            RivetLink::Thread { workspace: ws, channel: ch, root, seq: Some(EventSeq(12)) },
+            RivetLink::Member { workspace: ws, member },
+        ];
+        for link in links {
+            let formatted = link.to_url_string();
+            assert_eq!(RivetLink::parse(&formatted), Some(link), "{formatted}");
+            assert_eq!(link.workspace(), ws);
+        }
+    }
+
+    /// Checks that hostile, oversized, obfuscated, or action-like links are strictly refused.
+    #[test]
+    fn hostile_and_malformed_rivet_links_are_rejected() {
+        let ws = WorkspaceId::new();
+        let ch = ChannelId::new();
+        let msg = MessageId::new();
+        let root = MessageId::new();
+        let member = MemberId::new();
+        let unhyphenated = ws.0.simple().to_string();
+        let oversized = format!("rivet://workspaces/{ws}/channels/{ch}/messages/{msg}?seq={}", "9".repeat(MAX_RIVET_LINK_LEN));
+
+        for bad in [
+            "",
+            "   ",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            &format!("https://workspaces/{ws}"),
+            "rivet://sso/callback?code=secret",
+            "rivet://callback?code=secret",
+            "rivet://settings/theme?dark=1",
+            &format!("rivet://workspaces/{ws}/join"),
+            &format!("rivet://workspaces/{ws}/channels/{ch}/join"),
+            &format!("rivet://workspaces/{ws}/channels/{ch}/post?text=hi"),
+            &format!("rivet://workspaces/{ws}?server=https://evil.example"),
+            &format!("rivet://user:pass@workspaces/{ws}"),
+            &format!("rivet://workspaces:8080/{ws}"),
+            &format!("rivet://workspaces/{ws}#fragment"),
+            &format!("rivet://workspaces/{ws}/"),
+            &format!("rivet://workspaces/{ws}//channels/{ch}"),
+            &format!("rivet://workspaces/{ws}/../{ws}"),
+            &format!("rivet://workspaces/{ws}/%2e%2e/{ws}"),
+            &format!("rivet://workspaces/{ws}%2fchannels%2f{ch}"),
+            &format!("rivet://workspaces/{ws}\\channels\\{ch}"),
+            &format!("rivet://workspaces/{ws}\0"),
+            &format!("rivet://workspaces/{ws}\r\n"),
+            &format!("rivet://workspaces/{ws} "),
+            &format!(" rivet://workspaces/{ws}"),
+            &format!("rivet://workspaces/{unhyphenated}"),
+            &format!("rivet://workspaces/{{{ws}}}"),
+            &format!("rivet://workspaces/{ws}?"),
+            &format!("rivet://workspaces/{ws}?extra=1"),
+            &format!("rivet://workspaces/{ws}/channels/{ch}?seq=1"),
+            &format!("rivet://workspaces/{ws}/members/{member}?foo=bar"),
+            &format!("rivet://workspaces/{ws}/channels/{ch}/threads/{root}?thread={root}"),
+            &format!("rivet://workspaces/{ws}/channels/{ch}/messages/{msg}?seq=0"),
+            &format!("rivet://workspaces/{ws}/channels/{ch}/messages/{msg}?seq=01"),
+            &format!("rivet://workspaces/{ws}/channels/{ch}/messages/{msg}?seq=+1"),
+            &format!("rivet://workspaces/{ws}/channels/{ch}/messages/{msg}?seq=1&seq=2"),
+            &format!("rivet://workspaces/{ws}/channels/{ch}/messages/{msg}?thread={root}&thread={root}"),
+            &format!("rivet://workspaces/{ws}/channels/{ch}/messages/{msg}?unknown=1"),
+            &format!("rivet://workspaces/{ws}/channels/{ch}/messages/{msg}?seq=1&"),
+            &format!("rivet://workspaces/{ws}/channels/{ch}/messages/{msg}?seq=99999999999999999999999"),
+            &oversized,
+        ] {
+            assert_eq!(RivetLink::parse(bad), None, "hostile link must be rejected: {bad:?}");
+        }
+    }
+
+    /// Checks that `find_links_in_text` finds workspace, channel, thread, member, and message links.
+    #[test]
+    fn find_links_in_text_finds_all_link_kinds() {
+        let ws = WorkspaceId::new();
+        let ch = ChannelId::new();
+        let member = MemberId::new();
+        let ws_link = RivetLink::Workspace { workspace: ws };
+        let ch_link = RivetLink::Channel { workspace: ws, channel: ch };
+        let member_link = RivetLink::Member { workspace: ws, member };
+        let prose = format!("Open {}, then {} or ({}).", ws_link.to_url_string(), ch_link.to_url_string(), member_link.to_url_string());
+        let found: Vec<RivetLink> = find_links_in_text(&prose).into_iter().map(|(_, link)| link).collect();
+        assert_eq!(found, vec![ws_link, ch_link, member_link]);
     }
 }

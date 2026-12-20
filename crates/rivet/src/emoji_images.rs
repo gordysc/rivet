@@ -533,8 +533,8 @@ fn collect_needed_ids(app: &App, home: &Home) -> Vec<EmojiId> {
         }
     }
 
-    // 6. Open Later page: scan the active tab (saved messages, reminders, scheduled messages, or
-    // drafts) so custom emoji used only in Later still load.
+    // 6. Open Later page: scan the active tab (saved messages, reminders, scheduled messages,
+    // drafts, or sent messages) so custom emoji used only in Later still load.
     if home.later.open {
         match home.later.tab {
             LaterTab::Saved => {
@@ -590,10 +590,45 @@ fn collect_needed_ids(app: &App, home: &Home) -> Vec<EmojiId> {
                     }
                 }
             }
+            LaterTab::Sent => {
+                for hit in &home.later.sent_hits {
+                    if !set.push_message(&hit.message) {
+                        return set.ids;
+                    }
+                }
+            }
         }
     }
 
-    // 7. Open people directory or group card / group members editor.
+    // 7. Open Activity page: excerpts and the reactions shown beside them.
+    if home.activity.open {
+        for item in &home.activity.items {
+            if !set.push_markup(&item.excerpt) {
+                return set.ids;
+            }
+            for reaction in &item.reactions {
+                if !set.push_name(&reaction.emoji) {
+                    return set.ids;
+                }
+            }
+        }
+    }
+
+    // 8. Open Threads page: each root message and the replies previewed under it.
+    if home.threads_page.open {
+        for entry in home.store.followed_threads() {
+            if !set.push_message(&entry.root) {
+                return set.ids;
+            }
+            for reply in &entry.replies {
+                if !set.push_message(reply) {
+                    return set.ids;
+                }
+            }
+        }
+    }
+
+    // 9. Open people directory or group card / group members editor.
     if app.directory.open || home.groups.manager.is_some() {
         for member in home.store.members() {
             if !set.push_member_status(member, app.now) {
@@ -611,7 +646,7 @@ fn collect_needed_ids(app: &App, home: &Home) -> Vec<EmojiId> {
         }
     }
 
-    // 7. Open channel and thread timelines: message bodies, reactions, expansions, and author statuses.
+    // 10. Open channel and thread timelines: message bodies, reactions, expansions, and author statuses.
     for transcript in [Some(&home.transcript), home.thread.as_ref()].into_iter().flatten() {
         let Some(timeline) = transcript.timeline(&home.store) else { continue };
         let items = timeline.items();
@@ -638,7 +673,7 @@ fn collect_needed_ids(app: &App, home: &Home) -> Vec<EmojiId> {
         }
     }
 
-    // 8. Active DM peer status and sidebar custom section icons.
+    // 11. Active DM peer status and sidebar custom section icons.
     if let Some(channel) = home.channel()
         && let Some(other) = home.other_person(channel)
         && !set.push_member_status(other, app.now)

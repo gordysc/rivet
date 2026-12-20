@@ -59,6 +59,7 @@ $bundleDir = Join-Path $stage $zipName
 try {
     New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
     Copy-Item $bin (Join-Path $bundleDir 'rivet.exe')
+    Copy-Item 'scripts\register-rivet-scheme.ps1' (Join-Path $bundleDir 'register-rivet-scheme.ps1')
     Copy-Item 'LICENSE' (Join-Path $bundleDir 'LICENSE')
     Copy-Item 'THIRD_PARTY_NOTICES.md' (Join-Path $bundleDir 'THIRD_PARTY_NOTICES.md')
     Copy-Item 'README.md' (Join-Path $bundleDir 'README.md')
