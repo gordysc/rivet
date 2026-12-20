@@ -216,6 +216,69 @@ fn start_default(import: rivet_core::ImportId) -> StartImport {
     StartImport { import, download_files: false, slack_token: None, source_team: None, skip_unverified_matches: false }
 }
 
+/// The worker claims a pending archive exactly once and commits the imported member.
+#[sqlx::test]
+async fn worker_finishes_queued_import(db: PgPool) {
+    let (address, app, _dir, _storage, _mailbox) = serve_imports(db.clone(), Clock::default(), manual_import_options(), false).await;
+    let owner = Person::founder(&address, "Ada").await;
+    let users = br#"[{"id":"U1","name":"sam","team_id":"T1"}]"#;
+    let import = upload_archive(&owner, "queued.zip", build_zip(&[("users.json", users, true)])).await.unwrap().id;
+    let queued = owner.call(start_default(import)).await.unwrap();
+    assert_eq!(queued.status, ImportStatus::Pending);
+    assert!(queued.started_at.is_none());
+    assert_eq!(process_next_import(&app).await.unwrap(), Some(import));
+    let done = owner.call(GetImport { import }).await.unwrap();
+    assert_eq!(done.status, ImportStatus::Completed);
+    assert!(done.started_at.is_some() && done.finished_at.is_some());
+    assert_eq!(done.report.unwrap().users_created, 1);
+    assert_eq!(process_next_import(&app).await.unwrap(), None);
+}
+
+/// Matching a guest by verified email or a saved mapping never expands the guest's access.
+#[sqlx::test]
+async fn verified_guest_keeps_only_invited_channels_across_imports(db: PgPool) {
+    let (address, app, _dir, _storage, _mailbox) = serve_imports(db.clone(), Clock::default(), manual_import_options(), false).await;
+    let owner = Person::founder(&address, "Ada").await;
+    let guest = owner.invite("Bob", Role::Guest).await;
+    verify_email(&db, "ada@example.com").await;
+    verify_email(&db, "bob@example.com").await;
+    let invited = owner.channel("general").await;
+    owner.call(InviteToChannel { channel: invited, members: vec![guest.member()] }).await.unwrap();
+
+    let users = serde_json::to_vec(&json!([
+        {"id":"A", "team_id":"T1", "profile":{"email":"ada@example.com"}},
+        {"id":"B", "team_id":"T1", "profile":{"email":"bob@example.com"}}
+    ]))
+    .unwrap();
+    let groups = br#"[{"id":"G1","name":"private-team","members":["A","B"]}]"#;
+    let newer = br#"[{"id":"G2","name":"private-project","members":["A","B"]}]"#;
+    let dms = br#"[{"id":"D1","members":["A","B"]}]"#;
+    for (i, archive) in [
+        build_zip(&[("users.json", &users, true), ("groups.json", groups, true)]),
+        build_zip(&[("users.json", &users, true), ("groups.json", newer, true), ("dms.json", dms, true)]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let import = upload_archive(&owner, "guest.zip", archive).await.unwrap().id;
+        owner.call(start_default(import)).await.unwrap();
+        assert_eq!(process_next_import(&app).await.unwrap(), Some(import));
+        let done = owner.call(GetImport { import }).await.unwrap();
+        assert_eq!(done.status, ImportStatus::Completed);
+        if i == 0 {
+            assert_eq!(done.report.unwrap().users_matched, 2);
+        }
+        let boot = guest.boot().await;
+        assert_eq!(boot.channels.len(), 1);
+        assert_eq!(boot.channels[0].channel.id, invited);
+    }
+    let boot = owner.boot().await;
+    let dm = boot.channels.iter().find(|entry| entry.channel.kind == ChannelKind::Dm).unwrap().channel.id;
+    for channel in [owner.channel("private-team").await, owner.channel("private-project").await, dm] {
+        assert_eq!(guest.refused(History { channel, thread: None, from: Anchor::Latest, limit: 1 }).await, ErrorCode::NotFound);
+    }
+}
+
 /// Imports users (matched by email, new unclaimed, bots, deleted), channels (public, private, DM,
 /// MPIM, name clashes), messages, threads, broadcast replies, edits, reactions with skin tones and
 /// custom names, pins, markup, system messages, bot messages, bundled files, ordering with existing
@@ -774,8 +837,15 @@ async fn stop_and_continue_resumes_from_saved_position(db: PgPool) {
     let imp = upload_archive(&owner, "stop.zip", zip).await.unwrap();
     owner.call(start_default(imp.id)).await.unwrap();
 
-    // Run 3 batches (Users, Channels, and first 2 messages) then stop.
-    assert_eq!(step_import_batches(&app, 3).await.unwrap(), Some(imp.id));
+    // Matching Ada and her existing membership only writes internal mappings.
+    let initial = owner.boot().await.seq;
+    assert_eq!(step_import_batches(&app, 2).await.unwrap(), Some(imp.id));
+    owner.call(StopImport { import: imp.id }).await.unwrap();
+    assert_eq!(owner.boot().await.seq, initial);
+
+    // Commit the first two messages, then stop again.
+    owner.call(ContinueImport { import: imp.id, slack_token: None }).await.unwrap();
+    assert_eq!(step_import_batches(&app, 1).await.unwrap(), Some(imp.id));
     let mid = owner.call(GetImport { import: imp.id }).await.unwrap();
     assert_eq!(mid.status, ImportStatus::Running);
     assert_eq!(mid.progress.messages_imported, 2);
@@ -783,10 +853,17 @@ async fn stop_and_continue_resumes_from_saved_position(db: PgPool) {
     // Deleting while active is refused.
     assert_eq!(owner.refused(DeleteImport { import: imp.id }).await, ErrorCode::Conflict);
 
-    // Stop cleanly.
+    // Only the first stop after a write asks connected clients to reload.
+    let mut gateway = owner.listen().await;
+    let before = owner.boot().await.seq;
     let stopped = owner.call(StopImport { import: imp.id }).await.unwrap();
     assert_eq!(stopped.status, ImportStatus::Stopped);
     assert_eq!(stopped.progress.messages_imported, 2);
+    assert!(matches!(gateway.next().await, ServerFrame::Reload));
+    owner.call(StopImport { import: imp.id }).await.unwrap();
+    owner.call(ContinueImport { import: imp.id, slack_token: None }).await.unwrap();
+    owner.call(StopImport { import: imp.id }).await.unwrap();
+    assert_eq!(owner.boot().await.seq.0, before.0 + 1);
 
     // Continue from saved position and finish all remaining messages.
     let continued = owner.call(ContinueImport { import: imp.id, slack_token: None }).await.unwrap();
@@ -795,10 +872,118 @@ async fn stop_and_continue_resumes_from_saved_position(db: PgPool) {
 
     let done = owner.call(GetImport { import: imp.id }).await.unwrap();
     assert_eq!(done.status, ImportStatus::Completed);
+    assert_eq!(owner.boot().await.seq.0, before.0 + 2);
     assert_eq!(done.report.as_ref().unwrap().messages_imported, 6);
     assert_eq!(done.report.as_ref().unwrap().messages_skipped, 0);
     let hist = owner.call(History { channel: general, thread: None, from: Anchor::Latest, limit: 20 }).await.unwrap().messages;
     assert_eq!(hist.len(), 6);
+}
+
+/// A failed takeover announces earlier commits once. Finishing without more changes stays quiet.
+#[sqlx::test]
+async fn failed_takeover_reloads_only_unannounced_changes(db: PgPool) {
+    let clock = Clock::default();
+    let options = ImportOptions { max_attempts: 1, ..manual_import_options() };
+    let (address, app, _dir, _storage, _mailbox) = serve_imports(db.clone(), clock.clone(), options, false).await;
+    let owner = Person::founder(&address, "Ada").await;
+    let users = br#"[{"id":"U1","name":"sam","team_id":"T1"}]"#;
+    let import = upload_archive(&owner, "partial.zip", build_zip(&[("users.json", users, true)])).await.unwrap().id;
+    owner.call(start_default(import)).await.unwrap();
+    let before = owner.boot().await.seq;
+    assert_eq!(step_import_batches(&app, 1).await.unwrap(), Some(import));
+    clock.advance(Duration::from_secs(61));
+    let mut gateway = owner.listen().await;
+    assert_eq!(process_next_import(&app).await.unwrap(), Some(import));
+    assert_eq!(owner.call(GetImport { import }).await.unwrap().status, ImportStatus::Failed);
+    assert!(matches!(gateway.next().await, ServerFrame::Reload));
+    owner.call(ContinueImport { import, slack_token: None }).await.unwrap();
+    assert_eq!(process_next_import(&app).await.unwrap(), Some(import));
+    assert_eq!(owner.call(GetImport { import }).await.unwrap().status, ImportStatus::Completed);
+    assert_eq!(owner.boot().await.seq.0, before.0 + 1);
+}
+
+/// Queues one message with three remote attachments. Each mock request waits for a reply from the test.
+async fn queue_downloads(
+    db: PgPool,
+    clock: Clock,
+) -> (Person, App, TempDir, rivet_core::ImportId, tokio::sync::mpsc::Receiver<tokio::sync::oneshot::Sender<()>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let (requests, replies) = tokio::sync::mpsc::channel(3);
+    let mock = Router::new().route(
+        "/file",
+        get(move || {
+            let requests = requests.clone();
+            async move {
+                let (reply, wait) = tokio::sync::oneshot::channel();
+                let _ = requests.send(reply).await;
+                let _ = wait.await;
+                vec![1u8, 2, 3]
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock).await;
+    });
+    // Leave a second slot so a competing worker actually checks the database.
+    let options = ImportOptions { max_concurrent_server: 2, allowed_loopback_targets: vec![target], ..manual_import_options() };
+    let (address, app, dir, _storage, _mailbox) = serve_imports(db, clock, options, false).await;
+    let owner = Person::founder(&address, "Ada").await;
+    let users = br#"[{"id":"U1","name":"sam","team_id":"T1"}]"#;
+    let channels = br#"[{"id":"C1","name":"general","members":["U1"]}]"#;
+    let files: Vec<_> =
+        (1..=3).map(|i| json!({"id":format!("F{i}"), "name":"file.bin", "url_private_download":format!("http://{target}/file")})).collect();
+    let day = serde_json::to_vec(&json!([{"type":"message","ts":"1704067200.000100","user":"U1","files":files}])).unwrap();
+    let zip = build_zip(&[("users.json", users, true), ("channels.json", channels, true), ("general/2024-01-01.json", &day, true)]);
+    let import = upload_archive(&owner, "downloads.zip", zip).await.unwrap().id;
+    owner.call(StartImport { download_files: true, ..start_default(import) }).await.unwrap();
+    (owner, app, dir, import, replies)
+}
+
+/// A worker renews its lease during a slow batch and dates the checkpoint after the final download.
+#[sqlx::test]
+async fn slow_downloads_keep_the_worker_lease(db: PgPool) {
+    let clock = Clock::default();
+    let (owner, app, _dir, import, mut requests) = queue_downloads(db.clone(), clock.clone()).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let worker = app.clone();
+        let running = tokio::spawn(async move { step_import_batches(&worker, 3).await.unwrap() });
+        for _ in 0..3 {
+            let reply = requests.recv().await.unwrap();
+            clock.advance(Duration::from_secs(25));
+            // Each file takes less than 30 seconds. Together they outlast the original lease.
+            assert_eq!(process_next_import(&app).await.unwrap(), None);
+            reply.send(()).unwrap();
+        }
+        assert_eq!(running.await.unwrap(), Some(import));
+        let saved = owner.call(GetImport { import }).await.unwrap();
+        assert_eq!(saved.progress.files_imported, 3);
+        assert_eq!(saved.progress.messages_imported, 1);
+        clock.advance(Duration::from_secs(50));
+        assert_eq!(process_next_import(&app).await.unwrap(), None);
+    })
+    .await
+    .unwrap();
+}
+
+/// An expired worker abandons the in-flight request before it can start another file or commit.
+#[sqlx::test]
+async fn expired_worker_abandons_download_batch(db: PgPool) {
+    let clock = Clock::default();
+    let (owner, app, _dir, import, mut requests) = queue_downloads(db.clone(), clock.clone()).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let worker = tokio::spawn(async move { process_next_import(&app).await.unwrap() });
+        let _blocked = requests.recv().await.unwrap();
+        clock.advance(Duration::from_secs(61));
+        assert_eq!(worker.await.unwrap(), Some(import));
+        assert!(requests.is_empty());
+        let saved = owner.call(GetImport { import }).await.unwrap();
+        assert_eq!(saved.status, ImportStatus::Running);
+        assert_eq!(saved.progress.messages_imported, 0);
+        assert_eq!(saved.progress.files_imported, 0);
+    })
+    .await
+    .unwrap();
 }
 
 /// Verifies crash and takeover across two servers sharing one database and storage: server 1 steps
@@ -878,10 +1063,12 @@ async fn hostile_archives_path_escape_zip_bomb_and_broken_json(db: PgPool) {
     let escape_zip = build_zip(&[("../escape.json", b"[]", false)]);
     let escape_imp = upload_archive(&owner, "escape.zip", escape_zip).await.unwrap();
     assert_eq!(owner.refused(CheckImport { import: escape_imp.id }).await, ErrorCode::Invalid);
+    let before = owner.boot().await.seq;
     owner.call(start_default(escape_imp.id)).await.unwrap();
     assert_eq!(process_next_import(&app).await.unwrap(), Some(escape_imp.id));
     let failed_escape = owner.call(GetImport { import: escape_imp.id }).await.unwrap();
     assert_eq!(failed_escape.status, ImportStatus::Failed);
+    assert_eq!(owner.boot().await.seq, before);
     assert!(failed_escape.failure_reason.as_deref().unwrap_or("").contains("path"));
 
     // 2. ZIP bomb (high compression ratio): refused cleanly without OOM.

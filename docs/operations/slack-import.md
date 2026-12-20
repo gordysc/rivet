@@ -78,6 +78,7 @@ After the import finishes, call `imports.delete` to remove the import record and
 - **Unverified existing members:** If a Slack user's email matches an existing member whose email is not verified, `imports.check` reports the match and `imports.start` refuses to run. Ask those members to verify their email first, or start the import with `skip_unverified_matches` set to `true`. When you skip unverified matches, Rivet imports each affected Slack user as a separate unlinked placeholder member with no import email so the unverified account never gains access to their channels or direct messages.
 - **New people:** If no verified member matches, Rivet creates an unclaimed member without a login account or password. Rivet sends no email and no invite.
 - **Claim an account:** An unclaimed member cannot sign in until an admin invites them or single sign-on or SCIM matches their verified email. To claim an unclaimed member, the joining account must have a verified email, or an admin must send an email invite directly to that exact address. Otherwise Rivet refuses the invite before using it and never creates a second member beside the unclaimed one.
+- **Guest access.** Imports never add guests to channels, direct messages, or group messages. Guests keep their current access, even when a newer archive lists them in more conversations.
 - **Guest claims:** If an imported non-guest member claims an account through a guest invite, Rivet removes their other channels, direct messages, and group messages. The guest keeps only the channels named in the invite.
 - **Deleted users and bots:** Deleted Slack users import as deactivated members. Slack bots and bot messages import as bot members with their shown name.
 
@@ -92,7 +93,7 @@ After the import finishes, call `imports.delete` to remove the import record and
 - **No unread flood:** Because member read cursors start at zero or higher, imported messages never mark channels or threads unread and never create unread mention badges. Existing live unread counts remain intact.
 - **Search, retention, and legal holds:** Imported messages and files index into full-text search immediately, follow workspace and channel retention rules by their original timestamp, and work with legal holds.
 - **No notifications or app events:** Import batches write directly without individual message events, so Rivet sends no notifications and no outgoing app events.
-- **Open clients reload once:** When an import finishes and writes new data, Rivet logs a single `workspace_imported` event. Open and reconnecting gateway clients receive `ServerFrame::Reload` and load fresh workspace state through `workspaces.boot`. This avoids event-log floods and keeps every connected client consistent.
+- **Open clients reload once.** When an import completes, stops, or fails, Rivet logs one `workspace_imported` event if the run changed workspace data. Open and reconnecting clients receive `ServerFrame::Reload` and call `workspaces.boot`. A resumed import triggers another reload only if it makes further changes.
 
 ## Configuration and safety limits
 

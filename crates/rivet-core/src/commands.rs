@@ -531,7 +531,7 @@ pub struct EphemeralMessage {
 // Interactive messages & modals
 // -------------------------------------------------------------------------------------------------
 
-/// Configures or removes an app's HTTPS interaction URL for `block_actions`, `view_submission`,
+/// Configures or removes an app's HTTPS interaction URL for `block_actions`, `view_actions`, `view_submission`,
 /// and `view_closed` callbacks. App managers only.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SetInteractions {
@@ -602,7 +602,7 @@ pub struct ActOutput {
     pub modal: Option<ModalView>,
 }
 
-/// Details of the interactive control action included in a signed `block_actions` callback.
+/// Identifies the control and value in a signed `block_actions` or `view_actions` callback.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InteractionAction {
     /// The block ID containing the control.
@@ -647,7 +647,7 @@ pub enum InteractionResponse {
 /// Modal definition supplied by an app when opening or updating a modal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModalViewInput {
-    /// App-defined identifier echoed back on `view_submission` and `view_closed`.
+    /// App-defined identifier that Rivet includes in each callback for this view.
     pub callback_id: String,
     /// Short plain-text modal title, up to [`MAX_MODAL_TITLE`] characters.
     pub title: String,
@@ -720,6 +720,22 @@ pub struct UpdateModal {
     pub view: ModalViewInput,
 }
 method!(UpdateModal, "views.update", bot: Interactions => ModalView);
+
+/// Sends one control change from the current modal without submitting the form.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ActModal {
+    /// The modal visible to the caller.
+    pub modal: ModalId,
+    /// Revision the caller saw when using the control.
+    pub revision: i64,
+    /// The block containing the control.
+    pub block_id: String,
+    /// The control within the block.
+    pub action_id: String,
+    /// The value to check against the control.
+    pub value: ActionValue,
+}
+method!(ActModal, "modals.act" => Empty);
 
 /// Submits a member's filled-in modal form to the owning app.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -822,7 +838,7 @@ pub struct AppCommandRequest {
 }
 
 /// Signed JSON body sent by Rivet to an app's interaction URL for `block_actions`,
-/// `view_submission`, or `view_closed`.
+/// `view_actions`, `view_submission`, or `view_closed`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AppInteractionRequest {
@@ -852,6 +868,31 @@ pub enum AppInteractionRequest {
         /// Which block, action, and value the member used.
         action: InteractionAction,
         /// When the interaction happened.
+        occurred_at: Timestamp,
+    },
+    /// The modal owner used a button, menu or input that sends changes immediately.
+    ViewActions {
+        /// Public callback format version.
+        schema_version: u32,
+        /// Unique ID from the signed request header.
+        interaction_id: Uuid,
+        /// Workspace that contains the modal.
+        workspace_id: WorkspaceId,
+        /// App that opened the modal.
+        app_id: BotAppId,
+        /// Open modal that contains the control.
+        modal_id: ModalId,
+        /// View revision that supplied the control.
+        revision: i64,
+        /// App-defined identifier for this view.
+        callback_id: String,
+        /// App state hidden from the client.
+        private_metadata: String,
+        /// Member who used the control.
+        member_id: MemberId,
+        /// Validated control value and identifiers.
+        action: InteractionAction,
+        /// When the action happened.
         occurred_at: Timestamp,
     },
     /// A member submitted an open modal owned by this app.

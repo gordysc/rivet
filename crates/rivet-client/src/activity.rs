@@ -12,6 +12,15 @@ use rivet_core::event::Mentions;
 use rivet_core::message::Message;
 use rivet_core::{ChannelId, EventSeq, MemberId, MessageId};
 
+/// The last server snapshot of one row, with any later edits applied.
+#[derive(Clone, Debug)]
+struct CachedItem {
+    /// Position of the page that reported this row's read state.
+    at: EventSeq,
+    /// The row after local updates.
+    item: ActivityItem,
+}
+
 /// Pure in-memory state for a member's activity feed, read position, and unread count.
 #[derive(Clone, Debug)]
 pub(crate) struct ActivityStore {
@@ -34,7 +43,7 @@ pub(crate) struct ActivityStore {
     /// from reviving their items.
     lost_channels: HashMap<ChannelId, EventSeq>,
     /// Cached activity items hydrated from `activity.list`, keyed by `(kind, message)`.
-    items: HashMap<ActivityItemRef, ActivityItem>,
+    items: HashMap<ActivityItemRef, CachedItem>,
 }
 
 impl ActivityStore {
@@ -76,10 +85,15 @@ impl ActivityStore {
         self.read_items.get(&item_ref).is_none_or(|&read_seq| read_seq < item_seq)
     }
 
+    /// Returns the current row unless it has disappeared since the page loaded.
+    pub(crate) fn item(&self, key: ActivityItemRef) -> Option<&ActivityItem> {
+        self.items.get(&key).map(|cached| &cached.item)
+    }
+
     /// Returns all cached activity items ordered newest first by `(seq, kind, message)`.
     #[must_use]
     pub(crate) fn items(&self) -> Vec<&ActivityItem> {
-        let mut list: Vec<&ActivityItem> = self.items.values().collect();
+        let mut list: Vec<&ActivityItem> = self.items.values().map(|cached| &cached.item).collect();
         list.sort_by(|a, b| b.seq.cmp(&a.seq).then_with(|| b.kind.as_str().cmp(a.kind.as_str())).then_with(|| b.message.cmp(&a.message)));
         list
     }
@@ -107,7 +121,7 @@ impl ActivityStore {
         }
 
         if let Some(item_ref) = read_item {
-            if seq > self.last_read {
+            if seq > self.last_read && self.items.get(&item_ref).is_none_or(|cached| seq >= cached.at) {
                 let prev = self.read_items.get(&item_ref).copied();
                 let next = prev.map_or(seq, |s| s.max(seq));
                 if prev != Some(next) {
@@ -172,17 +186,28 @@ impl ActivityStore {
     pub(crate) fn on_messages_removed(&mut self, seq: EventSeq, messages: &[MessageId]) -> bool {
         let removed: HashSet<MessageId> = messages.iter().copied().collect();
         let before = self.items.len();
-        self.items.retain(|key, _| !removed.contains(&key.message));
+        let mut count = 0_i64;
+        self.items.retain(|key, cached| {
+            if !removed.contains(&key.message) {
+                return true;
+            }
+            // A newer server total can already exclude the deletion. Live posts count below.
+            if cached.item.unread && cached.at >= self.unread_at && !self.live_unread.contains_key(&key.message) {
+                count += 1;
+            }
+            false
+        });
         self.read_items.retain(|key, _| !removed.contains(&key.message));
-        let mut changed = self.items.len() != before;
         for id in &removed {
-            if self.live_unread.remove(id).is_some() && seq > self.unread_at {
-                self.unread_activity = (self.unread_activity - 1).max(0);
-                self.last_unread_change = self.last_unread_change.max(seq);
-                changed = true;
+            if self.live_unread.remove(id).is_some() {
+                count += 1;
             }
         }
-        changed
+        if seq > self.unread_at {
+            self.unread_activity = (self.unread_activity - count).max(0);
+            self.last_unread_change = self.last_unread_change.max(seq);
+        }
+        self.items.len() != before || count > 0
     }
 
     /// Updates or removes cached items when a message is edited or soft-deleted.
@@ -192,16 +217,9 @@ impl ActivityStore {
         }
 
         let mut changed = false;
-        let excerpt = truncate_excerpt(&message.text, MAX_EXCERPT_CHARS);
-        let file_count = u16::try_from(message.files.len()).unwrap_or(u16::MAX);
-        for item in self.items.values_mut() {
-            if item.message == message.id
-                && item.kind != ActivityKind::ChannelInvite
-                && (item.excerpt != excerpt || item.file_count != file_count)
-            {
-                item.excerpt.clone_from(&excerpt);
-                item.file_count = file_count;
-                changed = true;
+        for CachedItem { item, at } in self.items.values_mut() {
+            if item.message == message.id && seq > *at {
+                changed |= update_excerpt(item, message);
             }
         }
         changed
@@ -210,7 +228,7 @@ impl ActivityStore {
     /// Refreshes channel metadata inside any cached activity items belonging to `channel`.
     pub(crate) fn on_channel_updated(&mut self, channel: &Channel) -> bool {
         let mut changed = false;
-        for item in self.items.values_mut() {
+        for CachedItem { item, .. } in self.items.values_mut() {
             if item.channel.id == channel.id && item.channel != *channel {
                 item.channel = channel.clone();
                 changed = true;
@@ -226,9 +244,9 @@ impl ActivityStore {
 
         let before = self.items.len();
         let mut removed_unread = 0_i64;
-        self.items.retain(|_, item| {
+        self.items.retain(|_, CachedItem { item, .. }| {
             if item.channel.id == channel {
-                if item.unread {
+                if item.unread && !self.live_unread.contains_key(&item.message) {
                     removed_unread += 1;
                 }
                 false
@@ -246,10 +264,7 @@ impl ActivityStore {
             }
         });
         if seq > self.unread_at {
-            let delta = removed_live.max(removed_unread);
-            if delta > 0 {
-                self.unread_activity = (self.unread_activity - delta).max(0);
-            }
+            self.unread_activity = (self.unread_activity - removed_live - removed_unread).max(0);
         }
         self.items.len() != before || removed_live > 0
     }
@@ -259,7 +274,7 @@ impl ActivityStore {
         let mut unjoined: Vec<ChannelId> = self
             .items
             .values()
-            .map(|item| item.channel.id)
+            .map(|cached| cached.item.channel.id)
             .chain(self.live_unread.values().map(|&(ch, _)| ch))
             .filter(|ch| !joined.contains_key(ch))
             .collect();
@@ -304,13 +319,21 @@ impl ActivityStore {
                 continue;
             }
             let item_ref = incoming.item_ref();
-            let mut item = incoming.clone();
-            if !item.unread && item.seq > self.last_read {
-                self.read_items.insert(item_ref, item.seq);
+            if self.items.get(&item_ref).is_some_and(|cached| cached.at > output.seq) {
+                continue;
             }
-            item.unread = self.is_item_unread(item_ref, item.seq);
-            self.items.insert(item_ref, item);
+            // A reaction group can move backwards when its newest reaction disappears.
+            // Compare snapshot positions because the row position can no longer order reads.
+            if self.read_items.get(&item_ref).is_none_or(|&read| read <= output.seq) {
+                if incoming.unread {
+                    self.read_items.remove(&item_ref);
+                } else if incoming.seq > self.last_read {
+                    self.read_items.insert(item_ref, output.seq);
+                }
+            }
+            self.items.insert(item_ref, CachedItem { at: output.seq, item: incoming.clone() });
         }
+        self.sync_cached_unread();
         true
     }
 
@@ -325,7 +348,7 @@ impl ActivityStore {
             self.prune_covered();
         }
         if let Some(item_ref) = item {
-            if output.seq > self.last_read {
+            if output.seq > self.last_read && self.items.get(&item_ref).is_none_or(|cached| output.seq >= cached.at) {
                 self.read_items.entry(item_ref).and_modify(|s| *s = (*s).max(output.seq)).or_insert(output.seq);
             }
             if self.live_unread.get(&item_ref.message).is_some_and(|&(_, msg_seq)| msg_seq <= output.seq) {
@@ -351,11 +374,26 @@ impl ActivityStore {
     /// Recomputes each cached item's `unread` flag from `self.last_read` and `self.read_items`.
     fn sync_cached_unread(&mut self) {
         let last_read = self.last_read;
-        for (item_ref, item) in &mut self.items {
+        for (item_ref, CachedItem { item, .. }) in &mut self.items {
             let read_individually = self.read_items.get(item_ref).is_some_and(|&read_seq| read_seq >= item.seq);
             item.unread = item.seq > last_read && !read_individually;
         }
     }
+}
+
+/// Updates a row from the edited message. Invitations show no message text.
+pub(crate) fn update_excerpt(item: &mut ActivityItem, message: &Message) -> bool {
+    if item.kind == ActivityKind::ChannelInvite {
+        return false;
+    }
+    let excerpt = truncate_excerpt(&message.text, MAX_EXCERPT_CHARS);
+    let file_count = u16::try_from(message.files.len()).unwrap_or(u16::MAX);
+    if item.excerpt == excerpt && item.file_count == file_count {
+        return false;
+    }
+    item.excerpt = excerpt;
+    item.file_count = file_count;
+    true
 }
 
 /// Truncates `text` to at most `max_chars` Unicode scalar values, appending `"…"` when trimmed.
@@ -392,6 +430,7 @@ mod tests {
         ActivityItem {
             kind: ActivityKind::Mention,
             seq,
+            message_seq: Some(seq),
             channel,
             message,
             thread: None,
@@ -510,14 +549,61 @@ mod tests {
         assert!(store.add_page(false, &joined, &stale_page, true));
         assert_eq!(store.items().len(), 1);
 
-        // Leaving the private channel at seq 11 clears its items and unread count.
-        assert!(store.on_channel_lost(EventSeq(11), private.id));
+        // A new mention can arrive between the page and the loss of access.
+        let me = MemberId::new();
+        let live = Message { channel: private.id, seq: EventSeq(11), ..samples::message("") };
+        let mentions = Mentions { members: vec![me], ..Mentions::default() };
+        store.on_message_posted(live.seq, me, &live, &mentions, false);
+        assert_eq!(store.unread_activity(), 2);
+        assert!(store.on_channel_lost(EventSeq(12), private.id));
         assert!(store.items().is_empty());
         assert_eq!(store.unread_activity(), 0);
 
         // A late page snapshotted at seq 10 must not revive the lost channel's item.
         assert!(store.add_page(false, &HashMap::new(), &stale_page, false));
         assert!(store.items().is_empty());
+        assert_eq!(store.unread_activity(), 0);
+    }
+
+    /// Removing a new reaction can return a group to a position that once had a read marker.
+    #[test]
+    fn fresh_unread_page_clears_reaction_read_without_rolling_back_later_reads() {
+        let mut store = ActivityStore::new(EventSeq::ZERO, 1, EventSeq(10));
+        let mut item = sample_item(samples::channel(), MessageId::new(), EventSeq(8), true);
+        item.kind = ActivityKind::Reaction;
+        let key = item.item_ref();
+        let joined = HashMap::new();
+        let mut page = ListOutput { items: vec![item], next: None, last_read: EventSeq::ZERO, unread_activity: 1, seq: EventSeq(10) };
+        let read = MarkReadOutput { last_read: EventSeq::ZERO, unread_activity: 0, seq: EventSeq(11) };
+        store.apply_mark_read(Some(key), read);
+        store.add_page(false, &joined, &page, false);
+        assert!(!store.is_item_unread(key, EventSeq(8)));
+        store.on_activity_updated(EventSeq(12), EventSeq::ZERO, 1, None);
+        store.on_activity_updated(EventSeq(13), EventSeq::ZERO, 1, None);
+        page.seq = EventSeq(13);
+        store.add_page(false, &joined, &page, false);
+        assert!(store.is_item_unread(key, EventSeq(8)));
+        store.apply_mark_read(Some(key), read);
+        assert!(store.items()[0].unread);
+        assert_eq!(store.unread_activity(), 1);
+        store.on_activity_updated(EventSeq(14), EventSeq::ZERO, 0, Some(key));
+        store.add_page(false, &joined, &page, false);
+        assert!(!store.items()[0].unread);
+    }
+
+    /// A delete can follow an authoritative total that already excludes the deleted item.
+    #[test]
+    fn removal_does_not_subtract_twice_after_a_server_total() {
+        let mut store = ActivityStore::new(EventSeq::ZERO, 2, EventSeq(10));
+        let item = sample_item(samples::channel(), MessageId::new(), EventSeq(8), true);
+        let id = item.message;
+        let page = ListOutput { items: vec![item], next: None, last_read: EventSeq::ZERO, unread_activity: 2, seq: EventSeq(10) };
+        store.add_page(false, &HashMap::new(), &page, false);
+        store.on_activity_updated(EventSeq(11), EventSeq::ZERO, 1, None);
+        store.on_messages_removed(EventSeq(12), &[id]);
+        assert_eq!(store.unread_activity(), 1);
+        store.add_page(false, &HashMap::new(), &ListOutput { seq: EventSeq(13), unread_activity: 1, ..page }, false);
+        store.on_messages_removed(EventSeq(14), &[id]);
         assert_eq!(store.unread_activity(), 0);
     }
 

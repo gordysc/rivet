@@ -2,9 +2,11 @@
 
 use std::collections::HashSet;
 
-use rivet_core::activity::{ActivityFilter, ActivityItem, ActivityItemRef, DEFAULT_PAGE, List, ListOutput, MarkRead};
+use rivet_core::activity::{ActivityFilter, ActivityItem, ActivityItemRef, DEFAULT_PAGE, ListOutput};
 use rune::Tx;
 
+use crate::actions::ReadTarget;
+use crate::actions::activity::{ListActivity, dispatch_list, dispatch_mark_read};
 use crate::app::{App, Place};
 
 /// Workspace-scoped state for the Activity page.
@@ -92,26 +94,24 @@ impl ActivityPageState {
         }
     }
 
-    /// Reconciles visible rows against live [`Store`](rivet_client::store::Store) state: updates
-    /// unread flags, updates renamed channels, and drops items from lost channels or deleted
-    /// messages.
+    /// Keeps only rows the store still has and updates their excerpts, channels and read flags.
     pub fn sync_from_store(&mut self, store: &rivet_client::store::Store) {
-        let is_guest = store.me().role == rivet_core::workspace::Role::Guest;
+        // The store applies edits, retention and access changes even without a loaded timeline.
         self.items.retain_mut(|item| {
-            let accessible =
-                store.channel(item.channel.id).is_some() || (!is_guest && item.channel.kind == rivet_core::channel::ChannelKind::Public);
-            if !accessible {
-                return false;
+            let Some(current) = store.activity_item(item.item_ref()) else { return false };
+            if item != current {
+                item.clone_from(current);
             }
             if let Some(entry) = store.channel(item.channel.id) {
-                item.channel = entry.channel.clone();
-            }
-            if let Some(live_msg) = store.find_message(item.channel.id, item.thread, item.message)
-                && live_msg.deleted
+                item.channel.clone_from(&entry.channel);
+            } else if item.channel.kind != rivet_core::channel::ChannelKind::Public || store.me().role == rivet_core::workspace::Role::Guest
             {
                 return false;
             }
-            item.unread = store.is_activity_unread(item.item_ref(), item.seq);
+            // A pending local delete can hide the message before the gateway confirms it.
+            if store.find_message(item.channel.id, item.thread, item.message).is_some_and(|message| message.deleted) {
+                return false;
+            }
             !self.unread_only || item.unread
         });
         if let Some(sel) = self.selected
@@ -126,6 +126,14 @@ impl App {
     /// Opens the Activity page, closing any other full-page view, flushing open drafts, and
     /// fetching the newest page of activity.
     pub fn open_activity(&mut self, tx: &mut Tx) {
+        if self.home.is_some() {
+            self.open_activity_page();
+            tx.focus_when_shown(crate::pages::activity::LIST_KEY, false);
+        }
+    }
+
+    /// Opens the Activity page from the window or an action without a Rune focus request.
+    pub(crate) fn open_activity_page(&mut self) {
         let open_places: Vec<Place> = self
             .home
             .as_ref()
@@ -147,7 +155,6 @@ impl App {
         home.emoji_picker = None;
         home.later.schedule_menu = None;
         self.load_activity();
-        tx.focus_when_shown(crate::pages::activity::LIST_KEY, false);
         self.changed();
     }
 
@@ -204,7 +211,8 @@ impl App {
         home.activity.error = None;
         home.activity.more_error = None;
 
-        self.backend.call(List { filter, unread_only, cursor: None, limit: Some(DEFAULT_PAGE) }, move |app, answer| {
+        let input = ListActivity { filter, unread_only, cursor: None, limit: Some(DEFAULT_PAGE) };
+        dispatch_list(self, input, ReadTarget::Window, move |app, answer| {
             let follow_up = {
                 let Some(home) = &mut app.home else { return };
                 if home.activity.request_gen != generation {
@@ -214,7 +222,12 @@ impl App {
                 match answer {
                     Ok(page) => {
                         let replace = filter == ActivityFilter::All && !unread_only;
-                        home.store.add_activity_page(&page, replace);
+                        if !home.store.add_activity_page(&page, replace) {
+                            if home.activity.open {
+                                app.load_activity();
+                            }
+                            return;
+                        }
                         home.activity.items = page.items;
                         home.activity.next = page.next;
                         home.activity.error = None;
@@ -259,7 +272,8 @@ impl App {
         home.activity.refreshing = true;
         home.activity.pending_refresh = false;
 
-        self.backend.call(List { filter, unread_only, cursor: None, limit: Some(DEFAULT_PAGE) }, move |app, answer| {
+        let input = ListActivity { filter, unread_only, cursor: None, limit: Some(DEFAULT_PAGE) };
+        dispatch_list(self, input, ReadTarget::Window, move |app, answer| {
             let follow_up = {
                 let Some(home) = &mut app.home else { return };
                 if home.activity.request_gen != generation {
@@ -268,7 +282,10 @@ impl App {
                 home.activity.refreshing = false;
                 match answer {
                     Ok(page) => {
-                        home.store.add_activity_page(&page, false);
+                        if !home.store.add_activity_page(&page, false) {
+                            app.refresh_activity();
+                            return;
+                        }
                         home.activity.merge_first_page(page);
                         home.activity.sync_from_store(&home.store);
                     }
@@ -303,7 +320,8 @@ impl App {
         let unread_only = home.activity.unread_only;
         home.activity.loading_more = true;
 
-        self.backend.call(List { filter, unread_only, cursor: Some(cursor), limit: Some(DEFAULT_PAGE) }, move |app, answer| {
+        let input = ListActivity { filter, unread_only, cursor: Some(cursor), limit: Some(DEFAULT_PAGE) };
+        dispatch_list(self, input, ReadTarget::Window, move |app, answer| {
             let Some(home) = &mut app.home else { return };
             if home.activity.request_gen != generation {
                 return;
@@ -311,7 +329,10 @@ impl App {
             home.activity.loading_more = false;
             match answer {
                 Ok(page) => {
-                    home.store.add_activity_page(&page, false);
+                    if !home.store.add_activity_page(&page, false) {
+                        app.load_more_activity();
+                        return;
+                    }
                     for item in page.items {
                         let key = item.item_ref();
                         if home.activity.items.iter().all(|old| old.item_ref() != key) {
@@ -340,33 +361,19 @@ impl App {
 
     /// Marks one specific activity item as read on the server and updates local state immediately.
     pub fn mark_activity_item_read(&mut self, item_ref: ActivityItemRef) {
-        if self.home.is_none() {
-            return;
-        }
-        self.backend.call(MarkRead { seq: None, item: Some(item_ref) }, move |app, answer| match answer {
-            Ok(output) => {
-                if let Some(home) = &mut app.home {
-                    home.store.apply_activity_mark_read(Some(item_ref), output);
-                    home.activity.sync_from_store(&home.store);
-                }
-                app.changed();
+        dispatch_mark_read(self, Some(item_ref), |app, answer| {
+            if let Err(error) = answer {
+                app.toast_error(error.message);
             }
-            Err(error) => app.toast_error(error.message),
         });
     }
 
-    /// Marks every activity item up to the current workspace log position as read across devices.
+    /// Marks every activity item through the current workspace position read across devices.
     pub fn mark_all_activity_read(&mut self) {
-        let Some(seq) = self.home.as_ref().map(|h| h.store.seq()) else { return };
-        self.backend.call(MarkRead { seq: Some(seq), item: None }, move |app, answer| match answer {
-            Ok(output) => {
-                if let Some(home) = &mut app.home {
-                    home.store.apply_activity_mark_read(None, output);
-                    home.activity.sync_from_store(&home.store);
-                }
-                app.changed();
+        dispatch_mark_read(self, None, |app, answer| {
+            if let Err(error) = answer {
+                app.toast_error(error.message);
             }
-            Err(error) => app.toast_error(error.message),
         });
     }
 
@@ -380,7 +387,7 @@ impl App {
         if let Some(home) = &mut self.home {
             home.activity.close();
         }
-        self.open_result_message(&item.channel, item.message, item.thread, Some(item.seq), tx);
+        self.open_result_message(&item.channel, item.message, item.thread, Some(item.message_seq.unwrap_or(item.seq)), tx);
     }
 
     /// Reconciles the open Activity page after a gateway event changed activity state.

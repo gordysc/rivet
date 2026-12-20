@@ -21,7 +21,7 @@ use sqlx::PgConnection;
 use sqlx::types::Json;
 use uuid::Uuid;
 
-use crate::apps::blocks::{BlockTarget, ResolvedBlocks, bind_to_message, clear_for_messages, resolve_blocks};
+use crate::apps::blocks::{BlockTarget, ResolvedBlocks, bind_to_message, clear_for_messages, forward_images, resolve_blocks};
 use crate::apps::commands::send_ephemeral;
 use crate::auth::Actor;
 use crate::change::{Audience, Change};
@@ -402,6 +402,9 @@ async fn forward(app: App, mut actor: Actor, req: Forward) -> Result<Message> {
         forwarded: Some(&forwarded),
     };
     let message = insert(&mut change, &actor, req.channel, &new, &mut mentions, now).await?;
+    if !source.blocks.is_empty() {
+        forward_images(change.db(), req.message, message.id, req.channel, req.message != source.message).await?;
+    }
     let wake_links = links::sync_on_post(&mut change, message.id, text, settings.link_previews, now).await?;
     change.commit().await?;
     if wake_links {

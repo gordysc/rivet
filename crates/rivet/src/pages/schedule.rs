@@ -5,12 +5,11 @@ use jiff::Timestamp;
 use rivet_core::FileId;
 use rivet_core::ScheduledMessageId;
 use rivet_core::message::MAX_TEXT;
-use rivet_core::scheduled::{Cancel, Create, Edit, List, ScheduledMessage, ScheduledStatus, SendNow};
+use rivet_core::scheduled::{Create, Edit, ScheduledMessage, ScheduledStatus};
 use rune::{El, HasPopup, Key, Mods, TextEdit, Tx, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, DateTimeField, DateTimeFieldState, Dialog, Kit, Menu, MenuItem, Placement, TextArea,
 };
-use uuid::Uuid;
 
 use crate::app::{App, Home, Place};
 use crate::attach::UploadState;
@@ -461,14 +460,10 @@ impl App {
             return;
         }
         home.later.scheduled_retry.get_or_insert_with(LaterRetry::in_flight).next_at = None;
-        self.backend.call(List { channel: None }, |app, answer| {
+        crate::actions::later::dispatch_list_scheduled(self, None, |app, answer| {
             let now = app.now;
             let Some(home) = &mut app.home else { return };
-            let stored = match answer {
-                Ok(output) => home.store.set_scheduled(None, output),
-                Err(_) => false,
-            };
-            if stored || home.store.scheduled_loaded() {
+            if answer.is_ok() && home.store.scheduled_loaded() {
                 home.later.scheduled_retry = None;
             } else {
                 home.later.scheduled_retry.get_or_insert_with(LaterRetry::in_flight).failed(now);
@@ -650,7 +645,7 @@ impl App {
         let submitted_text = text.clone();
         let submitted_files = file_ids.clone();
         let req = Create { channel: place.channel, text, thread: place.thread, broadcast, files: file_ids, send_at };
-        self.backend.call(req, move |app, answer| {
+        crate::actions::later::dispatch_create_scheduled(self, req, since, move |app, answer| {
             if let Some(home) = &mut app.home
                 && home.later.scheduling_places.get(&place) == Some(&req_id)
             {
@@ -659,10 +654,9 @@ impl App {
             let same_dialog =
                 dialog_id.is_some_and(|did| app.home.as_ref().and_then(|h| h.later.schedule_dialog.as_ref()).is_some_and(|d| d.id == did));
             match answer {
-                Ok(scheduled) => {
+                Ok(_) => {
                     let mut should_clear_synced = false;
                     if let Some(home) = &mut app.home {
-                        home.store.apply_local_scheduled(scheduled, since);
                         if same_dialog {
                             home.later.schedule_dialog = None;
                         }
@@ -799,26 +793,19 @@ impl App {
         dialog.busy = true;
         dialog.error = None;
 
-        let pending_id = home.store.begin_edit_scheduled(scheduled_id, Some(text.clone()), Some(send_at), broadcast, None, now);
         let req = Edit { scheduled: scheduled_id, text: Some(text), send_at: Some(send_at), broadcast, files: None };
-        self.backend.call(req, move |app, answer| {
+        crate::actions::later::dispatch_edit_scheduled(self, req, move |app, answer| {
             let same_dialog = app.home.as_ref().and_then(|h| h.later.edit_scheduled.as_ref()).is_some_and(|d| d.id == dialog_id);
             match answer {
-                Ok(updated) => {
-                    if let Some(home) = &mut app.home {
-                        if let Some(pid) = pending_id {
-                            home.store.finish_scheduled(pid, updated);
-                        }
-                        if same_dialog {
-                            home.later.edit_scheduled = None;
-                        }
+                Ok(_) => {
+                    if let Some(home) = &mut app.home
+                        && same_dialog
+                    {
+                        home.later.edit_scheduled = None;
                     }
                     app.toast("Scheduled message updated.");
                 }
                 Err(error) => {
-                    if let (Some(home), Some(pid)) = (&mut app.home, pending_id) {
-                        home.store.fail_pending(pid);
-                    }
                     if same_dialog {
                         if let Some(d) = app.home.as_mut().and_then(|h| h.later.edit_scheduled.as_mut()).filter(|d| d.id == dialog_id) {
                             d.busy = false;
@@ -835,46 +822,21 @@ impl App {
     /// Optimistically sends a pending scheduled message immediately via `scheduled.sendNow`,
     /// rolling back with an error toast if the server refuses.
     pub fn send_scheduled_now(&mut self, id: ScheduledMessageId) {
-        let Some(home) = &mut self.home else { return };
-        let pending_id = home.store.begin_remove_scheduled(id);
-        self.backend.call(SendNow { scheduled: id }, move |app, answer| match answer {
-            Ok(posted) => {
-                if let Some(home) = &mut app.home {
-                    if let Some(pid) = pending_id {
-                        home.store.finish_remove_scheduled(pid);
-                    }
-                    home.store.post_finished(Uuid::nil(), posted);
-                }
-                app.toast("Message sent.");
-            }
-            Err(error) => {
-                if let (Some(home), Some(pid)) = (&mut app.home, pending_id) {
-                    home.store.fail_pending(pid);
-                }
-                app.toast_error(error.message);
-            }
+        if self.home.is_none() {
+            return;
+        }
+        crate::actions::later::dispatch_send_scheduled_now(self, id, |app, answer| match answer {
+            Ok(_) => app.toast("Message sent."),
+            Err(error) => app.toast_error(error.message),
         });
-        self.changed();
     }
 
     /// Optimistically cancels a pending scheduled message (or dismisses a failed one) via
     /// `scheduled.cancel`, rolling back with an error toast on refusal.
     pub fn cancel_scheduled(&mut self, id: ScheduledMessageId) {
-        let Some(home) = &mut self.home else { return };
-        let pending_id = home.store.begin_remove_scheduled(id);
-        self.backend.call(Cancel { scheduled: id }, move |app, answer| match answer {
-            Ok(_) => {
-                if let (Some(home), Some(pid)) = (&mut app.home, pending_id) {
-                    home.store.finish_remove_scheduled(pid);
-                }
-            }
-            Err(error) => {
-                if let (Some(home), Some(pid)) = (&mut app.home, pending_id) {
-                    home.store.fail_pending(pid);
-                }
-                app.toast_error(error.message);
-            }
-        });
-        self.changed();
+        if self.home.is_none() {
+            return;
+        }
+        crate::actions::later::dispatch_cancel_scheduled(self, id, |app, answer| app.report(answer));
     }
 }

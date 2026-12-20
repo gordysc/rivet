@@ -1031,6 +1031,7 @@ async fn sweep_once_inner(
                          select 1 from preserved_files pf
                           where pf.storage_key = sd.storage_key or pf.thumbnail_key = sd.storage_key
                      )
+                     and not exists (select from app_block_images where storage_key = sd.storage_key)
                      and not exists (
                          select 1 from workspace_exports we
                           where we.storage_key = sd.storage_key

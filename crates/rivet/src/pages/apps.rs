@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rivet_core::account::Secret;
 use rivet_core::apps::{
-    BotApp, BotScope, BotTokenInfo, Create, CreateToken, CreateWebhook, CreatedBotToken, CreatedWebhook, List, ListOutput, ListTokens,
-    ListWebhooks, MAX_DESCRIPTION, MAX_LABEL, MAX_NAME, RevokeToken, RevokeWebhook, RotateWebhook, SetEnabled, TokenList, Update,
-    WebhookInfo, WebhookList, check_description, check_label, check_name, normalize_scopes,
+    BotApp, BotScope, BotTokenInfo, Create, CreateToken, CreateWebhook, CreatedBotToken, CreatedWebhook, ListOutput, MAX_DESCRIPTION,
+    MAX_LABEL, MAX_NAME, RotateWebhook, TokenList, Update, WebhookInfo, WebhookList, check_description, check_label, check_name,
+    normalize_scopes,
 };
 use rivet_core::channel::{Browse, BrowseFilter, BrowseOutput, Channel, ChannelKind};
 use rivet_core::workspace::{Role, WhoCan};
@@ -80,7 +80,7 @@ impl AppsState {
     }
 
     /// Inserts or replaces `app` in [`Self::apps`], keeping newest apps first.
-    fn upsert_app(&mut self, app: BotApp) {
+    pub(crate) fn upsert_app(&mut self, app: BotApp) {
         if let Some(existing) = self.apps.iter_mut().find(|known| known.id == app.id) {
             *existing = app;
         } else {
@@ -767,7 +767,7 @@ impl App {
             home.apps.forbidden = false;
             request
         };
-        self.backend.call(List { include_disabled: true }, move |app, answer| {
+        crate::actions::apps::dispatch_list(self, true, move |app, answer| {
             app.apply_apps_list(request, answer);
         });
     }
@@ -959,10 +959,14 @@ impl App {
 
         match call {
             Call::Create(req) => {
-                self.backend.call(req, move |app, answer| app.finish_app_form(editor_id, true, return_to_detail, answer));
+                crate::actions::apps::dispatch_create(self, req, move |app, answer| {
+                    app.finish_app_form(editor_id, true, return_to_detail, answer);
+                });
             }
             Call::Update(req) => {
-                self.backend.call(req, move |app, answer| app.finish_app_form(editor_id, false, return_to_detail, answer));
+                crate::actions::apps::dispatch_update(self, req, move |app, answer| {
+                    app.finish_app_form(editor_id, false, return_to_detail, answer);
+                });
             }
         }
     }
@@ -1056,19 +1060,17 @@ impl App {
 
     /// Calls `apps.setEnabled` for `app_id` and updates the cached app state on completion.
     fn set_app_enabled(&mut self, app_id: BotAppId, enabled: bool) {
-        self.backend.call(SetEnabled { app: app_id, enabled }, move |app, answer| match answer {
+        crate::actions::apps::dispatch_set_enabled(self, app_id, enabled, move |app, answer| match answer {
             Ok(updated) => {
                 let name = updated.name.clone();
-                if let Some(home) = &mut app.home {
-                    home.apps.upsert_app(updated);
-                    if !enabled
-                        && let Some(manager) = &mut home.apps.manager
-                        && let AppsMode::Detail(detail) = &mut manager.mode
-                        && detail.app_id == app_id
-                    {
-                        detail.creating_token = None;
-                        detail.creating_webhook = None;
-                    }
+                if let Some(home) = &mut app.home
+                    && !enabled
+                    && let Some(manager) = &mut home.apps.manager
+                    && let AppsMode::Detail(detail) = &mut manager.mode
+                    && detail.app_id == app_id
+                {
+                    detail.creating_token = None;
+                    detail.creating_webhook = None;
                 }
                 let notice = if enabled { format!("Turned on {name}.") } else { format!("Turned off {name}.") };
                 app.toast(notice);
@@ -1082,7 +1084,7 @@ impl App {
 
     /// Fetches active tokens for `app_id` via `apps.listTokens`.
     fn fetch_app_tokens(&mut self, app_id: BotAppId, request: u64) {
-        self.backend.call(ListTokens { app: app_id, include_revoked: false }, move |app, answer| {
+        crate::actions::apps::dispatch_list_tokens(self, app_id, false, move |app, answer| {
             app.apply_app_tokens(app_id, request, answer);
         });
     }
@@ -1273,7 +1275,7 @@ impl App {
     /// Calls `apps.revokeToken`, removes the token from the open detail view, and invalidates any
     /// older pending `apps.listTokens` fetch.
     fn revoke_token(&mut self, token_id: BotTokenId, name: String) {
-        self.backend.call(RevokeToken { token: token_id }, move |app, answer| match answer {
+        crate::actions::apps::dispatch_revoke_token(self, token_id, move |app, answer| match answer {
             Ok(_) => {
                 let refetch = if let Some(home) = &mut app.home {
                     let next_req = home.apps.alloc_id();
@@ -1330,7 +1332,7 @@ impl App {
 
     /// Fetches active incoming webhooks for `app_id` via `apps.listWebhooks`.
     fn fetch_app_webhooks(&mut self, app_id: BotAppId, request: u64) {
-        self.backend.call(ListWebhooks { app: app_id, include_revoked: false }, move |app, answer| {
+        crate::actions::apps::dispatch_list_webhooks(self, app_id, false, move |app, answer| {
             app.apply_app_webhooks(app_id, request, answer);
         });
     }
@@ -1471,7 +1473,7 @@ impl App {
         let filter =
             if self.home.as_ref().is_some_and(|home| home.store.me().role >= Role::Admin) { BrowseFilter::All } else { BrowseFilter::Mine };
         let append = after.is_some();
-        self.backend.call(Browse { query, after, include_archived: false, filter }, move |app, answer| {
+        crate::actions::channels::dispatch_browse(self, Browse { query, after, include_archived: false, filter }, move |app, answer| {
             app.apply_webhook_channels(browse_request, append, answer);
         });
     }
@@ -1536,7 +1538,7 @@ impl App {
 
     /// Walks pages of `channels.browse` until every ID in `missing` is resolved or no pages remain.
     fn fetch_missing_webhook_channel_names(&mut self, mut missing: HashSet<ChannelId>, request: u64, after: Option<String>) {
-        self.backend.call(Browse { after, ..Browse::default() }, move |app, answer| {
+        crate::actions::channels::dispatch_browse(self, Browse { after, ..Browse::default() }, move |app, answer| {
             let next = {
                 let Some(home) = &mut app.home else { return };
                 let Ok(output) = answer else { return };
@@ -1767,7 +1769,7 @@ impl App {
     /// Calls `apps.revokeWebhook`, removes the webhook from the open detail view, and invalidates
     /// any older pending `apps.listWebhooks` fetch.
     fn revoke_webhook(&mut self, webhook_id: WebhookId, name: String) {
-        self.backend.call(RevokeWebhook { webhook: webhook_id }, move |app, answer| match answer {
+        crate::actions::apps::dispatch_revoke_webhook(self, webhook_id, move |app, answer| match answer {
             Ok(_) => {
                 let refetch = if let Some(home) = &mut app.home {
                     let next_req = home.apps.alloc_id();

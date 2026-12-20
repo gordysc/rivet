@@ -996,6 +996,32 @@ pub fn composer_long_scene(app: &mut App) {
     }
 }
 
+/// The message box dragged taller than its short draft.
+pub fn composer_resized_scene(app: &mut App) {
+    composer_toolbar_scene(app);
+    app.preferences.composer_height = Some(240);
+}
+
+/// The message box dragged shorter than its long draft, which scrolls.
+pub fn composer_resized_small_scene(app: &mut App) {
+    composer_long_scene(app);
+    app.preferences.composer_height = Some(56);
+}
+
+/// The message box dragged as tall as it goes, with more attached files than fit on one row.
+pub fn composer_resized_files_scene(app: &mut App) {
+    let place = Place { channel: channel_id(LAUNCH), thread: None };
+    if let Some(home) = &mut app.home {
+        for n in 1..=12 {
+            let name = format!("bench-log-{n}.csv");
+            let file = demo_file(20 + u128::from(n), &name, 48_120, "text/csv", FileKind::Text, MAYA);
+            home.attach.push_demo(place, Attachment::demo(n, &name, 48_120, FileKind::Text, UploadState::Ready(file), None));
+        }
+        *home.draft(place) = TextEdit::new("Every log from the burn-in batch.");
+    }
+    app.preferences.composer_height = Some(u16::MAX);
+}
+
 /// Editing your own message in place with the inline composer.
 pub fn editing_scene(app: &mut App) {
     let place = Place { channel: channel_id(GENERAL), thread: None };
@@ -1585,6 +1611,20 @@ pub fn profile_scene(app: &mut App) {
     app.open_profile(member_id(TOMAS));
 }
 
+/// Right-hand profile pane open for Tomás while his status pauses his notifications.
+pub fn profile_paused_scene(app: &mut App) {
+    if let Some(home) = &mut app.home
+        && let Some(mut member) = home.store.member(member_id(TOMAS)).cloned()
+    {
+        if let Some(status) = &mut member.status {
+            status.pause_notifications = true;
+        }
+        let next_seq = EventSeq(home.store.seq().0 + 1);
+        home.store.apply(next_seq, Event::MemberUpdated { member });
+    }
+    app.open_profile(member_id(TOMAS));
+}
+
 /// Right-hand profile pane open for a deactivated colleague.
 pub fn profile_deactivated_scene(app: &mut App) {
     if let Some(home) = &mut app.home
@@ -1619,6 +1659,22 @@ pub fn set_status_scene(app: &mut App) {
         clear_after: profile::ClearAfter::OneHour,
         ..profile::StatusDialog::default()
     });
+}
+
+/// "Set a status" dialog with the emoji picker open over it, showing every category.
+pub fn set_status_emoji_scene(app: &mut App) {
+    set_status_scene(app);
+    let mut tx = Tx::default();
+    app.open_status_emoji_picker(&mut tx);
+}
+
+/// "Set a status" dialog with the emoji picker filtered by a search.
+pub fn set_status_emoji_search_scene(app: &mut App) {
+    set_status_emoji_scene(app);
+    let mut query = TextEdit::new("beach");
+    query.focused = true;
+    *app.reaction_picker_query_mut() = query;
+    app.emoji_picker_query_changed();
 }
 
 /// The "Edit profile" dialog pre-filled with Maya's profile details.
@@ -2814,6 +2870,24 @@ pub fn self_profile_scheduled_scene(app: &mut App) {
     app.open_profile(member_id(MAYA));
 }
 
+/// Maya's own profile pane as it looks just after she joins: no status, and nothing filled in.
+pub fn self_profile_new_scene(app: &mut App) {
+    if let Some(home) = &mut app.home {
+        let member = Member {
+            title: String::new(),
+            pronouns: String::new(),
+            phone: String::new(),
+            time_zone: None,
+            status: None,
+            dnd_schedule: None,
+            ..home.store.me().clone()
+        };
+        let next_seq = EventSeq(home.store.seq().0 + 1);
+        home.store.apply(next_seq, Event::MemberUpdated { member });
+    }
+    app.open_profile(member_id(MAYA));
+}
+
 /// Maya's own avatar menu open, showing her next scheduled status.
 pub fn self_menu_scheduled_scene(app: &mut App) {
     load_demo_scheduled_statuses(app);
@@ -3011,6 +3085,7 @@ fn demo_activity_items() -> Vec<rivet_core::activity::ActivityItem> {
         ActivityItem {
             kind: ActivityKind::Mention,
             seq: EventSeq(998),
+            message_seq: Some(EventSeq(998)),
             channel: launch.clone(),
             message: MessageId(id(3, 8)),
             thread: None,
@@ -3025,6 +3100,7 @@ fn demo_activity_items() -> Vec<rivet_core::activity::ActivityItem> {
         ActivityItem {
             kind: ActivityKind::Reaction,
             seq: EventSeq(995),
+            message_seq: Some(EventSeq(949)),
             channel: launch.clone(),
             message: MessageId(id(3, 7)),
             thread: None,
@@ -3042,6 +3118,7 @@ fn demo_activity_items() -> Vec<rivet_core::activity::ActivityItem> {
         ActivityItem {
             kind: ActivityKind::ThreadReply,
             seq: EventSeq(992),
+            message_seq: Some(EventSeq(992)),
             channel: launch.clone(),
             message: MessageId(id(3, 52)),
             thread: Some(MessageId(id(3, THREAD))),
@@ -3056,6 +3133,7 @@ fn demo_activity_items() -> Vec<rivet_core::activity::ActivityItem> {
         ActivityItem {
             kind: ActivityKind::Mention,
             seq: EventSeq(985),
+            message_seq: Some(EventSeq(985)),
             channel: firmware.clone(),
             message: MessageId(id(3, 61)),
             thread: None,
@@ -3070,6 +3148,7 @@ fn demo_activity_items() -> Vec<rivet_core::activity::ActivityItem> {
         ActivityItem {
             kind: ActivityKind::ChannelInvite,
             seq: EventSeq(972),
+            message_seq: Some(EventSeq(972)),
             channel: firmware,
             message: MessageId(id(3, 62)),
             thread: None,
@@ -3084,6 +3163,7 @@ fn demo_activity_items() -> Vec<rivet_core::activity::ActivityItem> {
         ActivityItem {
             kind: ActivityKind::Mention,
             seq: EventSeq(960),
+            message_seq: Some(EventSeq(960)),
             channel: general,
             message: MessageId(id(3, 63)),
             thread: None,

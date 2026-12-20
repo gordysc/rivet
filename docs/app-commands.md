@@ -11,7 +11,7 @@ Grant these scopes to an app with `apps.create` or `apps.update`:
 | Scope | Purpose |
 | --- | --- |
 | `commands` | Register and receive workspace slash commands. |
-| `interactions` | Receive `block_actions`, `view_submission`, and `view_closed` callbacks, and call `views.open` and `views.update`. |
+| `interactions` | Receive `block_actions`, `view_actions`, `view_submission`, and `view_closed` callbacks, and call `views.open` and `views.update`. |
 | `messages:write` | Post messages with `blocks` and call `messages.postEphemeral`. |
 
 ## Slash commands
@@ -101,6 +101,8 @@ Send a `POST` request with JSON to `response_url` to post follow-up messages aft
 For an interaction response URL attached to a channel message, you can set `"replace_original": true` to edit that message or `"delete_original": true` to delete it.
 
 Each response URL expires after 30 minutes and accepts at most 5 posts.
+Rivet checks the app and its scope again before applying a reply, including delayed replies.
+Disabling the app or revoking the required scope prevents a pending reply from changing the workspace.
 
 ## Blocks
 
@@ -175,13 +177,24 @@ A block image never instructs a reader's computer to contact an external host.
 - Pass `image_url` to let Rivet fetch the image on the server through its safe HTTP fetcher, re-encode it to PNG or JPEG, store it, and replace `image_url` with an internal `/apps/images/{id}` path.
 - Pass `file_id` to embed a workspace image file that the bot uploaded or that belongs to the channel. Rivet serves it through `/files/{id}` with normal channel access checks.
 
+An app can send the returned `file_id` and `image` together when editing blocks.
+The path must match `/files/{file_id}` exactly. Rivet checks file access again.
+
 ### Unknown block types
 
 Clients decode unknown block, element, and style tags as `unknown` instead of failing to read a message or gateway stream from a newer server. The server edge validator rejects unknown tags on write so apps detect invalid names immediately.
 
 ### Edits, deletion, retention, holds, and forwards
 
-Rivet treats `blocks` like message `text`. Forwarding copies a snapshot of `blocks`. Deleting or expiring a message by retention clears `blocks`, removes proxied block images, and scrubs prior events. An active legal hold preserves `blocks` before every edit, delete, or retention purge.
+A forward keeps a snapshot of the blocks and links to their images.
+Readers of the destination can download those images without access to the original channel.
+Editing or deleting the source leaves the forward intact.
+Deleting a channel keeps files that blocks in other channels still use.
+
+Rivet preserves blocks and their images before a covered edit, deletion, or retention purge.
+Owners can find the snapshots in `holds.items` and download images through `/holds/{hold}/files/{file}`.
+Use the workspace file ID or the ID from `/apps/images/{id}`.
+A hold alone gives no access through the ordinary image routes.
 
 ## Interactive messages
 
@@ -217,6 +230,9 @@ Answer with an empty HTTP `200 OK` or one of these JSON objects:
 - `{"type": "update_message", "text": "...", "blocks": [...]}` to update the message in place.
 - `{"type": "ephemeral", "text": "...", "blocks": [...]}` to send an ephemeral message to the acting member.
 - `{"type": "open_modal", "view": { ... }}` to open a modal immediately.
+
+An `update_message` reply can omit `blocks` to keep the existing controls.
+Rivet checks the 12,000-character text limit and uses the current blocks for fallback text.
 
 ## Modals
 
@@ -254,7 +270,22 @@ Rivet keeps `private_metadata` on the server and never sends it to the client UI
 
 Rivet pushes `modal_opened`, `modal_updated`, and `modal_closed` as live gateway signals addressed only to the target member. Rivet does not write modals to the durable workspace event log. Active modal state lives in Postgres for 30 minutes so a client can still call `modals.get` after a reconnect to refresh an open dialog, or submit it until it closes or expires.
 
+### Handle modal controls
+
+Call `modals.act` with `modal`, `revision`, `block_id`, `action_id`, and `value` when the member uses a button or menu.
+For an input block, send changes only when `dispatch_action` is true.
+Rivet checks the owner, current revision, control, value, and access to selected members and channels.
+
+The app receives a signed `view_actions` callback with `modal_id`, `revision`, `callback_id`, `private_metadata`, and `action`.
+The `action` object has the same fields as in `block_actions`.
+Return a successful HTTP status to acknowledge it. Rivet ignores the response body.
+Call `views.update` with `expected_revision` to change the modal.
+
 ### Handle submit and close callbacks
+
+Rivet accepts one submission at a time for each view revision.
+The member can retry after a callback fails.
+If `views.update` replaces the view first, Rivet rejects the old reply, including a request to close the modal.
 
 When the member submits the modal via `modals.submit`, Rivet validates required inputs and sends a signed `view_submission` callback. Answer with:
 
@@ -263,6 +294,10 @@ When the member submits the modal via `modals.submit`, Rivet validates required 
 - `{"response_action": "update", "view": { ... }}` to replace the modal with a next step.
 
 If `notify_on_close` is `true` and the member cancels the modal via `modals.close`, Rivet sends a signed `view_closed` callback.
+
+## Action messages
+
+Messages sent with `/me` follow the same unread, thread, and notification rules as other messages from people.
 
 ## Ephemeral messages
 
@@ -274,7 +309,7 @@ Apps with `messages:write` can also send an ephemeral message directly with `mes
 
 ## Request signatures
 
-Every `slash_command`, `block_actions`, `view_submission`, and `view_closed` callback uses the same HMAC-SHA256 signature headers as outgoing app events (`X-Rivet-Timestamp`, `X-Rivet-Signature`, and `X-Rivet-Event-Id`) over `v1:{timestamp}:{raw_body}`. Use `apps.rotateEventsSecret` to rotate the shared signing secret with a 24-hour overlap window. See [Receive outgoing app events](app-events.md#verify-request-signatures).
+Every `slash_command`, `block_actions`, `view_actions`, `view_submission`, and `view_closed` callback uses the same HMAC-SHA256 signature headers as outgoing app events (`X-Rivet-Timestamp`, `X-Rivet-Signature`, and `X-Rivet-Event-Id`) over `v1:{timestamp}:{raw_body}`. Use `apps.rotateEventsSecret` to rotate the shared signing secret with a 24-hour overlap window. See [Receive outgoing app events](app-events.md#verify-request-signatures).
 
 ## Limits
 
