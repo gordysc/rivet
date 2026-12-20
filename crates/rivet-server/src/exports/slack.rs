@@ -262,6 +262,9 @@ fn spawn_lease_keeper(
             if app.db.is_closed() || app.drain.is_stopping() {
                 return;
             }
+            // Read the clock before the renewal, which can wait on the database. The lease counts from
+            // before that wait too, so a slow renewal must not delay the next one.
+            let beat = app.now();
             match renew_lease_and_progress(&app, export_id, lease_token, progress.snapshot()).await {
                 Ok(Some(next_lease)) => {
                     lease_expires_at = next_lease;
@@ -282,8 +285,7 @@ fn spawn_lease_keeper(
                 }
                 Err(_) => return,
             }
-            let now = app.now();
-            next_beat = now.checked_add(interval).unwrap_or(now);
+            next_beat = beat.checked_add(interval).unwrap_or(beat);
         }
     })
 }
