@@ -291,8 +291,17 @@ async fn bot_scope_refusals_and_webhooks_record_bounded_metrics(db: PgPool) {
 
     // Bot lacks `MessagesWrite`: RPC rejects by scope before reading JSON and counts `forbidden`.
     assert_eq!(
-        bot.refused(Post { channel: general, text: "nope".into(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: vec![] })
-            .await,
+        bot.refused(Post {
+            channel: general,
+            text: "nope".into(),
+            thread: None,
+            broadcast: false,
+            nonce: Uuid::new_v4(),
+            files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new()
+        })
+        .await,
         ErrorCode::Forbidden
     );
 

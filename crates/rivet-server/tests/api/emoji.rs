@@ -315,9 +315,18 @@ async fn image_formats_gif_limits_and_rejected_uploads(db: PgPool) {
 
     // A file already shared in a message cannot be reused as an emoji source.
     let shared = ada.upload("shared.png", make_png(32, 32, Rgba([10, 20, 30, 255]))).await;
-    ada.call(Post { channel: general, text: String::new(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: vec![shared.id] })
-        .await
-        .unwrap();
+    ada.call(Post {
+        channel: general,
+        text: String::new(),
+        thread: None,
+        broadcast: false,
+        nonce: Uuid::new_v4(),
+        files: vec![shared.id],
+        kind: Default::default(),
+        blocks: Vec::new(),
+    })
+    .await
+    .unwrap();
     assert_eq!(ada.refused(AddEmoji { name: "from_msg".into(), file: shared.id }).await, ErrorCode::Invalid);
     assert_eq!(count_files(&emoji_dir), 0, "refused emoji additions must leave no objects under emoji/");
 

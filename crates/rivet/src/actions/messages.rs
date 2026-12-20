@@ -3,7 +3,7 @@
 use jiff::Timestamp;
 use rivet_core::channel::{MarkUnread, Membership};
 use rivet_core::links::{MessageLink, RemovePreview};
-use rivet_core::message::{Anchor, Delete, Edit, Forward, History, HistoryOutput, MAX_PAGE, MAX_TEXT, Message, Post, React};
+use rivet_core::message::{Anchor, Delete, Edit, Forward, History, HistoryOutput, MAX_PAGE, MAX_TEXT, Message, Post, PostKind, React};
 use rivet_core::pins::{self, Pin};
 use rivet_core::saved::{self, DueChange, SavedItem, SavedState};
 use rivet_core::{ApiError, ChannelId, Empty, ErrorCode, EventSeq, FileId, MessageId, WorkspaceId};
@@ -111,7 +111,16 @@ impl Action for SendMessage {
         }
         let nonce = self.nonce.unwrap_or_else(Uuid::new_v4);
         let broadcast = self.thread.is_some() && self.broadcast;
-        let post = Post { channel: self.channel, text, thread: self.thread, broadcast, nonce, files: self.files };
+        let post = Post {
+            channel: self.channel,
+            text,
+            kind: PostKind::Text,
+            thread: self.thread,
+            broadcast,
+            nonce,
+            files: self.files,
+            blocks: Vec::new(),
+        };
         let now = app.now;
         if let Some(home) = &mut app.home {
             home.store.post_started(&post, now);
@@ -788,7 +797,7 @@ pub(crate) fn dispatch_edit(
     since: EventSeq,
     on_done: impl FnOnce(&mut App, Result<Message, ApiError>) + Send + 'static,
 ) {
-    app.backend.call(Edit { message, text }, move |app, answer| {
+    app.backend.call(Edit { message, text, blocks: None }, move |app, answer| {
         if let Ok(updated) = &answer {
             let applied = app.home.as_mut().is_some_and(|home| home.store.apply_local_message_update(updated.clone(), since));
             if applied {

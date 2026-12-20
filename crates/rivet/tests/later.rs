@@ -138,6 +138,7 @@ fn forward_sends_handles_refusal_and_ignores_late_open_direct() {
             author: me,
             created_at: now,
             text: "Original text".into(),
+            blocks: Vec::new(),
             files: Vec::new(),
         })),
         created_at: now,

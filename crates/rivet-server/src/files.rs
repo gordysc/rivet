@@ -567,6 +567,13 @@ async fn load_readable_in(db: &mut PgConnection, actor: &Actor, id: FileId) -> R
                     and ff.workspace_id = $2
                     and (exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $3)
                          or (c.kind = 'public' and $4))
+             ) or exists(
+                 select from message_block_files mbf
+                   join channels c on c.id = mbf.channel_id and c.workspace_id = mbf.workspace_id
+                  where mbf.file_id = $1
+                    and mbf.workspace_id = $2
+                    and (exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $3)
+                         or (c.kind = 'public' and $4))
              )",
         )
         .bind(file.id)
@@ -947,6 +954,7 @@ async fn sweep_once_inner(
               where message_id is null
                 and not exists (select from scheduled_message_files smf where smf.file_id = files.id)
                 and not exists (select from forwarded_files ff where ff.file_id = files.id)
+                and not exists (select from message_block_files mbf where mbf.file_id = files.id)
                 and created_at <= now() - make_interval(secs => $1)
                 and not exists (select from workspaces w where w.icon_file_id = files.id)
               order by created_at
@@ -1019,6 +1027,7 @@ async fn sweep_once_inner(
                          select 1 from preserved_files pf
                           where pf.storage_key = sd.storage_key or pf.thumbnail_key = sd.storage_key
                      )
+                     and not exists (select from app_block_images where storage_key = sd.storage_key)
                      and not exists (
                          select 1 from workspace_exports we
                           where we.storage_key = sd.storage_key

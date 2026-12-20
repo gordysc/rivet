@@ -12,7 +12,16 @@ use crate::harness::{Person, serve};
 
 /// Builds a `Post` request replying to `thread` in `channel`.
 fn reply(channel: ChannelId, thread: MessageId, text: &str, broadcast: bool) -> Post {
-    Post { channel, text: text.into(), thread: Some(thread), broadcast, nonce: Uuid::new_v4(), files: vec![] }
+    Post {
+        channel,
+        text: text.into(),
+        thread: Some(thread),
+        broadcast,
+        nonce: Uuid::new_v4(),
+        files: vec![],
+        kind: Default::default(),
+        blocks: Vec::new(),
+    }
 }
 
 /// Fetches the latest page of messages from `channel` (or `thread`).
@@ -30,7 +39,16 @@ async fn sending_the_same_message_again_posts_it_once(db: PgPool) {
     let address = serve(db, Bus::local()).await;
     let ada = Person::founder(&address, "Ada").await;
     let general = ada.channel("general").await;
-    let post = Post { channel: general, text: "once".into(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: vec![] };
+    let post = Post {
+        channel: general,
+        text: "once".into(),
+        thread: None,
+        broadcast: false,
+        nonce: Uuid::new_v4(),
+        files: vec![],
+        kind: Default::default(),
+        blocks: Vec::new(),
+    };
     // All at once, as a client that gave up waiting and tried again would.
     let sends = (0..5).map(|_| ada.call(post.clone()));
     let sent = futures_util::future::join_all(sends).await;
@@ -43,7 +61,16 @@ async fn sending_again_after_leaving_a_private_channel_shows_nothing(db: PgPool)
     let address = serve(db, Bus::local()).await;
     let ada = Person::founder(&address, "Ada").await;
     let secret = ada.call(CreateChannel { name: "secret".into(), purpose: String::new(), private: true }).await.unwrap().channel.id;
-    let post = Post { channel: secret, text: "once".into(), thread: None, broadcast: false, nonce: Uuid::new_v4(), files: vec![] };
+    let post = Post {
+        channel: secret,
+        text: "once".into(),
+        thread: None,
+        broadcast: false,
+        nonce: Uuid::new_v4(),
+        files: vec![],
+        kind: Default::default(),
+        blocks: Vec::new(),
+    };
     ada.call(post.clone()).await.unwrap();
     ada.call(Leave { channel: secret }).await.unwrap();
     assert_eq!(ada.refused(post).await, ErrorCode::NotFound);
@@ -82,14 +109,14 @@ async fn only_the_author_edits_and_only_they_or_an_admin_deletes(db: PgPool) {
     let general = ada.channel("general").await;
     let hers = ada.post(general, "hers").await;
     let his = bob.post(general, "his").await;
-    assert_eq!(bob.refused(Edit { message: hers.id, text: "mine".into() }).await, ErrorCode::Forbidden);
+    assert_eq!(bob.refused(Edit { message: hers.id, text: "mine".into(), blocks: None }).await, ErrorCode::Forbidden);
     assert_eq!(bob.refused(Delete { message: hers.id }).await, ErrorCode::Forbidden);
-    let edited = bob.call(Edit { message: his.id, text: "his, better".into() }).await.unwrap();
+    let edited = bob.call(Edit { message: his.id, text: "his, better".into(), blocks: None }).await.unwrap();
     assert!(edited.edited_at.is_some() && edited.seq == his.seq);
     ada.call(Delete { message: his.id }).await.unwrap();
     assert_eq!(texts(&read(&ada, general, None).await), ["hers"]);
     for text in ["  ".to_owned(), "x".repeat(MAX_TEXT + 1)] {
-        assert_eq!(ada.refused(Edit { message: hers.id, text }).await, ErrorCode::Invalid);
+        assert_eq!(ada.refused(Edit { message: hers.id, text, blocks: None }).await, ErrorCode::Invalid);
     }
 }
 
@@ -167,7 +194,7 @@ async fn editing_and_deleting_messages_updates_affected_members_mentions_only(db
     assert_eq!(bobs.message().await.id, posted.id);
     assert_eq!(carols.message().await.id, posted.id);
 
-    ada.call(Edit { message: posted.id, text: format!("hey <@{}>", bob.member()) }).await.unwrap();
+    ada.call(Edit { message: posted.id, text: format!("hey <@{}>", bob.member()), blocks: None }).await.unwrap();
     let (_, ev) = bobs.event().await;
     assert!(matches!(ev, Event::MessageUpdated { .. }));
     let (_, ev) = bobs.event().await;
@@ -179,7 +206,7 @@ async fn editing_and_deleting_messages_updates_affected_members_mentions_only(db
     carols.assert_quiet().await;
 
     // Editing to remove Bob's mention drops his count back to 0.
-    ada.call(Edit { message: posted.id, text: "never mind".into() }).await.unwrap();
+    ada.call(Edit { message: posted.id, text: "never mind".into(), blocks: None }).await.unwrap();
     let (_, ev) = bobs.event().await;
     assert!(matches!(ev, Event::MessageUpdated { .. }));
     let (_, ev) = bobs.event().await;

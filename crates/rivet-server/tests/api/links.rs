@@ -491,14 +491,14 @@ async fn edit_removal_and_sender_or_admin_dismissal(db: PgPool) {
     let m1 = ada.post(general, &format!("read {url}")).await;
     let previews = next_previews(&mut bob_gw, m1.id).await;
     assert_eq!(previews.len(), 1);
-    let edited = ada.call(Edit { message: m1.id, text: "link removed".into() }).await.unwrap();
+    let edited = ada.call(Edit { message: m1.id, text: "link removed".into(), blocks: None }).await.unwrap();
     assert!(edited.previews.is_empty());
 
     // 2. Edit that removes a link while its fetch is in flight prevents the preview from attaching.
     let gated_url = pages.url("/gated");
     let m2 = ada.post(general, &format!("in flight {gated_url}")).await;
     tokio::time::timeout(PATIENCE, pages.state.gated_arrived.notified()).await.expect("gated request should arrive");
-    ada.call(Edit { message: m2.id, text: "edited before fetch finished".into() }).await.unwrap();
+    ada.call(Edit { message: m2.id, text: "edited before fetch finished".into(), blocks: None }).await.unwrap();
     pages.state.gated_release.notify_one();
     // Wait until the in-flight fetch actually finishes writing `link_cache`, then verify `m2` got no preview.
     let deadline = tokio::time::Instant::now() + PATIENCE;
@@ -513,7 +513,7 @@ async fn edit_removal_and_sender_or_admin_dismissal(db: PgPool) {
     }
     wait_jobs_drained(&db).await;
     // Give `attach_preview` a chance to finish its post-cache check; any workspace write serializes behind it.
-    let _ = ada.call(Edit { message: m2.id, text: "edited before fetch finished (confirmed)".into() }).await.unwrap();
+    let _ = ada.call(Edit { message: m2.id, text: "edited before fetch finished (confirmed)".into(), blocks: None }).await.unwrap();
     let hist = read_history(&ada, general).await.messages;
     assert!(hist.iter().find(|m| m.id == m2.id).unwrap().previews.is_empty());
 
@@ -528,7 +528,7 @@ async fn edit_removal_and_sender_or_admin_dismissal(db: PgPool) {
     assert!(next_previews(&mut bob_gw, m3.id).await.is_empty());
 
     // Edit text while keeping the same URL: the dismissed preview must not come back.
-    let still_dismissed = bob.call(Edit { message: m3.id, text: format!("edited copy {url}") }).await.unwrap();
+    let still_dismissed = bob.call(Edit { message: m3.id, text: format!("edited copy {url}"), blocks: None }).await.unwrap();
     assert!(still_dismissed.previews.is_empty());
     wait_jobs_drained(&db).await;
     let hist = read_history(&bob, general).await.messages;

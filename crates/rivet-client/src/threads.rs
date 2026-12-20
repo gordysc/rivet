@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use rivet_core::channel::{Channel, ChannelEntry};
 use rivet_core::event::Mentions;
 use rivet_core::links::LinkPreview;
-use rivet_core::message::{Message, MessageKind, ThreadSummary};
+use rivet_core::message::{Message, ThreadSummary};
 use rivet_core::thread::{FollowedThread, GetOutput, List, ListOutput, PREVIEW_REPLIES, ThreadEntry, ThreadState};
 use rivet_core::{ChannelId, EventSeq, MemberId, MessageId};
 
@@ -45,7 +45,7 @@ enum RecentThreadEvent {
         /// Whether the member was joined to the thread's channel when this event arrived.
         in_channel: bool,
     },
-    /// A text reply was posted in a thread.
+    /// Someone posted a text or action reply in a thread.
     ReplyPosted {
         /// Confirmed reply message.
         message: Message,
@@ -299,7 +299,7 @@ impl ThreadStore {
         let Some(root) = message.thread else {
             return false;
         };
-        if message.kind != MessageKind::Text {
+        if !message.kind.is_user() {
             return false;
         }
         self.record(seq, RecentThreadEvent::ReplyPosted { message: message.clone(), mentions: mentions.clone() });
@@ -881,7 +881,7 @@ fn apply_update_to_tracked(tracked: &mut TrackedThread, seq: EventSeq, me: Membe
             && tracked.state.following
             && message.seq > tracked.state.last_read
             && message.author != me
-            && message.kind == MessageKind::Text
+            && message.kind.is_user()
             && tracked.state.unread > 0
         {
             tracked.state.unread -= 1;
@@ -1492,7 +1492,8 @@ mod tests {
         store = Store::new(boot).unwrap();
         assert_eq!(store.unread_threads(), 0);
 
-        let reply = msg(general.id, bob.id, 6, "new reply", Some(root_id));
+        let mut reply = msg(general.id, bob.id, 6, "new reply", Some(root_id));
+        reply.kind = MessageKind::Action;
         store.apply(EventSeq(6), Event::MessagePosted { message: reply.clone(), mentions: Mentions::default(), nonce: None });
         assert_eq!(store.unread_threads(), 1);
         assert_eq!(store.thread_state(root_id).unwrap().unread, 1);

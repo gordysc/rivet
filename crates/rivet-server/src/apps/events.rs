@@ -48,11 +48,12 @@ use rivet_core::apps::{
     EventDeliveryRecord, EventSubscription, GetEvents, GetEventsOutput, MAX_DELIVERY_HISTORY_LIMIT, RemoveEvents, RotateEventsSecret,
     RotatedEventsSecret, SetEvents, SetEventsOutput, SetEventsPaused, TestEvents, TestEventsOutput, normalize_event_types,
 };
+use rivet_core::blocks::Block;
 use rivet_core::channel::ChannelKind;
-use rivet_core::message::MessageKind;
 use rivet_core::workspace::Role;
 use rivet_core::{ApiError, AppEventId, BotAppId, ChannelId, Empty, Event, EventSeq, MemberId, MessageId, WorkspaceId};
 use serde_json::json;
+use sqlx::types::Json;
 use sqlx::{PgConnection, PgPool};
 use subtle::ConstantTimeEq as _;
 use tokio::sync::futures::Notified;
@@ -132,6 +133,20 @@ pub struct AppEventsOptions {
     pub max_workspace_deliveries: usize,
     /// Maximum simultaneous outbound event callbacks for any single app.
     pub max_app_deliveries: usize,
+    /// Total time limit for synchronous slash command, interaction, and modal submission callbacks.
+    pub command_timeout: Duration,
+    /// How long a slash command or interaction `response_url` remains valid.
+    pub response_url_ttl: Duration,
+    /// Maximum number of delayed posts accepted by a single `response_url`.
+    pub response_url_max_uses: u32,
+    /// How long a single-use `trigger_id` remains valid for `views.open`.
+    pub trigger_ttl: Duration,
+    /// How long an open modal remains active before expiring.
+    pub modal_ttl: Duration,
+    /// How long a safely fetched external image attached to an ephemeral message or modal stays available.
+    pub ephemeral_image_ttl: Duration,
+    /// Optional public base URL of this server (no trailing slash) used when formatting `response_url`.
+    pub public_url: Option<String>,
     /// Explicit loopback `(ip, port)` targets permitted for tests only. Always empty in production.
     pub allowed_loopback_targets: Vec<SocketAddr>,
 }
@@ -155,6 +170,13 @@ impl Default for AppEventsOptions {
             max_concurrent_deliveries: 32,
             max_workspace_deliveries: 8,
             max_app_deliveries: 4,
+            command_timeout: Duration::from_secs(3),
+            response_url_ttl: Duration::from_secs(30 * 60),
+            response_url_max_uses: 5,
+            trigger_ttl: Duration::from_secs(30),
+            modal_ttl: Duration::from_secs(30 * 60),
+            ephemeral_image_ttl: Duration::from_secs(60 * 60),
+            public_url: None,
             allowed_loopback_targets: Vec::new(),
         }
     }
@@ -178,7 +200,7 @@ struct DeliveryLimiter {
 
 /// Held concurrency permits for one outbound event delivery; released automatically on drop.
 #[derive(Debug)]
-struct DeliveryPermit {
+pub(super) struct DeliveryPermit {
     /// Global permit (dropped first).
     _global: OwnedSemaphorePermit,
     /// Workspace permit (dropped second).
@@ -338,6 +360,36 @@ impl AppEventsRuntime {
             allowed_loopback_targets: self.options.allowed_loopback_targets.clone(),
         }
     }
+
+    /// Borrows this runtime's configured [`AppEventsOptions`].
+    pub(super) fn options(&self) -> &AppEventsOptions {
+        &self.options
+    }
+
+    /// Borrows the shared rustls [`TlsConnector`] used for outbound app requests.
+    pub(super) fn tls(&self) -> &TlsConnector {
+        &self.tls
+    }
+
+    /// Acquires global, per-workspace, and per-app concurrency permits for one outbound request,
+    /// reusing the same limiter as outgoing event deliveries.
+    pub(super) fn try_acquire(&self, workspace: WorkspaceId, app: BotAppId) -> Option<DeliveryPermit> {
+        self.limiter.try_acquire(workspace, app)
+    }
+
+    /// Builds a [`PostConfig`] sized for synchronous slash command, interaction, and modal
+    /// callbacks with the ~3-second [`AppEventsOptions::command_timeout`] deadline and a 128 KiB
+    /// response cap (room for a 64 KiB block payload plus text).
+    pub(super) fn interactive_post_config(&self) -> PostConfig {
+        PostConfig {
+            connect_timeout: self.options.connect_timeout.min(self.options.command_timeout),
+            total_timeout: self.options.command_timeout,
+            max_header_bytes: self.options.max_header_bytes,
+            max_response_bytes: 128 * 1024,
+            fail_on_large_body: true,
+            allowed_loopback_targets: self.options.allowed_loopback_targets.clone(),
+        }
+    }
 }
 
 /// Registers the outgoing app-event RPC methods of [`rivet_core::apps`]. All are denied to bots.
@@ -370,7 +422,7 @@ pub(crate) fn sign_body(secret: &Secret, timestamp: i64, body: &[u8]) -> String 
 
 /// Builds signed HTTP headers (`X-Rivet-Timestamp`, `X-Rivet-Signature`, and optional
 /// `X-Rivet-Event-Id`) for one outbound callback.
-fn build_signed_headers(
+pub(super) fn build_signed_headers(
     secrets: &[Secret],
     timestamp: i64,
     body: &[u8],
@@ -433,7 +485,7 @@ struct SecretRow {
 
 /// Loads all currently active signing secrets for `app_id` at `now` (current first, then previous
 /// when inside its rotation grace window).
-async fn load_active_secrets(app: &App, db: &mut PgConnection, app_id: BotAppId, now: Timestamp) -> Result<Option<Vec<Secret>>> {
+pub(super) async fn load_active_secrets(app: &App, db: &mut PgConnection, app_id: BotAppId, now: Timestamp) -> Result<Option<Vec<Secret>>> {
     let row: Option<SecretRow> = sqlx::query_as(
         "select signing_secret, signing_secret_encrypted, previous_secret, previous_secret_encrypted, previous_expires_at
            from app_event_secrets
@@ -453,6 +505,36 @@ async fn load_active_secrets(app: &App, db: &mut PgConnection, app_id: BotAppId,
         secrets.push(decrypt_secret(app, app_id, AAD_PREVIOUS, &prev, row.previous_secret_encrypted)?);
     }
     Ok(Some(secrets))
+}
+
+/// Ensures `app_id` has an active signing secret in `app_event_secrets`, creating one inside the
+/// caller's transaction if absent and returning the newly created secret once.
+pub(super) async fn ensure_signing_secret(
+    app: &App,
+    db: &mut PgConnection,
+    workspace: WorkspaceId,
+    app_id: BotAppId,
+    now: Timestamp,
+) -> Result<Option<Secret>> {
+    let has_secret: bool =
+        sqlx::query_scalar("select exists(select from app_event_secrets where app_id = $1)").bind(app_id).fetch_one(&mut *db).await?;
+    if has_secret {
+        return Ok(None);
+    }
+    let fresh = new_token("rves");
+    let (stored, encrypted) = encrypt_secret(app, app_id, AAD_CURRENT, &fresh)?;
+    sqlx::query(
+        "insert into app_event_secrets (app_id, workspace_id, signing_secret, signing_secret_encrypted, rotated_at)
+         values ($1, $2, $3, $4, $5)",
+    )
+    .bind(app_id)
+    .bind(workspace)
+    .bind(&stored)
+    .bind(encrypted)
+    .bind(jiff_sqlx::Timestamp::from(now))
+    .execute(db)
+    .await?;
+    Ok(Some(fresh))
 }
 
 /// Parses an HTTP `Retry-After` header value as either delay-seconds or an RFC 2822 / IMF-fixdate
@@ -648,7 +730,7 @@ async fn verify_url_challenge(
 
 /// Maps a [`FetchFailure`] during URL verification into a safe, plain-English error sentence that
 /// never exposes the URL or resolved IP addresses.
-fn challenge_failure_message(reason: FetchFailure) -> &'static str {
+pub(super) fn challenge_failure_message(reason: FetchFailure) -> &'static str {
     match reason {
         FetchFailure::InvalidUrl => "Enter a valid HTTPS event URL without credentials or a custom port.",
         FetchFailure::DisallowedAddress => "That event URL points to a private or internal address. Use a public HTTPS host.",
@@ -1128,12 +1210,24 @@ async fn remove_events(app: App, actor: Actor, req: RemoveEvents) -> Result<Empt
         .execute(change.db())
         .await?
         .rows_affected();
-    let removed_secret = sqlx::query("delete from app_event_secrets where app_id = $1 and workspace_id = $2")
-        .bind(target.id)
-        .bind(actor.workspace)
-        .execute(change.db())
-        .await?
-        .rows_affected();
+    // Keep the shared signing secret if the app still uses slash commands or an interaction URL.
+    let still_needs_secret: bool = sqlx::query_scalar(
+        "select exists(select 1 from app_commands where app_id = $1)
+             or exists(select 1 from app_interactions where app_id = $1)",
+    )
+    .bind(target.id)
+    .fetch_one(change.db())
+    .await?;
+    let removed_secret = if still_needs_secret {
+        0
+    } else {
+        sqlx::query("delete from app_event_secrets where app_id = $1 and workspace_id = $2")
+            .bind(target.id)
+            .bind(actor.workspace)
+            .execute(change.db())
+            .await?
+            .rows_affected()
+    };
 
     if removed_sub > 0 || removed_secret > 0 {
         record_audit(&mut change, actor.workspace, actor.member, "app.events_removed", "app", Some(target.id.0), json!({}), now).await?;
@@ -1223,6 +1317,7 @@ pub(crate) async fn run_worker(app: App) {
         if now.duration_since(last_sweep) >= SignedDuration::try_from(SECRET_SWEEP_INTERVAL).unwrap_or(SignedDuration::from_secs(600)) {
             last_sweep = now;
             let _ = sweep_expired_previous_secrets(&app, now).await;
+            let _ = super::commands::sweep_expired(&app, now).await;
         }
 
         if ingest_more || (claimed_count > 0 && claimed_count >= room) {
@@ -1412,7 +1507,7 @@ async fn ingest_one_subscription(app: &App, app_id: BotAppId, workspace_id: Work
     let mut dm_check_channels: Vec<ChannelId> = parsed_rows
         .iter()
         .filter_map(|(_, ev)| match ev {
-            Event::MessagePosted { message, .. } if message.kind == MessageKind::Text => Some(message.channel),
+            Event::MessagePosted { message, .. } if message.kind.is_user() => Some(message.channel),
             _ => None,
         })
         .collect();
@@ -1481,7 +1576,7 @@ fn classify_event(
     let mut out = Vec::new();
     match event {
         Event::MessagePosted { message, mentions, .. } => {
-            if message.kind != MessageKind::Text || message.author == bot_member {
+            if !message.kind.is_user() || message.author == bot_member {
                 return out;
             }
             let Some(&kind) = channel_kinds.get(&message.channel) else {
@@ -1729,6 +1824,8 @@ struct LiveMessageRow {
     author_id: MemberId,
     /// Current message text.
     text: String,
+    /// Current message interactive blocks.
+    blocks: Json<Vec<Block>>,
     /// Optional thread root ID.
     thread_id: Option<MessageId>,
     /// Whether a reply also showed in the channel.
@@ -1885,7 +1982,7 @@ async fn build_live_payload(
             AppEventType::MessagePosted | AppEventType::AppMention | AppEventType::DirectMessage,
             Event::MessagePosted { message, mentions, .. },
         ) => {
-            if message.kind != MessageKind::Text || message.author == bot_member {
+            if !message.kind.is_user() || message.author == bot_member {
                 return Ok(None);
             }
             let Some(live) = fetch_live_message(db, workspace_id, message.id, bot_member).await? else {
@@ -2073,7 +2170,7 @@ async fn fetch_live_message(
     bot_member: MemberId,
 ) -> Result<Option<LiveMessageRow>> {
     let row = sqlx::query_as(
-        "select m.id, m.channel_id, m.author_id, m.text, m.thread_id, m.broadcast, m.created_at, m.edited_at,
+        "select m.id, m.channel_id, m.author_id, m.text, m.blocks, m.thread_id, m.broadcast, m.created_at, m.edited_at,
                 c.kind as channel_kind,
                 exists(select from channel_members cm where cm.channel_id = c.id and cm.member_id = $3) as bot_in_channel
            from messages m
@@ -2081,7 +2178,7 @@ async fn fetch_live_message(
           where m.id = $1
             and m.workspace_id = $2
             and m.deleted_at is null
-            and m.kind = 'text'",
+            and m.kind in ('text', 'action')",
     )
     .bind(message_id)
     .bind(workspace_id)
@@ -2098,6 +2195,7 @@ fn into_event_message(live: LiveMessageRow) -> AppEventMessage {
         channel_id: live.channel_id,
         author_id: live.author_id,
         text: live.text,
+        blocks: live.blocks.0,
         thread_id: live.thread_id,
         broadcast: live.broadcast,
         created_at: live.created_at.to_jiff(),

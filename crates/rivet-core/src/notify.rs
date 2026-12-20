@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::channel::{ChannelKind, Membership};
 use crate::event::Mentions;
 use crate::markup::{self, Block, Inline};
-use crate::message::{Message, MessageKind};
+use crate::message::Message;
 use crate::{ApiError, ChannelId, MemberId, MessageId, method};
 
 /// Maximum number of keywords a member may store for one workspace.
@@ -254,7 +254,7 @@ pub enum SilenceReason {
 ///
 /// # Rules
 ///
-/// 1. Deleted messages, non-text messages (joins, leaves, notices), and the reader's own messages
+/// 1. Deleted messages, system messages (joins, leaves, notices), and the reader's own messages
 ///    never notify.
 /// 2. Messages the reader is already viewing (a top-level or broadcast message in the viewed
 ///    channel, or a reply in the viewed thread) stay silent.
@@ -281,7 +281,7 @@ pub fn decide(ctx: &Context<'_>) -> Decision {
     if ctx.message.deleted {
         return Decision::Silent(SilenceReason::Deleted);
     }
-    if ctx.message.kind != MessageKind::Text {
+    if !ctx.message.kind.is_user() {
         return Decision::Silent(SilenceReason::NotText);
     }
     if ctx.message.author == ctx.reader {
@@ -607,6 +607,7 @@ mod tests {
 
     use super::*;
     use crate::EventSeq;
+    use crate::message::MessageKind;
 
     /// Builds a text message in `channel` authored by `author` for decision test cases.
     fn make_message(channel: ChannelId, author: MemberId, text: &str) -> Message {
@@ -616,6 +617,7 @@ mod tests {
             seq: EventSeq(10),
             author,
             text: text.into(),
+            blocks: Vec::new(),
             kind: MessageKind::Text,
             thread: None,
             broadcast: false,
@@ -714,6 +716,13 @@ mod tests {
         let ov_no_everyone = ChannelOverride { level: ChannelLevel::Default, mention_everyone: false };
 
         let cases = [
+            Case {
+                name: "an action in a direct message notifies",
+                channel_kind: ChannelKind::Dm,
+                kind: MessageKind::Action,
+                expected: Decision::Notify(NotifyReason::DirectMessage),
+                ..Case::default()
+            },
             // Unconditional silence filters.
             Case {
                 name: "own message never notifies even with mention and keyword",
@@ -1125,6 +1134,7 @@ mod tests {
             author: bob,
             created_at: Timestamp::UNIX_EPOCH,
             text: "Time to deploy now!".into(),
+            blocks: Vec::new(),
             files: Vec::new(),
         };
         let mut forwarded_only = make_message(channel, bob, "FYI");

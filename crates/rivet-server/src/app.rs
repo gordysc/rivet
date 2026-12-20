@@ -276,6 +276,7 @@ impl App {
             Some(url) => Bus::redis(url.expose()).await.context("couldn't connect to Redis")?,
             None => Bus::local(),
         };
+        let public_url = sso.public_url.clone();
         let options = AppOptions {
             limits: LimitRules::from_config(config),
             mailer,
@@ -289,6 +290,7 @@ impl App {
                 event_log_ttl: Duration::from_secs(u64::from(config.event_log_days).saturating_mul(24 * 60 * 60)),
                 ..ComplianceOptions::default()
             },
+            app_events: AppEventsOptions { public_url, ..AppEventsOptions::default() },
             exports: ExportOptions::from_config(config),
             ..AppOptions::default()
         };

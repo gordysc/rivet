@@ -914,6 +914,7 @@ fn dialogs_block_file_drops_and_pins_render_rich_messages() {
         author: peer,
         created_at: runtime.state.now,
         text: "Forwarded note".into(),
+        blocks: Vec::new(),
         files: vec![forwarded_file],
     }));
     pin_msg.created_at = runtime.state.now;

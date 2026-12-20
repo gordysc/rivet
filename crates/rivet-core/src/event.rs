@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::activity::ActivityItemRef;
 use crate::bookmarks::Bookmark;
 use crate::channel::{Channel, ChannelEntry, Membership};
+use crate::commands::{EphemeralMessage, ModalView};
 use crate::drafts::Draft;
 use crate::emoji::CustomEmoji;
 use crate::group::Group;
@@ -26,8 +27,8 @@ use crate::sections::{BuiltInSection, SectionMeta};
 use crate::thread::ThreadState;
 use crate::workspace::{Member, Workspace};
 use crate::{
-    ApiError, BookmarkId, ChannelId, EmojiId, EventSeq, GroupId, MemberId, MessageId, ReminderId, ScheduledMessageId, ScheduledStatusId,
-    SectionId,
+    ApiError, BookmarkId, ChannelId, EmojiId, EventSeq, GroupId, MemberId, MessageId, ModalId, ReminderId, ScheduledMessageId,
+    ScheduledStatusId, SectionId,
 };
 
 /// Something that changed for good. It's in the workspace's log, at one position.
@@ -380,6 +381,26 @@ pub enum Signal {
         member: MemberId,
         /// Whether they're here now.
         presence: Presence,
+    },
+    /// An ephemeral message visible only to the receiving member. Never stored in history or the log.
+    EphemeralMessage {
+        /// The ephemeral message for this member.
+        message: Box<EphemeralMessage>,
+    },
+    /// An app opened a modal dialog for the receiving member.
+    ModalOpened {
+        /// The newly opened modal view.
+        modal: Box<ModalView>,
+    },
+    /// An app updated an open modal dialog for the receiving member.
+    ModalUpdated {
+        /// The updated modal view.
+        modal: Box<ModalView>,
+    },
+    /// An open modal dialog for the receiving member was closed.
+    ModalClosed {
+        /// The closed modal's ID.
+        modal_id: ModalId,
     },
     /// From a newer server.
     #[serde(other)]

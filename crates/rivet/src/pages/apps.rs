@@ -564,6 +564,8 @@ pub const fn scope_label(scope: BotScope) -> &'static str {
         BotScope::PeopleRead => "Read people",
         BotScope::FilesRead => "Read files",
         BotScope::FilesWrite => "Upload files",
+        BotScope::Commands => "Add slash commands",
+        BotScope::Interactions => "Use buttons and dialogs",
     }
 }
 
@@ -578,6 +580,8 @@ pub const fn scope_sentence(scope: BotScope) -> &'static str {
         BotScope::PeopleRead => "Read workspace member profiles and presence.",
         BotScope::FilesRead => "List, search, and download files in accessible channels.",
         BotScope::FilesWrite => "Upload files and rename or delete the bot's own files.",
+        BotScope::Commands => "Add slash commands to the workspace and receive them when people run them.",
+        BotScope::Interactions => "Receive button presses and dialog answers, and open dialogs for the person who pressed.",
     }
 }
 
@@ -592,6 +596,8 @@ pub const fn scope_key(scope: BotScope) -> &'static str {
         BotScope::PeopleRead => "app-scope-people-read",
         BotScope::FilesRead => "app-scope-files-read",
         BotScope::FilesWrite => "app-scope-files-write",
+        BotScope::Commands => "app-scope-commands",
+        BotScope::Interactions => "app-scope-interactions",
     }
 }
 

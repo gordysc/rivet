@@ -15,7 +15,16 @@ use crate::harness::{PASSWORD, Person, serve};
 /// Posts a reply to `thread` in `channel`.
 async fn reply(person: &Person, channel: ChannelId, thread: MessageId, text: &str) -> Message {
     person
-        .call(Post { channel, text: text.into(), thread: Some(thread), broadcast: false, files: Vec::new(), nonce: Uuid::new_v4() })
+        .call(Post {
+            channel,
+            text: text.into(),
+            thread: Some(thread),
+            broadcast: false,
+            files: Vec::new(),
+            nonce: Uuid::new_v4(),
+            kind: Default::default(),
+            blocks: Vec::new(),
+        })
         .await
         .unwrap()
 }
@@ -103,7 +112,7 @@ async fn auto_follow_rules_and_explicit_unfollow(db: PgPool) {
 
     // Editing a reply to add a direct mention auto-follows Dave.
     assert!(list(&dave).await.threads.is_empty());
-    bob.call(Edit { message: r6.id, text: format!("need <@{}> and <@{}>", ada.member(), dave.member()) }).await.unwrap();
+    bob.call(Edit { message: r6.id, text: format!("need <@{}> and <@{}>", ada.member(), dave.member()), blocks: None }).await.unwrap();
     let dave_list = list(&dave).await;
     assert_eq!(dave_list.threads.len(), 1);
     assert!(dave_list.threads[0].has_mention && dave_list.threads[0].unread > 0);
@@ -435,7 +444,7 @@ async fn unjoined_public_follower_receives_updates_and_reloads_via_get(db: PgPoo
     assert_eq!(entry.replies.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["first draft", "second draft"]);
 
     // Edited reply: Carol gets ThreadUpdated and sees updated text on reload; Bob gets ONLY MessageUpdated.
-    ada.call(Edit { message: r2.id, text: "revised draft".into() }).await.unwrap();
+    ada.call(Edit { message: r2.id, text: "revised draft".into(), blocks: None }).await.unwrap();
     let (_, ev) = carol_ws.event().await;
     assert!(matches!(ev, Event::ThreadUpdated { channel, thread, .. } if channel == design && thread == root.id));
     assert!(matches!(bob_ws.event().await.1, Event::MessageUpdated { message } if message.id == r2.id));
@@ -482,7 +491,7 @@ async fn edited_and_deleted_mentions_notify_only_affected_unread_followers(db: P
     let mut dave_ws = dave.listen().await;
 
     // Editing r4 to add a direct mention of Bob updates Bob's has_mention without notifying Carol or Dave.
-    ada.call(Edit { message: r4.id, text: format!("update for <@{}>", bob.member()) }).await.unwrap();
+    ada.call(Edit { message: r4.id, text: format!("update for <@{}>", bob.member()), blocks: None }).await.unwrap();
     assert!(matches!(bob_ws.event().await.1, Event::MessageUpdated { message } if message.id == r4.id));
     assert!(matches!(
         bob_ws.event().await.1,
@@ -496,7 +505,7 @@ async fn edited_and_deleted_mentions_notify_only_affected_unread_followers(db: P
     }
 
     // Editing r4 to remove Bob's mention clears Bob's has_mention without notifying Carol or Dave.
-    ada.call(Edit { message: r4.id, text: "plain again".into() }).await.unwrap();
+    ada.call(Edit { message: r4.id, text: "plain again".into(), blocks: None }).await.unwrap();
     assert!(matches!(bob_ws.event().await.1, Event::MessageUpdated { message } if message.id == r4.id));
     assert!(matches!(
         bob_ws.event().await.1,
@@ -511,7 +520,7 @@ async fn edited_and_deleted_mentions_notify_only_affected_unread_followers(db: P
     // Marking r4 read means a later edit mentioning Bob no longer sends ThreadUpdated to Bob.
     bob.call(MarkRead { channel: general, thread: root.id, seq: r4.seq }).await.unwrap();
     assert!(matches!(bob_ws.event().await.1, Event::ThreadUpdated { thread, state, .. } if thread == root.id && state.unread == 0));
-    ada.call(Edit { message: r4.id, text: format!("retroactive <@{}>", bob.member()) }).await.unwrap();
+    ada.call(Edit { message: r4.id, text: format!("retroactive <@{}>", bob.member()), blocks: None }).await.unwrap();
     assert!(matches!(bob_ws.event().await.1, Event::MessageUpdated { message } if message.id == r4.id));
     // Bob's channel last_read is behind r4.seq, so he still gets channel MembershipUpdated, but NO ThreadUpdated.
     assert!(matches!(bob_ws.event().await.1, Event::MembershipUpdated { channel, .. } if channel == general));

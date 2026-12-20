@@ -30,7 +30,7 @@ use rivet_core::compliance::{
 };
 use rivet_core::file::{Delete as DeleteFile, Rename as RenameFile};
 use rivet_core::group::Create as CreateGroup;
-use rivet_core::message::{Delete as DeleteMessage, Edit as EditMessage, Forward, Post, React};
+use rivet_core::message::{Delete as DeleteMessage, Edit as EditMessage, Forward, Post, PostKind, React};
 use rivet_core::pins::Add as AddPin;
 use rivet_core::workspace::Role;
 use rivet_core::{ErrorCode, ExportId};
@@ -170,7 +170,30 @@ async fn slack_zip_contents_threads_edits_deletions_reactions_pins_subtypes_and_
 
     // Edited message.
     let edited = owner.post(eng, "first draft").await;
-    owner.call(EditMessage { message: edited.id, text: "second *edited* draft".into() }).await.unwrap();
+    owner.call(EditMessage { message: edited.id, text: "second *edited* draft".into(), blocks: None }).await.unwrap();
+
+    // A `/me` message, and a message with blocks. Only apps may post blocks, so the test stores them
+    // directly instead of building an app.
+    owner
+        .call(Post {
+            channel: eng,
+            text: "waves at the team".into(),
+            thread: None,
+            broadcast: false,
+            nonce: Uuid::new_v4(),
+            files: vec![],
+            kind: PostKind::Action,
+            blocks: vec![],
+        })
+        .await
+        .unwrap();
+    let with_blocks = owner.post(eng, "has a divider").await;
+    sqlx::query("update messages set blocks = $1 where id = $2")
+        .bind(serde_json::json!([{ "type": "divider" }]))
+        .bind(with_blocks.id)
+        .execute(&db)
+        .await
+        .unwrap();
 
     // Standalone deleted message (must be omitted from public export).
     let deleted_solo = owner.post(eng, "disappear completely").await;
@@ -186,6 +209,8 @@ async fn slack_zip_contents_threads_edits_deletions_reactions_pins_subtypes_and_
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: PostKind::Text,
+            blocks: vec![],
         })
         .await
         .unwrap();
@@ -197,6 +222,8 @@ async fn slack_zip_contents_threads_edits_deletions_reactions_pins_subtypes_and_
             broadcast: true,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: PostKind::Text,
+            blocks: vec![],
         })
         .await
         .unwrap();
@@ -211,6 +238,8 @@ async fn slack_zip_contents_threads_edits_deletions_reactions_pins_subtypes_and_
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: PostKind::Text,
+            blocks: vec![],
         })
         .await
         .unwrap();
@@ -315,6 +344,13 @@ async fn slack_zip_contents_threads_edits_deletions_reactions_pins_subtypes_and_
     assert!(edited_out["edited"]["ts"].as_str().is_some());
     assert_eq!(edited_out["edited"]["user"], owner.member().to_string());
 
+    // A `/me` message keeps its subtype, and blocks appear only on the message that has them.
+    let me_out = eng_msgs.iter().find(|m| m["text"] == "waves at the team").unwrap();
+    assert_eq!(me_out["subtype"], "me_message");
+    assert!(me_out.get("blocks").is_none());
+    let blocks_out = eng_msgs.iter().find(|m| m["text"] == "has a divider").unwrap();
+    assert_eq!(blocks_out["blocks"], serde_json::json!([{ "type": "divider" }]));
+
     // Deleted standalone message is absent; deleted thread root is a tombstone.
     assert!(!eng_msgs.iter().any(|m| m["text"].as_str().unwrap().contains("disappear completely")));
     assert!(!eng_msgs.iter().any(|m| m["text"].as_str().unwrap().contains("tombstone original text")));
@@ -413,7 +449,7 @@ async fn private_conversations_and_legal_hold_content_require_owner_and_explicit
     owner.call(CreateHold { name: "Hold 2".into(), reason: "Deal review".into(), target: HoldTarget::Channel(doomed_ch) }).await.unwrap();
 
     let held_edit = owner.post(general, "original held version").await;
-    owner.call(EditMessage { message: held_edit.id, text: "revised public version".into() }).await.unwrap();
+    owner.call(EditMessage { message: held_edit.id, text: "revised public version".into(), blocks: None }).await.unwrap();
 
     let held_file = owner.upload("evidence.txt", b"preserved-file-bytes".to_vec()).await;
     let held_del = owner
@@ -424,6 +460,8 @@ async fn private_conversations_and_legal_hold_content_require_owner_and_explicit
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![held_file.id],
+            kind: PostKind::Text,
+            blocks: vec![],
         })
         .await
         .unwrap();
@@ -558,6 +596,8 @@ async fn files_metadata_only_vs_bundled_and_no_secrets_in_archive(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![file.id],
+            kind: PostKind::Text,
+            blocks: vec![],
         })
         .await
         .unwrap();
@@ -673,6 +713,8 @@ async fn odd_channel_and_file_names_never_escape_their_folder(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![f1.id],
+            kind: PostKind::Text,
+            blocks: vec![],
         })
         .await
         .unwrap();
@@ -684,6 +726,8 @@ async fn odd_channel_and_file_names_never_escape_their_folder(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![f2.id],
+            kind: PostKind::Text,
+            blocks: vec![],
         })
         .await
         .unwrap();
@@ -695,6 +739,8 @@ async fn odd_channel_and_file_names_never_escape_their_folder(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![f3.id],
+            kind: PostKind::Text,
+            blocks: vec![],
         })
         .await
         .unwrap();
@@ -988,6 +1034,8 @@ async fn held_mid_export_changes_standalone_deleted_files_and_deleted_held_paren
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![standalone_file.id],
+            kind: PostKind::Text,
+            blocks: vec![],
         })
         .await
         .unwrap();
@@ -1003,6 +1051,8 @@ async fn held_mid_export_changes_standalone_deleted_files_and_deleted_held_paren
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: PostKind::Text,
+            blocks: vec![],
         })
         .await
         .unwrap();
@@ -1015,13 +1065,13 @@ async fn held_mid_export_changes_standalone_deleted_files_and_deleted_held_paren
 
     // Advance clock past `snapshot_at` and perform edits/deletes while the export is queued.
     clock.advance(Duration::from_secs(5));
-    owner.call(EditMessage { message: mid_msg.id, text: "edited during export".into() }).await.unwrap();
+    owner.call(EditMessage { message: mid_msg.id, text: "edited during export".into(), blocks: None }).await.unwrap();
     owner.call(DeleteMessage { message: mid_msg.id }).await.unwrap();
     owner.call(DeleteFile { file: standalone_file.id }).await.unwrap();
 
     // Post, edit, and delete a NEW message AFTER `exports.start` — must NOT leak into the export.
     let post_snapshot = owner.post(general, "brand new after start").await;
-    owner.call(EditMessage { message: post_snapshot.id, text: "brand new edited after start".into() }).await.unwrap();
+    owner.call(EditMessage { message: post_snapshot.id, text: "brand new edited after start".into(), blocks: None }).await.unwrap();
     owner.call(DeleteMessage { message: post_snapshot.id }).await.unwrap();
 
     assert_eq!(process_next_export(&app).await.unwrap(), Some(job.id));

@@ -7,7 +7,7 @@ use rivet_core::admin::Deactivate;
 use rivet_core::apps::{BotScope, Create as CreateApp, CreateToken};
 use rivet_core::channel::{Create as CreateChannel, Delete as DeleteChannel, Invite, Join, Leave, Remove};
 use rivet_core::group::{Create as CreateGroup, SetMembers as SetGroupMembers};
-use rivet_core::message::{Delete, Edit, Message, Post, React};
+use rivet_core::message::{Delete, Edit, Message, Post, PostKind, React};
 use rivet_core::thread::{Follow, Unfollow};
 use rivet_core::workspace::Role;
 use rivet_core::{ChannelId, ErrorCode, Event, EventSeq, MessageId};
@@ -31,7 +31,16 @@ async fn next_activity_updated(gw: &mut Gateway) -> (EventSeq, EventSeq, i64, Op
 /// Posts a reply to `thread` in `channel`.
 async fn reply(person: &Person, channel: ChannelId, thread: MessageId, text: &str) -> Message {
     person
-        .call(Post { channel, text: text.into(), thread: Some(thread), broadcast: false, files: Vec::new(), nonce: Uuid::new_v4() })
+        .call(Post {
+            channel,
+            text: text.into(),
+            thread: Some(thread),
+            broadcast: false,
+            files: Vec::new(),
+            nonce: Uuid::new_v4(),
+            kind: PostKind::Text,
+            blocks: vec![],
+        })
         .await
         .unwrap()
 }
@@ -304,7 +313,7 @@ async fn deleted_and_edited_messages_and_deactivated_people_leave_no_activity(db
     assert_eq!(bob.boot().await.unread_activity, 1);
 
     // Editing m2 to remove Bob's mention removes it from Bob's activity feed too.
-    ada.call(Edit { message: m2.id, text: "plain update without mention".into() }).await.unwrap();
+    ada.call(Edit { message: m2.id, text: "plain update without mention".into(), blocks: None }).await.unwrap();
     assert!(bob.call(List::default()).await.unwrap().items.is_empty());
     assert_eq!(bob.boot().await.unread_activity, 0);
 
@@ -462,7 +471,7 @@ async fn edit_adding_at_channel_notifies_each_member_with_their_exact_unread_cou
     let mut gw_dave = dave.listen().await;
 
     // Editing `target` to add `@channel` must deliver exact per-member unread counts in bulk.
-    ada.call(Edit { message: target.id, text: "<!channel> release notes live".into() }).await.unwrap();
+    ada.call(Edit { message: target.id, text: "<!channel> release notes live".into(), blocks: None }).await.unwrap();
 
     let (_, _, bob_unread, _) = next_activity_updated(&mut gw_bob).await;
     let (_, _, carol_unread, _) = next_activity_updated(&mut gw_carol).await;

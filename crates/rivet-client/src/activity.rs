@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use rivet_core::activity::{ActivityItem, ActivityItemRef, ActivityKind, ListOutput, MAX_EXCERPT_CHARS, MAX_UNREAD_COUNT, MarkReadOutput};
 use rivet_core::channel::{Channel, ChannelEntry};
 use rivet_core::event::Mentions;
-use rivet_core::message::{Message, MessageKind};
+use rivet_core::message::Message;
 use rivet_core::{ChannelId, EventSeq, MemberId, MessageId};
 
 /// The last server snapshot of one row, with any later edits applied.
@@ -163,7 +163,7 @@ impl ActivityStore {
         mentions: &Mentions,
         following_thread: bool,
     ) -> (bool, bool) {
-        if message.author == me || message.kind != MessageKind::Text {
+        if message.author == me || !message.kind.is_user() {
             return (false, false);
         }
         let is_mention = mentions.includes(me);

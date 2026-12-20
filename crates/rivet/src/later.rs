@@ -166,6 +166,7 @@ impl ForwardSource {
                 author: message.author,
                 created_at: message.created_at,
                 text: message.text.clone(),
+                blocks: message.blocks.clone(),
                 files: message.files.clone(),
             },
         };

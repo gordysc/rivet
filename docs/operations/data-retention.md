@@ -42,13 +42,17 @@ A legal hold targets one member or one channel and carries a name and a reason. 
 
 While an active hold covers a message, Rivet preserves the content before any change removes it:
 
-- **Edits:** Rivet saves the earlier message text in `preserved_messages` before it writes the new text.
+- **Edits** preserve the earlier text, blocks, and block images before Rivet writes the changes.
 - **Deletes:** A member or admin delete hides the message from everyone as usual, and Rivet copies the message and its files into `preserved_messages` and `preserved_files`.
 - **Retention:** Expired messages leave the live channel on schedule, and Rivet copies the message and its files into the hold vault first.
 - **Channel deletes:** Before an admin deletes a channel, Rivet copies every covered message and file into the hold vault.
 - **File deletes:** A file delete hides a covered file from normal downloads, and Rivet keeps the stored bytes in object storage.
 
 Owners inspect preserved messages and files through `holds.items` and download held file bytes through `/holds/{hold}/files/{file}`. Normal endpoints never return held copies.
+
+The file list includes uploaded and proxied images from message blocks and forwarded blocks.
+For a proxied image, the file ID matches the ID in `/apps/images/{id}`.
+Releasing a hold keeps bytes that a live message or forward still needs.
 
 ### Release of a hold
 

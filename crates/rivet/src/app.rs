@@ -2045,7 +2045,16 @@ impl App {
             home.manual_unread.remove(&place.channel);
         }
         let nonce = Uuid::new_v4();
-        let post = Post { channel: place.channel, text, thread: place.thread, broadcast, nonce, files: file_ids };
+        let post = Post {
+            channel: place.channel,
+            text,
+            thread: place.thread,
+            broadcast,
+            nonce,
+            files: file_ids,
+            kind: Default::default(),
+            blocks: Vec::new(),
+        };
         home.attach.record_pending(nonce, files);
         home.store.post_started(&post, now);
         if let Some(transcript) = home.transcript_at(place) {
@@ -2081,7 +2090,16 @@ impl App {
             home.store.post_retried(nonce);
             match pending {
                 Some(_) => None,
-                None => Some(Post { channel: place.channel, text, thread: place.thread, broadcast: false, nonce, files: attach_files }),
+                None => Some(Post {
+                    channel: place.channel,
+                    text,
+                    thread: place.thread,
+                    broadcast: false,
+                    nonce,
+                    files: attach_files,
+                    kind: Default::default(),
+                    blocks: Vec::new(),
+                }),
             }
         };
         self.cache_pending_send(nonce);
@@ -2150,9 +2168,7 @@ impl App {
             let me = home.store.me().id;
             let timeline = place.thread.map_or_else(|| home.store.timeline(place.channel), |t| home.store.thread(t))?;
             timeline.items().iter().rev().find_map(|item| match item {
-                Item::Message(message) if message.author == me && !message.deleted && message.kind == MessageKind::Text => {
-                    Some(message.clone())
-                }
+                Item::Message(message) if message.author == me && !message.deleted && message.kind.is_user() => Some(message.clone()),
                 _ => None,
             })
         });

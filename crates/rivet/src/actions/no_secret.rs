@@ -14,6 +14,11 @@ use rivet_core::activity::{
     ActivityFilter, ActivityItem, ActivityItemRef, ActivityKind, ListOutput as ActivityListOutput, MarkReadOutput, MentionKind,
 };
 use rivet_core::apps::{BotApp, BotScope, BotTokenInfo, ListOutput as AppsListOutput, TokenList, WebhookInfo, WebhookList};
+use rivet_core::blocks::{
+    ActionElement, Block, BlockImage, ButtonElement, ButtonStyle, ChannelSelectElement, CheckboxesElement, ConfirmDialog, ContextElement,
+    DatePickerElement, InputElement, MemberSelectElement, OverflowElement, OverflowOption, PlainTextInputElement, RadioButtonsElement,
+    SectionAccessory, SelectOption, StaticSelectElement, TextObject, TimePickerElement,
+};
 use rivet_core::channel::{
     BrowseEntry, BrowseFilter, BrowseOutput, Channel, ChannelEntry, ChannelKind, MembersOutput as ChannelMembersOutput, Membership,
 };
@@ -98,14 +103,14 @@ pub(crate) use impl_no_secret;
 
 /// Checks each variant and its payload so an enum cannot hide a secret inside a struct.
 macro_rules! check_enum {
-    ($ty:ident { $($variant:ident $(($payload:ident))? $({ $field:ident })?),+ $(,)? }) => {
+    ($ty:ident { $($variant:ident $(($payload:ident))? $({ $($field:ident),+ })?),+ $(,)? }) => {
         impl NoSecret for $ty {}
         /// Rust checks the match even though the app never calls this function.
         const _: fn(&$ty) = |value| {
             match value {
-                $($ty::$variant $(($payload))? $({ $field })? => {
+                $($ty::$variant $(($payload))? $({ $($field),+ })? => {
                     $(check($payload);)?
-                    $(check($field);)?
+                    $($(check($field);)+)?
                 })+
             }
         };
@@ -219,11 +224,34 @@ impl_no_secret!(BrowseEntry { channel, joined });
 impl_no_secret!(BrowseOutput { channels, next });
 impl_no_secret!(ChannelMembersOutput { members, next });
 
+// Blocks that apps draw in a message.
+check_enum!(TextObject { PlainText { text, emoji }, Mrkdwn { text, verbatim }, Unknown });
+check_enum!(ButtonStyle { Default, Primary, Danger, Unknown });
+impl_no_secret!(ConfirmDialog { title, text, confirm, deny, style });
+impl_no_secret!(SelectOption { text, value, description });
+impl_no_secret!(OverflowOption { text, value, url });
+impl_no_secret!(BlockImage { image_url, file_id, image, alt_text });
+impl_no_secret!(ButtonElement { action_id, text, value, url, style, confirm });
+impl_no_secret!(StaticSelectElement { action_id, placeholder, options, initial_option, confirm });
+impl_no_secret!(MemberSelectElement { action_id, placeholder, initial_member, confirm });
+impl_no_secret!(ChannelSelectElement { action_id, placeholder, initial_channel, confirm });
+impl_no_secret!(OverflowElement { action_id, options, confirm });
+impl_no_secret!(DatePickerElement { action_id, placeholder, initial_date, confirm });
+impl_no_secret!(TimePickerElement { action_id, placeholder, initial_time, confirm });
+impl_no_secret!(CheckboxesElement { action_id, options, initial_options, confirm });
+impl_no_secret!(RadioButtonsElement { action_id, options, initial_option, confirm });
+impl_no_secret!(PlainTextInputElement { action_id, placeholder, initial_value, multiline, min_length, max_length });
+check_enum!(SectionAccessory { Button(value), StaticSelect(value), MemberSelect(value), ChannelSelect(value), Overflow(value), DatePicker(value), TimePicker(value), Checkboxes(value), RadioButtons(value), Image(value), Unknown });
+check_enum!(ActionElement { Button(value), StaticSelect(value), MemberSelect(value), ChannelSelect(value), Overflow(value), DatePicker(value), TimePicker(value), Checkboxes(value), RadioButtons(value), Unknown });
+check_enum!(ContextElement { PlainText { text, emoji }, Mrkdwn { text, verbatim }, Image(value), Unknown });
+check_enum!(InputElement { PlainTextInput(value), StaticSelect(value), MemberSelect(value), ChannelSelect(value), DatePicker(value), TimePicker(value), Checkboxes(value), RadioButtons(value), Unknown });
+check_enum!(Block { Section { block_id, text, fields, accessory }, Header { block_id, text }, Divider { block_id }, Context { block_id, elements }, Image { block_id, image, title }, Actions { block_id, elements }, Input { block_id, label, element, hint, optional, dispatch_action }, Unknown });
+
 check_enum!(Anchor { Latest, Before(value), After(value), Around(value) });
-check_enum!(MessageKind { Text, Joined, Left, Notice });
+check_enum!(MessageKind { Text, Action, Joined, Left, Notice });
 impl_no_secret!(Reaction { emoji, members });
 impl_no_secret!(ThreadSummary { count, last_seq, last_at, members });
-impl_no_secret!(Forwarded { message, channel, author, created_at, text, files });
+impl_no_secret!(Forwarded { message, channel, author, created_at, text, files, blocks });
 impl_no_secret!(LinkPreview { url, site_name, title, description, image, image_width, image_height });
 impl_no_secret!(MessageExpansion { source, url, message, channel, channel_name, author, created_at, text });
 impl_no_secret!(Message {
@@ -240,6 +268,7 @@ impl_no_secret!(Message {
     files,
     previews,
     forwarded,
+    blocks,
     created_at,
     edited_at,
     deleted
@@ -369,7 +398,17 @@ check_enum!(ChannelLevel { Default, All, Mentions, Nothing });
 impl_no_secret!(ChannelOverride { level, mention_everyone });
 impl_no_secret!(NotificationPreferences { level, thread_replies, keywords, show_preview, sound });
 
-check_enum!(BotScope { ChannelsRead, MessagesRead, MessagesWrite, ReactionsWrite, PeopleRead, FilesRead, FilesWrite });
+check_enum!(BotScope {
+    ChannelsRead,
+    MessagesRead,
+    MessagesWrite,
+    ReactionsWrite,
+    PeopleRead,
+    FilesRead,
+    FilesWrite,
+    Commands,
+    Interactions
+});
 impl_no_secret!(BotApp { id, name, description, bot_member, created_by, scopes, enabled, created_at, updated_at });
 impl_no_secret!(AppsListOutput { apps });
 impl_no_secret!(BotTokenInfo { id, app, name, created_by, created_at, last_used_at, revoked_at });

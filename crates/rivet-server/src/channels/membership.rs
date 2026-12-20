@@ -268,7 +268,7 @@ pub(super) async fn mark_read(app: App, actor: Actor, req: MarkRead) -> Result<M
 pub(super) async fn mark_unread(app: App, actor: Actor, req: MarkUnread) -> Result<Membership> {
     let (mut change, actor) = Change::begin(&app, actor).await?;
     let message = messages::find(change.db(), &actor, req.message).await?;
-    if message.kind != MessageKind::Text {
+    if !message.kind.is_user() {
         return Err(ApiError::invalid("Only regular messages can be marked unread.").into());
     }
     if message.thread.is_some() && !message.broadcast {

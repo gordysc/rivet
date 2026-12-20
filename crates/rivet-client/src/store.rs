@@ -16,7 +16,7 @@ use rivet_core::event::{Mentions, Presence, Signal};
 use rivet_core::group::Group;
 use rivet_core::links::{LinkPreview, MessageExpansion, message_links};
 use rivet_core::member::{self, DndSchedule, Member, ScheduledStatus, Status};
-use rivet_core::message::{Anchor, Forwarded, History, HistoryOutput, Message, MessageKind, Post, Reaction};
+use rivet_core::message::{Anchor, Forwarded, History, HistoryOutput, Message, Post, Reaction};
 use rivet_core::notify;
 use rivet_core::pins::{self, Pin};
 use rivet_core::reminders::{self, Reminder};
@@ -714,6 +714,7 @@ impl MemberPatch {
 
 /// One entry in a [`Timeline`]: either a message from the server or one still being sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(clippy::large_enum_variant, reason = "nearly every timeline item is a confirmed message")]
 pub enum Item {
     /// Confirmed by the server.
     Message(Message),
@@ -1622,7 +1623,7 @@ impl Store {
     #[must_use]
     pub fn can_edit_message(&self, message: &Message, now: Timestamp) -> bool {
         message.author == self.me.id
-            && message.kind == MessageKind::Text
+            && message.kind.is_user()
             && !message.deleted
             && self.workspace.settings.message_edit_window.allows(message.created_at, now)
     }
@@ -1961,7 +1962,11 @@ impl Store {
                     }
                 }
             }
-            Signal::Unknown => {}
+            Signal::EphemeralMessage { .. }
+            | Signal::ModalOpened { .. }
+            | Signal::ModalUpdated { .. }
+            | Signal::ModalClosed { .. }
+            | Signal::Unknown => {}
         }
     }
 
@@ -5563,9 +5568,8 @@ impl Store {
             }
         }
 
-        // Only text messages advance `last_seq`, count as mentions, or notify; joins, leaves and
-        // notices never make a channel unread.
-        if message.kind == MessageKind::Text
+        // Text and actions advance the read cursor. Channel notices stay out of unread counts.
+        if message.kind.is_user()
             && let Some(entry) = self.channels.get_mut(&message.channel)
         {
             let channel = message.channel;
@@ -6312,7 +6316,7 @@ impl Store {
             let found = timeline.confirmed_messages().find(|msg| {
                 !matched_ids.contains(&msg.id)
                     && msg.author == self.me.id
-                    && msg.kind == MessageKind::Text
+                    && msg.kind.is_user()
                     && msg.channel == channel
                     && msg.thread == post_thread
                     && msg.seq > started_seq
@@ -6768,7 +6772,7 @@ mod tests {
     //! Unit tests for [`Store`] event application, timeline paging, and optimistic sends.
 
     use rivet_core::channel::{Channel, ChannelKind, Membership};
-    use rivet_core::message::ThreadSummary;
+    use rivet_core::message::{MessageKind, ThreadSummary};
     use rivet_core::samples;
     use rivet_core::workspace::Role;
 
@@ -6901,7 +6905,16 @@ mod tests {
 
         // Case 1: post_started -> HTTP post_finished -> gateway Event::MessagePosted.
         let nonce1 = Uuid::new_v4();
-        let post1 = Post { channel: general, text: "hello".into(), thread: None, broadcast: false, nonce: nonce1, files: Vec::new() };
+        let post1 = Post {
+            channel: general,
+            text: "hello".into(),
+            thread: None,
+            broadcast: false,
+            nonce: nonce1,
+            files: Vec::new(),
+            kind: Default::default(),
+            blocks: Vec::new(),
+        };
         store.post_started(&post1, ts(10));
         assert_eq!(texts(store.timeline(general).unwrap()), ["pending:hello"]);
 
@@ -6916,7 +6929,16 @@ mod tests {
 
         // Case 2: post_started -> gateway Event::MessagePosted -> HTTP post_finished (reverse order).
         let nonce2 = Uuid::new_v4();
-        let post2 = Post { channel: general, text: "world".into(), thread: None, broadcast: false, nonce: nonce2, files: Vec::new() };
+        let post2 = Post {
+            channel: general,
+            text: "world".into(),
+            thread: None,
+            broadcast: false,
+            nonce: nonce2,
+            files: Vec::new(),
+            kind: Default::default(),
+            blocks: Vec::new(),
+        };
         store.post_started(&post2, ts(11));
         assert_eq!(texts(store.timeline(general).unwrap()), ["hello", "pending:world"]);
 
@@ -6945,7 +6967,16 @@ mod tests {
         );
 
         let nonce = Uuid::new_v4();
-        let post = Post { channel: general, text: "retry me".into(), thread: None, broadcast: false, nonce, files: Vec::new() };
+        let post = Post {
+            channel: general,
+            text: "retry me".into(),
+            thread: None,
+            broadcast: false,
+            nonce,
+            files: Vec::new(),
+            kind: Default::default(),
+            blocks: Vec::new(),
+        };
         store.post_started(&post, ts(10));
         assert_eq!(texts(store.timeline(general).unwrap()), ["pending:retry me"]);
 
@@ -7333,7 +7364,16 @@ mod tests {
 
         // Pending post started before page loads still appears once Latest page is added.
         let nonce = Uuid::new_v4();
-        let post = Post { channel: target_channel, text: "early".into(), thread: None, broadcast: false, nonce, files: Vec::new() };
+        let post = Post {
+            channel: target_channel,
+            text: "early".into(),
+            thread: None,
+            broadcast: false,
+            nonce,
+            files: Vec::new(),
+            kind: Default::default(),
+            blocks: Vec::new(),
+        };
         store.post_started(&post, ts(11));
         store.add_page(
             History { channel: target_channel, thread: None, from: Anchor::Latest, limit: 20 },
@@ -7456,9 +7496,20 @@ mod tests {
         assert!(store2.timeline(general2).is_none());
     }
 
+    /// A direct action counts as an unread message and requests a notification.
+    #[test]
+    fn action_notifies_in_direct_messages() {
+        let (mut store, _, bob, _, dm) = fixture();
+        let mut message = msg(dm, bob.id, 6, "");
+        message.kind = MessageKind::Action;
+        let applied = store.apply(EventSeq(6), Event::MessagePosted { message, mentions: Mentions::default(), nonce: None });
+        assert!(applied.notify.is_some());
+        assert_eq!(store.unread(dm), Unread { has_unread: true, mentions: 1 });
+    }
+
     /// Checks that system messages never advance unread state or trigger notifications.
     #[test]
-    fn non_text_messages_do_not_make_channel_unread_or_notify() {
+    fn system_messages_do_not_make_channel_unread_or_notify() {
         let (mut store, me, bob, general, dm) = fixture();
         for (i, kind) in [MessageKind::Joined, MessageKind::Left, MessageKind::Notice].into_iter().enumerate() {
             let seq = 6 + i as i64;
@@ -7621,7 +7672,16 @@ mod tests {
         );
 
         let nonce = Uuid::new_v4();
-        let post = Post { channel: general, text: "ephemeral".into(), thread: None, broadcast: false, nonce, files: Vec::new() };
+        let post = Post {
+            channel: general,
+            text: "ephemeral".into(),
+            thread: None,
+            broadcast: false,
+            nonce,
+            files: Vec::new(),
+            kind: Default::default(),
+            blocks: Vec::new(),
+        };
         store.post_started(&post, ts(6));
 
         // Confirmed over gateway at seq 6, then deleted at seq 7.
@@ -8313,7 +8373,16 @@ mod tests {
         let dm_nonce = Uuid::new_v4();
 
         old.post_started(
-            &Post { channel: general, text: "still failed".into(), thread: None, broadcast: false, nonce: failed_nonce, files: Vec::new() },
+            &Post {
+                channel: general,
+                text: "still failed".into(),
+                thread: None,
+                broadcast: false,
+                nonce: failed_nonce,
+                files: Vec::new(),
+                kind: Default::default(),
+                blocks: Vec::new(),
+            },
             ts(10),
         );
         old.post_failed(failed_nonce, ApiError::new(ErrorCode::Unreachable, "offline"));
@@ -8325,6 +8394,8 @@ mod tests {
                 broadcast: false,
                 nonce: landed_nonce,
                 files: Vec::new(),
+                kind: Default::default(),
+                blocks: Vec::new(),
             },
             ts(11),
         );
@@ -8337,11 +8408,22 @@ mod tests {
                 broadcast: false,
                 nonce: inflight_nonce,
                 files: Vec::new(),
+                kind: Default::default(),
+                blocks: Vec::new(),
             },
             ts(12),
         );
         old.post_started(
-            &Post { channel: dm, text: "lost channel".into(), thread: None, broadcast: false, nonce: dm_nonce, files: Vec::new() },
+            &Post {
+                channel: dm,
+                text: "lost channel".into(),
+                thread: None,
+                broadcast: false,
+                nonce: dm_nonce,
+                files: Vec::new(),
+                kind: Default::default(),
+                blocks: Vec::new(),
+            },
             ts(13),
         );
 
@@ -9109,7 +9191,16 @@ mod tests {
         let nonce = Uuid::new_v4();
         let file = FileId::new();
         store.post_started(
-            &Post { channel: general, text: "broadcast reply".into(), thread: Some(root), broadcast: true, nonce, files: vec![file] },
+            &Post {
+                channel: general,
+                text: "broadcast reply".into(),
+                thread: Some(root),
+                broadcast: true,
+                nonce,
+                files: vec![file],
+                kind: Default::default(),
+                blocks: Vec::new(),
+            },
             ts(10),
         );
         let info = store.pending_send(nonce).expect("pending send tracked");
@@ -9464,6 +9555,7 @@ mod tests {
             created_at: ts(4),
             text: format!("<!here> <@{}> secret note", me.id),
             files: vec![file],
+            blocks: Vec::new(),
         }));
 
         // Mentions inside `forwarded.text` do not arrive in `mentions` and must not notify or increment unreads.

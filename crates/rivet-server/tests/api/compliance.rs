@@ -17,7 +17,7 @@ use rivet_core::compliance::{
 };
 use rivet_core::event::ServerFrame;
 use rivet_core::file::Delete as DeleteFile;
-use rivet_core::message::{Anchor, Delete as DeleteMessage, Edit as EditMessage, Forward, History, Post, React};
+use rivet_core::message::{Anchor, Delete as DeleteMessage, Edit as EditMessage, Forward, History, Post, PostKind, React};
 use rivet_core::method::WORKSPACE_HEADER;
 use rivet_core::pins::{Add as AddPin, List as ListPins};
 use rivet_core::saved::{List as ListSaved, Save as SaveMessage, SavedState};
@@ -207,6 +207,8 @@ async fn expired_messages_leave_activity_and_its_unread_count(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: PostKind::Text,
+            blocks: vec![],
         })
         .await
         .unwrap();
@@ -252,6 +254,8 @@ async fn files_shared_twice_stay_until_last_reference_expires(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![uploaded.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -309,6 +313,8 @@ async fn thread_with_old_root_and_new_replies_tombstones_then_purges(db: PgPool)
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![attached.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -326,6 +332,8 @@ async fn thread_with_old_root_and_new_replies_tombstones_then_purges(db: PgPool)
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -455,10 +463,12 @@ async fn legal_hold_beats_retention_edits_and_deletes_then_cleans_up_on_release(
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![file.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
-    bob.call(EditMessage { message: edited_then_deleted.id, text: "version-two-secret".into() }).await.unwrap();
+    bob.call(EditMessage { message: edited_then_deleted.id, text: "version-two-secret".into(), blocks: None }).await.unwrap();
     bob.call(DeleteMessage { message: edited_then_deleted.id }).await.unwrap();
 
     // Normal endpoints hide the deleted message and file from everyone (even the owner).
@@ -580,6 +590,8 @@ async fn guest_member_and_admin_refused_appropriately(db: PgPool) {
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![uploaded.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -637,7 +649,7 @@ async fn no_text_survives_in_any_table_including_events_after_removal(db: PgPool
     let canary_sched = "CANARY_SCHEDULED_PHRASE_24680";
 
     let msg = owner.post(general, canary_v1).await;
-    owner.call(EditMessage { message: msg.id, text: canary_v2.into() }).await.unwrap();
+    owner.call(EditMessage { message: msg.id, text: canary_v2.into(), blocks: None }).await.unwrap();
     owner.call(AddPin { message: msg.id }).await.unwrap();
     owner.call(SaveMessage { message: msg.id, due_at: None }).await.unwrap();
     owner.call(React { message: msg.id, emoji: "fire".into(), on: true }).await.unwrap();
@@ -818,6 +830,8 @@ async fn bots_and_webhooks_follow_retention_holds_and_scoped_purged_events(db: P
             broadcast: false,
             nonce: Uuid::new_v4(),
             files: vec![bot_file.id],
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -845,7 +859,7 @@ async fn bots_and_webhooks_follow_retention_holds_and_scoped_purged_events(db: P
     assert_eq!(get_hold_file(&full_bot, bot_hold.id, bot_file.id).await.status(), reqwest::StatusCode::FORBIDDEN);
 
     // Bot edits and deletes its message while under hold: both versions and the file are preserved.
-    full_bot.call(EditMessage { message: bot_msg.id, text: "bot-v2-canary".into() }).await.unwrap();
+    full_bot.call(EditMessage { message: bot_msg.id, text: "bot-v2-canary".into(), blocks: None }).await.unwrap();
     full_bot.call(DeleteMessage { message: bot_msg.id }).await.unwrap();
 
     // Create an incoming webhook for `full_app` and post a message through it.
@@ -1015,6 +1029,8 @@ async fn unjoined_public_thread_follower_notified_on_tombstone_and_read_reply_pu
             broadcast: false,
             files: Vec::new(),
             nonce: Uuid::now_v7(),
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1062,6 +1078,8 @@ async fn unjoined_public_thread_follower_notified_on_tombstone_and_read_reply_pu
             broadcast: false,
             files: Vec::new(),
             nonce: Uuid::now_v7(),
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1125,6 +1143,8 @@ async fn reconnect_from_before_tombstoned_root_replays_empty_tombstone(db: PgPoo
             broadcast: false,
             files: Vec::new(),
             nonce: Uuid::now_v7(),
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();
@@ -1143,6 +1163,8 @@ async fn reconnect_from_before_tombstoned_root_replays_empty_tombstone(db: PgPoo
             broadcast: false,
             files: Vec::new(),
             nonce: Uuid::now_v7(),
+            kind: Default::default(),
+            blocks: Vec::new(),
         })
         .await
         .unwrap();

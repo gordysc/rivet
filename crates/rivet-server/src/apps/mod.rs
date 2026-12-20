@@ -1,6 +1,10 @@
 //! Workspace apps, their bot users, scoped bot tokens, incoming webhooks, and outgoing event
 //! subscriptions.
 
+/// Server-side block validation, safe external image proxying, and authorized image serving.
+pub(crate) mod blocks;
+/// Slash commands, interactive message actions, response URLs, modals, and ephemeral messages.
+pub(crate) mod commands;
 /// Outgoing signed app event subscriptions, URL challenges, ordered delivery queue, and worker.
 mod events;
 /// Incoming webhook HTTP handler (`POST /hooks/{id}/{secret}`) and Slack payload conversion.
@@ -46,12 +50,13 @@ pub fn routes(rpc: Rpc) -> Rpc {
         .on(list_webhooks)
         .on(rotate_webhook)
         .on(revoke_webhook);
-    events::routes(rpc)
+    let rpc = events::routes(rpc);
+    commands::routes(rpc)
 }
 
-/// The plain HTTP routes for incoming webhooks.
+/// The plain HTTP routes for incoming webhooks, delayed app response URLs, and proxied block images.
 pub fn http_routes() -> Router<App> {
-    webhook::http_routes()
+    webhook::http_routes().merge(commands::http_routes()).merge(blocks::http_routes())
 }
 
 /// One row read from `apps`.
@@ -796,12 +801,15 @@ mod tests {
             ("messages.forward", BotScope::MessagesWrite),
             ("messages.history", BotScope::MessagesRead),
             ("messages.post", BotScope::MessagesWrite),
+            ("messages.postEphemeral", BotScope::MessagesWrite),
             ("messages.react", BotScope::ReactionsWrite),
             ("pins.list", BotScope::MessagesRead),
             ("search.files", BotScope::FilesRead),
             ("search.messages", BotScope::MessagesRead),
             ("threads.get", BotScope::MessagesRead),
             ("threads.list", BotScope::MessagesRead),
+            ("views.open", BotScope::Interactions),
+            ("views.update", BotScope::Interactions),
         ];
         assert_eq!(allowed, expected, "every method open to bots must be reviewed and listed explicitly");
 
@@ -814,12 +822,15 @@ mod tests {
                 "accounts.",
                 "apps.",
                 "audit.",
+                "commands.",
                 "drafts.",
                 "exports.",
                 "groups.",
                 "holds.",
+                "interactions.",
                 "invites.",
                 "links.",
+                "modals.",
                 "notifications.",
                 "presence.",
                 "reminders.",

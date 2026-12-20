@@ -567,7 +567,7 @@ async fn find_message_ids(db: &mut PgConnection, actor: &Actor, filter: &Message
     }
     qb.push(" from messages m join channels c on c.id = m.channel_id where m.workspace_id = ")
         .push_bind(actor.workspace)
-        .push(" and m.deleted_at is null and m.kind = 'text' and ");
+        .push(" and m.deleted_at is null and m.kind in ('text', 'action') and ");
     push_readable_channel(&mut qb, actor, "c");
 
     if has_positive {
