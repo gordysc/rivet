@@ -111,10 +111,11 @@ async fn work(file: std::path::PathBuf) -> (Value, Value, Value) {
     // A repeat with the same key gives the same message.
     assert_eq!(agent.call("messages.send", reply).await["id"], sent["id"]);
 
-    let channel = agent.call("channels.create", json!({"name":"lighthouse"})).await;
-    agent.call("channels.invite", json!({"channel":channel["id"],"members":["@Grace Hopper"]})).await;
+    let mut entry = agent.call("channels.create", json!({"name":"lighthouse"})).await;
+    let channel = entry["channel"]["id"].take();
+    agent.call("channels.invite", json!({"channel":channel,"members":["@Grace Hopper"]})).await;
     agent.call("status.set", json!({"emoji":"bulb","text":"At the lighthouse"})).await;
-    (question["id"].clone(), sent["id"].clone(), channel["id"].clone())
+    (question["id"].clone(), sent["id"].clone(), channel)
 }
 
 /// An agent that must ask for each change finishes the task while the window stays where it is.
@@ -179,11 +180,17 @@ fn an_agent_finishes_a_task() {
             place = home.channel().map(|channel| channel.id);
             task = Some(runtime.spawn(work(file.clone())));
         }
-        if let Some(question) = &app.agents.question {
+        if let Some(question) = &mut app.agents.question {
             questions.insert(question.id, question.detail.clone());
+            // The first question can hold a call. A call that runs while the level of its agent changes
+            // gets no data, so take it out and run it after the change.
+            let held = if question.level.is_none() { question.job.take() } else { None };
             answer(app, true);
             // The first answer lets the agent read. This person then lets it ask for changes.
             app.agents.book.grants.iter_mut().for_each(|(_, level)| *level = Level::Ask);
+            if let Some(job) = held {
+                run(app, job, None);
+            }
         }
         if task.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
             break;
