@@ -1031,10 +1031,9 @@ async fn respond_url_inner(app: &App, raw_id: String, secret: String, body: Body
             let mut tx = app.begin_db().await?;
             let now = app.now();
             consume_response_use(&mut tx, token_id, now).await?;
-            let member_ok = member_still_active(&mut tx, lookup.workspace_id, lookup.member_id, now).await?;
-            if !member_ok {
-                return Err(ApiError::forbidden("That member is no longer active in this workspace.").into());
-            }
+            let member_role = active_member_role(&mut tx, lookup.workspace_id, lookup.member_id, now).await?;
+            let member_actor = Actor::for_member_check(lookup.workspace_id, lookup.member_id, member_role);
+            access(&mut tx, &member_actor, lookup.channel_id).await?;
             tx.commit().await?;
             let ephemeral = send_ephemeral(
                 app,
@@ -1099,23 +1098,6 @@ async fn consume_response_use(db: &mut sqlx::PgConnection, id: AppResponseTokenI
         return Err(ApiError::conflict("That response URL has expired or reached its limit of responses.").into());
     }
     Ok(())
-}
-
-/// Checks whether `member` is still an active non-expired member of `workspace`.
-async fn member_still_active(db: &mut sqlx::PgConnection, workspace: WorkspaceId, member: MemberId, now: Timestamp) -> Result<bool> {
-    let ok: bool = sqlx::query_scalar(
-        "select exists(
-             select 1 from members
-              where id = $1 and workspace_id = $2 and deactivated_at is null
-                and (role <> 'guest' or guest_expires_at is null or guest_expires_at > $3)
-         )",
-    )
-    .bind(member)
-    .bind(workspace)
-    .bind(jiff_sqlx::Timestamp::from(now))
-    .fetch_one(db)
-    .await?;
-    Ok(ok)
 }
 
 /// Reads the live role of an active non-expired workspace member.
