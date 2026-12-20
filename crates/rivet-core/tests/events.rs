@@ -141,6 +141,9 @@ fn stored_events_survive_replay() {
                 if settings.and_then(|s| s.get("link_previews")).is_none() {
                     assert!(workspace.settings.link_previews, "{file}: missing link_previews must mean true");
                 }
+                if settings.and_then(|s| s.get("local_agents")).is_none() {
+                    assert!(workspace.settings.local_agents, "{file}: missing local_agents must mean true");
+                }
                 if settings.and_then(|s| s.get("manage_apps")).is_none() {
                     assert_eq!(
                         workspace.settings.manage_apps,

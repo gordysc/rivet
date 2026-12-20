@@ -7,7 +7,7 @@ use schemars::Schema;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{missing, visible};
+use super::{absent, missing, visible};
 use crate::actions::{ActionError, ActionErrorCode};
 use crate::app::App;
 
@@ -100,7 +100,7 @@ impl Kind {
         let home = app.home.as_ref().ok_or_else(missing)?;
         let workspace = Some(home.store.workspace().id);
         if !visible(app, workspace, None) {
-            return Err(missing());
+            return Err(absent(app));
         }
         let sign = if matches!(self, Self::Channel) { '#' } else { '@' };
         let name = name.trim();

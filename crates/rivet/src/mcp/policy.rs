@@ -236,6 +236,9 @@ pub(crate) struct Book {
     /// Files that an agent uploaded. No conversation holds them until a message shares them.
     #[serde(skip)]
     uploads: HashSet<rivet_core::FileId>,
+    /// Workspaces whose owners turned agents off. [`follow_owners`] copies this from the server's data.
+    #[serde(skip)]
+    closed: HashSet<WorkspaceId>,
 }
 
 impl Book {
@@ -244,15 +247,20 @@ impl Book {
         self.grants.iter().enumerate().find(|(_, (a, _))| a == agent).map(|(i, (_, level))| (i, *level))
     }
 
+    /// Whether agents must not learn of this workspace, by choice of the person or of its owners.
+    pub(super) fn hides(&self, workspace: WorkspaceId) -> bool {
+        self.workspaces.contains(&workspace) || self.closed.contains(&workspace)
+    }
+
     /// Resolve direct and indirect targets before asking and again before running.
     pub(super) fn target(&self, app: &App, spec: &ActionSpec, args: &Value) -> Option<Target> {
         let mut target = Target::current(app);
-        if target.workspace.is_some_and(|w| self.workspaces.contains(&w)) && !matches!(spec.name, "workspaces.list" | "preferences.get") {
+        if target.workspace.is_some_and(|w| self.hides(w)) && !matches!(spec.name, "workspaces.list" | "preferences.get") {
             return None;
         }
         target.channel = field(args, "channel");
         if target.channel.is_some_and(|c| self.channels.contains(&c))
-            || field::<WorkspaceId>(args, "workspace").is_some_and(|w| self.workspaces.contains(&w))
+            || field::<WorkspaceId>(args, "workspace").is_some_and(|w| self.hides(w))
         {
             return None;
         }
@@ -369,12 +377,12 @@ impl Book {
 
     /// Whether a text holds the ID of a hidden conversation or workspace, also inside a link.
     fn hidden_text(&self, text: &str) -> bool {
-        if self.channels.is_empty() && self.workspaces.is_empty() {
+        if self.channels.is_empty() && self.workspaces.is_empty() && self.closed.is_empty() {
             return false;
         }
         text.split(|c: char| !c.is_ascii_hexdigit() && c != '-')
             .filter_map(|part| Uuid::parse_str(part).ok())
-            .any(|id| self.channels.contains(&ChannelId(id)) || self.workspaces.contains(&WorkspaceId(id)))
+            .any(|id| self.channels.contains(&ChannelId(id)) || self.hides(WorkspaceId(id)))
     }
 
     /// Whether the target of a change that has started is still open to agents.
@@ -383,7 +391,7 @@ impl Book {
     /// for the target again.
     pub(super) fn still_open(&self, app: &App, target: Target) -> bool {
         target.account == Target::current(app).account
-            && !target.workspace.is_some_and(|id| self.workspaces.contains(&id))
+            && !target.workspace.is_some_and(|id| self.hides(id))
             && !target.channel.is_some_and(|id| self.channels.contains(&id))
     }
 
@@ -495,10 +503,10 @@ impl Book {
 
     /// Omit hidden records as a unit so their sibling fields cannot identify the conversation.
     pub(super) fn visible(&self, mut data: Value) -> Result<Value, ActionError> {
-        if self.channels.is_empty() && self.workspaces.is_empty() {
+        if self.channels.is_empty() && self.workspaces.is_empty() && self.closed.is_empty() {
             return Ok(data);
         }
-        if field::<WorkspaceId>(&data, "current").is_some_and(|w| self.workspaces.contains(&w)) {
+        if field::<WorkspaceId>(&data, "current").is_some_and(|w| self.hides(w)) {
             data["current"] = Value::Null;
         }
         // A file and the conversation that grants access to it are in different arrays.
@@ -585,6 +593,36 @@ impl Book {
 /// Do not distinguish a refused target from an absent one.
 pub(super) fn missing() -> ActionError {
     ActionError::not_found("Rivet could not find that item. Read it or search for it first, then try again.")
+}
+
+/// Whether the owners of this workspace turned agents off for its members.
+///
+/// The server sends the setting, and the app follows it. A changed client can ignore it.
+pub(crate) fn closed(app: &App, workspace: WorkspaceId) -> bool {
+    let open = app.home.as_ref().map(|home| home.store.workspace()).filter(|open| open.id == workspace);
+    // The open workspace follows each change at once. The list of the others can be older.
+    open.or_else(|| app.workspaces.iter().map(|entry| &entry.workspace).find(|known| known.id == workspace))
+        .is_some_and(|known| !known.settings.local_agents)
+}
+
+/// Copies the choices of all owners into the book, so that it can check an answer without the app.
+pub(super) fn follow_owners(app: &mut App) {
+    let open = app.home.as_ref().map(|home| home.store.workspace().id);
+    let known = app.workspaces.iter().map(|entry| entry.workspace.id).chain(open);
+    let found = known.filter(|id| closed(app, *id)).collect();
+    app.agents.book.closed = found;
+}
+
+/// The error for a target that an agent may not see. It names the owners' choice, but never a
+/// choice of the person.
+pub(super) fn absent(app: &App) -> ActionError {
+    match Target::current(app).workspace {
+        Some(id) if closed(app, id) && !app.agents.book.workspaces.contains(&id) => ActionError::new(
+            ActionErrorCode::NotAllowed,
+            "An owner of this workspace turned agents off in Rivet. Only an owner can turn them on.",
+        ),
+        _ => missing(),
+    }
 }
 
 /// The person or the level of the agent refused a change. This says nothing about the target.

@@ -3929,6 +3929,15 @@ pub fn agent_settings_scene(app: &mut App) {
     agents_scene(app);
 }
 
+/// An owner turned agents off in the open workspace.
+pub fn agent_settings_closed_scene(app: &mut App) {
+    agent_settings_scene(app);
+    let Some(home) = &mut app.home else { return };
+    let mut workspace = home.store.workspace().clone();
+    workspace.settings.local_agents = false;
+    home.store.apply(EventSeq(home.store.seq().0 + 1), Event::WorkspaceUpdated { workspace });
+}
+
 /// Recent actions link to their results by ID.
 pub fn agent_activity_scene(app: &mut App) {
     agent_settings_scene(app);

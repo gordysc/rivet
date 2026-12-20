@@ -1,0 +1,20 @@
+{
+  "type": "workspace_updated",
+  "workspace": {
+    "id": "019ae000-0000-7000-8000-000000000002",
+    "org_id": "019ae000-0000-7000-8000-000000000001",
+    "name": "Moonlit Turnips",
+    "slug": "moonlit-turnips",
+    "settings": {
+      "create_channels": "members",
+      "invite_members": "members",
+      "mention_everyone": "members",
+      "message_edit_window": {
+        "kind": "always"
+      },
+      "link_previews": true,
+      "local_agents": false
+    },
+    "created_at": "2026-12-18T10:00:00.127Z"
+  }
+}

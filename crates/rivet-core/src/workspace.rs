@@ -140,6 +140,11 @@ pub struct WorkspaceSettings {
     /// Whether the server fetches link previews for external URLs posted in this workspace.
     #[serde(default = "default_true")]
     pub link_previews: bool,
+    /// Whether the desktop app lets agents on a member's computer use this workspace.
+    ///
+    /// The app enforces this, not the server. A person with a changed client can still use an agent.
+    #[serde(default = "default_true")]
+    pub local_agents: bool,
     /// Default message retention policy for channels without a channel-specific override.
     #[serde(default)]
     pub message_retention: RetentionPolicy,
@@ -157,6 +162,7 @@ impl Default for WorkspaceSettings {
             message_edit_window: EditWindow::Always,
             allowed_domains: Vec::new(),
             link_previews: true,
+            local_agents: true,
             message_retention: RetentionPolicy::Forever,
         }
     }
