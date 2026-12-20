@@ -869,11 +869,17 @@ impl App {
         true
     }
 
+    /// Ends actions that cannot receive replies once the backend changes its workspace.
+    pub(crate) fn set_workspace(&mut self, workspace: Option<WorkspaceId>) {
+        self.actions.fail_previous_session(self.switch_action);
+        self.backend.set_workspace(workspace);
+    }
+
     /// Activates a freshly booted `store` for workspace `id`, closing previous workspace pages,
     /// attaching the encrypted disk cache, and connecting the gateway.
     pub(crate) fn activate_booted_workspace(&mut self, id: WorkspaceId, store: Store) {
         self.flush_all_drafts();
-        self.backend.set_workspace(Some(id));
+        self.set_workspace(Some(id));
         if let Some(account) = self.saved_account_mut() {
             account.last_workspace = Some(id);
         }
@@ -946,6 +952,7 @@ impl App {
         home.synced_at = Some(self.now);
         let mut cancelled_downloads: Vec<u64> = Vec::new();
         if let Some(old) = old {
+            cancelled_downloads.extend(self.actions.fail_downloads());
             cancelled_downloads.extend(old.files.downloads.values().map(|dl| dl.id));
             home.cache = old.cache;
             home.outbox_in_flight = old.outbox_in_flight;
@@ -1179,10 +1186,7 @@ impl App {
         }
         self.sign_in.busy = false;
         self.backend.unfollow();
-        self.backend.set_workspace(None);
-        for transfer_id in self.actions.fail_workspace_actions(ActionError::workspace_changed()) {
-            self.backend.cancel_download(transfer_id);
-        }
+        self.set_workspace(None);
         if let Some(home) = &mut self.home {
             home.apps.clear_secrets();
         }
@@ -2340,12 +2344,24 @@ impl App {
 
     /// Changes light, dark, or system appearance, updates window chrome, and saves immediately.
     pub fn set_appearance(&mut self, appearance: Appearance, tx: &mut rune::Tx) {
+        if self.apply_appearance(appearance, Some(tx)) {
+            self.save_preferences();
+        }
+    }
+
+    /// Updates the preference and the window together. The caller saves any changes in one batch.
+    pub(crate) fn apply_appearance(&mut self, appearance: Appearance, tx: Option<&mut Tx>) -> bool {
         if self.preferences.appearance == appearance {
-            return;
+            return false;
         }
         self.preferences.appearance = appearance;
-        tx.set_color_scheme(appearance.color_scheme());
-        self.save_preferences();
+        let scheme = appearance.color_scheme();
+        if let Some(tx) = tx {
+            tx.set_color_scheme(scheme);
+        } else {
+            self.backend.set_color_scheme(scheme);
+        }
+        true
     }
 
     /// Changes the active colour theme and saves immediately.
