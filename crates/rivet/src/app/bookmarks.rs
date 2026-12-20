@@ -8,6 +8,7 @@ use rune::{TextEdit, Tx};
 use uuid::Uuid;
 
 use super::{App, Connection, Home, Retry};
+use crate::actions::bookmarks::{dispatch_add, dispatch_move, dispatch_remove, dispatch_update};
 use crate::emoji_picker::PickerTarget;
 
 /// The menu follows its bookmark even when another reader changes the order.
@@ -243,9 +244,7 @@ impl App {
         {
             let bookmark = item.id;
             form.pending = Some(token);
-            self.backend.call(bookmarks::Remove { bookmark }, move |app, result| {
-                app.bookmark_saved(token, channel, result.is_ok(), None);
-            });
+            dispatch_remove(self, bookmarks::Remove { bookmark }, move |app, result| app.finish_bookmark_form(token, result.is_ok()));
             return;
         }
         form.validate = true;
@@ -253,9 +252,7 @@ impl App {
             return;
         };
         form.pending = Some(token);
-        let done = move |app: &mut App, result: Result<Bookmark, rivet_core::ApiError>| {
-            app.bookmark_saved(token, channel, result.is_ok(), result.ok());
-        };
+        let done = move |app: &mut App, result: Result<Bookmark, rivet_core::ApiError>| app.finish_bookmark_form(token, result.is_ok());
         if let Some(old) = &form.original {
             let request = bookmarks::Update {
                 bookmark: old.id,
@@ -263,47 +260,68 @@ impl App {
                 url: (url != old.url).then(|| url.to_owned()),
                 emoji: (emoji != old.emoji.as_deref()).then(|| emoji.unwrap_or_default().to_owned()),
             };
-            self.backend.call(request, done);
+            dispatch_update(self, request, done);
         } else {
-            self.backend.call(bookmarks::Add { channel, title: title.into(), url: url.into(), emoji: emoji.map(str::to_owned) }, done);
+            let request = bookmarks::Add { channel, title: title.into(), url: url.into(), emoji: emoji.map(str::to_owned) };
+            dispatch_add(self, request, done);
         }
     }
 
-    /// Finishes one write to the bookmarks of `channel`.
+    /// Closes the form of one write, or says why it failed.
     ///
-    /// The reader can close the form before the reply arrives. The list is still refreshed, because a
-    /// public preview gets no bookmark events. A write reply has no event position, but a list can
-    /// safely reconcile edits that race with the reply.
-    fn bookmark_saved(&mut self, token: Uuid, channel: ChannelId, success: bool, saved: Option<Bookmark>) {
+    /// The reader can close the form before the reply arrives. The shared dispatch refreshes the list in
+    /// either case.
+    fn finish_bookmark_form(&mut self, token: Uuid, success: bool) {
         let Some(home) = &mut self.home else { return };
         // A different token means that the reader closed this form, and perhaps opened another one.
         let form = home.bookmarks.form.as_mut().filter(|f| f.pending == Some(token));
-        if !success {
-            if let Some(form) = form {
+        match form {
+            Some(_) if success => home.close_bookmark_form(),
+            None if success => {}
+            Some(form) => {
                 form.pending = None;
                 form.error = Some("Could not change the bookmark. Try again.");
-            } else {
-                self.toast_error("Could not change the bookmark. Try again.");
             }
-            return;
-        }
-        if form.is_some() {
-            home.close_bookmark_form();
-        }
-        if home.channel().map(|ch| ch.id) == Some(channel) && saved.as_ref().is_none_or(|b| home.bookmark(b.id) != Some(b)) {
-            home.bookmarks.load = None;
-            home.bookmarks.refresh = true;
-            self.sync_bookmarks();
+            None => self.toast_error("Could not change the bookmark. Try again."),
         }
     }
 
-    /// Reads the list again after an action if the window shows a channel that the reader is not in.
-    /// Only members get bookmark events.
-    pub(crate) fn refresh_preview_bookmarks(&mut self) {
-        let Some(home) = self.home.as_mut().filter(|home| home.is_previewing()) else { return };
+    /// Reads the visible list again after a change that it does not show yet.
+    ///
+    /// Only members get bookmark events, so a public preview always needs this. A write reply has no
+    /// event position, but a list can safely reconcile edits that race with the reply.
+    fn reread_bookmarks(&mut self) {
+        let Some(home) = &mut self.home else { return };
         home.bookmarks.load = None;
         home.bookmarks.refresh = true;
         self.sync_bookmarks();
+    }
+
+    /// Follows an added or changed bookmark if its conversation is open.
+    pub(crate) fn show_saved_bookmark(&mut self, saved: &Bookmark) {
+        let Some(home) = &self.home else { return };
+        if home.channel().map(|ch| ch.id) == Some(saved.channel) && home.bookmark(saved.id) != Some(saved) {
+            self.reread_bookmarks();
+        }
+    }
+
+    /// Follows a removal. A list that is still loading can come from before it, so read that again too.
+    pub(crate) fn show_removed_bookmark(&mut self, removed: BookmarkId) {
+        let Some(home) = &self.home else { return };
+        if home.bookmarks.load.is_some() || home.bookmark(removed).is_some() {
+            self.reread_bookmarks();
+        }
+    }
+
+    /// Follows a new order if its conversation is open. The answer is the whole list.
+    pub(crate) fn show_moved_bookmarks(&mut self, moved: &bookmarks::ListOutput) {
+        let Some(channel) = moved.bookmarks.first().map(|bookmark| bookmark.channel) else { return };
+        let Some(home) = self.home.as_mut().filter(|home| home.channel().map(|ch| ch.id) == Some(channel)) else { return };
+        // The store rejects an answer if a later gateway event already changed the list. The caller
+        // needs the answer too, so the store gets a copy.
+        if home.store.set_bookmarks(channel, moved.clone()) {
+            self.cache_bookmarks(channel);
+        }
     }
 
     /// Moves the link onto a neighbour's current position. Both drag and menu actions use this path.
@@ -317,20 +335,14 @@ impl App {
         let token = Uuid::new_v4();
         home.bookmarks.moving = Some(token);
         home.bookmarks.menu = None;
-        self.backend.call(bookmarks::Move { bookmark, position }, move |app, answer| {
+        dispatch_move(self, bookmarks::Move { bookmark, position }, move |app, answer| {
             let Some(home) = &mut app.home else { return };
             if home.bookmarks.moving != Some(token) || home.channel().map(|ch| ch.id) != Some(channel) {
                 return;
             }
             home.bookmarks.moving = None;
-            match answer {
-                Ok(output) => {
-                    // The store rejects an answer if a later gateway event already changed the list.
-                    if home.store.set_bookmarks(channel, output) {
-                        app.cache_bookmarks(channel);
-                    }
-                }
-                Err(_) => app.toast_error("Could not move the bookmark. Try again."),
+            if answer.is_err() {
+                app.toast_error("Could not move the bookmark. Try again.");
             }
         });
     }
