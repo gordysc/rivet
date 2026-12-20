@@ -521,7 +521,6 @@ mod lists {
     impl_no_secret!(Open { channel, list, view, item });
     check_wrappers!(ListId, ListItemId, ListViewId, ListCommentId, OptionId, FieldId);
     impl NoSecret for f64 {}
-    impl NoSecret for jiff::civil::Date {}
     impl<T: NoSecret> NoSecret for OptionalChange<T> {}
     /// Check all operations separately from the generic value bound.
     const _: fn(&OptionalChange<()>) = |change| match change {
