@@ -5,6 +5,7 @@
 //! round-trips without opening a window.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use rivet_client::store::{ResolvedEmoji, Store};
 use rivet_core::channel::ChannelKind;
@@ -1661,6 +1662,30 @@ fn channel_suggestions(store: &Store, query: &str) -> Vec<Suggestion> {
     ranked.into_iter().take(MAX_SUGGESTIONS).map(|(_, _, s)| s).collect()
 }
 
+/// Records which lowercase English letters occur in a shortcode, with one bit per letter.
+/// Other characters still participate in the full match.
+fn shortcode_letters(text: &str) -> u32 {
+    text.bytes().filter(u8::is_ascii_lowercase).fold(0, |letters, byte| letters | (1 << (byte - b'a')))
+}
+
+/// Narrows the built-in catalog to emoji that could match the query through any alias.
+fn emoji_candidates(query: &str) -> impl Iterator<Item = &'static emojis::Emoji> {
+    /// Built-in names never change. Keep only the letters and a reference to each emoji in catalog order.
+    static CATALOG: OnceLock<Vec<(&'static emojis::Emoji, u32)>> = OnceLock::new();
+    let catalog = CATALOG.get_or_init(|| {
+        emojis::iter()
+            .map(|item| {
+                let letters = item.shortcodes().fold(0, |all, code| all | shortcode_letters(&code.to_lowercase()));
+                (item, letters)
+            })
+            .collect()
+    });
+
+    // Missing letters rule out a match. The ranker still checks order, repetitions and word boundaries.
+    let required = shortcode_letters(&query.to_lowercase());
+    catalog.iter().filter_map(move |&(item, letters)| (letters & required == required).then_some(item))
+}
+
 /// Collects and ranks `:` emoji suggestions across workspace custom emoji and the built-in
 /// `emojis` catalog, placing recently used matches first.
 fn emoji_suggestions(store: &Store, query: &str, recent: &[String], tone: EmojiSkinTone) -> Vec<Suggestion> {
@@ -1702,7 +1727,7 @@ fn emoji_suggestions(store: &Store, query: &str, recent: &[String], tone: EmojiS
         ));
     }
 
-    for item in emojis::iter() {
+    for item in emoji_candidates(query) {
         let best = item.shortcodes().filter_map(|code| match_rank(code, query).map(|rank| (rank, code.len(), code))).min();
         let Some((rank, len, code)) = best else { continue };
         let rec = item.shortcodes().filter_map(&recent_rank).min();
@@ -2875,5 +2900,16 @@ mod tests {
         accept_suggestion(&mut edit, &trigger, &list[1]);
         assert_eq!(edit.text, "Looping in @design ");
         assert_eq!(to_markup(&edit), format!("Looping in <!subteam^{}> ", design.id));
+    }
+
+    /// Checks that the index keeps every matching emoji in catalog order, including secondary shortcodes.
+    #[test]
+    fn emoji_candidates_preserve_shortcode_matches() {
+        for query in ["smile", "SMI", "umb", "satisfied", "+1", "100", "_heart", "t-rex", "wave", ""] {
+            let matches = |item: &&emojis::Emoji| item.shortcodes().any(|code| match_rank(code, query).is_some());
+            let expected: Vec<_> = emojis::iter().filter(matches).collect();
+            let actual: Vec<_> = emoji_candidates(query).filter(matches).collect();
+            assert_eq!(actual, expected, "shortcode query {query:?}");
+        }
     }
 }

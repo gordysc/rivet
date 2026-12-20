@@ -68,6 +68,8 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("loading", demo::loading_scene),
     ("older-failed", demo::older_failed_scene),
     ("empty-channel", demo::empty_channel_scene),
+    ("new-channel", demo::new_channel_scene),
+    ("no-channels", demo::no_channels_scene),
     ("offline", demo::offline_scene),
     ("offline-cached", demo::offline_cached_scene),
     ("writing", demo::writing_scene),
@@ -163,6 +165,7 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("details-about-edit", demo::details_about_edit_scene),
     ("details-members", demo::details_members_scene),
     ("details-add-members", demo::details_add_members_scene),
+    ("details-add-members-failed", demo::details_add_members_failed_scene),
     ("details-pins", demo::details_pins_scene),
     ("details-files", demo::details_files_scene),
     ("details-settings", demo::details_settings_scene),
@@ -594,6 +597,9 @@ pub fn run() {
             }
         })
         .on_quit(|s, _| s.flush_save());
+    if diagnostics.is_some() {
+        app = crate::profile::observe(app, runtime.handle());
+    }
     if start_in_background {
         // Start quietly in the system tray when launched at login with `--background`.
         app = app.windowless();

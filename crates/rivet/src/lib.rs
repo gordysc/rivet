@@ -35,6 +35,7 @@ pub mod notifications;
 pub mod notifier;
 pub mod pages;
 pub mod preferences;
+mod profile;
 pub mod providers;
 pub mod refine;
 pub mod saved;

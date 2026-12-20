@@ -391,6 +391,42 @@ impl Metrics {
         self.workers[worker as usize].oldest_due_age_ms.store(ms, Ordering::Relaxed);
     }
 
+    /// Samples existing counters for the local console without a scrape endpoint or database query.
+    pub fn report_diagnostics(&self, db: &PgPool) {
+        let total = db.size() as usize;
+        let idle = db.num_idle();
+        let mut failures = 0_u64;
+        let mut oldest = 0;
+        let mut delayed = "";
+        let mut most_failures = 0;
+        let mut failing = "";
+        for worker in Worker::ALL {
+            let metrics = &self.workers[worker as usize];
+            let age = metrics.oldest_due_age_ms.load(Ordering::Relaxed);
+            let failed = metrics.failures.load(Ordering::Relaxed);
+            failures = failures.saturating_add(failed);
+            if age > oldest {
+                oldest = age;
+                delayed = worker.as_str();
+            }
+            if failed > most_failures {
+                most_failures = failed;
+                failing = worker.as_str();
+            }
+        }
+        tracing::debug!(
+            target: "rivet_probe",
+            busy = total.saturating_sub(idle), idle, capacity = db.options().get_max_connections(),
+            failures, failing, oldest, delayed,
+            published = self.gateway_events_published.load(Ordering::Relaxed),
+            delivered = self.gateway_events_delivered.load(Ordering::Relaxed),
+            dropped = self.gateway_slow_clients_dropped.load(Ordering::Relaxed),
+            wait_us = self.db_pool_acquire.sum_micros.load(Ordering::Relaxed),
+            acquisitions = self.db_pool_acquire.total_count(),
+            "server health"
+        );
+    }
+
     /// Formats all server metrics and live database pool counts in Prometheus text format v0.0.4.
     #[must_use]
     pub fn render(&self, db: &PgPool) -> String {

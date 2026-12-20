@@ -6,15 +6,17 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use rivet_client::store::{Item, Store, Timeline};
-use rivet_core::channel::Permissions;
+use rivet_core::channel::{ChannelKind, Permissions};
 use rivet_core::message::{Anchor, Message, MessageKind};
 use rivet_core::pins::Pin;
+use rivet_core::workspace::Role;
 use rivet_core::{EventSeq, MemberId, MessageId};
 use rune::{El, GrowthSpec, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text};
-use rune_kit::{Kit, ScrollBar};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, ScrollBar};
 use uuid::Uuid;
 
 use crate::app::{App, Connection, Home, Place};
+use crate::pages::details::START_ADD_PEOPLE;
 use crate::pages::forward;
 use crate::pages::message_actions::{self, ActionContext, MenuAnchor};
 use crate::pages::profile;
@@ -473,7 +475,7 @@ fn rows(
 pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str) -> El {
     let k = ui.k;
     let Some(place) = transcript.place else {
-        return widgets::empty(k, &icons::HASH, "You aren't in any channels", "Find one to join, or make your own.", None);
+        return nowhere(home, k);
     };
     let Some(timeline) = transcript.timeline(&home.store) else {
         return match &transcript.failed {
@@ -547,6 +549,8 @@ pub fn view(home: &Home, transcript: &Transcript, ui: &Ui<'_>, key: &'static str
             theme::tokens(k).reduced_motion,
             k.dark,
             ui.prefs,
+            // A new description, name or role changes the first row and nothing else here.
+            Start::of(home, place),
         ))
         .on_visible_rows(move |s: &mut App, range| {
             let changed = s.home.as_mut().and_then(|home| home.transcript_at(place)).is_some_and(|tr| tr.set_visible_rows(range));
@@ -875,6 +879,53 @@ fn row_at(app: &App, k: &Kit, place: Place, i: usize, window_height: f32) -> El 
     }
 }
 
+/// What the first row of a conversation says, and what the reader can do from there.
+///
+/// The list keeps rows it has drawn until its version changes. This is drawn and is also part of that
+/// version, hence `Hash`, so the row can't show an old description or a button that's no longer allowed.
+#[derive(Debug, Hash)]
+struct Start {
+    /// The kind of channel, for its icon.
+    kind: ChannelKind,
+    /// The channel's name, or who is in the direct message.
+    title: String,
+    /// The channel's description, or a sentence that stands in for it.
+    detail: String,
+    /// Whether the reader can add people to the channel.
+    can_invite: bool,
+    /// Whether the channel has no description and the reader can write one.
+    can_describe: bool,
+}
+
+impl Start {
+    /// Describes the start of the conversation at `place`, or `None` in a thread, which has no heading.
+    fn of(home: &Home, place: Place) -> Option<Self> {
+        if place.thread.is_some() {
+            return None;
+        }
+        let channel = home.channel()?;
+        let title = home.channel_title(channel);
+        let detail = if channel.kind.is_direct() {
+            "This is the start of your conversation. Only the people in it can read it.".to_owned()
+        } else if channel.purpose.is_empty() {
+            format!("This is the start of #{title}.")
+        } else {
+            channel.purpose.clone()
+        };
+        // A preview shows a channel that isn't in the store yet. It offers to join, and nothing else.
+        let joined = home.store.channel(channel.id).is_some();
+        let me = home.store.me();
+        let may = Permissions::for_channel(me.role, me.id, channel, joined);
+        Some(Self {
+            kind: channel.kind,
+            title,
+            detail,
+            can_invite: joined && may.invite,
+            can_describe: joined && may.edit_details && !channel.kind.is_direct() && channel.purpose.is_empty(),
+        })
+    }
+}
+
 /// The start of the conversation, or a sign that there's more above.
 fn top(home: &Home, transcript: &Transcript, k: &Kit, place: Place) -> El {
     let more = transcript.timeline(&home.store).is_some_and(Timeline::more_before);
@@ -903,21 +954,9 @@ fn top(home: &Home, transcript: &Transcript, k: &Kit, place: Place) -> El {
         let loading = row().key("older-loading").w_full().h(k.text_size(48.0)).center().child(widgets::busy(k, "Loading older messages…"));
         return col().w_full().no_scroll_anchor().child(loading);
     }
-    if place.thread.is_some() {
-        return el().h(12.0);
-    }
-    let Some(channel) = home.channel() else { return el() };
-    let title = home.channel_title(channel);
-    let direct = channel.kind.is_direct();
-    let detail = if direct {
-        "This is the start of your conversation. Only the people in it can read it.".to_owned()
-    } else if channel.purpose.is_empty() {
-        format!("This is the start of #{title}.")
-    } else {
-        channel.purpose.clone()
-    };
+    let Some(start) = Start::of(home, place) else { return el().h(12.0) };
     let badge_size = k.text_size(44.0).min(58.0);
-    col()
+    let mut head = col()
         .w_full()
         .px(20.0)
         .pt(40.0)
@@ -931,10 +970,56 @@ fn top(home: &Home, transcript: &Transcript, k: &Kit, place: Place) -> El {
                 .center()
                 .fill(k.c.layer_02)
                 .a11y_hidden()
-                .child(icon(widgets::channel_icon(channel.kind), k.text_size(22.0).min(30.0)).color(k.c.icon_base)),
+                .child(icon(widgets::channel_icon(start.kind), k.text_size(22.0).min(30.0)).color(k.c.icon_base)),
         )
-        .child(text(title).font(k.text(widgets::TITLE)).color(k.c.text_base).role("heading").wrap())
-        .child(text(detail).font(k.ty.body).color(k.c.text_muted).wrap())
+        .child(text(start.title).font(k.text(widgets::TITLE)).color(k.c.text_base).role("heading").wrap())
+        .child(text(start.detail).font(k.ty.body).color(k.c.text_muted).wrap());
+    if start.can_invite || start.can_describe {
+        // The arrow keys move between messages in this list, so Tab reaches these buttons instead.
+        head = head.child(
+            row()
+                .pt(8.0)
+                .gap(8.0)
+                .flex_wrap()
+                .children(start.can_invite.then(|| {
+                    Button::new("Add people")
+                        .icon(&icons::USER_PLUS)
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut App, tx: &mut Tx| s.add_people_to_open_channel(tx))
+                        .build(k)
+                        .key(START_ADD_PEOPLE)
+                        .focus_group_item(false)
+                }))
+                .children(start.can_describe.then(|| {
+                    widgets::secondary(k, "Add a description", |s: &mut App, tx: &mut Tx| s.describe_open_channel(tx))
+                        .key("start-describe")
+                        .focus_group_item(false)
+                })),
+        );
+    }
+    head
+}
+
+/// Draws what someone sees who is in no conversation at all, with the ways into one.
+fn nowhere(home: &Home, k: &Kit) -> El {
+    let title = "You aren't in any channels";
+    // Guests can't look for channels or make them, so a button would only lead to a refusal.
+    if home.store.me().role == Role::Guest {
+        return widgets::empty(k, &icons::HASH, title, "Ask someone in the workspace to add you to one.", None);
+    }
+    let can_make = home.store.can_create_channels();
+    let detail = if can_make { "Find one to join, or make your own." } else { "Find one to join." };
+    let actions = row()
+        .gap(8.0)
+        .flex_wrap()
+        .center()
+        .child(widgets::primary(k, "Browse channels", |s: &mut App, tx: &mut Tx| s.open_channel_browser(tx)).key("nowhere-browse"))
+        .children(
+            can_make
+                .then(|| widgets::secondary(k, "Make a channel", |s: &mut App, tx: &mut Tx| s.browser.create(tx)).key("nowhere-create")),
+        );
+    widgets::empty(k, &icons::HASH, title, detail, Some(actions))
 }
 
 /// Draws a horizontal rule interrupted by a centered heading `label`.

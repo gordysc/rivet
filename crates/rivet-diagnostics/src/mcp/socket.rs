@@ -119,8 +119,7 @@ pub async fn listen(port: u16, monitor: Monitor) -> io::Result<()> {
                     return Err(io::ErrorKind::InvalidInput.into());
                 }
                 // Drop the guard before sorting, formatting or waiting for a reader.
-                let snapshot = monitor.lock().clone();
-                write(&mut stream, query.answer(&snapshot, monitor.now())).await
+                write(&mut stream, query.execute(&monitor)).await
             })
             .await;
         });
