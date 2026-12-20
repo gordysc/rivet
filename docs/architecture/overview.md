@@ -95,25 +95,34 @@ Rivet gets the process ID from the socket and checks the executable and parent t
 For a direct connection Rivet uses the client's own executable. An unknown program gets no access.
 The name proves nothing. Two scripts that use the same interpreter and name can share a decision.
 
-The tool catalog offers reads and one write, `files.download`. Each registered action declares an effect.
-The registry test checks every name and effect. Tools, resource requests and subscriptions share one permission check.
+Each action is a tool, or is in the list of exceptions in `mcp/catalog.rs` with a reason. A test checks this.
+Each action declares an effect. Tools, resource requests and subscriptions share one permission check.
+Each tool is in one group. `rivet mcp --tools messages,files` offers only those groups, so the list takes less of an agent's context.
+A group is not a permission.
 
 - A blocked agent cannot use any of them. The first grant permits reads only.
 - Read only refuses every change without a question.
 - Ask first requires approval for each change. Act without asking allows ordinary writes and sends.
 - Both levels require confirmation for deletion or a change of audience. Sharing an attachment changes the audience.
-- Agents cannot control the window, change local settings, upload local paths or install updates.
+- An upload always asks, and shows the full path. Rivet refuses a path that contains a link.
+- A draft that the person wrote stays. An agent can replace only a draft that an agent saved.
+- Agents cannot change their own permissions, choose the provider that refines drafts or install updates.
 - Sign-in, passwords, recovery and two-step codes have no tools.
 
-The window holds one question and admits at most four questions per minute.
-The person can see the complete arguments and destination before a change.
+The window holds one question. It admits at most four questions per minute from new agents, and 20 in total.
+The person sees the complete arguments, the destination, the names of people and the text of the message before a change.
+Rivet refuses a change to a message that neither the window nor the agent has read, because it cannot show the text.
 Escape, closing the question, disconnecting and a 45-second deadline all refuse the request.
 The window checks the connection, grant, account and destination again before it releases an answer.
 It removes hidden and unreadable records before it calculates local offsets. It then adds names and links.
 The final check covers the whole answer, including nested links, forwards and file shares.
 Rivet withholds the server cursor if filtering removes rows. A cursor can identify a hidden item.
 When the person hides channels, thread and Activity counts cover only visible items on the page.
-Tool failures use fixed messages. Both result formats identify workspace text as untrusted content that other people can write.
+A failed read gives a fixed message. A failed change gives the reason that the window shows. Both result formats identify workspace text as untrusted content that other people can write.
+
+A change can carry an `idempotency_key`. A repeated call with the same key returns the first result.
+The window remembers the last 64 keys until it closes. For messages the server also refuses the repeat, so it holds after a restart.
+If nobody knows whether a change was made, the repeat fails and asks the agent to check.
 
 Each profile keeps grants, exclusions, a download folder and up to 100 successful actions in `agents.json`.
 Each activity entry holds a grant index, a registered action name, a time and identifiers to reopen the result.

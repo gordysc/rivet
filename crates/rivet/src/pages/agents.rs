@@ -205,7 +205,7 @@ pub(crate) fn settings(app: &App, k: &Kit) -> El {
         .child(settings::setting_row(k, "Permissions", "Rivet remembers your choices on this computer.", toggle));
     if !book.grants.is_empty() {
         body = body.child(
-            text("Read only prevents downloads. Ask first requires approval for each download. Act without asking allows downloads to the chosen folder.")
+            text("Read only refuses every change. Ask first needs your approval for each change. Act without asking still needs it to delete something, upload a file or change who can see something.")
                 .font(k.ty.text_small)
                 .color(k.c.text_muted)
                 .wrap()

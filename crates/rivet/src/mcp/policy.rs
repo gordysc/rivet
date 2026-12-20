@@ -4,14 +4,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use rivet_core::{AccountId, ChannelId, ListId, MessageId, WorkspaceId};
+use rivet_core::{AccountId, ChannelId, ErrorCode, ListId, MessageId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
 use super::{Job, Peer, Wait};
-use crate::actions::{self, ActionError, ActionSpec, Effect};
-use crate::app::App;
+use crate::actions::{self, ActionError, ActionErrorCode, ActionSpec, Effect};
+use crate::app::{App, Place};
 use crate::saved::Saver;
 
 /// A self-reported label paired with the executable that the OS identified.
@@ -26,6 +26,11 @@ pub struct Agent {
 /// A label must fit in full. Reject invisible direction controls instead of merging distinct names.
 pub(super) fn plain(value: &str, limit: usize) -> bool {
     !value.trim().is_empty() && value.chars().count() <= limit && !value.chars().any(unsafe_char)
+}
+
+/// Whether a character shows as itself in a line of text.
+pub(super) fn plain_char(c: char) -> bool {
+    !unsafe_char(c)
 }
 
 /// These characters can move or disguise the surrounding trusted text.
@@ -63,12 +68,12 @@ impl Level {
     pub(super) fn decide(self, effect: Effect) -> Decision {
         use Decision::{Allow, Confirm, Refuse};
         match (self, effect) {
-            (Self::Blocked, _) | (_, Effect::Window | Effect::Local) => Refuse,
+            (Self::Blocked, _) | (_, Effect::Local) => Refuse,
             (_, Effect::Read) => Allow,
             (Self::Read, _) => Refuse,
             (_, Effect::Destroy | Effect::Access) => Confirm,
-            (Self::Ask, Effect::Write | Effect::Send) => Confirm,
-            (Self::Act, Effect::Write | Effect::Send) => Allow,
+            (Self::Ask, Effect::Window | Effect::Write | Effect::Send) => Confirm,
+            (Self::Act, Effect::Window | Effect::Write | Effect::Send) => Allow,
         }
     }
 }
@@ -186,10 +191,23 @@ impl Target {
 
 /// Arguments that name a document with contents of its own.
 const DOCUMENTS: [&str; 2] = ["list", "canvas"];
+/// Arguments that name one item of the open workspace.
+const ITEMS: [&str; 9] = ["channel", "message", "file", "files", "group", "scheduled", "reminder", "list", "canvas"];
 /// Reads whose answer names the document's channel, so the answer itself can be checked.
 const DOCUMENT_READS: [&str; 2] = ["lists.get", "canvases.get"];
 /// Most documents to remember. After that, an agent must read a document again first.
 const MAX_OWNERS: usize = 4096;
+/// Most items whose names and messages to remember for the questions.
+const MAX_SEEN: usize = 4096;
+
+/// What an answer told an agent about one item, so that a question can describe it to the person.
+#[derive(Clone)]
+struct Seen {
+    /// The conversation of a message. Empty for every other item.
+    channel: Option<ChannelId>,
+    /// The whole text of a message, or the name of another item.
+    label: String,
+}
 
 /// Local settings and the last 100 successful actions. No tool serializes this type.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -209,6 +227,12 @@ pub(crate) struct Book {
     /// Requests for the contents of a document name only the document.
     #[serde(skip)]
     owners: HashMap<Uuid, Option<ChannelId>>,
+    /// The messages and named items in recent answers. This never goes to disk.
+    #[serde(skip)]
+    seen: HashMap<Uuid, Seen>,
+    /// Files that an agent uploaded. No conversation holds them until a message shares them.
+    #[serde(skip)]
+    uploads: HashSet<rivet_core::FileId>,
 }
 
 impl Book {
@@ -260,7 +284,16 @@ impl Book {
             app.home.as_ref()?.store.channel(target.channel?)?;
         }
         if spec.effect != Effect::Read {
-            let home = app.home.as_ref()?;
+            // One scan covers every field that can name a conversation, also inside lists, links and
+            // objects, so a new action needs no line here.
+            if self.names_hidden(args) {
+                return None;
+            }
+            let Some(home) = &app.home else {
+                // Without an open workspace, only changes to the account or the app can work, such as
+                // opening a workspace. Nobody can check an item of a workspace here.
+                return ITEMS.iter().all(|key| args[*key].is_null()).then_some(target);
+            };
             if let Some(channels) = field::<Vec<ChannelId>>(args, "default_channels")
                 && channels.iter().any(|c| self.channels.contains(c))
             {
@@ -274,14 +307,17 @@ impl Book {
             if !self.channels.is_empty()
                 && let Some(files) = field::<Vec<rivet_core::FileId>>(args, "files")
             {
-                for file in files {
+                for file in files.into_iter().filter(|file| !self.uploads.contains(file)) {
                     if self.channels.contains(&home.files.origin_for(file)?.channel) {
                         return None;
                     }
                 }
             }
             if let Some(message) = field(args, "message") {
-                let source = actions::messages::find_channel_for_message(home, message)?;
+                // The window holds only recent messages. An agent can also have read an older one.
+                let source = actions::messages::find_channel_for_message(home, message).or_else(|| self.seen.get(&message.0)?.channel);
+                // To show a message that nobody loaded yet, the window asks the server for it.
+                let source = source.or(target.channel.filter(|_| spec.effect == Effect::Window))?;
                 if self.channels.contains(&source) {
                     return None;
                 }
@@ -293,7 +329,7 @@ impl Book {
             if let Some(id) = field(args, "reminder") {
                 target.channel = home.store.reminder(id)?.channel;
             }
-            if let Some(id) = field(args, "file") {
+            if let Some(id) = field(args, "file").filter(|file| !self.uploads.contains(file)) {
                 // A file can have several shares. Choose a stable visible one for the approval and reply.
                 target.channel = Some(
                     home.files
@@ -302,7 +338,8 @@ impl Book {
                         .min()?,
                 );
             }
-            if target.channel.is_some_and(|c| self.channels.contains(&c) || home.store.channel(c).is_none()) {
+            // An agent can join a public channel or open it, although this person is not in it.
+            if target.channel.is_some_and(|c| self.channels.contains(&c) || self.channel_title(app, c).is_none()) {
                 return None;
             }
         }
@@ -312,10 +349,113 @@ impl Book {
         Some(target)
     }
 
+    /// Whether any text in these arguments names a hidden conversation or workspace.
+    fn names_hidden(&self, args: &Value) -> bool {
+        match args {
+            Value::Object(fields) => fields.values().any(|value| self.names_hidden(value)),
+            Value::Array(items) => items.iter().any(|value| self.names_hidden(value)),
+            Value::String(text) => self.hidden_text(text),
+            _ => false,
+        }
+    }
+
+    /// Whether a text holds the ID of a hidden conversation or workspace, also inside a link.
+    fn hidden_text(&self, text: &str) -> bool {
+        if self.channels.is_empty() && self.workspaces.is_empty() {
+            return false;
+        }
+        text.split(|c: char| !c.is_ascii_hexdigit() && c != '-')
+            .filter_map(|part| Uuid::parse_str(part).ok())
+            .any(|id| self.channels.contains(&ChannelId(id)) || self.workspaces.contains(&WorkspaceId(id)))
+    }
+
+    /// Whether the target of a change that has started is still open to agents.
+    ///
+    /// The change itself can remove its own target, such as a deleted message. So this doesn't look
+    /// for the target again.
+    pub(super) fn still_open(&self, app: &App, target: Target) -> bool {
+        target.account == Target::current(app).account
+            && !target.workspace.is_some_and(|id| self.workspaces.contains(&id))
+            && !target.channel.is_some_and(|id| self.channels.contains(&id))
+    }
+
+    /// Remembers a file that an agent uploaded, so that its next message can share the file.
+    pub(super) fn uploaded(&mut self, data: &Value) {
+        self.uploads.extend(field::<rivet_core::FileId>(data, "id"));
+    }
+
+    /// Remembers the messages and names in an answer for the questions about later changes.
+    pub(super) fn notice(&mut self, data: &Value) {
+        match data {
+            Value::Array(rows) => rows.iter().for_each(|row| self.notice(row)),
+            Value::Object(fields) => {
+                fields.values().filter(|value| value.is_object() || value.is_array()).for_each(|value| self.notice(value));
+                let Some(id) = field::<Uuid>(data, "id") else { return };
+                let message = data["author"].is_string() && data["text"].is_string();
+                let label = if message {
+                    data["text"].as_str()
+                } else {
+                    ["display_name", "name", "title", "handle", "text"].iter().find_map(|key| data[*key].as_str()).filter(|s| !s.is_empty())
+                };
+                if let Some(label) = label {
+                    if self.seen.len() >= MAX_SEEN {
+                        self.seen.clear();
+                    }
+                    let channel = message.then(|| field(data, "channel")).flatten();
+                    self.seen.insert(id, Seen { channel, label: label.to_owned() });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The name of an item that this window or an agent has seen. The window is right more often,
+    /// because events keep it up to date.
+    fn name(&self, app: &App, id: Uuid) -> Option<String> {
+        if let Some(entry) = app.workspaces.iter().find(|entry| entry.workspace.id.0 == id) {
+            return Some(entry.workspace.name.clone());
+        }
+        let home = app.home.as_ref()?;
+        let shown = home.store.member(rivet_core::MemberId(id)).map(|member| member.display_name.clone());
+        let shown = shown.or_else(|| home.store.channel(ChannelId(id)).map(|entry| home.channel_title(&entry.channel)));
+        let shown = shown.or_else(|| home.store.group(rivet_core::GroupId(id)).map(|group| group.name.clone()));
+        let shown = shown.or_else(|| home.store.list(ListId(id)).map(|list| list.name.clone()));
+        shown.or_else(|| self.message(app, MessageId(id))).or_else(|| self.seen.get(&id).map(|seen| seen.label.clone()))
+    }
+
+    /// The title of a conversation that this person is in, or of a public channel that an agent has
+    /// read about.
+    fn channel_title(&self, app: &App, id: ChannelId) -> Option<String> {
+        let home = app.home.as_ref()?;
+        let joined = home.store.channel(id).map(|entry| home.channel_title(&entry.channel));
+        joined.or_else(|| self.seen.get(&id.0).filter(|seen| seen.channel.is_none()).map(|seen| seen.label.clone()))
+    }
+
+    /// The text of a message that this window or an agent has read.
+    fn message(&self, app: &App, id: MessageId) -> Option<String> {
+        let home = app.home.as_ref()?;
+        let shown = actions::messages::find_channel_for_message(home, id).and_then(|channel| home.store.find_message(channel, None, id));
+        let text = shown.map(|message| message.text.clone());
+        text.or_else(|| self.seen.get(&id.0).filter(|seen| seen.channel.is_some()).map(|seen| seen.label.clone()))
+    }
+
     /// The channel of a document, or `None` if neither the window nor an agent has seen it.
     fn owner(&self, app: &App, document: Uuid) -> Option<Option<ChannelId>> {
         let shown = app.home.as_ref().and_then(|home| home.store.list(ListId(document))).map(|list| list.channel);
         shown.or_else(|| self.owners.get(&document).copied())
+    }
+
+    /// The result of a change, unless it names something hidden.
+    ///
+    /// # Errors
+    /// Returns an error that says the change was made, so that an agent doesn't repeat it.
+    pub(super) fn result(&self, data: Value) -> Result<Value, ActionError> {
+        self.visible(data).map_err(|_| {
+            ActionError::new(
+                ActionErrorCode::ResultHidden,
+                "Rivet made the change. The result names something that agents cannot see. Do not repeat the change.",
+            )
+        })
     }
 
     /// Remembers the channels of the documents in an answer, before hidden ones are removed.
@@ -425,10 +565,7 @@ impl Book {
                 rows.retain_mut(|row| self.retain(row));
                 true
             }
-            Value::String(text) => !text
-                .split(|c: char| !c.is_ascii_hexdigit() && c != '-')
-                .filter_map(|part| Uuid::parse_str(part).ok())
-                .any(|id| self.channels.contains(&ChannelId(id)) || self.workspaces.contains(&WorkspaceId(id))),
+            Value::String(text) => !self.hidden_text(text),
             _ => true,
         }
     }
@@ -436,7 +573,38 @@ impl Book {
 
 /// Do not distinguish a refused target from an absent one.
 pub(super) fn missing() -> ActionError {
-    ActionError::not_found("Rivet could not find that item. Check access and try again.")
+    ActionError::not_found("Rivet could not find that item. Read it or search for it first, then try again.")
+}
+
+/// The person or the level of the agent refused a change. This says nothing about the target.
+pub(super) fn refused(level: Level) -> ActionError {
+    let advice = match level {
+        Level::Blocked => return missing(),
+        Level::Read => "This agent can only read. The person can change that in Preferences > Agents.",
+        Level::Ask | Level::Act => "The person did not allow this change. Do not repeat it unless they ask you to.",
+    };
+    ActionError::new(ActionErrorCode::NotAllowed, advice)
+}
+
+/// Most texts to remember for one draft while its saves keep failing.
+const MAX_DRAFT_TEXTS: usize = 8;
+/// Most changes with a key to remember, from all agents.
+const MAX_REPEATS: usize = 64;
+
+/// A change with a key, kept so that the same call doesn't make it twice.
+pub(super) struct Repeat {
+    /// The grant of the agent that made the call.
+    agent: usize,
+    /// The action from the registry.
+    action: &'static str,
+    /// The key from the agent.
+    key: String,
+    /// The whole input. The same key with other input is a mistake.
+    arguments: Value,
+    /// Where the change went.
+    target: Target,
+    /// The result, or `None` while nobody knows whether the change was made.
+    answer: Option<Value>,
 }
 
 /// One modal at most. It owns the only arguments that its answer could run.
@@ -474,6 +642,11 @@ pub(crate) struct Agents {
     pub(super) prompts: super::protocol::Rate,
     /// Select the history view in Preferences.
     pub history_open: bool,
+    /// The texts that agents saved or tried to save as a draft in each place, oldest first. Other
+    /// unsent text is the person's.
+    pub(crate) drafts: HashMap<Place, Vec<String>>,
+    /// Recent changes with a key, oldest first. Their results stay in memory only.
+    repeats: VecDeque<Repeat>,
 }
 
 impl Agents {
@@ -495,6 +668,86 @@ impl Agents {
         !self.connected.is_empty()
     }
 
+    /// The answer to a call that repeats an earlier change, or `None` for a new change.
+    pub(super) fn repeated(&self, app: &App, agent: usize, job: &Job) -> Option<Result<Value, ActionError>> {
+        let key = job.key.as_ref()?;
+        let earlier = self.repeats.iter().find(|r| r.agent == agent && r.action == job.spec.name && r.key == *key)?;
+        if earlier.arguments != job.arguments {
+            return Some(Err(ActionError::invalid("This key belongs to a call with other arguments. Use a new key.")));
+        }
+        let now = Target::current(app);
+        if (earlier.target.account, earlier.target.workspace) != (now.account, now.workspace) || !self.book.still_open(app, earlier.target)
+        {
+            return Some(Err(missing()));
+        }
+        match &earlier.answer {
+            Some(answer) => Some(self.book.result(answer.clone())),
+            // The server itself refuses a second message with the same key.
+            None if SERVER_KEYS.contains(&job.spec.name) => None,
+            None => Some(Err(ActionError::new(
+                ActionErrorCode::Unsure,
+                "The first call with this key has no known result. Check whether the change was made before you use a new key.",
+            ))),
+        }
+    }
+
+    /// Remembers that a change with a key started.
+    pub(super) fn started(&mut self, agent: usize, job: &Job, target: Target) {
+        let Some(key) = &job.key else { return };
+        self.repeats.retain(|r| (r.agent, r.action, &r.key) != (agent, job.spec.name, key));
+        if self.repeats.len() >= MAX_REPEATS {
+            self.repeats.pop_front();
+        }
+        self.repeats.push_back(Repeat {
+            agent,
+            action: job.spec.name,
+            key: key.clone(),
+            arguments: job.arguments.clone(),
+            target,
+            answer: None,
+        });
+    }
+
+    /// Keeps the result of a change with a key. A change that certainly failed can run again.
+    pub(super) fn ended(&mut self, agent: usize, job: &Job, result: &Result<Value, ActionError>) {
+        let Some(key) = &job.key else { return };
+        let Some(index) = self.repeats.iter().position(|r| (r.agent, r.action, &r.key) == (agent, job.spec.name, key)) else { return };
+        match result {
+            Ok(answer) => self.repeats[index].answer = Some(answer.clone()),
+            Err(error) if !unsure(error) => {
+                self.repeats.remove(index);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Notes that an agent starts to save `text` as the draft in `place`. The earlier texts stay,
+    /// because the save can fail. Returns whether `text` is new there, for [`Self::draft_saved`].
+    pub(crate) fn draft_started(&mut self, place: Place, text: &str) -> bool {
+        let texts = self.drafts.entry(place).or_default();
+        if texts.iter().any(|known| known == text) {
+            return false;
+        }
+        // A forgotten text counts as the person's, so the limit can only protect more.
+        if texts.len() >= MAX_DRAFT_TEXTS {
+            texts.remove(0);
+        }
+        texts.push(text.to_owned());
+        true
+    }
+
+    /// Keeps the text of a saved draft and forgets the ones before it. Forgets a `new` text whose
+    /// save certainly failed. When nobody knows the result, every text stays.
+    pub(crate) fn draft_saved(&mut self, place: Place, text: &str, new: bool, result: Result<(), &ActionError>) {
+        let Some(texts) = self.drafts.get_mut(&place) else { return };
+        let Some(index) = texts.iter().position(|known| known == text) else { return };
+        match result {
+            Ok(()) => drop(texts.drain(..index)),
+            Err(error) if new && !unsure(error) => drop(texts.remove(index)),
+            Err(_) => {}
+        }
+    }
+
     /// Bound disk use even during a long session.
     pub(super) fn record(&mut self, entry: Entry) {
         self.book.history.push_front(entry);
@@ -503,33 +756,92 @@ impl Agents {
     }
 }
 
-/// JSON escapes control characters. Refuse direction marks and never truncate a change.
+/// Actions whose server method refuses a second message with the same key.
+const SERVER_KEYS: [&str; 2] = ["messages.send", "messages.forward"];
+
+/// Whether a failed change can still have reached the server.
+pub(super) fn unsure(error: &ActionError) -> bool {
+    matches!(
+        error.code,
+        ActionErrorCode::Api(ErrorCode::Unreachable | ErrorCode::Internal | ErrorCode::Unknown)
+            | ActionErrorCode::WindowClosed
+            | ActionErrorCode::WorkspaceChanged
+            | ActionErrorCode::SignedOut
+    )
+}
+
+/// Gives a message the key of its call, so that the server also refuses a repeat after a restart.
+///
+/// The hash keeps the keys of two agents apart.
+pub(super) fn server_key(job: &mut Job) {
+    use sha2::{Digest, Sha256};
+    let Some(key) = &job.key else { return };
+    if !SERVER_KEYS.contains(&job.spec.name) || !job.arguments["nonce"].is_null() {
+        return;
+    }
+    let agent = &job.peer.agent;
+    // The name and the program hold no zero byte, so no other three texts give the same input.
+    let digest = Sha256::digest(format!("{}\0{}\0{key}", agent.name, agent.program));
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    job.arguments["nonce"] = serde_json::json!(uuid::Builder::from_random_bytes(bytes).into_uuid());
+}
+
+/// The whole text of a question: what happens, where, and with which people and items.
+///
+/// Returns `None` when the person could not judge the change from the text. JSON escapes control
+/// characters. Refuse direction marks and never truncate a change.
 pub(super) fn describe(app: &App, target: Target, job: &Job) -> Option<String> {
-    let home = app.home.as_ref()?;
+    let book = &app.agents.book;
     let mut args = serde_json::to_string_pretty(&job.arguments).ok()?;
     // A scheduled send or forward can reference a whole message by ID alone.
     // Rebuild this text on approval so a changed source invalidates the question.
     if let Some(id) = field(&job.arguments, "scheduled") {
-        let scheduled = home.store.scheduled_message(id)?;
+        let scheduled = app.home.as_ref()?.store.scheduled_message(id)?;
         args.push_str(&format!("\nScheduled message\n{}", serde_json::to_string_pretty(scheduled).ok()?));
     }
-    if job.spec.name == "messages.forward" {
-        let id = field(&job.arguments, "message")?;
-        let source = actions::messages::find_channel_for_message(home, id)?;
-        let message = home.store.find_message(source, None, id)?;
-        args.push_str(&format!("\nOriginal message\n{}", serde_json::to_string(&message.text).ok()?));
+    if let Some(id) = field(&job.arguments, "message") {
+        args.push_str(&format!("\nOriginal message\n{}", serde_json::to_string(&book.message(app, id)?).ok()?));
+    }
+    let mut ids = Vec::new();
+    item_ids(&job.arguments, &mut ids);
+    let names: Vec<_> = ids
+        .into_iter()
+        .filter(|id| Some(*id) != field(&job.arguments, "message"))
+        .filter_map(|id| Some(format!("{id} is {}", serde_json::to_string(&book.name(app, id)?).ok()?)))
+        .collect();
+    if !names.is_empty() {
+        args.push_str(&format!("\nPeople and items\n{}", names.join("\n")));
     }
     if args.chars().count() > 32_000 || args.chars().any(|c| c != '\n' && unsafe_char(c)) {
         return None;
     }
-    let mut place = home.store.workspace().name.clone();
+    let mut place = match &app.home {
+        Some(home) => home.store.workspace().name.clone(),
+        None => "No workspace is open".to_owned(),
+    };
     if let Some(id) = target.channel {
-        let channel = &home.store.channel(id)?.channel;
         place.push_str(" / ");
-        place.push_str(&home.channel_title(channel));
+        place.push_str(&book.channel_title(app, id)?);
     }
     if !plain(&place, 512) {
         return None;
     }
     Some(format!("{}\n{}\n{}", job.spec.description, place, args))
+}
+
+/// Collects each different ID in the arguments, in order.
+fn item_ids(value: &Value, ids: &mut Vec<Uuid>) {
+    match value {
+        Value::Object(fields) => fields.values().for_each(|value| item_ids(value, ids)),
+        Value::Array(items) => items.iter().for_each(|value| item_ids(value, ids)),
+        Value::String(text) => {
+            if let Ok(id) = Uuid::parse_str(text)
+                && !ids.contains(&id)
+            {
+                ids.push(id);
+            }
+        }
+        _ => {}
+    }
 }

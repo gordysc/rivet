@@ -83,7 +83,7 @@ action!(
     Write,
     "Duplicates a readable list's fields, options, views and optionally its items into a new list."
 );
-action!(Share, "lists.share", Write, "Shares a standalone list with a workspace member or channel, or updates an existing share.");
+action!(Share, "lists.share", Access, "Shares a standalone list with a workspace member or channel, or updates an existing share.");
 action!(Unshare, "lists.unshare", Destroy, "Removes a member or channel share from a standalone list.");
 action!(ListShares, "lists.list_shares", Read, "Lists every share currently configured on a standalone list.");
 action!(AddField, "lists.add_field", Write, "Adds a new typed field to a list.");

@@ -1,9 +1,10 @@
 //! Actions for listing, uploading, downloading, renaming, and deleting workspace files.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use rivet_client::download::{Destination, DownloadProgress, safe_download_name};
-use rivet_client::upload::UploadSource;
+use rivet_client::upload::{UploadSource, open_without_links};
 use rivet_core::file::{Delete, File, FileKind, List, ListOutput, Rename, clean_name};
 use rivet_core::{ApiError, ChannelId, Empty, ErrorCode, FileId, MemberId};
 use rune::Tx;
@@ -75,8 +76,8 @@ impl_no_secret!(UploadFile { path, name });
 enum InspectedUpload {
     /// File exists, is not a directory, and has `size` bytes.
     Ready {
-        /// Original filesystem path.
-        path: PathBuf,
+        /// The path to read, or the open file for an agent.
+        source: UploadSource,
         /// Sanitized display name.
         name: String,
         /// Exact byte size read from filesystem metadata.
@@ -91,10 +92,29 @@ enum InspectedUpload {
 impl Action for UploadFile {
     const NAME: &'static str = "files.upload";
     const DESCRIPTION: &'static str = "Upload a file from a local path to the open workspace.";
-    const EFFECT: Effect = Effect::Local;
+    const EFFECT: Effect = Effect::Access;
     type Output = File;
 
+    /// Uploads exactly the file that the person saw in the question.
+    fn execute_external(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        self.upload(app, inspect_direct_path, done);
+    }
+
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        self.upload(app, inspect_upload_path, done);
+    }
+}
+
+impl UploadFile {
+    /// Reads the size and the name with `inspect` on a background thread, then uploads the file.
+    ///
+    /// `inspect` is `Send` because it runs on that thread.
+    fn upload(
+        self,
+        app: &mut App,
+        inspect: impl FnOnce(PathBuf, Option<String>) -> InspectedUpload + Send + 'static,
+        done: impl FnOnce(Result<File, ActionError>) + Send + 'static,
+    ) {
         let workspace = match require_workspace(app) {
             Ok(id) => id,
             Err(error) => {
@@ -123,15 +143,15 @@ impl Action for UploadFile {
 
         // Inspect filesystem metadata off the UI thread so slow disks never stall the window.
         app.backend.background(
-            move || inspect_upload_path(path, chosen_name),
+            move || inspect(path, chosen_name),
             move |app, inspected| {
                 if completion.is_resolved() || app.home.as_ref().is_none_or(|home| home.store.workspace().id != workspace) {
                     app.actions.finish(id);
                     completion.resolve(Err(ActionError::workspace_changed()));
                     return;
                 }
-                let (path, name, size) = match inspected {
-                    InspectedUpload::Ready { path, name, size } => (path, name, size),
+                let (source, name, size) = match inspected {
+                    InspectedUpload::Ready { source, name, size } => (source, name, size),
                     InspectedUpload::Folder => {
                         app.actions.finish(id);
                         completion.resolve(Err(ActionError::invalid("Folders can't be uploaded. Choose a file instead.")));
@@ -158,7 +178,7 @@ impl Action for UploadFile {
                     transfer_id,
                     name,
                     size,
-                    UploadSource::Path(path),
+                    source,
                     |_, _| {},
                     move |app, answer| {
                         app.actions.finish(id);
@@ -168,6 +188,50 @@ impl Action for UploadFile {
             },
         );
     }
+}
+
+/// Refuses a path that can lead to another file than its text says.
+///
+/// The person approves the text of the path. A link in it, or `..`, would hide the real file.
+fn direct_path(path: &Path) -> Result<(), ActionError> {
+    let plain = path.is_absolute() && !path.components().any(|part| part == Component::ParentDir);
+    if !plain || path.ancestors().any(|part| part.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink())) {
+        return Err(ActionError::invalid("Use the full path of the file. The path can't contain a link or \"..\"."));
+    }
+    Ok(())
+}
+
+/// Opens the file that an agent named, on a background thread.
+///
+/// The upload then reads this open file. Another program can't put a link in its place after the check.
+fn inspect_direct_path(path: PathBuf, chosen_name: Option<String>) -> InspectedUpload {
+    if let Err(error) = direct_path(&path) {
+        return InspectedUpload::Error(error);
+    }
+    let opened = open_without_links(&path).and_then(|file| Ok((file.metadata()?.len(), file)));
+    let (size, file) = match opened {
+        Ok(opened) => opened,
+        Err(error) if error.kind() == std::io::ErrorKind::IsADirectory => return InspectedUpload::Folder,
+        Err(_) => {
+            return InspectedUpload::Error(ActionError::io("Couldn't read that file. Check that it exists and is readable."));
+        }
+    };
+    match upload_name(&path, chosen_name) {
+        Ok(name) => InspectedUpload::Ready { source: UploadSource::Open(Arc::new(file)), name, size },
+        Err(error) => InspectedUpload::Error(error),
+    }
+}
+
+/// The name that the server stores: the chosen one, or the name of the file at `path`.
+///
+/// # Errors
+/// Returns an error when the file has a name that the server can't store.
+fn upload_name(path: &Path, chosen: Option<String>) -> Result<String, ActionError> {
+    if let Some(name) = chosen {
+        return Ok(name);
+    }
+    let raw = path.file_name().map_or_else(|| "file".to_owned(), |name| name.to_string_lossy().into_owned());
+    clean_name(&raw).map_err(ActionError::from)
 }
 
 /// Inspects `path` on a background thread and resolves its display name and byte size.
@@ -181,17 +245,10 @@ fn inspect_upload_path(path: PathBuf, chosen_name: Option<String>) -> InspectedU
     if meta.is_dir() {
         return InspectedUpload::Folder;
     }
-    let name = match chosen_name {
-        Some(name) => name,
-        None => {
-            let raw = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".to_owned());
-            match clean_name(&raw) {
-                Ok(clean) => clean,
-                Err(error) => return InspectedUpload::Error(ActionError::from(error)),
-            }
-        }
-    };
-    InspectedUpload::Ready { path, name, size: meta.len() }
+    match upload_name(&path, chosen_name) {
+        Ok(name) => InspectedUpload::Ready { source: UploadSource::Path(path), name, size: meta.len() },
+        Err(error) => InspectedUpload::Error(error),
+    }
 }
 
 /// Downloads a workspace file to disk without opening it in an external application.

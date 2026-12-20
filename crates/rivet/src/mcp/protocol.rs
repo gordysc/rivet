@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 
-use super::{Dispatch, Output, allowed, local};
+use super::{Dispatch, Groups, Output, allowed, catalog, local};
 use crate::actions::{self, ActionError, ActionErrorCode, ActionSpec, Effect};
 
 /// Modern requests declare this version on each call.
@@ -32,6 +32,12 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// A first question can take 45 seconds before the 60-second action budget starts.
 const CALL_TIMEOUT: Duration = Duration::from_secs(105);
+/// The bridge sends this before any request, with the tool groups that its command line names.
+const TOOL_GROUPS: &str = "notifications/rivet/tools";
+/// Advice after a change that can have reached the server.
+const UNSURE: &str = "The change has no known result. Check whether it was made, or repeat the call with the same key.";
+/// Longest error text that an agent gets, in characters.
+const ERROR_CHARS: usize = 400;
 /// Advice for a failed connect, a lost socket or a closed window.
 const OFFLINE: &str = "Rivet is unavailable. Open Rivet and turn on MCP in Preferences > Agents.";
 
@@ -55,14 +61,14 @@ impl Rate {
 }
 
 /// Generates the catalog once, off the window thread, in registry order.
-static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
+static TOOLS: LazyLock<Vec<(&ActionSpec, Value)>> = LazyLock::new(|| {
     actions::ACTIONS
         .iter()
         .filter(|entry| allowed(entry))
         .map(|entry| {
             let (input, output) = (entry.schemas)();
             let effect = entry.effect;
-            json!({
+            let tool = json!({
                 "name":entry.name, "description":entry.description,
                 "inputSchema":input, "outputSchema":output,
                 "annotations":{
@@ -71,7 +77,8 @@ static TOOLS: LazyLock<Vec<Value>> = LazyLock::new(|| {
                     "idempotentHint":effect == Effect::Read,
                     "openWorldHint":effect != Effect::Window
                 }
-            })
+            });
+            (entry, tool)
         })
         .collect()
 });
@@ -93,7 +100,7 @@ fn success(id: &Value, mut result: Value, modern: bool) -> Value {
 }
 
 /// Returns a tool failure that an agent can use to correct its next call.
-fn failure(message: &'static str) -> Value {
+fn failure(message: &str) -> Value {
     json!({"isError":true, "content":[{"type":"text", "text":message}]})
 }
 
@@ -115,8 +122,16 @@ impl io::Write for Buffer {
     }
 }
 
-/// Never relay an API or parser error message. It can contain text from the request.
-fn answer(result: Result<Value, ActionError>) -> Value {
+/// Turns the advice for a person into one plain line. The agent wrote the call, so it can read why
+/// the call failed. The log gets only the code.
+fn advice(text: &str) -> String {
+    text.chars().map(|c| if c.is_control() { ' ' } else { c }).filter(|c| super::policy::plain_char(*c)).take(ERROR_CHARS).collect()
+}
+
+/// Puts a result or an error in the form of the protocol.
+///
+/// Never relay the error of a read. It can contain text that another person wrote.
+fn answer(result: Result<Value, ActionError>, effect: Effect) -> Value {
     match result {
         Ok(data) => {
             let output = Output {
@@ -133,6 +148,27 @@ fn answer(result: Result<Value, ActionError>) -> Value {
             result["structuredContent"] = json!(output);
             result
         }
+        // These texts are fixed, and say what the person or the app decided.
+        Err(err)
+            if matches!(
+                err.code,
+                ActionErrorCode::NotAllowed | ActionErrorCode::Asking | ActionErrorCode::ResultHidden | ActionErrorCode::Unsure
+            ) =>
+        {
+            failure(&err.message)
+        }
+        Err(err)
+            if effect != Effect::Read
+                && matches!(
+                    err.code,
+                    ActionErrorCode::Api(_) | ActionErrorCode::InvalidInput | ActionErrorCode::NotFound | ActionErrorCode::Io
+                ) =>
+        {
+            let text = advice(&err.message);
+            failure(&if super::policy::unsure(&err) { format!("{text} {UNSURE}") } else { text })
+        }
+        // The texts below say to try again. That could make the same change twice.
+        Err(err) if effect != Effect::Read && super::policy::unsure(&err) => failure(UNSURE),
         Err(err) => failure(match err.code {
             ActionErrorCode::InvalidInput => "Invalid arguments. Check the input schema and try again.",
             ActionErrorCode::SignedOut => "Sign in to Rivet and try again.",
@@ -163,7 +199,11 @@ async fn forward(client: &str, spec: &'static ActionSpec, arguments: Value) -> i
     }
     stream.write_all(&bytes).await?;
     let mut line = Vec::new();
-    BufReader::new(stream).take(RESPONSE_BYTES as u64 + 1).read_until(b'\n', &mut line).await?;
+    let read = BufReader::new(stream).take(RESPONSE_BYTES as u64 + 1).read_until(b'\n', &mut line).await;
+    if spec.effect != Effect::Read && (read.is_err() || line.is_empty()) {
+        return Ok(failure(UNSURE));
+    }
+    read?;
     if !line.ends_with(b"\n") || line.len() > RESPONSE_BYTES {
         return Err(ErrorKind::InvalidData.into());
     }
@@ -234,6 +274,9 @@ struct Session {
     client: Option<String>,
     /// Only legacy clients need a handshake.
     handshake: Handshake,
+    /// The tool groups from the command line, or `None` until the bridge sends them. The first ones
+    /// stay, so the client can't change them.
+    groups: Option<Groups>,
     /// Limits repeated requests for the entire catalog.
     lists: Rate,
     /// Counts tool calls on this agent's stream.
@@ -267,6 +310,9 @@ impl Session {
         if message.get("id").is_none() {
             match method {
                 "notifications/initialized" if self.handshake == Handshake::AwaitingAck => self.handshake = Handshake::Ready,
+                TOOL_GROUPS if self.groups.is_none() => {
+                    self.groups = params["groups"].as_str().and_then(|names| Groups::parse(names).ok());
+                }
                 "notifications/cancelled" => {
                     self.calls.retain(|call| call.id != params["requestId"]);
                     self.streams.retain(|s| s.id != params["requestId"]);
@@ -349,7 +395,14 @@ impl Session {
             "subscriptions/listen" if modern => return self.listen(message, dispatch.clone()),
             "tools/list" if params.get("cursor").is_some() => return invalid(),
             "tools/list" if !self.lists.admit(60) => return Some(error(id, -32000, "Too many requests. Try again later.")),
-            "tools/list" => json!({"tools":&*TOOLS,"ttlMs":0,"cacheScope":"private"}),
+            "tools/list" => {
+                let tools: Vec<_> = TOOLS
+                    .iter()
+                    .filter(|(spec, _)| self.groups.as_ref().is_none_or(|groups| groups.offers(spec)))
+                    .map(|(_, tool)| tool)
+                    .collect();
+                json!({"tools":tools,"ttlMs":0,"cacheScope":"private"})
+            }
             "tools/call" => {
                 let id = id.clone();
                 return self.call(id, message["params"].take(), modern, dispatch, None);
@@ -370,7 +423,7 @@ impl Session {
     ) -> Option<Value> {
         let invalid = || Some(error(&id, -32602, "Invalid parameters. Check the tool and arguments."));
         let Some(name) = params["name"].as_str() else { return invalid() };
-        let Some(spec) = actions::find(name).filter(|spec| allowed(spec)) else {
+        let Some(spec) = catalog::find(name, self.groups.as_ref()) else {
             return Some(error(&id, -32602, "Unknown tool. Check tools/list."));
         };
         if params.get("arguments").is_some_and(|v| !v.is_object()) {
@@ -393,7 +446,7 @@ impl Session {
                     Some(dispatch) => {
                         let result = dispatch.submit(&client, spec, arguments, None).await;
                         let code = result.as_ref().err().map_or_else(|| "ok".to_owned(), |error| format!("{:?}", error.code));
-                        (answer(result), code)
+                        (answer(result, spec.effect), code)
                     }
                     None => match forward(&client, spec, arguments).await {
                         Ok(result) => (result, "forwarded".to_owned()),
@@ -401,7 +454,8 @@ impl Session {
                     },
                 }
             };
-            timeout(CALL_TIMEOUT, call).await.unwrap_or_else(|_| (failure("The call timed out. Try again."), "timeout".to_owned()))
+            let late = if spec.effect == Effect::Read { "The call timed out. Try again." } else { UNSURE };
+            timeout(CALL_TIMEOUT, call).await.unwrap_or_else(|_| (failure(late), "timeout".to_owned()))
         });
         let received = token.as_ref().map(|token| progress(token, 0));
         self.calls.push(Call {
@@ -477,11 +531,39 @@ pub(super) async fn serve(read: impl AsyncRead + Unpin, write: impl PeerOutput, 
     serve_with_drain(read, write, dispatch, DRAIN_TIMEOUT).await
 }
 
+/// The first line from a bridge that offers only some groups, or `None` when it offers every tool.
+pub(super) fn announce(groups: &Groups) -> Option<String> {
+    let names = groups.text()?;
+    Some(format!("{}\n", json!({"jsonrpc":"2.0","method":TOOL_GROUPS,"params":{"groups":names}})))
+}
+
+/// Serves a client while the app is closed. Each call looks for the app again.
+///
+/// # Errors
+/// Returns an I/O error if the client stalls or breaks the stream.
+pub(super) async fn serve_offline(read: impl AsyncRead + Unpin, write: impl PeerOutput, groups: Groups) -> io::Result<()> {
+    serve_session(Session { groups: Some(groups), ..Session::default() }, read, write, None, DRAIN_TIMEOUT).await
+}
+
 /// Serves one stream and drains accepted calls for at most `drain_timeout` after input EOF.
 ///
 /// # Errors
 /// Returns an I/O error if the client stalls or breaks the stream.
 async fn serve_with_drain(
+    read: impl AsyncRead + Unpin,
+    write: impl PeerOutput,
+    dispatch: Option<Dispatch>,
+    drain_timeout: Duration,
+) -> io::Result<()> {
+    serve_session(Session::default(), read, write, dispatch, drain_timeout).await
+}
+
+/// Runs one session from its first frame until the stream ends.
+///
+/// # Errors
+/// Returns an I/O error if the client stalls or breaks the stream.
+async fn serve_session(
+    mut session: Session,
     read: impl AsyncRead + Unpin,
     mut write: impl PeerOutput,
     dispatch: Option<Dispatch>,
@@ -489,7 +571,6 @@ async fn serve_with_drain(
 ) -> io::Result<()> {
     let mut reader = BufReader::new(read);
     let mut line = Vec::new();
-    let mut session = Session::default();
     loop {
         // read_until keeps partial bytes in line when a completion wins the select.
         let mut limited = (&mut reader).take((REQUEST_BYTES + 1 - line.len()) as u64);
@@ -589,15 +670,35 @@ mod tests {
             let (input, output) = (spec.schemas)();
             assert_eq!(json!(input)["type"], "object", "{}", spec.name);
             assert_eq!(json!(output)["type"], "object", "{}", spec.name);
-            let tool = TOOLS.iter().find(|tool| tool["name"] == spec.name);
-            assert_eq!(tool.is_some(), spec.effect == Effect::Read || spec.name == "files.download");
+            let tool = TOOLS.iter().find(|(entry, _)| entry.name == spec.name).map(|(_, tool)| tool);
+            assert_eq!(tool.is_some(), allowed(spec));
+            assert_eq!(json!(input)["properties"].get(catalog::KEY).is_some(), spec.effect != Effect::Read, "{}", spec.name);
             if let Some(tool) = tool {
                 assert_eq!(tool["description"], spec.description);
                 assert_eq!(tool["inputSchema"], json!(input));
                 assert_eq!(tool["outputSchema"], json!(output));
             }
         }
-        assert!(json!(&*TOOLS).to_string().len() < RESPONSE_BYTES);
+        let tools: Vec<_> = TOOLS.iter().map(|(_, tool)| tool).collect();
+        assert!(json!(tools).to_string().len() < RESPONSE_BYTES);
+    }
+
+    /// The first line of the bridge makes the list short, and hides every other tool.
+    #[test]
+    fn one_group() {
+        let mut session = Session { handshake: Handshake::Ready, ..Default::default() };
+        let line = announce(&Groups::parse("files").unwrap()).unwrap();
+        assert!(session.receive(serde_json::from_str(&line).unwrap(), &None).is_none());
+        let list = session.receive(json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}), &None).unwrap();
+        let names: Vec<_> = list["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"files.list") && names.iter().all(|name| name.starts_with("files.")));
+        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"messages.history"}});
+        assert_eq!(session.receive(call.clone(), &None).unwrap()["error"]["code"], -32602);
+        // The client can send the same notification, but the command line decides.
+        let line = announce(&Groups::parse("messages").unwrap()).unwrap();
+        assert!(session.receive(serde_json::from_str(&line).unwrap(), &None).is_none());
+        assert_eq!(session.receive(call, &None).unwrap()["error"]["code"], -32602);
+        assert!(announce(&Groups::default()).is_none());
     }
 
     /// A modern request need not negotiate a legacy session.
@@ -683,13 +784,19 @@ mod tests {
         let log = std::fs::read_to_string(capture.path()).unwrap();
         assert!(log.contains("files.list") && log.contains("elapsed_ms") && log.contains("cancelled"));
         assert!(!log.contains(&marker));
-        assert!(!answer(Err(ActionError::invalid(&marker))).to_string().contains(&marker));
+        assert!(!answer(Err(ActionError::invalid(&marker)), Effect::Read).to_string().contains(&marker));
+        // The agent that made a change can read why it failed. No hidden character can pass.
+        let refused = answer(Err(ActionError::invalid("Use a shorter name.\u{202e}\n")), Effect::Write);
+        assert_eq!(refused["content"][0]["text"], "Use a shorter name. ");
+        // A change that can have happened never says to just try again. A read always can.
+        assert_eq!(answer(Err(ActionError::workspace_changed()), Effect::Write)["content"][0]["text"], UNSURE);
+        assert_ne!(answer(Err(ActionError::workspace_changed()), Effect::Read)["content"][0]["text"], UNSURE);
         let mut app = crate::demo::app(crate::backend::Backend::null());
         let (reply, mut rx) = tokio::sync::oneshot::channel();
         actions::run_json(&mut app, "preferences.get", json!({"extra":marker}), move |result| {
             let _ = reply.send(result);
         });
-        let output = answer(rx.try_recv().unwrap());
+        let output = answer(rx.try_recv().unwrap(), Effect::Read);
         assert_eq!(output["isError"], false);
         assert!(!output.to_string().contains(&marker));
         assert!(output["structuredContent"]["notice"].as_str().unwrap().contains("Other people"));

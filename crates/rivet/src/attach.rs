@@ -430,6 +430,8 @@ fn decode_preview(source: UploadSource) -> Option<(u32, u32, Vec<u8>)> {
             }
             bytes.to_vec()
         }
+        // To read it here would move the position that the upload starts from.
+        UploadSource::Open(_) => return None,
     };
     let limits = ImageLimits::new()
         .with_max_side(PREVIEW_MAX_SIDE)

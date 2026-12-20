@@ -6,11 +6,12 @@
 
 use std::fmt;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
+use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt, OpenOptionsSyncExt};
 use futures_util::Stream;
 use rivet_core::file::File;
 use rivet_core::method::WORKSPACE_HEADER;
@@ -40,6 +41,38 @@ pub enum UploadSource {
     Path(PathBuf),
     /// Streams chunks from bytes already in memory, such as a pasted clipboard image.
     Bytes(Arc<[u8]>),
+    /// Streams the rest of a file that is already open, so nobody can replace it before the upload.
+    ///
+    /// Clones share one position in the file. Upload it once.
+    Open(Arc<std::fs::File>),
+}
+
+/// Opens the regular file at `path` without following a link in any part of the path.
+///
+/// Each folder is opened inside the one before it. Pass the result to [`UploadSource::Open`], so that
+/// the upload reads this file and not what another program puts at `path` later.
+///
+/// # Errors
+///
+/// Returns an error if `path` is relative or holds `..` or a link, if it can't be read, or if it is not
+/// a regular file. A folder gives [`io::ErrorKind::IsADirectory`].
+pub fn open_without_links(path: &Path) -> io::Result<std::fs::File> {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let folder = crate::download::open_folder(folder)?;
+    // Without `nonblock`, opening a named pipe waits for another program to write to it.
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No).nonblock(true);
+    let file = folder.open_with(name, &options)?.into_std();
+    let kind = file.metadata()?.file_type();
+    if kind.is_dir() {
+        return Err(io::ErrorKind::IsADirectory.into());
+    }
+    if !kind.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
 }
 
 // Custom `Debug` avoids printing file paths or byte payloads into logs.
@@ -48,6 +81,7 @@ impl fmt::Debug for UploadSource {
         match self {
             Self::Path(_) => f.write_str("UploadSource::Path(…)"),
             Self::Bytes(bytes) => f.debug_tuple("UploadSource::Bytes").field(&bytes.len()).finish(),
+            Self::Open(_) => f.write_str("UploadSource::Open(…)"),
         }
     }
 }
@@ -225,6 +259,13 @@ async fn run_upload<T: serde::de::DeserializeOwned>(
             let file = TokioFile::open(&path)
                 .await
                 .map_err(|_| ApiError::invalid("Couldn't open that file. Check your permissions and try again."))?;
+            progress(UploadProgress { sent: 0, total });
+            tokio::spawn(stream_file(file, total, chunk_tx, progress))
+        }
+        UploadSource::Open(file) => {
+            let unreadable = |_| ApiError::invalid("Couldn't read that file. Check that it still exists and try again.");
+            let file = TokioFile::from_std(file.try_clone().map_err(unreadable)?);
+            let total = file.metadata().await.map_err(unreadable)?.len();
             progress(UploadProgress { sent: 0, total });
             tokio::spawn(stream_file(file, total, chunk_tx, progress))
         }
@@ -451,6 +492,45 @@ mod tests {
         let file = finished.expect("finished event").expect("upload succeeded");
         assert_eq!(file.name, "report q1.bin");
         assert_eq!(file.size, i64::try_from(payload.len()).unwrap());
+    }
+
+    /// An open file goes out whole, although a link to another file takes its place before the upload.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_open_file_cannot_be_replaced() {
+        // The temporary folder of macOS is behind a link, so use its real path.
+        let folder = std::env::temp_dir().canonicalize().unwrap().join(format!("rivet-upload-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&folder).unwrap();
+        let (shown, secret) = (folder.join("shown.txt"), folder.join("secret.txt"));
+        std::fs::write(&shown, "shown").unwrap();
+        std::fs::write(&secret, "secret").unwrap();
+        let open = open_without_links(&shown).unwrap();
+        std::fs::remove_file(&shown).unwrap();
+        std::os::unix::fs::symlink(&secret, &shown).unwrap();
+
+        // A link is refused at the end of the path and in the middle of it. So is a folder.
+        assert!(open_without_links(&shown).is_err());
+        std::os::unix::fs::symlink(&folder, folder.join("again")).unwrap();
+        assert!(open_without_links(&folder.join("again/secret.txt")).is_err());
+        assert_eq!(open_without_links(&folder).unwrap_err().kind(), io::ErrorKind::IsADirectory);
+
+        let app = Router::new().route(
+            "/files",
+            post(|body: axum::body::Bytes| async move {
+                assert_eq!(&body[..], b"shown");
+                Json(sample_file("shown.txt".into(), 5))
+            }),
+        );
+        let api = Api::new(start_server(app).await).unwrap().with_token(Secret::new("rvs_test_tok")).with_workspace(WorkspaceId::new());
+        let (_handle, mut events) = api.upload("shown.txt".into(), UploadSource::Open(Arc::new(open)));
+        let mut finished = None;
+        while let Some(event) = events.recv().await {
+            if let UploadEvent::Finished(result) = event {
+                finished = Some(result);
+            }
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(finished.expect("the upload ends with a result").unwrap().size, 5);
     }
 
     /// Dropping the upload handle stops the transfer before completion and closes the connection.

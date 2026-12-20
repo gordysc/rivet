@@ -93,10 +93,10 @@ macro_rules! change {
     };
 }
 
-change!(CreateCommand,"apps.create_command","Register a slash command.",Write,AppCommand,out=>out.command);
-change!(UpdateCommand,"apps.update_command","Edit a slash command.",Write,AppCommand,out=>out);
+change!(CreateCommand,"apps.create_command","Register a slash command.",Access,AppCommand,out=>out.command);
+change!(UpdateCommand,"apps.update_command","Edit a slash command.",Access,AppCommand,out=>out);
 change!(DeleteCommand,"apps.delete_command","Delete a slash command.",Destroy,Empty,out=>out);
-change!(SetInteractions,"apps.set_interactions","Set or clear an app's interaction URL.",Write,GetInteractionsOutput,out=>GetInteractionsOutput{app:out.app,url:out.url});
+change!(SetInteractions,"apps.set_interactions","Set or clear an app's interaction URL.",Access,GetInteractionsOutput,out=>GetInteractionsOutput{app:out.app,url:out.url});
 
 /// Opens an app's command editor after checking current access.
 #[derive(serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
