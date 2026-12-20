@@ -137,3 +137,45 @@ Rune takes at most two calls per frame and calls `actions::run_json` without a q
 A dropped receiver wakes the window to cancel the call.
 Stop all agents closes the queue, listener and connections. It drops questions, cancels HTTP requests and discards late replies.
 A new listener gets a new queue.
+
+### Reading and following a workspace
+
+`window.location` reports the signed-in account, workspace, conversation, selection and gateway state.
+`workspaces.list` also works at the workspace chooser. The search actions use the app's query parser,
+time zone, sort order and server cursors. History uses the first or last message sequence for the next anchor.
+For lists without a server cursor, pass `next_offset` as `offset` with the same filters.
+These pages default to ten items and accept up to 25. The order can change when people edit the list.
+Each result includes app links for navigation. A file links to the message that shared it.
+
+The sidebar knows whether a channel has unread messages. Event positions also count unrelated changes.
+`channels.unreadCounts` counts other people's unread posts and mentions for one page of joined channels.
+It checks the caller's current memberships and read positions in one database snapshot.
+
+The window checks `mcp::visible` for reads, returned objects, resource filters and live updates.
+The server still checks each API call. `Backend::read` delivers replies without calling `App::changed`.
+Background reads leave the transcript, selection, drafts and read positions alone.
+Opening a view and marking a channel or thread read are separate actions.
+Only read actions appear in MCP while the app allows read access alone.
+
+[Resources](https://modelcontextprotocol.io/specification/2026-07-28/server/resources)
+point to recent live posts. The workspace holds up to 64 pointers without message bodies.
+`resources/list` gives the messages and mentions feeds. `resources/templates/list` gives channel and thread patterns.
+Read the latest matching pointer with `resources/read`. Use `messages.history` to fetch the message.
+
+Each [subscription](https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions)
+keeps its own local connection open. Send `subscriptions/listen` with `notifications.resourceSubscriptions`.
+Rivet acknowledges the filters before sending `notifications/resources/updated` with the URI and subscription ID.
+Each client can open two streams of eight resources each. A full queue of 16 updates ends the stream.
+Send `notifications/cancelled` with the original request ID to stop listening.
+
+Clients without subscriptions can call `news.wait` for the next matching post.
+The default deadline is 30 seconds. The maximum is 50 seconds.
+A zero-second request reads recent news. A null post means no match.
+Gateway events and a single timer drive the wait. Disconnecting, closing the workspace or turning off MCP ends it.
+
+### Agent downloads
+
+`files.download` requires write access. To choose a folder, set `RIVET_MCP_DOWNLOAD_DIR` before starting the desktop app.
+Use an existing absolute path without symbolic links. The agent can supply only a file name.
+Rivet opens each folder relative to its parent and uses the final handle for creation, placement and cleanup.
+A hard link publishes the completed file. If the name exists or the filesystem lacks hard links, the download fails.

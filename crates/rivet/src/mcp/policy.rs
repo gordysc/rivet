@@ -223,6 +223,9 @@ impl Book {
                 return None;
             }
         }
+        if !matches!(spec.name, "workspaces.list" | "preferences.get") && !super::visible(app, target.workspace, target.channel) {
+            return None;
+        }
         Some(target)
     }
 

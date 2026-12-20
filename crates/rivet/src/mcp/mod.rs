@@ -9,9 +9,11 @@ mod local;
 mod peer;
 mod policy;
 mod protocol;
+mod read;
 use peer::Peer;
 pub(crate) use policy::{Agent, Agents, Entry, Level, Question, Target};
 use policy::{Decision, missing};
+pub(crate) use read::visible;
 
 use std::io;
 use std::sync::{Arc, Weak};
@@ -40,7 +42,10 @@ struct Output<T> {
 /// Derives the input from what serde accepts and the answer from what it emits.
 pub(crate) fn schemas<A: Action>() -> (Schema, Schema) {
     let mut output = SchemaSettings::default().for_serialize().into_generator();
-    (schemars::schema_for!(A), output.root_schema_for::<Output<A::Output>>())
+    let mut input = schemars::schema_for!(A);
+    let mut result = output.root_schema_for::<Output<A::Output>>();
+    read::schemas(A::NAME, &mut input, &mut result);
+    (input, result)
 }
 
 /// Only reads ship in the current tool catalog. The window checks the grant separately.
@@ -88,6 +93,8 @@ struct Job {
     spec: &'static ActionSpec,
     /// JSON object for the typed dispatcher.
     arguments: Value,
+    /// The protocol creates this sender only for subscriptions.
+    subscription: Option<actions::news::Subscription>,
     /// A single answer. A closed receiver means the agent left.
     reply: oneshot::Sender<Result<Value, ActionError>>,
     /// Expires when the session stops waiting.
@@ -126,10 +133,16 @@ impl Dispatch {
     ///
     /// # Errors
     /// Returns the action error or reports a full queue or closed window.
-    async fn call(&self, name: &str, spec: &'static ActionSpec, arguments: Value) -> Result<Value, ActionError> {
+    async fn submit(
+        &self,
+        name: &str,
+        spec: &'static ActionSpec,
+        arguments: Value,
+        subscription: Option<actions::news::Subscription>,
+    ) -> Result<Value, ActionError> {
         let wait = Arc::new(Wait { window: self.window.clone() });
         let (reply, answer) = oneshot::channel();
-        let job = Job { peer: self.peer(name).ok_or_else(missing)?, spec, arguments, reply, waiting: Arc::downgrade(&wait) };
+        let job = Job { subscription, peer: self.peer(name).ok_or_else(missing)?, spec, arguments, reply, waiting: Arc::downgrade(&wait) };
         self.jobs.try_send(Request::Call(job)).map_err(|_| ActionError::io("Rivet is busy. Try again later."))?;
         if let Some(window) = self.window.get() {
             window.wake();
@@ -241,6 +254,27 @@ enum Request {
     Call(Job),
 }
 
+/// The window checks the original connection and grant on every subscription event.
+pub(crate) struct StreamAccess {
+    /// A weak connection reference cannot keep a disconnected client alive.
+    peer: Peer,
+    /// Any change ends the stream, even another level with read access.
+    level: Level,
+    /// Account and workspace at registration.
+    target: Target,
+}
+
+impl StreamAccess {
+    /// Check the same identity and workspace that the window approved at registration.
+    pub(crate) fn current(&self, app: &App) -> bool {
+        app.preferences.mcp
+            && self.peer.stream.strong_count() > 0
+            && app.agents.book.grant(&self.peer.agent).is_some_and(|(_, level)| level == self.level)
+            && self.target == Target::current(app)
+            && visible(app, self.target.workspace, None)
+    }
+}
+
 /// A deferred result is still private until the window checks permission at delivery.
 struct Pending {
     /// Action tracker key.
@@ -251,6 +285,8 @@ struct Pending {
     target: Target,
     /// The decision that allowed this call.
     level: Level,
+    /// The offset and size apply to visible rows only.
+    page: read::Page,
     /// Dropping this sender cancels the background API future.
     _cancel: watch::Sender<()>,
     /// The callback can resolve synchronously or on a later frame.
@@ -266,6 +302,7 @@ pub(crate) fn cancel(app: &mut App) {
 /// Invalidate approvals and in-flight requests when the person edits permissions.
 pub(crate) fn revoke_pending(app: &mut App) {
     app.agents.question = None;
+    actions::news::close(app);
     if let Some(service) = &mut app.mcp {
         for pending in service.pending.drain(..) {
             if let Some(transfer) = pending.id.and_then(|id| app.actions.cancel(id)) {
@@ -334,7 +371,7 @@ pub(crate) fn answer(app: &mut App, yes: bool) {
 }
 
 /// One gate decides every tool call, including calls resumed after confirmation.
-fn run(app: &mut App, job: Job, approval: Option<(Level, Target, String)>) {
+fn run(app: &mut App, mut job: Job, approval: Option<(Level, Target, String)>) {
     if !app.preferences.mcp || !allowed(job.spec) || !live(&job) || app.mcp.as_ref().is_none_or(|s| s.jobs.is_none()) {
         return;
     }
@@ -377,6 +414,13 @@ fn run(app: &mut App, job: Job, approval: Option<(Level, Target, String)>) {
             _ => {}
         }
     }
+    let page = match read::Page::prepare(&mut job) {
+        Ok(page) => page,
+        Err(error) => {
+            let _ = job.reply.send(Err(error));
+            return;
+        }
+    };
     // Only a deferred action receives a tracker ID. Never cancel a previous window action.
     let before = app.actions.last_id();
     let (done, result) = oneshot::channel();
@@ -384,14 +428,19 @@ fn run(app: &mut App, job: Job, approval: Option<(Level, Target, String)>) {
     if let crate::backend::Backend::Live(backend) = &mut app.backend {
         backend.agent = Some(rx);
     }
-    actions::run_json(app, job.spec.name, job.arguments.clone(), move |answer| {
-        let _ = done.send(answer);
-    });
+    if let Some(subscription) = job.subscription.take() {
+        let access = StreamAccess { peer: job.peer.clone(), level, target };
+        let _ = done.send(actions::news::subscribe(app, subscription, access).map(|()| serde_json::json!({})));
+    } else {
+        actions::run_json(app, job.spec.name, job.arguments.clone(), move |answer| {
+            let _ = done.send(answer);
+        });
+    }
     if let crate::backend::Backend::Live(backend) = &mut app.backend {
         backend.agent = None;
     }
     let id = app.actions.last_id();
-    let pending = Pending { id: (id != before).then_some(id), job, level, target, result, _cancel: cancel };
+    let pending = Pending { page, id: (id != before).then_some(id), job, level, target, result, _cancel: cancel };
     finish(app, pending);
 }
 
@@ -404,9 +453,13 @@ fn finish(app: &mut App, mut pending: Pending) {
         || grant.map(|(_, level)| level) != Some(pending.level)
         || app.agents.book.target(app, job.spec, &job.arguments) != Some(pending.target)
     {
-        if let Some(transfer) = pending.id.and_then(|id| app.actions.cancel(id)) {
-            app.backend.cancel_download(transfer);
+        if let Some(id) = pending.id {
+            if let Some(transfer) = app.actions.cancel(id) {
+                app.backend.cancel_download(transfer);
+            }
+            actions::news::cancel(app, id);
         }
+        let _ = pending.job.reply.send(Err(missing()));
         return;
     }
     let result = match pending.result.try_recv() {
@@ -419,7 +472,13 @@ fn finish(app: &mut App, mut pending: Pending) {
         }
         Err(_) => return,
     };
-    let result = result.and_then(|value| app.agents.book.visible(value));
+    let result = result.and_then(|value| {
+        let mut data = app.agents.book.visible(value)?;
+        if job.spec.effect == Effect::Read {
+            pending.page.present(app, pending.target, job.spec.name, &mut data)?;
+        }
+        app.agents.book.visible(data)
+    });
     if let (Some((agent, _)), Ok(data)) = (grant, &result) {
         app.agents.record(Entry { agent, action: job.spec.name.into(), at: app.now, target: pending.target.result(data) });
     }

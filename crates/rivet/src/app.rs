@@ -169,6 +169,8 @@ impl ManualUnread {
 pub struct Home {
     /// Bookmark controls and requests for the current channel.
     pub(crate) bookmarks: bookmarks::Bookmarks,
+    /// Dropping the workspace ends all live subscriptions.
+    pub(crate) news: crate::actions::news::News,
     /// What the server has told us.
     pub store: Store,
     /// Whether what's shown is live.
@@ -261,6 +263,7 @@ impl Home {
         Self {
             store,
             bookmarks: bookmarks::Bookmarks::default(),
+            news: Default::default(),
             connection: Connection::Connecting,
             showing_cached: false,
             synced_at: None,
@@ -1006,6 +1009,7 @@ impl App {
     /// stay when it's the same workspace.
     pub fn show(&mut self, mut store: Store) {
         let workspace = store.workspace().id;
+        crate::actions::news::close(self);
         let old = self.home.take().filter(|old| old.store.workspace().id == workspace);
         let last = match &old {
             Some(old) => old.heading_to.or_else(|| old.transcript.place().map(|place| place.channel)),
@@ -1224,6 +1228,9 @@ impl App {
                 }
                 if let Some(message) = expand_candidate {
                     self.request_expansions_for(&message);
+                }
+                if applied.applied {
+                    crate::actions::news::publish(self, &notify_event);
                 }
                 self.on_gateway_event_notify(&notify_event, &applied, during_catch_up);
                 self.on_gateway_event_status(seq, &notify_event);

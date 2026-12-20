@@ -36,6 +36,10 @@ impl Action for ListReminders {
     const EFFECT: Effect = Effect::Read;
     type Output = ReminderListOutput;
 
+    fn execute_external(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        super::read_workspace(app, ReminderList { include_completed: self.include_completed }, done);
+    }
+
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
         let workspace = match require_workspace(app) {
             Ok(id) => id,
@@ -205,18 +209,7 @@ impl Action for ListScheduled {
     type Output = ScheduledListOutput;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        let workspace = match require_workspace(app) {
-            Ok(id) => id,
-            Err(error) => {
-                done(Err(error));
-                return;
-            }
-        };
-        let (id, completion) = app.actions.register(Some(workspace), done);
-        dispatch_list_scheduled(app, self.channel, move |app, answer| {
-            app.actions.finish(id);
-            completion.resolve(answer.map_err(ActionError::from));
-        });
+        super::read_workspace(app, ScheduledList { channel: self.channel }, done);
     }
 }
 
@@ -416,18 +409,7 @@ impl Action for ListDrafts {
     type Output = DraftListOutput;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        let workspace = match require_workspace(app) {
-            Ok(id) => id,
-            Err(error) => {
-                done(Err(error));
-                return;
-            }
-        };
-        let (id, completion) = app.actions.register(Some(workspace), done);
-        dispatch_list_drafts(app, move |app, answer| {
-            app.actions.finish(id);
-            completion.resolve(answer.map_err(ActionError::from));
-        });
+        super::read_workspace(app, DraftList {}, done);
     }
 }
 

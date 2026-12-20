@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use rivet_client::download::DownloadProgress;
+use rivet_client::download::{Destination, DownloadProgress, safe_download_name};
 use rivet_client::upload::UploadSource;
 use rivet_core::file::{Delete, File, FileKind, List, ListOutput, Rename, clean_name};
 use rivet_core::{ApiError, ChannelId, Empty, ErrorCode, FileId, MemberId};
@@ -43,24 +43,19 @@ impl Action for ListFiles {
     type Output = ListOutput;
 
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
-        let workspace = match require_workspace(app) {
-            Ok(id) => id,
-            Err(error) => {
-                done(Err(error));
-                return;
-            }
-        };
         let query = self.query.map(|q| q.trim().to_owned()).filter(|q| !q.is_empty());
         let req = List { channel: self.channel, from: self.from, kind: self.kind, query, after: self.after };
-        let (id, completion) = app.actions.register(Some(workspace), done);
-        dispatch_list(
+        super::call_workspace_api(
             app,
             req,
-            |_| true,
-            move |app, answer| {
-                app.actions.finish(id);
-                completion.resolve(answer.map_err(ActionError::from));
+            |app, answer| {
+                let page = answer?;
+                if let Some(home) = &mut app.home {
+                    record_files(home, &page);
+                }
+                Ok(page)
             },
+            done,
         );
     }
 }
@@ -232,7 +227,26 @@ impl Action for DownloadFile {
     const EFFECT: Effect = Effect::Write;
     type Output = DownloadFileOutput;
 
+    fn execute_external(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        let folder = std::env::var_os("RIVET_MCP_DOWNLOAD_DIR").map(PathBuf::from);
+        let Some(folder) = folder.filter(|p| p.is_absolute()) else {
+            return done(Err(ActionError::new(super::ActionErrorCode::DownloadFolder, super::DOWNLOAD_FOLDER)));
+        };
+        if self.dest_dir.is_some() || self.name.as_ref().is_some_and(|name| safe_download_name(name) != *name) {
+            return done(Err(ActionError::invalid("Use a plain file name and omit the destination folder.")));
+        }
+        self.save(app, Destination::Confined(folder), done);
+    }
+
     fn execute(self, app: &mut App, done: impl FnOnce(Result<Self::Output, ActionError>) + Send + 'static) {
+        let folder = self.dest_dir.as_deref().map(str::trim).filter(|dir| !dir.is_empty()).map_or_else(downloads_dir, PathBuf::from);
+        self.save(app, Destination::Folder(folder), done);
+    }
+}
+
+impl DownloadFile {
+    /// Both paths share session cancellation and file access loss handling.
+    fn save(self, app: &mut App, dest_dir: Destination, done: impl FnOnce(Result<DownloadFileOutput, ActionError>) + Send + 'static) {
         let workspace = match require_workspace(app) {
             Ok(id) => id,
             Err(error) => {
@@ -255,7 +269,6 @@ impl Action for DownloadFile {
                 return;
             }
         };
-        let dest_dir = self.dest_dir.as_deref().map(str::trim).filter(|dir| !dir.is_empty()).map_or_else(downloads_dir, PathBuf::from);
         let expected_size = self.expected_size.or_else(|| known.as_ref().and_then(|f| u64::try_from(f.size).ok()));
 
         let transfer_id = app.actions.next_transfer_id();
@@ -408,6 +421,20 @@ fn find_known_file(home: &Home, app: &App, file_id: FileId) -> Option<File> {
 
 // Shared dispatch helpers called by both actions and existing `App` UI methods.
 
+/// Records download origins so a later access change can cancel transfers.
+fn record_files(home: &mut crate::app::Home, page: &ListOutput) {
+    for share in &page.shares {
+        home.files.record_origin(share.file, FileOrigin::from_share(share));
+    }
+    for file in &page.files {
+        let share_lost = page.shares.iter().any(|s| s.file == file.id)
+            && !page.shares.iter().any(|s| s.file == file.id && !home.files.is_channel_lost(s.channel));
+        if !share_lost {
+            home.files.record_file(file.clone());
+        }
+    }
+}
+
 /// Shared path for `files.list`, recording returned share origins and file metadata in
 /// [`crate::files::FilesState`] only when the workspace still matches and `should_apply` allows it.
 pub(crate) fn dispatch_list(
@@ -423,16 +450,7 @@ pub(crate) fn dispatch_list(
             && should_apply(app)
             && let Some(home) = &mut app.home
         {
-            for share in &page.shares {
-                home.files.record_origin(share.file, FileOrigin::from_share(share));
-            }
-            for file in &page.files {
-                let share_lost = page.shares.iter().any(|s| s.file == file.id)
-                    && !page.shares.iter().any(|s| s.file == file.id && !home.files.is_channel_lost(s.channel));
-                if !share_lost {
-                    home.files.record_file(file.clone());
-                }
-            }
+            record_files(home, page);
         }
         on_done(app, answer);
     });
@@ -444,7 +462,7 @@ pub(crate) fn dispatch_download(
     app: &mut App,
     transfer_id: u64,
     file: FileId,
-    dest_dir: PathBuf,
+    dest_dir: impl Into<Destination>,
     name: String,
     expected_size: Option<u64>,
     on_progress: impl Fn(&mut App, DownloadProgress) + Send + Sync + 'static,

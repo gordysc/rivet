@@ -15,6 +15,7 @@ fn refuse_at_window() {
         run(
             &mut app,
             Job {
+                subscription: None,
                 peer: peer(&wait),
                 spec: actions::find(name).unwrap(),
                 arguments: json!({"enabled":false}),
@@ -45,6 +46,7 @@ fn frame_budget() {
         let (reply, rx) = oneshot::channel();
         answers.push(rx);
         let job = Job {
+            subscription: None,
             peer: peer(&wait),
             spec: actions::find("preferences.get").unwrap(),
             arguments: json!({}),
@@ -76,6 +78,7 @@ fn cancelled_wait_stops_download() {
     let (job, _) = job(&wait, "preferences.get", json!({}));
     let target = Target::current(&app);
     app.mcp.as_mut().unwrap().pending.push(Pending {
+        page: Default::default(),
         id: Some(app.actions.last_id()),
         job,
         target,
@@ -88,18 +91,18 @@ fn cancelled_wait_stops_download() {
 }
 
 /// Hold the simulated socket open separately from the request.
-fn peer(wait: &Arc<Wait>) -> Peer {
+pub(super) fn peer(wait: &Arc<Wait>) -> Peer {
     Peer { stream: Arc::downgrade(wait), agent: Agent { name: "Assistant".into(), program: "/opt/assistant".into() } }
 }
 
 /// A request with a receiver that the test can drop to simulate cancellation.
-fn job(wait: &Arc<Wait>, name: &str, arguments: Value) -> (Job, oneshot::Receiver<Result<Value, ActionError>>) {
+pub(super) fn job(wait: &Arc<Wait>, name: &str, arguments: Value) -> (Job, oneshot::Receiver<Result<Value, ActionError>>) {
     let (reply, rx) = oneshot::channel();
-    (Job { peer: peer(wait), spec: actions::find(name).unwrap(), arguments, reply, waiting: Arc::downgrade(wait) }, rx)
+    (Job { subscription: None, peer: peer(wait), spec: actions::find(name).unwrap(), arguments, reply, waiting: Arc::downgrade(wait) }, rx)
 }
 
 /// Create a real bounded queue without starting a listener.
-fn enabled() -> (App, Arc<Wait>) {
+pub(super) fn enabled() -> (App, Arc<Wait>) {
     let mut app = demo::app(Backend::null());
     let (control, _) = watch::channel(None);
     app.mcp = Some(Service { control, jobs: None, pending: vec![], rate: Default::default() });
@@ -157,7 +160,7 @@ fn private_controls() {
         assert!(actions::find(name).is_none_or(|spec| !allowed(spec) && Level::Act.decide(spec.effect) == Decision::Refuse), "{name}");
     }
     for action in actions::ACTIONS {
-        if action.name.starts_with("window.") {
+        if action.name.starts_with("window.") && action.name != "window.location" {
             assert_eq!(Level::Act.decide(action.effect), Decision::Refuse);
         }
     }
@@ -252,6 +255,15 @@ fn direct_reads() {
     }
     let (list, mut rx) = job(&wait, "channels.list", json!({}));
     run(&mut app, list, None);
+    let counts = app.backend.take_call("channels.unreadCounts").unwrap();
+    let rows: Vec<_> = counts.request["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| json!({"channel":id,"last_read":0,"mentions":0,"unread":0}))
+        .collect();
+    counts.deliver(&mut app, Ok(rows));
+    poll(&mut app, &mut rune::Tx::default());
     let result = rx.try_recv().unwrap().unwrap();
     assert!(!result.to_string().contains(&channel.to_string()));
     assert!(!result["channels"].as_array().unwrap().is_empty());
