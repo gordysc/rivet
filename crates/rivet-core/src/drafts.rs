@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::{ChannelId, EventSeq, MessageId, method};
 
 /// One member's draft for a channel or thread.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Draft {
     /// The channel this draft is for.
@@ -17,6 +18,7 @@ pub struct Draft {
     /// Server-assigned version (`EventSeq`) of this draft; higher versions win.
     pub version: EventSeq,
     /// When the draft was last saved on the server.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
 }
 
@@ -42,6 +44,7 @@ pub struct Set {
 method!(Set, "drafts.set" => SetOutput);
 
 /// Result of [`Set`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetOutput {
     /// The saved draft, or `None` when a newer clear won over an older `base_version`.
@@ -63,6 +66,7 @@ pub struct Clear {
 method!(Clear, "drafts.clear" => ClearOutput);
 
 /// Result of [`Clear`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClearOutput {
     /// The server version recorded for this clear.
@@ -75,6 +79,7 @@ pub struct List {}
 method!(List, "drafts.list" => ListOutput);
 
 /// All active drafts for the caller at one workspace event position.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListOutput {
     /// Active drafts, most recently updated first.

@@ -11,12 +11,12 @@ use crate::app::{App, Connection};
 use crate::find::{RoleFilter, filter_people};
 
 /// Lists the signed-in account's workspaces and which one is currently open.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListWorkspaces {}
 impl_no_secret!(ListWorkspaces {});
 
 /// Workspaces available to the signed-in account.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListWorkspacesOutput {
     /// Currently open workspace ID, or `None` when on the workspace chooser.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -43,12 +43,12 @@ impl Action for ListWorkspaces {
 }
 
 /// Reads metadata and current member state for the open workspace.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CurrentWorkspace {}
 impl_no_secret!(CurrentWorkspace {});
 
 /// Snapshot of the currently open workspace and signed-in member.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CurrentWorkspaceOutput {
     /// Open workspace metadata and policies.
     pub workspace: Workspace,
@@ -86,7 +86,7 @@ impl Action for CurrentWorkspace {
 }
 
 /// Creates a new workspace for the signed-in account.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CreateWorkspace {
     /// Display name for the new workspace.
     pub name: String,
@@ -121,7 +121,7 @@ impl Action for CreateWorkspace {
 }
 
 /// Switches the window to workspace `workspace` after booting it from the server.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OpenWorkspace {
     /// Workspace ID to open in the window.
     pub workspace: WorkspaceId,
@@ -129,7 +129,7 @@ pub struct OpenWorkspace {
 impl_no_secret!(OpenWorkspace { workspace });
 
 /// Summary returned once a workspace finishes booting and opens in the window.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OpenWorkspaceOutput {
     /// Opened workspace metadata.
     pub workspace: Workspace,
@@ -158,7 +158,7 @@ impl Action for OpenWorkspace {
 }
 
 /// Returns the window to the workspace chooser without signing out.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LeaveWorkspaceView {}
 impl_no_secret!(LeaveWorkspaceView {});
 
@@ -179,7 +179,7 @@ impl Action for LeaveWorkspaceView {
 }
 
 /// Lists people and apps in the open workspace, matching the People directory.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListMembers {
     /// Optional search text matched against display name, full name, title, and status.
     #[serde(default)]
@@ -197,7 +197,7 @@ pub struct ListMembers {
 impl_no_secret!(ListMembers { query, role, include_deactivated, include_bots });
 
 /// One member entry returned by [`ListMembers`] and [`GetMember`], including live presence.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MemberView {
     /// Member profile, role, and active status fields.
     pub member: Member,
@@ -209,7 +209,7 @@ pub struct MemberView {
 impl_no_secret!(MemberView { member, active, paused });
 
 /// Matching workspace members returned by [`ListMembers`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListMembersOutput {
     /// Members matching the query and filters, sorted by display name.
     pub members: Vec<MemberView>,
@@ -271,7 +271,7 @@ impl Action for ListMembers {
 }
 
 /// Reads one workspace member's profile and presence by ID.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GetMember {
     /// Member ID to look up in the open workspace.
     pub member: MemberId,

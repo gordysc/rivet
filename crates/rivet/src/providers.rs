@@ -53,7 +53,7 @@ const CLAUDE_FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
 const CLAUDE_FALLBACKS: [&str; 3] = ["claude-opus-5", "claude-fable-5", "claude-sonnet-5-5"];
 
 /// Who refines drafts.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Provider {
     /// Anthropic's Claude, with the person's own API key.

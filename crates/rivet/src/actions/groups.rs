@@ -9,7 +9,7 @@ use crate::actions::{Action, ActionError, Effect, call_workspace_api, require_wo
 use crate::app::App;
 
 /// Lists user groups in the open workspace via `groups.list`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListGroups {
     /// Include disabled user groups when `true`.
     #[serde(default)]
@@ -29,7 +29,7 @@ impl Action for ListGroups {
 }
 
 /// Lists members of a user group via `groups.members`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListGroupMembers {
     /// User group ID whose members to list.
     pub group: GroupId,
@@ -59,7 +59,7 @@ impl Action for ListGroupMembers {
 }
 
 /// Creates a workspace user group via `groups.create`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CreateGroup {
     /// Display name for the group.
     pub name: String,
@@ -120,7 +120,7 @@ impl Action for CreateGroup {
 }
 
 /// Updates a user group's name, handle, description, or default channels via `groups.update`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct UpdateGroup {
     /// Group ID to update.
     pub group: GroupId,
@@ -190,7 +190,7 @@ impl Action for UpdateGroup {
 }
 
 /// Replaces the member list of a user group via `groups.setMembers`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SetGroupMembers {
     /// Group ID to update.
     pub group: GroupId,
@@ -223,7 +223,7 @@ impl Action for SetGroupMembers {
 }
 
 /// Disables a user group so it can no longer be mentioned via `groups.disable`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct DisableGroup {
     /// Group ID to disable.
     pub group: GroupId,
@@ -253,7 +253,7 @@ impl Action for DisableGroup {
 }
 
 /// Re-enables a disabled user group via `groups.enable`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EnableGroup {
     /// Group ID to re-enable.
     pub group: GroupId,

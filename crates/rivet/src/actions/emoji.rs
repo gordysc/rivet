@@ -9,7 +9,7 @@ use crate::actions::{Action, ActionError, Effect, call_workspace_api, require_wo
 use crate::app::App;
 
 /// Lists custom emoji and aliases in the open workspace via `emoji.list`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ListEmoji {}
 impl_no_secret!(ListEmoji {});
 
@@ -25,7 +25,7 @@ impl Action for ListEmoji {
 }
 
 /// Registers an uploaded image file as a custom emoji via `emoji.add`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AddEmoji {
     /// Short name without colons (validated by [`check_name`]).
     pub name: String,
@@ -66,7 +66,7 @@ impl Action for AddEmoji {
 }
 
 /// Creates a custom emoji alias pointing to an existing built-in or custom emoji via `emoji.alias`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AddEmojiAlias {
     /// New alias short name without colons.
     pub name: String,
@@ -115,7 +115,7 @@ impl Action for AddEmojiAlias {
 }
 
 /// Renames a custom workspace emoji via `emoji.rename`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RenameEmoji {
     /// Custom emoji ID to rename.
     pub emoji: EmojiId,
@@ -155,7 +155,7 @@ impl Action for RenameEmoji {
 }
 
 /// Permanently removes a custom workspace emoji (and any aliases pointing to it) via `emoji.remove`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RemoveEmoji {
     /// Custom emoji ID to remove.
     pub emoji: EmojiId,

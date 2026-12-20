@@ -9,6 +9,7 @@ use crate::workspace::Role;
 use crate::{ApiError, ChannelId, Empty, EventSeq, MemberId, MessageId, method};
 
 /// Who a channel is open to.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -32,6 +33,7 @@ impl ChannelKind {
 }
 
 /// A place for messages.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Channel {
     /// Its ID.
@@ -47,6 +49,7 @@ pub struct Channel {
     /// Who made it. `None` for those the workspace came with.
     pub created_by: Option<MemberId>,
     /// When it was made.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// It's kept for reading, and takes no new messages.
     pub archived: bool,
@@ -67,6 +70,7 @@ pub struct Channel {
 }
 
 /// A channel the caller is in, with what's theirs alone.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelEntry {
     /// The channel, as everyone in it sees it.
@@ -76,6 +80,7 @@ pub struct ChannelEntry {
 }
 
 /// One member's side of a channel.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Membership {
     /// Everything up to here has been read.
@@ -194,6 +199,7 @@ pub struct Create {
 method!(Create, "channels.create" => ChannelEntry);
 
 /// Which subset of visible channels [`Browse`] returns.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrowseFilter {
@@ -231,6 +237,7 @@ pub struct Browse {
 method!(Browse, "channels.browse", bot: ChannelsRead => BrowseOutput);
 
 /// A page of channels.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrowseOutput {
     /// Channels by name. Archived ones appear only when [`Browse::include_archived`] is `true`.
@@ -240,6 +247,7 @@ pub struct BrowseOutput {
 }
 
 /// A channel found by browsing.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BrowseEntry {
     /// The channel.
@@ -373,6 +381,7 @@ pub struct Members {
 method!(Members, "channels.members", bot: ChannelsRead => MembersOutput);
 
 /// A page of a channel's members.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MembersOutput {
     /// Member IDs, sorted by display name.

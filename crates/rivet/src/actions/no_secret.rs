@@ -442,5 +442,6 @@ impl_no_secret!(Preferences {
     emoji_skin_tone,
     auto_updates,
     update_channel,
-    composer_height
+    composer_height,
+    mcp
 });

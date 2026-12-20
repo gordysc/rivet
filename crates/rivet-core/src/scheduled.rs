@@ -7,6 +7,7 @@ use crate::message::Message;
 use crate::{ChannelId, Empty, EventSeq, FileId, MessageId, ScheduledMessageId, method};
 
 /// Where a scheduled message stands in its life cycle.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "sqlx", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "snake_case"))]
@@ -21,6 +22,7 @@ pub enum ScheduledStatus {
 }
 
 /// A message scheduled to be posted later by its author.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduledMessage {
     /// Its ID.
@@ -37,6 +39,7 @@ pub struct ScheduledMessage {
     #[serde(default)]
     pub files: Vec<FileId>,
     /// When it should be posted.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub send_at: Timestamp,
     /// Whether it is pending, sent or failed.
     pub status: ScheduledStatus,
@@ -45,8 +48,10 @@ pub struct ScheduledMessage {
     /// The posted message's ID, when [`Self::status`] is [`ScheduledStatus::Sent`].
     pub message: Option<MessageId>,
     /// When it was first scheduled.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When it last changed.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
 }
 
@@ -81,6 +86,7 @@ pub struct List {
 method!(List, "scheduled.list" => ListOutput);
 
 /// The caller's pending and failed scheduled messages at one workspace event position.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListOutput {
     /// Pending and failed scheduled messages, ordered by [`ScheduledMessage::send_at`].

@@ -18,6 +18,7 @@ pub const MAX_DEFAULT_CHANNELS: usize = 50;
 pub const RESERVED_HANDLES: &[&str] = &["channel", "here", "everyone", "all", "subteam"];
 
 /// A mentionable group of workspace members, such as `@design`.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {
     /// Its ID.
@@ -42,8 +43,10 @@ pub struct Group {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<MemberId>,
     /// When it was created.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When it was last changed.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
     /// Disabled groups keep their data and old message labels, but can't be mentioned or edited.
     #[serde(default)]
@@ -167,6 +170,7 @@ pub struct List {
 method!(List, "groups.list" => ListOutput);
 
 /// The user groups returned by [`List`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListOutput {
     /// Matching user groups, ordered by handle.
@@ -190,6 +194,7 @@ pub struct Members {
 method!(Members, "groups.members" => MembersOutput);
 
 /// One page of members in a user group.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MembersOutput {
     /// Member IDs on this page, ordered by display name.

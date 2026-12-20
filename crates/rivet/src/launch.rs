@@ -78,6 +78,8 @@ pub const SCENES: &[(&str, fn(&mut App))] = &[
     ("editing", demo::editing_scene),
     ("failed-edit", demo::failed_edit_scene),
     ("channel-draft", demo::channel_draft_scene),
+    ("preferences-agents", demo::agents_scene),
+    ("preferences-agents-enabled", demo::agents_enabled_scene),
     ("preferences-appearance", demo::preferences_appearance_scene),
     ("preferences-notifications", demo::preferences_notifications_scene),
     ("preferences-notifications-paused", demo::preferences_notifications_paused_scene),
@@ -271,6 +273,7 @@ pub fn spec() -> AppSpec<App> {
         fonts: FONTS,
         families: ("Geist", "Geist Mono"),
         poll: Some(|app, now, tx| {
+            crate::mcp::poll(app, tx);
             app.home.as_mut().and_then(|home| home.files.viewer.as_mut()).is_some_and(|viewer| viewer.zoom.poll(now, tx))
         }),
         on_key: Some(ui::on_key),
@@ -367,6 +370,10 @@ async fn forward_launches(mut launches: tokio::sync::mpsc::UnboundedReceiver<Inc
 ///
 /// Never in practice: only if a log filter that's fixed in the code couldn't be parsed.
 pub fn run() {
+    // Decide before Rune, diagnostics, preferences, or the keychain can start.
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "mcp") {
+        return crate::mcp::bridge();
+    }
     let filter = tracing_subscriber::EnvFilter::try_from_env("RIVET_LOG")
         .unwrap_or_else(|_| "warn,rivet=info".into())
         // Anthropic's SDK can log whole requests, which hold the text of a draft. The longest matching
@@ -449,11 +456,16 @@ pub fn run() {
     let relaunch_instance = Arc::clone(&single_instance);
     let initial_link = opts.initial_link;
     let invalid_link = opts.invalid_link;
+    let mcp_runtime = runtime.handle().clone();
+    let mcp_window = Arc::clone(&window);
     let mut app = spec()
         .with_init(move || {
             let now = Timestamp::now();
             let mut app = App::new(backend, SavedState::new(), now, TimeZone::system());
             app.preferences = preferences;
+            if diagnostics.is_none() {
+                app.mcp = Some(crate::mcp::Service::start(mcp_runtime, mcp_window, app.preferences.mcp));
+            }
             if let Some(port) = diagnostics {
                 app.sign_in.server = rune::TextEdit::new(format!("127.0.0.1:{port}"));
             }

@@ -81,7 +81,7 @@ const UPDATE_USER_AGENT: &str = "Rivet";
 const LINUX_SYSTEM_PREFIXES: &[&str] = &["/usr/", "/bin/", "/sbin/", "/opt/", "/snap/", "/app/", "/nix/"];
 
 /// Release track chosen in Preferences.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum UpdateChannel {
     /// Production releases for everyday use.

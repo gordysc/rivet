@@ -481,6 +481,7 @@ fn parse_has(raw: &str) -> Option<Has> {
 }
 
 /// How message search results are ordered.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sort {
@@ -513,6 +514,7 @@ pub struct Messages {
 method!(Messages, "search.messages", bot: MessagesRead => MessagesOutput);
 
 /// A page of matching messages.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MessagesOutput {
     /// The matches on this page.
@@ -522,6 +524,7 @@ pub struct MessagesOutput {
 }
 
 /// One matching message, with its channel and a plain-text preview.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MessageHit {
     /// The message.
@@ -536,6 +539,7 @@ pub struct MessageHit {
 ///
 /// Never contains markup to interpret: render [`text`](Self::text) literally and highlight each
 /// [`Highlight`] range.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Excerpt {
     /// Plain text around the match.
@@ -545,6 +549,7 @@ pub struct Excerpt {
 }
 
 /// A UTF-8 byte range in [`Excerpt::text`] to highlight.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Highlight {
     /// First byte, inclusive, on a character boundary.
@@ -575,6 +580,7 @@ pub struct Files {
 method!(Files, "search.files", bot: FilesRead => FilesOutput);
 
 /// A page of matching shared files.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FilesOutput {
     /// The matching files on this page.
@@ -584,6 +590,7 @@ pub struct FilesOutput {
 }
 
 /// One matching shared file, with the channel and message where it was shared.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FileHit {
     /// The file.
@@ -616,6 +623,7 @@ pub struct Quick {
 method!(Quick, "search.quick" => QuickOutput);
 
 /// Matches for the quick switcher, best first.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QuickOutput {
     /// Matching channels the caller may see, joined ones above others.
@@ -625,6 +633,7 @@ pub struct QuickOutput {
 }
 
 /// A channel in quick-switcher results.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuickChannel {
     /// The channel.

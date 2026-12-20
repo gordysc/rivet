@@ -46,6 +46,7 @@ pub const MAX_EXPORTS_PAGE: u16 = 100;
 pub const MAX_EXPORT_CHANNELS: usize = 500;
 
 /// How long messages are kept before automatic removal.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "days", rename_all = "snake_case")]
 pub enum RetentionPolicy {

@@ -44,6 +44,7 @@ pub const MAX_DELIVERY_HISTORY_LIMIT: u16 = 100;
 ///
 /// Every API method is denied to bot tokens by default unless it declares the [`BotScope`] it
 /// needs. Changing an app's scopes updates all of its tokens at once.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum BotScope {
     /// Read public channels, joined private channels, channel members, and channel bookmarks.
@@ -257,6 +258,7 @@ pub fn normalize_scopes(scopes: &[BotScope]) -> Vec<BotScope> {
 }
 
 /// An app installed in a workspace, owning one bot member, its scoped tokens, and its webhooks.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotApp {
     /// Its ID.
@@ -275,12 +277,15 @@ pub struct BotApp {
     /// Whether the app is currently active. Disabling deactivates the bot and refuses its tokens.
     pub enabled: bool,
     /// When the app was created.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When the app was last changed.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub updated_at: Timestamp,
 }
 
 /// Metadata for one bot token. Never includes the token secret or its hash.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotTokenInfo {
     /// Its ID, for revoking it.
@@ -292,12 +297,15 @@ pub struct BotTokenInfo {
     /// The member who created the token.
     pub created_by: MemberId,
     /// When the token was created.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// Approximate time the token was last used, updated at most once every few minutes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub last_used_at: Option<Timestamp>,
     /// When the token was revoked, if it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub revoked_at: Option<Timestamp>,
 }
 
@@ -311,6 +319,7 @@ pub struct CreatedBotToken {
 }
 
 /// Metadata for one incoming webhook. Never includes the webhook secret or its hash.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebhookInfo {
     /// Its ID, used in `/hooks/{id}/{secret}` and for rotating or revoking it.
@@ -324,15 +333,19 @@ pub struct WebhookInfo {
     /// The member who created the webhook.
     pub created_by: MemberId,
     /// When the webhook was created.
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub created_at: Timestamp,
     /// When the webhook's secret was last rotated, if ever.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub rotated_at: Option<Timestamp>,
     /// Approximate time the webhook last accepted a post.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub last_used_at: Option<Timestamp>,
     /// When the webhook was revoked, if it was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub revoked_at: Option<Timestamp>,
 }
 
@@ -370,6 +383,7 @@ pub struct List {
 method!(List, "apps.list" => ListOutput);
 
 /// Workspace apps returned by [`List`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListOutput {
     /// Matching apps, newest first.
@@ -428,6 +442,7 @@ pub struct ListTokens {
 method!(ListTokens, "apps.listTokens" => TokenList);
 
 /// Bot tokens returned by [`ListTokens`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenList {
     /// Tokens for the requested app, newest first.
@@ -471,6 +486,7 @@ pub struct ListWebhooks {
 method!(ListWebhooks, "apps.listWebhooks" => WebhookList);
 
 /// Incoming webhooks returned by [`ListWebhooks`].
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebhookList {
     /// Webhooks for the requested app, newest first.

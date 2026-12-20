@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 /// limits or credit.
 ///
 /// The variants are in order, so the derived `Ord` puts the lowest effort first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Effort {
     /// The quickest answer.
@@ -73,7 +73,7 @@ pub struct Model {
 }
 
 /// The model and the effort that a person chose for one provider.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Choice {
     /// The model's [`Model::id`]. `None` leaves the choice to the provider's command-line tool.
     #[serde(default)]

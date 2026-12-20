@@ -23,7 +23,7 @@ pub const TEXT_STEPS: &[u16] = &[85, 90, 100, 110, 120, 130, 140, 150];
 pub const DEFAULT_TEXT_SIZE: u16 = 100;
 
 /// Light, dark, or following the operating system's appearance.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Appearance {
     /// Follows the operating system while the app runs.
@@ -91,7 +91,7 @@ impl Appearance {
 }
 
 /// Colour theme for the sidebar and accent controls.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeId {
     /// Warm graphite and paper with a copper accent.
@@ -145,7 +145,7 @@ impl ThemeId {
 }
 
 /// Vertical spacing and avatar visibility in message lists.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Density {
     /// Shows avatars and generous spacing between messages.
@@ -188,7 +188,7 @@ impl Density {
 }
 
 /// Which section of the Preferences dialog is active.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Section {
     /// Colour mode, theme, and message layout.
@@ -202,13 +202,16 @@ pub enum Section {
     Shortcuts,
     /// Who refines drafts, and what that needs.
     Writing,
+    /// Read access for local programs.
+    Agents,
     /// Start at login, app version, and signed updates.
     General,
 }
 
 impl Section {
     /// Every section in navigation order.
-    pub const ALL: [Self; 6] = [Self::Appearance, Self::Notifications, Self::Accessibility, Self::Shortcuts, Self::Writing, Self::General];
+    pub const ALL: [Self; 7] =
+        [Self::Appearance, Self::Notifications, Self::Accessibility, Self::Shortcuts, Self::Writing, Self::Agents, Self::General];
 
     /// Plain label shown in the Preferences sidebar and tabs.
     #[must_use]
@@ -219,6 +222,7 @@ impl Section {
             Self::Accessibility => "Accessibility",
             Self::Shortcuts => "Keyboard shortcuts",
             Self::Writing => "Writing help",
+            Self::Agents => "Agents",
             Self::General => "General",
         }
     }
@@ -232,6 +236,7 @@ impl Section {
             Self::Accessibility => "accessibility",
             Self::Shortcuts => "shortcuts",
             Self::Writing => "writing",
+            Self::Agents => "agents",
             Self::General => "general",
         }
     }
@@ -240,7 +245,7 @@ impl Section {
 /// Preferred skin tone for emoji that support skin-tone modifiers.
 ///
 /// Stored in local [`Preferences`] and applied across the emoji picker and suggestions.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum EmojiSkinTone {
     /// Default yellow skin tone (no modifier suffix).
@@ -348,7 +353,7 @@ impl EmojiSkinTone {
 }
 
 /// Local preferences saved on this computer.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Preferences {
     /// Format version. Currently [`VERSION`].
     #[serde(default = "current_version")]
@@ -385,6 +390,9 @@ pub struct Preferences {
     /// Show images inside external link preview cards when previews are enabled.
     #[serde(default = "default_true")]
     pub show_link_preview_images: bool,
+    /// Allows other programs under this OS account to read through MCP.
+    #[serde(default)]
+    pub mcp: bool,
     /// Preferred skin tone for emoji in the picker and suggestions.
     #[serde(default)]
     pub emoji_skin_tone: EmojiSkinTone,
@@ -437,6 +445,7 @@ impl Preferences {
             refine_choices: BTreeMap::new(),
             show_link_previews: true,
             show_link_preview_images: true,
+            mcp: false,
             emoji_skin_tone: EmojiSkinTone::Default,
             auto_updates: true,
             update_channel: UpdateChannel::Stable,
@@ -565,6 +574,7 @@ mod tests {
             ]),
             show_link_previews: false,
             show_link_preview_images: false,
+            mcp: true,
             emoji_skin_tone: EmojiSkinTone::Medium,
             auto_updates: false,
             update_channel: UpdateChannel::Beta,
@@ -595,6 +605,7 @@ mod tests {
         assert_eq!(decoded.text_size, 130);
         assert_eq!(decoded.reduced_motion, None);
         assert!(!decoded.underline_links);
+        assert!(!decoded.mcp);
         assert_eq!(decoded.composer_height, None);
     }
 
