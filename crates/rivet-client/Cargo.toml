@@ -48,6 +48,8 @@ uuid.workspace = true
 
 # Crates compiled only for tests and examples, never linked into the library.
 [dev-dependencies]
+# Capture structured API completion events in tests with the workspace JSON formatter.
+tracing-subscriber.workspace = true
 # Shared sample values for tests that build workspace data.
 rivet-core = { workspace = true, features = ["samples"] }
 # Serves the in-process test server router (`ws` for WebSocket upgrades).

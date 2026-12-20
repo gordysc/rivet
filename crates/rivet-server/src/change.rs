@@ -170,12 +170,14 @@ impl Change {
     ///
     /// When there's no such workspace.
     pub async fn within(app: &App, mut tx: Transaction<'static, Postgres>, workspace: WorkspaceId) -> Result<Self> {
+        let started = std::time::Instant::now();
         // `no key update` lets rows that refer to the workspace be added meanwhile.
         let seq = sqlx::query_scalar("select event_seq from workspaces where id = $1 for no key update")
             .bind(workspace)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| ApiError::not_found("That workspace doesn't exist."))?;
+        tracing::debug!(target: "rivet_probe", elapsed_us = started.elapsed().as_micros() as u64, "workspace lock");
         Ok(Self {
             tx,
             bus: app.bus.clone(),
@@ -357,7 +359,15 @@ impl Change {
             .bind(self.seq)
             .execute(&mut *self.tx)
             .await?;
+        let started = std::time::Instant::now();
         self.tx.commit().await?;
+        tracing::debug!(
+            target: "rivet_probe",
+            elapsed_us = started.elapsed().as_micros() as u64,
+            first_seq = self.initial_seq.0.saturating_add(1),
+            seq = self.seq.0,
+            "database commit"
+        );
         let current_published = u64::try_from(self.seq.0.saturating_sub(self.initial_seq.0)).unwrap_or(0);
         let mut total_published = current_published;
         for (workspace, published) in self.completed {

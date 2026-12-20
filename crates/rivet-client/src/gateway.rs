@@ -196,6 +196,7 @@ async fn run(api: Api, mut last_seq: EventSeq, timings: Timings, mut outbound: m
                 let retry_in = backoff_delay(attempt, timings.initial_backoff, timings.max_backoff);
                 // `saturating_add` clamps at `u32::MAX` instead of wrapping during long outages.
                 attempt = attempt.saturating_add(1);
+                tracing::debug!("gateway reconnect");
                 if !deliver(&updates, &mut outbound, Update::Offline { retry_in }).await {
                     return;
                 }
@@ -476,6 +477,9 @@ pub(crate) fn build_request(api: &Api) -> Result<tungstenite::http::Request<()>,
     auth.set_sensitive(true);
     headers.insert(AUTHORIZATION, auth);
     headers.insert(WORKSPACE_HEADER, ws_header);
+    if api.diagnostic_trace().is_some() {
+        headers.insert("x-rivet-diagnostic-scope", HeaderValue::from(crate::api::diagnostic_scope(workspace)));
+    }
     Ok(request)
 }
 

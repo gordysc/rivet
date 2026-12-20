@@ -408,6 +408,7 @@ impl App {
         let started = Instant::now();
         let tx = self.db.begin().await;
         self.metrics.observe_db_pool_acquire(started.elapsed());
+        tracing::debug!(target: "rivet_probe", elapsed_us = started.elapsed().as_micros() as u64, "database begin");
         tx
     }
 

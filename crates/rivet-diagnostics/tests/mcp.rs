@@ -44,7 +44,22 @@ async fn agents_can_discover_read_only_tools_before_the_console_starts() {
                         names.push(tool["name"].as_str().unwrap());
                     }
                     names.sort_unstable();
-                    assert_eq!(names, ["events", "methods", "overview", "samples"]);
+                    assert_eq!(
+                        names,
+                        [
+                            "compare",
+                            "events",
+                            "frames",
+                            "health",
+                            "in_flight",
+                            "incidents",
+                            "methods",
+                            "overview",
+                            "samples",
+                            "slowest",
+                            "trace"
+                        ]
+                    );
                 }
                 _ => assert_eq!(result["isError"], true),
             }

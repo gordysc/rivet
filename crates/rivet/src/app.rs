@@ -1241,7 +1241,15 @@ impl App {
                 let sent_loading = home.later.sent_loading;
                 let previous = home.store.seq();
                 let was_guest = home.store.me().role == Role::Guest;
+                let started = crate::profile::start();
                 let applied = home.store.apply(seq, event);
+                if applied.applied
+                    && let Some(started) = started
+                {
+                    let scope = rivet_client::api::diagnostic_scope(home.store.workspace().id);
+                    tracing::debug!(scope, seq = seq.0, elapsed_us = started.elapsed().as_micros() as u64, "store apply");
+                    crate::profile::link(None, Some((scope, seq.0)));
+                }
                 if applied.applied {
                     // An admin can edit a public preview. Respect a change to its archive or access status.
                     if let rivet_core::Event::ChannelUpdated { channel } = &notify_event
